@@ -25,8 +25,8 @@
 
 use crate::build::elf;
 use crate::build::{
-    self, deb_names, pick_deb, stage_artifact, BuildEnv, CloneMode, ClonePinned, PatchScope,
-    PatchSource, SeriesIdentity,
+    self, pick_deb, stage_artifact, BuildEnv, CloneMode, ClonePinned, PatchScope, PatchSource,
+    SeriesIdentity,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
@@ -460,9 +460,11 @@ pub struct FfmpegOptions<'a> {
     /// The `ffmpeg` patch scope's checkout + pin — the materialized graft series plus
     /// the NV15 fix. `None` when the resolved kernel names no patch series.
     pub patches: Option<PatchSource<'a>>,
-    /// Directory holding the userspace `.deb`s ffmpeg build-depends on — the output
-    /// dir of a prior [`userspace`](crate::build::userspace) run.
-    pub userspace_debs: &'a Path,
+    /// The packages the [`userspace`](crate::build::userspace) stage published for this
+    /// build's lock, each already held to its recorded digest. ffmpeg build-depends on
+    /// some of them and takes those from this list, not from the output directory. It
+    /// therefore never compiles against another lock's libraries.
+    pub userspace_debs: &'a [PathBuf],
     /// Build FFmpeg under `--enable-nonfree` — the resolution's
     /// [`ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree), passed through
     /// rather than re-derived so the stage cannot disagree with what was resolved.
@@ -615,8 +617,8 @@ pub fn build_ffmpeg(
     // The build's own userspace `.deb`s as a trusted `file://` pool, so ffmpeg's layer
     // resolves them the way it resolves anything else — the package *and* its transitive
     // dependencies, in one resolution. This is ffmpeg's own pool, assembled from the
-    // packages it build-depends on: the rootfs node's pool is a per-build snapshot of the
-    // whole artifact ledger that it clears and rewrites after every stage, so it cannot
+    // packages it build-depends on. The rootfs node's pool is a per-build snapshot of
+    // every published package that it clears and rewrites on each run, so it cannot
     // keep anything.
     // Deterministic build timestamp from the locked base commit; the tree's HEAD is a
     // `git am` patch commit stamped now, so read the base explicitly. It dates both the
@@ -1043,36 +1045,36 @@ fn package_deb(
     root.run(&spec, step)
 }
 
-/// Select the userspace `.deb`s ffmpeg build-depends on (highest version each)
-/// from `dir`, in install order, erroring if the dir or any package is absent —
-/// which means the userspace stage was not run first.
+/// Select the userspace `.deb`s ffmpeg build-depends on from `published`, the packages
+/// the userspace stage published, in install order.
+///
+/// # Errors
+///
+/// [`EngineError::ArtifactMissing`] when a package ffmpeg build-depends on is not among
+/// them: the userspace stage published none by that name.
 pub(crate) fn required_userspace_debs(
-    dir: &Path,
+    published: &[PathBuf],
     trees: &[UserspaceTree],
 ) -> Result<Vec<PathBuf>, EngineError> {
-    let prefixes = userspace_dep_prefixes(trees);
-    // No vendor userspace at all (a decode-only stack): nothing to install, and the
-    // userspace stage may legitimately have produced no output dir.
-    if prefixes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !dir.exists() {
-        return Err(EngineError::ArtifactMissing {
-            what: "userspace .debs (run the userspace stage first)".into(),
-            location: dir.display().to_string(),
-        });
-    }
-    let names = deb_names(dir)?;
+    let names: Vec<String> = published
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+        .collect();
     let mut debs = Vec::new();
-    for prefix in prefixes {
-        match pick_deb(&names, &prefix) {
-            Some(name) => debs.push(dir.join(name)),
+    for prefix in userspace_dep_prefixes(trees) {
+        let picked = pick_deb(&names, &prefix).and_then(|name| {
+            published
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
+        });
+        match picked {
+            Some(deb) => debs.push(deb.clone()),
             None => {
                 return Err(EngineError::ArtifactMissing {
                     what: format!(
                         "userspace dependency {prefix}*.deb (run the userspace stage first)"
                     ),
-                    location: dir.display().to_string(),
+                    location: "the userspace stage's published packages".into(),
                 })
             }
         }
@@ -1863,11 +1865,7 @@ mod tests {
 
     #[test]
     fn a_stack_with_no_vendor_userspace_demands_no_debs() {
-        // The userspace stage produces no output dir at all in this shape, so the
-        // dependency check must not treat its absence as a forgotten stage.
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("never-created");
-        assert!(required_userspace_debs(&missing, &no_trees())
+        assert!(required_userspace_debs(&[], &no_trees())
             .unwrap()
             .is_empty());
     }
@@ -2301,18 +2299,18 @@ mod tests {
 
     #[test]
     fn required_userspace_debs_selects_in_install_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        for n in [
-            "librockchip-mpp1_1.5.0-1_arm64.deb",
-            "librockchip-mpp-dev_1.5.0-1_arm64.deb",
-            "librga2_2.2.0-1_arm64.deb",
+        let published: Vec<PathBuf> = [
+            "rockchip-mpp-demos_1.5.0-1_arm64.deb", // published but not a build dep
             "librga-dev_2.2.0-1_arm64.deb",
-            "rockchip-mpp-demos_1.5.0-1_arm64.deb", // present but not a build dep
-        ] {
-            std::fs::write(dir.join(n), b"x").unwrap();
-        }
-        let debs = required_userspace_debs(dir, &all_trees()).unwrap();
+            "librga2_2.2.0-1_arm64.deb",
+            "librockchip-mpp-dev_1.5.0-1_arm64.deb",
+            "librockchip-mpp1_1.5.0-1_arm64.deb",
+        ]
+        .iter()
+        .map(|n| PathBuf::from("/out").join(n))
+        .collect();
+        let debs = required_userspace_debs(&published, &all_trees()).unwrap();
+        assert!(debs.iter().all(|d| d.starts_with("/out")), "{debs:?}");
         let names: Vec<String> = debs
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -2330,19 +2328,19 @@ mod tests {
 
     #[test]
     fn required_userspace_debs_errors_when_a_dep_is_missing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
         // Only the runtime libs, no -dev packages.
-        std::fs::write(dir.join("librockchip-mpp1_1_arm64.deb"), b"x").unwrap();
-        std::fs::write(dir.join("librga2_2_arm64.deb"), b"x").unwrap();
-        let err = required_userspace_debs(dir, &all_trees()).unwrap_err();
+        let published = [
+            PathBuf::from("/out/librockchip-mpp1_1_arm64.deb"),
+            PathBuf::from("/out/librga2_2_arm64.deb"),
+        ];
+        let err = required_userspace_debs(&published, &all_trees()).unwrap_err();
         match err {
             EngineError::ArtifactMissing { what, .. } => assert!(what.contains("-dev")),
             other => panic!("expected ArtifactMissing, got {other:?}"),
         }
-        // A missing dir is also a clear error, not an I/O panic.
+        // Nothing published at all names the first dependency it lacks.
         assert!(matches!(
-            required_userspace_debs(&dir.join("nope"), &all_trees()).unwrap_err(),
+            required_userspace_debs(&[], &all_trees()).unwrap_err(),
             EngineError::ArtifactMissing { .. }
         ));
     }

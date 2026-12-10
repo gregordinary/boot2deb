@@ -226,11 +226,12 @@ pub struct ShellOptions<'a> {
     /// The build's scratch tree, bound read-write at its host path. Every stage's
     /// tree, scratch and output live under it, so one bind covers all of them.
     pub work_dir: &'a Path,
-    /// Where the compile stages stage their `.deb`s. Read only by
-    /// [`ShellStage::Ffmpeg`], whose layer resolves this build's own userspace packages
-    /// out of a pool assembled from it. That is the same dependency the ffmpeg stage
-    /// has.
-    pub out_dir: &'a Path,
+    /// The `.deb`s the userspace stage published for this lock, held to their recorded
+    /// digests by the caller. Read only by [`ShellStage::Ffmpeg`], whose layer resolves
+    /// this build's own userspace packages out of a pool assembled from them. That is
+    /// the same dependency and the same set the ffmpeg stage has. Empty for every other
+    /// stage.
+    pub userspace_debs: &'a [PathBuf],
     /// Further host paths to bind at their host path, for inputs that live outside the
     /// work dir. Those are the config root's kernel fragments and board device trees,
     /// which a compile in this root reads by absolute path.
@@ -515,7 +516,7 @@ fn ffmpeg_pool(
     // Read for its error: a session in the ffmpeg root is only meaningful over a lock
     // that pins the userspace `.deb`s the pool holds.
     userspace_pins(lock)?;
-    let debs = ffmpeg::required_userspace_debs(opts.out_dir, opts.userspace)?;
+    let debs = ffmpeg::required_userspace_debs(opts.userspace_debs, opts.userspace)?;
     if debs.is_empty() {
         return Ok(None);
     }
@@ -645,7 +646,7 @@ mod tests {
         ShellOptions {
             stage,
             work_dir,
-            out_dir: work_dir,
+            userspace_debs: &[],
             binds: &[],
             argv,
             env: &[],

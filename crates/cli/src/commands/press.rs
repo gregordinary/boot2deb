@@ -20,7 +20,8 @@
 //! The first-boot password follows the path. A streamed image has the build's, so the
 //! build's recorded password must still be the one the recipe resolves to. A re-assembly
 //! splices the recipe's. That is a generated password of its own, written to
-//! `<output stem>.credentials.toml` readable by its owner only, or the supplied hash. An
+//! `<output stem>.credentials.toml` readable by its owner only (and by the group
+//! `--credentials-group` names), or the supplied hash. An
 //! output with no password document of its own has that name removed when it publishes.
 //! A document from an earlier press then never sits beside an image it does not open.
 //!
@@ -68,6 +69,7 @@ use boot2deb_engine::press::additions::TreeAdditions;
 use boot2deb_engine::press::identity::PressIdentity;
 use boot2deb_engine::press::seed::SeedKeys;
 use boot2deb_engine::press::{seed, verify, write};
+use boot2deb_engine::secret::CredentialGroup;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -182,6 +184,9 @@ pub(crate) fn run(
     {
         sources.check_password()?;
     }
+    // Who besides the presser reads the credential documents this press writes,
+    // settled before anything is written.
+    let credentials_group = credentials_group(args.credentials_group.as_deref(), &plan, generated)?;
     let protected = protected_inputs(&sources, &stem, &args, embedded.as_deref())?;
     preflight(&plan, &protected, args.overwrite)?;
 
@@ -201,6 +206,7 @@ pub(crate) fn run(
                 &args,
                 &additions,
                 identity,
+                credentials_group.as_ref(),
                 &mut staged,
                 &sink,
             )?;
@@ -539,6 +545,43 @@ fn stream(
     Ok(())
 }
 
+/// The group `--credentials-group` names (`group`), resolved and held to the presser's
+/// own groups, or `None` without the flag.
+///
+/// Only a re-assembled image with a generated password gets a credential document; a
+/// streamed one's password is in the build's. A press whose `plan` writes no document
+/// therefore refuses the flag. `generated` is whether the recipe's password is one the
+/// build draws, which says why none is written.
+///
+/// # Errors
+///
+/// No output writes a document, or the group is unknown or not the presser's
+/// ([`CredentialGroup::resolve`]).
+fn credentials_group(
+    group: Option<&str>,
+    plan: &[Planned],
+    generated: bool,
+) -> Result<Option<CredentialGroup>> {
+    let Some(group) = group else {
+        return Ok(None);
+    };
+    if !plan.iter().any(|p| p.writes_credential) {
+        return Err(format!(
+            "--credentials-group names who reads the credential document a re-assembled \
+             image gets, and this press writes none: {}",
+            if generated {
+                "every output streams the build's image, whose password is in the build's \
+                 own document"
+            } else {
+                "the recipe supplies its first-boot password hash, so no document holds a \
+                 password"
+            }
+        )
+        .into());
+    }
+    Ok(Some(CredentialGroup::resolve(group)?))
+}
+
 /// Whether this output is re-assembled rather than streamed: it contains a rootfs, and
 /// the press either adds to that rootfs or gives the image a fresh identity. Either one
 /// changes bytes the build's artifact fixes, so neither can stream.
@@ -558,6 +601,7 @@ fn reassemble(
     args: &PressArgs,
     additions: &TreeAdditions,
     identity: PressIdentity,
+    credentials_group: Option<&CredentialGroup>,
     staged: &mut Staged,
     sink: &impl Fn(Event),
 ) -> Result<()> {
@@ -661,6 +705,7 @@ fn reassemble(
                 )
                 .to_toml()
                 .as_bytes(),
+                credentials_group,
             )?;
             Some(credential.as_path())
         }
@@ -1512,5 +1557,50 @@ mod tests {
             true,
         );
         assert!(boot.credential.is_none() && !boot.writes_credential);
+    }
+
+    /// `--credentials-group` resolves only for a press that writes a credential
+    /// document, and its refusal says why none is written.
+    #[test]
+    fn a_credentials_group_needs_an_output_that_writes_a_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = PressIdentity::Built(ImageIdentity::derive("turing-rk1/forky", "turing-rk1"));
+        let empty = TreeAdditions::new("turing-rk1-forky", "turing-rk1/forky", &kept);
+        let site = tmp.path().join("site.conf");
+        std::fs::write(&site, b"site\n").unwrap();
+        let mut added = TreeAdditions::new("turing-rk1-forky", "turing-rk1/forky", &kept);
+        added.copy(&site, "/etc/site.conf").unwrap();
+        let plan = |additions, generated| {
+            vec![Planned::new(
+                ArtifactRole::Combined,
+                tmp.path().join("c.img"),
+                additions,
+                &kept,
+                generated,
+            )]
+        };
+        // The process's own effective group, which `/proc/self` is owned by.
+        let egid = std::fs::metadata("/proc/self").unwrap().gid();
+
+        assert_eq!(
+            credentials_group(None, &plan(&empty, true), true).unwrap(),
+            None
+        );
+        let group = credentials_group(Some(&egid.to_string()), &plan(&added, true), true)
+            .unwrap()
+            .expect("a re-assembly with a generated password writes a document");
+        assert_eq!(group.gid(), egid);
+
+        let streamed = credentials_group(Some(&egid.to_string()), &plan(&empty, true), true)
+            .unwrap_err()
+            .to_string();
+        assert!(streamed.contains("streams the build's image"), "{streamed}");
+        let supplied = credentials_group(Some(&egid.to_string()), &plan(&added, false), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            supplied.contains("supplies its first-boot password hash"),
+            "{supplied}"
+        );
     }
 }

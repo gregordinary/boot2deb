@@ -76,6 +76,9 @@ credentials file of its own removes one already at that name when it publishes.
 A file from an earlier press then never sits beside an image it does not open.
 See [The password](access.md#the-password).
 
+`--credentials-group <group>` makes a press's credentials file readable by that group
+as well. See [Handing the password to a group](access.md#handing-the-password-to-a-group).
+
 With a [supplied password](access.md#supplying-your-own-password) there is no
 credentials file. A re-assembly splices the hash the recipe resolves to now. A
 streamed image has the build's, so the press first checks that the build's

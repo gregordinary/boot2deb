@@ -1076,6 +1076,17 @@ pub enum EngineError {
         message: String,
     },
 
+    /// The group named to read a credential document cannot be given one. It is
+    /// malformed or unknown on the build host, or the builder is not in it, or the
+    /// lookup could not run. Raised before a build or press writes anything.
+    #[error("cannot give the credential document to group '{group}': {why}")]
+    CredentialGroup {
+        /// The group as it was named.
+        group: String,
+        /// Why it cannot have the document.
+        why: String,
+    },
+
     /// A filesystem operation failed.
     #[error("failed to access {path}: {source}")]
     Io {

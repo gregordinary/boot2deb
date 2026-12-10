@@ -303,12 +303,19 @@ build ends it changes to `succeeded`, or to `failed` with the error it ended on.
 stale builder say, is recorded as failed too. `verify-image` reads it first, so it never
 vouches for an image the newest build did not write.
 
-The u-boot, rootfs and image stages also record their files in the point's artifact
-inventory, `<point>.artifacts.toml`, since later stages and commands read them by name.
-Each entry lists every file with its digest, and the lock it was built under. The
-image's entry adds its layout and the files it was assembled from. A stage drops its
-entry when it starts, and writes it back only once its checks passed. A rootfs whose
-solve the pinned manifest rejected is therefore never listed.
+Every stage but `dtb` also records its files in the point's artifact inventory,
+`<point>.artifacts.toml`, since later stages and commands read them by name. Each entry
+lists every file with its digest, and the lock it was built under. The rootfs's entry
+adds the packages it installed from, and the image's entry its layout and the files it
+was assembled from. A stage drops its entry when it starts, and writes it back only
+once its checks passed. A rootfs whose solve the pinned manifest rejected is therefore
+never listed.
+
+The rootfs takes its local repository from the compile stages' entries: the `.deb`s
+each one published under the current lock, each held to its digest. The ffmpeg stage
+compiles against the userspace stage's entry the same way. A compile stage with no
+entry for the current lock is an error naming the stage to run. A `.deb` that an
+earlier build of another version left in the artifact directory is never installed.
 
 An image-only run takes its rootfs tar and bootloader payloads from those entries. It
 holds them to the current lock and to their digests, and refuses ones that fail either.
@@ -359,6 +366,11 @@ Notable flags:
 - **`--refresh-rootfs`** forces a clean rootfs bootstrap instead of restoring the
   content cache. **`--no-artifact-cache`** forces every compile node to rebuild instead
   of restoring stored `.deb`s (see [Two caches](#two-caches-and-what-each-one-keys-on)).
+
+- **`--credentials-group <group>`** makes the credentials file readable by that group as
+  well as by you, mode `0640`. It suits a build run by one account and flashed by another.
+  The group must be one you are in, and is checked before any stage runs. See
+  [Handing the password to a group](../access.md#handing-the-password-to-a-group).
 
 - **`--kernel-src`, `--uboot-src`, `--tfa-src`, `--ffmpeg-base-src`, `--userspace-src`,
   `--kmod-src`** redirect where a tree is *cloned from*, without changing what is built.
@@ -440,7 +452,7 @@ compiled on this run and for one restored from the artifact cache:
 Firmware under `/lib/firmware` or `/usr/lib/firmware` runs on another processor, and is
 exempt from the two ELF rules. A failure names every finding in every package, and none
 of the packages enters the repository. `verify-image` runs the same rules again over the
-packages the artifact directory holds.
+packages the rootfs recorded as its inputs.
 
 ### Rebuilding only the board DTB
 
@@ -512,7 +524,9 @@ What a press produces is derived from the resolved build rather than from flags.
 A plain press streams the existing artifact and verifies the file it wrote, by a digest
 re-read and a partition-table compare. A press with `--copy`/`--deb`/`--embed-image`
 re-assembles the image from the kept rootfs
-tar. boot2deb does not write devices — hand the file to `dd` or a real flasher.
+tar. Such an image gets its own first-boot password, in a credentials file that
+`--credentials-group` can share with a group, as on `build`. boot2deb does not write
+devices — hand the file to `dd` or a real flasher.
 [Producing images](../press.md) is the full story, including the seed keys and
 the pressed-image provenance marker.
 
@@ -976,7 +990,8 @@ It is never a file picked by its name. Then, per image, it checks:
 - Where the recipe commits an outputs record (`recipes/<recipe>.outputs`), that the
   artifact directory holds every file it names for this build host, byte for byte. See
   [the release ritual](reproducibility.md#the-release-ritual).
-- Where the build compiles anything, that every `.deb` it recorded holds to the
+- Where the build compiles anything, that every `.deb` the rootfs installed from is its
+  recorded bytes and holds to the
   [package rules](#every-package-is-checked-before-the-image-installs-it).
 
 The filesystem and partition check is the one that matters most. Larger and it will not

@@ -497,8 +497,8 @@ pub(crate) enum StageArg {
     /// Only the `.deb`s of the applications the selected features compile from source
     /// (the patched `jellyfin-server`).
     App,
-    /// Only the rootfs tarball + solved manifest. Installs the built
-    /// `.deb`s from the output dir, so run the compile stages first.
+    /// Only the rootfs tarball + solved manifest. Installs the `.deb`s the compile
+    /// stages published for the current lock, so run the compile stages first.
     Rootfs,
     /// Only the disk image. Uses the rootfs tar from `--stage rootfs` (or
     /// `--rootfs-tar`) plus the u-boot payloads (run `--stage uboot` first).
@@ -601,9 +601,9 @@ pub(crate) struct BuildArgs {
     /// least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means.
     #[arg(long, value_parser = parse_jobs)]
     pub(crate) jobs: Option<usize>,
-    /// Rootfs `tar` archive for the image stage. Optional: `--stage image`
-    /// otherwise uses the tar the rootfs stage produced (auto-discovered in the
-    /// output dir), so this is only needed to point at a tar built elsewhere.
+    /// Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise
+    /// uses the tar the rootfs stage recorded in the artifact inventory for the current
+    /// lock. Pass it only for a tar built elsewhere.
     #[arg(long)]
     pub(crate) rootfs_tar: Option<PathBuf>,
     /// ext4 volume label / GPT partition name for the image rootfs.
@@ -627,6 +627,13 @@ pub(crate) struct BuildArgs {
     /// only output anyway.
     #[arg(long)]
     pub(crate) keep_raw: bool,
+    /// Make the image's credential document, which holds a generated first-boot
+    /// password, readable by this group as well as by you (mode `0640`). Use it when a
+    /// service account builds and someone else flashes. The group is a name or id you
+    /// are in, checked before any stage runs. Default: the document is yours only
+    /// (`0600`).
+    #[arg(long, value_name = "GROUP")]
+    pub(crate) credentials_group: Option<String>,
     /// Image layout override (`combined` | `split`). Default: the recipe/device
     /// layout. Lock-independent — it changes only image packaging, not any pinned
     /// source, so it is safe to set against an existing lock.
@@ -989,6 +996,12 @@ pub(crate) struct PressArgs {
     /// its replacement is verified, never written into.
     #[arg(long)]
     pub(crate) overwrite: bool,
+    /// Make the credential document a re-assembled image gets readable by this group
+    /// as well as by you (mode `0640`). The group is a name or id you are in, checked
+    /// before anything is written. Default: the document is yours only (`0600`). A
+    /// press that writes no credential document refuses it.
+    #[arg(long, value_name = "GROUP")]
+    pub(crate) credentials_group: Option<String>,
     /// Print what would be pressed — artifacts, outputs, additions, seed keys —
     /// without writing anything.
     #[arg(long)]

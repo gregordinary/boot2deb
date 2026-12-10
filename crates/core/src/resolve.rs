@@ -245,13 +245,15 @@ pub fn resolve_device(
     check_suite_supported(device_name, &device.supported_suites, &suite)?;
     let (host_name, host_layer) = root.host_distro_for(&distro_name, &distro_layer, &suite)?;
     // A feature that builds the media-accel stack (`requires_media_accel`) needs the
-    // SoC to supply the `[userspace]`/`[ffmpeg]` source trees its `.deb`s compile
-    // from. Gate here so a bad composition fails at resolve, not deep in the build.
-    // The flag also decides whether this build contains sources at all: a selection
-    // with no such feature drops them, and the userspace/ffmpeg nodes are skipped.
+    // SoC to supply the `[[userspace]]`/`[ffmpeg]` source trees its `.deb`s compile
+    // from, with at least one userspace tree built unasked so the userspace stage
+    // always has a package to publish. Gate here so a bad composition fails at
+    // resolve, not deep in the build. The flag also decides whether this build contains
+    // sources at all: a selection with no such feature drops them, and the
+    // userspace/ffmpeg nodes are skipped.
     let needs_media_accel = crate::feature::first_requiring_media_accel(&loaded_features);
     if let Some(feature) = needs_media_accel {
-        if soc.userspace.is_empty() || soc.ffmpeg.is_none() {
+        if soc.userspace.iter().all(|t| t.optional) || soc.ffmpeg.is_none() {
             return Err(ConfigError::FeatureRequiresMediaAccel {
                 feature: feature.to_string(),
                 soc: device.soc.to_string(),
@@ -259,6 +261,19 @@ pub fn resolve_device(
         }
     }
     let build_media_accel = needs_media_accel.is_some();
+    // Every tree the stack compiles publishes the packages it names, and the userspace
+    // stage collects exactly those. A tree that names none would compile into nothing
+    // the image can install, and leave the stage with no package to publish.
+    if build_media_accel {
+        if let Some(tree) = soc.userspace.iter().find(|t| t.debs.is_empty()) {
+            return Err(ConfigError::InvalidField {
+                what: "userspace tree",
+                value: tree.name.clone(),
+                why: "its `debs` names no package, so the userspace stage would compile it \
+                      into nothing the image installs",
+            });
+        }
+    }
     // The license flavor of the FFmpeg this build produces. No gate is needed
     // alongside it: the feature that sets it declares `requires_capability =
     // ["ffmpeg"]`, so a selection asking for the nonfree flavor without a provider
@@ -4161,6 +4176,69 @@ mod tests {
         let primary = repo_root().path().to_path_buf();
         let root = ConfigRoot::with_overlays(primary, [overlay.path().to_path_buf()]).unwrap();
         (overlay, root)
+    }
+
+    /// A userspace tree that names no package is refused when a feature builds the
+    /// stack, and is not consulted when none does.
+    #[test]
+    fn a_userspace_tree_naming_no_package_is_refused_for_a_media_accel_build() {
+        let overlay = tempfile::tempdir().unwrap();
+        let primary = repo_root().path().to_path_buf();
+        let shipped = std::fs::read_to_string(primary.join("socs/rk3576.toml")).unwrap();
+        let emptied = shipped.replace(
+            "debs            = [\"librga2\", \"librga-dev\"]",
+            "debs            = []",
+        );
+        assert_ne!(emptied, shipped, "the fixture edit must land");
+        std::fs::create_dir_all(overlay.path().join("socs")).unwrap();
+        std::fs::write(overlay.path().join("socs/rk3576.toml"), emptied).unwrap();
+        let root = ConfigRoot::with_overlays(primary, [overlay.path().to_path_buf()]).unwrap();
+        let err = resolve_recipe(
+            &root,
+            "h96-max-m9/forky",
+            &Overrides {
+                features: Some(vec!["media-accel-v4l2".into()]),
+                ..Overrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidField { what: "userspace tree", value, .. } if value == "librga"),
+            "{err}"
+        );
+        assert!(resolve_recipe(&root, "h96-max-m9/forky", &Overrides::default()).is_ok());
+    }
+
+    /// A SoC whose userspace trees are all optional cannot build the stack: a build that
+    /// asks for none of them would leave the userspace stage with no package to publish.
+    #[test]
+    fn a_soc_whose_userspace_trees_are_all_optional_cannot_build_the_stack() {
+        let overlay = tempfile::tempdir().unwrap();
+        let primary = repo_root().path().to_path_buf();
+        let shipped = std::fs::read_to_string(primary.join("socs/rk3576.toml")).unwrap();
+        assert!(
+            !shipped.contains("\noptional"),
+            "the fixture marks every tree itself"
+        );
+        let optional = shipped.replace("[[userspace]]\n", "[[userspace]]\noptional = true\n");
+        assert_ne!(optional, shipped, "the fixture edit must land");
+        std::fs::create_dir_all(overlay.path().join("socs")).unwrap();
+        std::fs::write(overlay.path().join("socs/rk3576.toml"), optional).unwrap();
+        let root = ConfigRoot::with_overlays(primary, [overlay.path().to_path_buf()]).unwrap();
+        let err = resolve_recipe(
+            &root,
+            "h96-max-m9/forky",
+            &Overrides {
+                features: Some(vec!["media-accel-v4l2".into()]),
+                ..Overrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::FeatureRequiresMediaAccel { soc, .. } if soc == "rk3576"),
+            "{err}"
+        );
+        assert!(resolve_recipe(&root, "h96-max-m9/forky", &Overrides::default()).is_ok());
     }
 
     /// The case a private overlay exists for: its `base.toml` selects `supplied` and names

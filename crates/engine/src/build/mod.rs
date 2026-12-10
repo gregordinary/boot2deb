@@ -1450,9 +1450,9 @@ fn stage_artifact(out_dir: &Path, src: &Path) -> Result<PathBuf, EngineError> {
 /// The publish is atomic: the bytes copy into a sibling `.partial` temp on
 /// the same filesystem, then a rename moves it over `dest`. An interrupted copy leaves
 /// a `.partial` temp (swept by the cache/out_dir GC), never a truncated `.deb` at a
-/// valid name — which would either overwrite a previously-staged good artifact the
-/// ledger already trusts or, on a rootfs-only retry, be ingested as a half-written
-/// package. Two runs staging the same name use pid-distinct temps.
+/// valid name. Such a file would overwrite a previously-staged good artifact whose
+/// recorded digest then no longer matches it, and the stage that consumes it would
+/// refuse it. Two runs staging the same name use pid-distinct temps.
 fn stage_artifact_as(out_dir: &Path, src: &Path, file_name: &str) -> Result<PathBuf, EngineError> {
     std::fs::create_dir_all(out_dir).map_err(|source| EngineError::io(out_dir, source))?;
     let dest = out_dir.join(file_name);
@@ -1626,9 +1626,10 @@ pub(crate) fn normalize_data_tree(root: &Path) -> Result<(), EngineError> {
 /// `.deb`, in [`natural_version_cmp`] order. Pure, so the artifact selection is testable
 /// without a build.
 ///
-/// The stage directory it scans holds **one** version per prefix — [`purge_stage_debs`]
-/// clears the prefix before the compile writes into it — so the ordering breaks a tie
-/// that should not arise rather than choosing between real candidates. That matters
+/// The names it chooses among hold **one** version per prefix: a stage directory, which
+/// [`purge_stage_debs`] clears of the prefix before the compile writes into it, or the
+/// packages one stage published. So the ordering breaks a tie that should not arise
+/// rather than choosing between real candidates. That matters
 /// because the comparison is `sort -V`, not dpkg's: see [`natural_version_cmp`].
 fn pick_deb(names: &[String], prefix: &str) -> Option<String> {
     names

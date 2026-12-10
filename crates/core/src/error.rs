@@ -871,13 +871,16 @@ pub enum ConfigError {
         feature: String,
     },
 
-    /// A selected feature declares `requires_media_accel` but the resolved SoC
-    /// provides no `[userspace]`/`[ffmpeg]` source stanzas to build the stack
-    /// from. The remedy is to add those stanzas at the SoC layer (as RK3588 does)
-    /// or drop the feature for this target.
+    /// A selected feature declares `requires_media_accel` but the resolved SoC cannot
+    /// build the stack. It provides no `[ffmpeg]` source stanza, or no `[[userspace]]`
+    /// tree that builds without being asked for. An optional tree does not count,
+    /// because a build that enables none would leave the userspace stage with no
+    /// package to publish. The remedy is to add those stanzas at the SoC layer (as
+    /// RK3588 does) or drop the feature for this target.
     #[error(
         "feature '{feature}' builds the media-accel stack but soc '{soc}' declares no \
-         [userspace]/[ffmpeg] sources — add them at socs/{soc}.toml or drop the feature"
+         [ffmpeg] source or no [[userspace]] tree that is not optional — add them at \
+         socs/{soc}.toml or drop the feature"
     )]
     FeatureRequiresMediaAccel {
         /// The feature that requires the media-accel source trees.

@@ -68,8 +68,8 @@ created, since that is always a typo.
 
 Unless you [supply your own](#supplying-your-own-password), each built image gets its own
 randomly generated password for `debian`. The build writes it to one file beside the
-image, `<stem>.credentials.toml`, created readable by you only, and names that file on its
-last lines. The password itself is printed nowhere else. It is not in the build's output
+image, `<stem>.credentials.toml`, created readable by you only (or [by a group as
+well](#handing-the-password-to-a-group)), and names that file on its last lines. The password itself is printed nowhere else. It is not in the build's output
 or its `--json` stream. Nor is it in the provenance manifest, the bills of materials, or
 the artifact inventory, which are records made to be kept and shared. It is **expired**,
 so the first login has to replace it ([unless you turn that off](#turning-expiry-off)).
@@ -205,6 +205,33 @@ credentials file as the account's standing password.
 `try` holds the image to the setting in both directions. An image that should force a
 change at the first login and does not fails. So does one that forces a change it is
 configured not to.
+
+### Handing the password to a group
+
+When a service account or a CI job builds the image and someone else flashes it, the
+credentials file has to reach that person. `--credentials-group <group>` on `build` or
+`press` makes the file readable by that group as well as by its owner, mode `0640`. Put
+whoever flashes in the group, and they read the file directly. The service account
+needs no root for this, since a file's owner can give it any group the owner is in.
+
+```sh
+boot2deb build turing-rk1/forky --credentials-group flashers
+```
+
+The group is a name or a numeric id, looked up through the host's name service. A group
+from LDAP or `sssd` works as well as one in `/etc/group`. An unknown group, or one the
+builder is not in, fails before any stage runs. The file is given the group and its mode
+before the password is written into it. Any ACL the directory would pass on is removed,
+so nobody outside the owner and the group can read it at any moment.
+
+The flag is refused where no credentials file is written. That covers a supplied
+password, a build with no image, and a `--stage` that skips the image stage. It also
+covers a press whose outputs all stream the build's image. The last line of the build names the group, and
+under `--json` the `credential` event has it as `group`:
+
+```
+first-boot pw : .../turing-rk1-forky.credentials.toml (user debian, readable by you and group flashers; ...)
+```
 
 ## Authorizing an SSH key
 

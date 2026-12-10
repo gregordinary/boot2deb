@@ -93,8 +93,8 @@ pub struct BuildFacts<'a> {
     /// the config root is not a git checkout. A separate coordinate from
     /// `builder_commit`: one names the program, this names the data it read.
     pub config_commit: Option<&'a str>,
-    /// Whether that config tree had uncommitted changes at build time. Only meaningful
-    /// when `config_commit` is `Some`.
+    /// Whether that config tree had uncommitted changes at build time, or git could not
+    /// tell. Only meaningful when `config_commit` is `Some`.
     pub config_dirty: bool,
     /// The on-disk contract the rootfs filesystem was formatted to. The engine supplies
     /// it because the values come from the formatter it links, which the pure core
@@ -1457,9 +1457,10 @@ pub struct BuiltWithProvenance {
     /// generated config tree legitimately is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_commit: Option<String>,
-    /// Whether that config tree had uncommitted changes at build time. `true` means
-    /// [`config_commit`](Self::config_commit) does not identify the inputs — an edited
-    /// `.dts` or device layer is in the image and in no commit.
+    /// Whether that config tree had uncommitted changes at build time, or git could not
+    /// tell. `true` means [`config_commit`](Self::config_commit) alone does not identify
+    /// the inputs. An edited `.dts` or device layer is in the image and in no commit, or
+    /// nothing showed that one is not.
     ///
     /// Not folded into [`dirty`](Self::dirty), because the two disclaim different
     /// things. A dirty builder means the *program* is unidentified, and a dirty config
@@ -1489,9 +1490,9 @@ pub struct BuiltWithProvenance {
 ///
 /// The password itself is not here, and neither is a supplied password's hash. A
 /// generated password is the one secret a build produces. It is written to the image's
-/// credential document ([`crate::credential`]), created readable by its owner only. A
-/// supplied hash stays in the operator's config. This manifest, and everything rendered
-/// from it, can therefore be shared.
+/// credential document ([`crate::credential`]), created readable by its owner and at
+/// most one named group. A supplied hash stays in the operator's config. This manifest,
+/// and everything rendered from it, can therefore be shared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialsProvenance {
     /// Default account name.

@@ -160,7 +160,8 @@ impl BuildPoint {
     ///
     /// That is what lets several recipes share one `--out-dir` without one silently
     /// folding another's bootloader or rootfs into its image. (`.deb`s have a package
-    /// name and version instead, and are scoped by the output dir's artifact ledger.)
+    /// name and version instead, and are scoped by the stage entries in the point's
+    /// artifact inventory.)
     ///
     /// A variant keeps its `+feature` suffixes, so a selection never publishes over the
     /// recipe it starts from.

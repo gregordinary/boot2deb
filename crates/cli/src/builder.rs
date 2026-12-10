@@ -238,17 +238,72 @@ fn current_state(path: &Path) -> SourceState {
     )
 }
 
-/// The config tree's own identity: its `HEAD`, abbreviated, and whether its tracked
-/// content still matches that commit.
+/// The config tree's own identity: its `HEAD`, and whether the tree still matches it.
 ///
-/// `None` when the root is not a git checkout. A generated or unpacked config tree has
-/// no commit, and there is nothing to record — inventing a coordinate would be worse
-/// than admitting there is none.
+/// The build reads it once, when it is admitted, so an edit made mid-build cannot change
+/// what the image claims it was built from. `reproduce` reads it again to compare the
+/// tree a replay resolves from with the one the image recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigStamp {
+    /// The tree's `HEAD`, abbreviated to the width the binary's own commit is stamped
+    /// at, so both coordinates in one `[built_with]` block read alike.
+    pub(crate) commit: String,
+    /// Whether the tree differs from [`commit`](Self::commit): `Some(true)` when it
+    /// does, `Some(false)` when both reads showed it does not, and `None` when git could
+    /// not answer.
+    pub(crate) changes: Option<bool>,
+}
+
+impl ConfigStamp {
+    /// Combine the two `git` reads by the rule [`SourceState::of`] states for the
+    /// binary's sources: a read that proves the tree dirty settles it, both reads clean
+    /// make it clean, and anything else is unknown.
+    ///
+    /// `tracked` is whether tracked content differs from `HEAD`, and `untracked` whether
+    /// a file git neither tracks nor ignores sits under a build-input path. `None` in
+    /// either is a read that failed.
+    fn of(commit: String, tracked: Option<bool>, untracked: Option<bool>) -> Self {
+        let changes = match (tracked, untracked) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        Self { commit, changes }
+    }
+
+    /// The value the provenance record's `config_dirty` takes. That field has no third
+    /// value, so "could not tell" reads as `true`, the answer that claims nothing about
+    /// the commit, as the binary's own [`dirty`] does.
+    pub(crate) fn dirty(&self) -> bool {
+        self.changes != Some(false)
+    }
+
+    /// One line for the operator when git could not read the tree, and `None` otherwise.
+    ///
+    /// A clean or an edited tree needs no warning, because the record states it. A
+    /// failed read does: the record says `config_dirty = true` for a tree nobody showed
+    /// to be edited, and the operator should know why.
+    pub(crate) fn note(&self) -> Option<String> {
+        self.changes.is_none().then(|| {
+            format!(
+                "git could not read whether the config tree has changed since {}, so \
+                 an image built now records `config_dirty = true`.",
+                self.commit
+            )
+        })
+    }
+}
+
+/// Read the [`ConfigStamp`] of the config tree at `root`.
+///
+/// `None` when the root is not a git checkout, or when git cannot read its `HEAD`.
+/// Either way there is no commit to record. A generated or unpacked config tree has
+/// none, and inventing a coordinate would be worse than admitting there is none.
 ///
 /// Probed rather than stamped, which is the whole difference from the binary's commit:
 /// one boot2deb resolves whatever `--root` names, so which config tree ran is not
 /// knowable until it is named.
-pub(crate) fn config_stamp(root: &ConfigRoot) -> Option<(String, bool)> {
+pub(crate) fn config_stamp(root: &ConfigRoot) -> Option<ConfigStamp> {
     let path = root.path();
     if !path.join(".git").exists() {
         return None;
@@ -262,10 +317,10 @@ pub(crate) fn config_stamp(root: &ConfigRoot) -> Option<(String, bool)> {
     // An untracked file counts too, under the paths a build reads. The loader walks
     // those directories, so a new overlay file ships in the image with no tracked change
     // to show for it. A scratch file anywhere else is not input and does not count.
-    Some((
+    Some(ConfigStamp::of(
         head.chars().take(STAMP_WIDTH).collect(),
-        boot2deb_engine::git::has_tracked_changes(path, &[])
-            || boot2deb_engine::git::has_untracked(path, boot2deb_core::loader::BUILD_INPUT_PATHS),
+        boot2deb_engine::git::tracked_changes(path, &[]),
+        boot2deb_engine::git::has_untracked(path, boot2deb_core::loader::BUILD_INPUT_PATHS),
     ))
 }
 
@@ -557,5 +612,86 @@ mod tests {
     fn a_tree_without_the_crate_manifest_is_not_a_source_checkout() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(!is_source_checkout(dir.path()));
+    }
+
+    /// A config tree whose `HEAD` reads but whose index does not: the commit is known
+    /// and nothing can say whether the tree still matches it.
+    #[test]
+    fn a_config_tree_git_cannot_read_is_never_recorded_clean() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("devices")).unwrap();
+        std::fs::write(repo.join("devices/board.toml"), "x").unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "t@boot2deb"]);
+        git(repo, &["config", "user.name", "t"]);
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "one"]);
+        let root = ConfigRoot::new(repo);
+        let clean = config_stamp(&root).expect("a checkout");
+        assert_eq!(clean.changes, Some(false));
+        assert!(!clean.dirty());
+        assert!(clean.note().is_none());
+
+        std::fs::write(repo.join(".git/index"), "garbage").unwrap();
+        let unread = config_stamp(&root).expect("HEAD still reads");
+        assert_eq!(unread.commit, clean.commit);
+        assert_eq!(unread.changes, None);
+        assert!(unread.dirty(), "a failed read was recorded as a clean tree");
+        let note = unread.note().expect("a failed read is worth saying");
+        assert!(note.contains(&clean.commit), "{note}");
+        assert!(note.contains("config_dirty = true"), "{note}");
+    }
+
+    /// An edit, or a new file under a path the build reads, makes the tree dirty. A
+    /// scratch file elsewhere does not. Neither state needs a warning, since the record
+    /// says it.
+    #[test]
+    fn a_config_tree_is_dirty_by_an_edit_or_a_new_input_file_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("devices/board/overlay/etc")).unwrap();
+        std::fs::write(repo.join("devices/board.toml"), "x").unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "t@boot2deb"]);
+        git(repo, &["config", "user.name", "t"]);
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "one"]);
+        let root = ConfigRoot::new(repo);
+
+        std::fs::write(repo.join("notes.txt"), "x").unwrap();
+        assert_eq!(config_stamp(&root).unwrap().changes, Some(false));
+
+        std::fs::write(repo.join("devices/board/overlay/etc/motd"), "x").unwrap();
+        let added = config_stamp(&root).unwrap();
+        assert_eq!(added.changes, Some(true));
+        assert!(added.dirty() && added.note().is_none());
+        std::fs::remove_file(repo.join("devices/board/overlay/etc/motd")).unwrap();
+
+        std::fs::write(repo.join("devices/board.toml"), "y").unwrap();
+        assert_eq!(config_stamp(&root).unwrap().changes, Some(true));
+    }
+
+    /// A read that proves the tree dirty settles it. Otherwise a failed read is unknown,
+    /// never clean.
+    #[test]
+    fn a_config_read_that_failed_is_unknown_unless_the_other_proves_dirty() {
+        let at = |tracked, untracked| ConfigStamp::of("cafe1234".into(), tracked, untracked);
+        assert_eq!(at(Some(false), Some(false)).changes, Some(false));
+        assert_eq!(at(Some(true), None).changes, Some(true));
+        assert_eq!(at(None, Some(true)).changes, Some(true));
+        assert_eq!(at(None, Some(false)).changes, None);
+        assert_eq!(at(Some(false), None).changes, None);
+        assert_eq!(at(None, None).changes, None);
+    }
+
+    /// Without a commit there is nothing to stamp, whether there is no `.git` at all or
+    /// git cannot read the one there is.
+    #[test]
+    fn a_config_tree_without_a_readable_head_has_no_stamp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(config_stamp(&ConfigRoot::new(tmp.path())).is_none());
+        std::fs::write(tmp.path().join(".git"), "").unwrap();
+        assert!(config_stamp(&ConfigRoot::new(tmp.path())).is_none());
     }
 }

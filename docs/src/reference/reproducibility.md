@@ -298,7 +298,9 @@ compiled from an already-dirty tree is reported and not refused. It records
 A failed `git` read never counts as a clean tree. A binary compiled where git failed to
 read its sources records `dirty = true`, since nothing shows that its commit identifies
 it. A checkout that git fails to read at the start of a build is reported and not
-refused. A failed read proves no mismatch either.
+refused. A failed read proves no mismatch either. The config tree follows the same rule.
+When git reads its commit but not whether the tree still matches it, the build warns and
+records `config_dirty = true`.
 
 `--allow-stale-builder` proceeds anyway, for when you mean it. The check itself is three
 `git` reads, and it runs before any compile. The alternative is discovering the wrong

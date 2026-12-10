@@ -106,6 +106,7 @@ fn describe_credential(event: &Event) -> Option<String> {
         user,
         expires,
         path,
+        group,
         hash_fingerprint,
         ..
     } = event
@@ -114,7 +115,11 @@ fn describe_credential(event: &Event) -> Option<String> {
     };
     Some(match (path, hash_fingerprint) {
         (Some(path), _) => format!(
-            "{path} (user {user}, readable by you only; {})",
+            "{path} (user {user}, readable by {}; {})",
+            group
+                .as_deref()
+                .map(|g| format!("you and group {g}"))
+                .unwrap_or_else(|| "you only".into()),
             if *expires {
                 "the password is expired — change it at first login"
             } else {
@@ -163,9 +168,12 @@ pub(crate) fn emit_artifact(sink: &dyn EventSink, step: &str, role: &str, path: 
 
 /// Report where an assembled image's first-boot password is ([`Event::Credential`]):
 /// `path`, the private document a generated password was written to, or for a supplied
-/// one, the hash's fingerprint from `password`. The human sink renders it as the
-/// `first-boot pw` line and the `--json` sink as a structured event, so automation that
-/// hands the document on reads its path rather than rebuilding it from the naming rule.
+/// one, the hash's fingerprint from `password`. The group that can also read the
+/// document is read from the file itself
+/// ([`document_group`](boot2deb_engine::secret::document_group)). The human sink renders
+/// it as the `first-boot pw` line and the `--json` sink as a structured event, so
+/// automation that hands the document on reads its path rather than rebuilding it from
+/// the naming rule.
 pub(crate) fn emit_credential(
     sink: &dyn EventSink,
     step: &str,
@@ -179,6 +187,7 @@ pub(crate) fn emit_credential(
         user: user.to_string(),
         expires: password.expires,
         path: path.map(|p| p.display().to_string()),
+        group: path.and_then(boot2deb_engine::secret::document_group),
         hash_fingerprint: password.hash_fingerprint.clone(),
     });
 }
@@ -783,6 +792,7 @@ mod tests {
             user: "debian".into(),
             expires: true,
             path: Some("/out/b.credentials.toml".into()),
+            group: None,
             hash_fingerprint: None,
         };
         assert_eq!(
@@ -790,12 +800,27 @@ mod tests {
             "/out/b.credentials.toml (user debian, readable by you only; the password is \
              expired — change it at first login)"
         );
+        let shared = Event::Credential {
+            step: "image".into(),
+            source: PasswordSourceKind::Generated,
+            user: "debian".into(),
+            expires: true,
+            path: Some("/out/b.credentials.toml".into()),
+            group: Some("flashers".into()),
+            hash_fingerprint: None,
+        };
+        assert_eq!(
+            describe_credential(&shared).unwrap(),
+            "/out/b.credentials.toml (user debian, readable by you and group flashers; the \
+             password is expired — change it at first login)"
+        );
         let supplied = Event::Credential {
             step: "image".into(),
             source: PasswordSourceKind::Supplied,
             user: "debian".into(),
             expires: false,
             path: None,
+            group: None,
             hash_fingerprint: Some("sha256:0123456789abcdef".into()),
         };
         assert_eq!(

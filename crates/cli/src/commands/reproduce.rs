@@ -37,6 +37,7 @@
 //! A difference or a missing output exits non-zero.
 
 use crate::args::BuildArgs;
+use crate::builder::ConfigStamp;
 use crate::render::{note, Verbosity};
 use boot2deb_core::outputs::Verdict;
 use boot2deb_core::provenance::{BuiltWithProvenance, ProvenanceManifest};
@@ -327,7 +328,7 @@ fn report(
 /// own sentence here rather than a shared one: a replay reads the board's `.dts` and
 /// layers from disk, so a moved config tree changes what is rebuilt even when the
 /// binary is identical — the failure mode the builder comparison alone would miss.
-fn advice(stamp: &BuiltWithProvenance, current_config: Option<(String, bool)>) -> String {
+fn advice(stamp: &BuiltWithProvenance, current_config: Option<ConfigStamp>) -> String {
     let mut line = builder_advice(stamp);
     for extra in [
         config_advice(stamp, current_config),
@@ -363,26 +364,32 @@ fn provisioner_advice(stamp: &BuiltWithProvenance) -> Option<String> {
 /// The config-tree half of [`advice`], or `None` where there is nothing to compare —
 /// an image built before the field existed, or a replay from a config tree that is not
 /// a checkout. Silence beats a sentence that says only that it cannot answer.
-fn config_advice(stamp: &BuiltWithProvenance, current: Option<(String, bool)>) -> Option<String> {
+fn config_advice(stamp: &BuiltWithProvenance, current: Option<ConfigStamp>) -> Option<String> {
     let built = stamp.config_commit.as_deref()?;
-    let (running, running_dirty) = current?;
+    let current = current?;
+    let running = current.commit.as_str();
     // The stamped side's own dirty flag disclaims the commit, so say that before
     // comparing to it — "unchanged since" would be a false reassurance about a tree
-    // whose commit never described it.
+    // whose commit was never shown to describe it.
     if stamp.config_dirty {
         return Some(format!(
-            "The config tree it was built from had uncommitted changes, so {built} does \
-             not describe the layers that went in."
+            "The image records its config tree as dirty, so {built} is not shown to \
+             describe the layers that went in: the tree had uncommitted changes, or git \
+             could not read it."
         ));
     }
-    if running.starts_with(built) || built.starts_with(running.as_str()) {
-        return Some(if running_dirty {
-            format!(
+    if running.starts_with(built) || built.starts_with(running) {
+        return Some(match current.changes {
+            Some(false) => format!("The config tree is unchanged at {built}."),
+            Some(true) => format!(
                 "The config tree is the same commit ({built}) but has uncommitted \
                  changes, so the replay reads layers the image was not built from."
-            )
-        } else {
-            format!("The config tree is unchanged at {built}.")
+            ),
+            None => format!(
+                "The config tree is the same commit ({built}), but git could not read \
+                 whether it has changed since, so the replay may read layers the image \
+                 was not built from."
+            ),
         });
     }
     Some(format!(
@@ -483,7 +490,7 @@ mod tests {
     fn the_line_joins_the_builder_config_and_provisioner_halves() {
         let mut s = with_config(stamp("0.1.0", Some("abc1234"), false), "cafe1234", false);
         s.ferroday_cage = "0.4.3".to_string();
-        let line = advice(&s, Some(("cafe1234".to_string(), false)));
+        let line = advice(&s, Some(tree("cafe1234", Some(false))));
         assert!(line.starts_with("built with boot2deb"), "{line}");
         assert!(
             line.contains("The config tree is unchanged at cafe1234."),
@@ -534,7 +541,7 @@ mod tests {
     #[test]
     fn an_unanswerable_config_comparison_is_silent() {
         let s = stamp("0.1.0", Some("abc1234"), false);
-        assert!(config_advice(&s, Some(("deadbeef".into(), false))).is_none());
+        assert!(config_advice(&s, Some(tree("deadbeef", Some(false)))).is_none());
         assert!(config_advice(&with_config(s, "cafe1234", false), None).is_none());
     }
 
@@ -543,7 +550,8 @@ mod tests {
     #[test]
     fn a_moved_config_tree_is_named_with_both_commits() {
         let s = with_config(stamp("0.1.0", Some("abc1234"), false), "cafe1234", false);
-        let line = config_advice(&s, Some(("beef5678".into(), false))).expect("a move to report");
+        let line =
+            config_advice(&s, Some(tree("beef5678", Some(false)))).expect("a move to report");
         assert!(line.contains("cafe1234"), "{line}");
         assert!(line.contains("beef5678"), "{line}");
     }
@@ -553,7 +561,8 @@ mod tests {
     #[test]
     fn a_dirty_config_tree_at_the_same_commit_is_not_reported_as_unchanged() {
         let s = with_config(stamp("0.1.0", Some("abc1234"), false), "cafe1234", false);
-        let line = config_advice(&s, Some(("cafe1234".into(), true))).expect("a state to report");
+        let line =
+            config_advice(&s, Some(tree("cafe1234", Some(true)))).expect("a state to report");
         assert!(line.contains("uncommitted changes"), "{line}");
         assert!(!line.contains("unchanged"), "{line}");
     }
@@ -563,9 +572,28 @@ mod tests {
     #[test]
     fn a_stamp_with_a_dirty_config_tree_disclaims_its_commit() {
         let s = with_config(stamp("0.1.0", Some("abc1234"), false), "cafe1234", true);
-        let line = config_advice(&s, Some(("cafe1234".into(), false))).expect("a caveat to report");
-        assert!(line.contains("does not describe"), "{line}");
+        let line =
+            config_advice(&s, Some(tree("cafe1234", Some(false)))).expect("a caveat to report");
+        assert!(line.contains("not shown to describe"), "{line}");
         assert!(!line.contains("unchanged"), "{line}");
+    }
+
+    /// A running tree git could not read is neither unchanged nor known to be edited,
+    /// and the advice says which it is not, rather than guessing.
+    #[test]
+    fn an_unread_config_tree_at_the_same_commit_is_not_reported_as_unchanged() {
+        let s = with_config(stamp("0.1.0", Some("abc1234"), false), "cafe1234", false);
+        let line = config_advice(&s, Some(tree("cafe1234", None))).expect("a state to report");
+        assert!(line.contains("could not read"), "{line}");
+        assert!(!line.contains("unchanged"), "{line}");
+    }
+
+    /// The running config tree's stamp, at `commit` with `changes`.
+    fn tree(commit: &str, changes: Option<bool>) -> ConfigStamp {
+        ConfigStamp {
+            commit: commit.to_string(),
+            changes,
+        }
     }
 
     /// A manifest that is present but unreadable is an error rather than a missing

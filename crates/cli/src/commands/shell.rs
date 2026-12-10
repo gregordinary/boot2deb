@@ -13,11 +13,13 @@
 //! slightly differently.
 
 use crate::args::ShellArgs;
+use crate::artifacts::published_packages;
 use crate::config::{device_dts_paths, fragment_paths};
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, Verbosity};
 use crate::sandboxes::{host_deb_arch, keyring, roots, RootInputs};
 use crate::workdir::mark_work_dir;
+use boot2deb_core::inventory::Stage;
 use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
@@ -131,6 +133,23 @@ pub(crate) fn run(
             .unwrap_or(&[]),
         &args.userspace,
     )?;
+    // An ffmpeg session's layer resolves the userspace packages the ffmpeg stage
+    // compiles against, so it takes the same set: the ones the userspace stage
+    // published for this lock, each held to its recorded digest.
+    let userspace_debs: Vec<PathBuf> = if stage == ShellStage::Ffmpeg {
+        published_packages(
+            &out_dir,
+            &point.artifact_stem(),
+            recipe,
+            &crate::inventory::lock_digest(root, recipe)?,
+            &[Stage::Userspace],
+        )?
+        .into_iter()
+        .map(|p| p.path)
+        .collect()
+    } else {
+        Vec::new()
+    };
     let sink = move |e: Event| print_event_at(verbosity, &e);
     let code = boot2deb_engine::shell::open(
         &resolved,
@@ -138,7 +157,7 @@ pub(crate) fn run(
         &ShellOptions {
             stage,
             work_dir: &work_dir,
-            out_dir: &out_dir,
+            userspace_debs: &userspace_debs,
             binds: &binds,
             argv: &args.command,
             env: &env,

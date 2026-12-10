@@ -7,9 +7,7 @@
 //! travels on it as an [`Event::Artifact`], so both modes share one stdout contract.
 
 use crate::args::{BuildArgs, StageArg};
-use crate::artifacts::{
-    kernel_packages, kmod_packages, ledger_debs, record_artifacts, scope_repo_to_current_artifacts,
-};
+use crate::artifacts::{check_packages, installed_by_name, published_packages};
 use crate::config::{
     apt_source_keyrings, device_dts_paths, extra_debs_store, fragment_paths, kmod_local_patches,
     overlay_dirs, preflight_config, resolve_patches_source, OverlayStage,
@@ -22,7 +20,9 @@ use crate::timing::Timeline;
 use crate::workdir::mark_work_dir;
 use boot2deb_core::inventory::{role, Stage as Published, StageEntry};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
-use boot2deb_core::model::{ExtraDebTarget, Overrides, ResolvedBoot, ResolvedBuild};
+use boot2deb_core::model::{
+    ExtraDebTarget, Overrides, PasswordSource, ResolvedBoot, ResolvedBuild,
+};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, ConfigRoot};
@@ -32,8 +32,9 @@ use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::image::{self, ImageOutput};
 use boot2deb_engine::rootfs;
 use boot2deb_engine::sandbox::BuildSandbox;
+use boot2deb_engine::secret::CredentialGroup;
 use boot2deb_engine::{extradebs, pins};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Run `build <recipe>...`: each point in order, through [`run`].
 ///
@@ -231,6 +232,99 @@ fn now_rfc3339() -> String {
     boot2deb_core::datetime::format_rfc3339(secs)
 }
 
+/// The group `--credentials-group` names, resolved and held to the builder's own groups,
+/// or `None` without the flag.
+///
+/// Refused where the run writes no credential document: a point that builds no image,
+/// one whose first-boot password is a supplied hash, or a `--stage` that does not run
+/// the image stage.
+///
+/// # Errors
+///
+/// The flag cannot apply to this run, or the group is unknown or not the builder's
+/// ([`CredentialGroup::resolve`]).
+fn credentials_group(
+    args: &BuildArgs,
+    resolved: &ResolvedBuild,
+    recipe: &str,
+) -> Result<Option<CredentialGroup>, Box<dyn std::error::Error>> {
+    let Some(group) = &args.credentials_group else {
+        return Ok(None);
+    };
+    let unwritten = match resolved.image.as_ref() {
+        None => Some(format!("recipe '{recipe}' builds no image")),
+        Some(image)
+            if !matches!(
+                image.first_boot_password.source,
+                PasswordSource::Generated { .. }
+            ) =>
+        {
+            Some(format!(
+                "recipe '{recipe}' supplies its first-boot password hash, so no document \
+                 holds a password"
+            ))
+        }
+        Some(_) if !matches!(args.stage, StageArg::All | StageArg::Image) => {
+            Some("the --stage given does not run the image stage".to_string())
+        }
+        Some(_) => None,
+    };
+    if let Some(why) = unwritten {
+        return Err(format!(
+            "--credentials-group names who reads the credential document the image stage \
+             writes, and {why}"
+        )
+        .into());
+    }
+    Ok(Some(CredentialGroup::resolve(group)?))
+}
+
+/// Publish the `.deb`s a compile stage produced as `stage`'s inventory entry under the
+/// lock whose digest is `lock_sha256`, once every one of them holds to the package rules
+/// for `arch`.
+///
+/// All or nothing: one package the rules refuse leaves the stage with no entry, so none
+/// of its packages reaches the local repository. Each package sits directly in
+/// `out_dir`, where the rootfs stage reads it back by its recorded name and digest.
+fn publish_packages(
+    out_dir: &Path,
+    stem: &str,
+    stage: Published,
+    lock_sha256: &str,
+    debs: &[PathBuf],
+    arch: boot2deb_core::model::Arch,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_packages(debs, arch)?;
+    let mut rows = Vec::with_capacity(debs.len());
+    for deb in debs {
+        if deb.parent() != Some(out_dir) {
+            return Err(format!(
+                "{} is not in the output directory {}, where the {} stage stages its \
+                 packages",
+                deb.display(),
+                out_dir.display(),
+                stage.as_str()
+            )
+            .into());
+        }
+        rows.push(crate::inventory::hashed(deb, role::PACKAGE)?);
+    }
+    crate::inventory::publish(
+        out_dir,
+        stem,
+        StageEntry {
+            stage,
+            lock_sha256: lock_sha256.to_string(),
+            finished: now_rfc3339(),
+            layout: None,
+            external_rootfs: false,
+            first_boot_password: None,
+            inputs: Vec::new(),
+            artifacts: rows,
+        },
+    )
+}
+
 /// One build point's pipeline. `record` is set once the build is admitted, which is
 /// what lets [`run`] end it however this returns.
 fn run_point(
@@ -337,6 +431,9 @@ fn run_point(
     // admitted rather than as it is tens of minutes later — an edit mid-build must not
     // retroactively change what the image claims it was built from.
     let config_stamp = crate::builder::config_stamp(root);
+    if let Some(line) = config_stamp.as_ref().and_then(|stamp| stamp.note()) {
+        eprintln!("warning: {line}");
+    }
     let overrides = Overrides {
         layout: args.layout,
         image_size: args.image_size.clone(),
@@ -364,6 +461,10 @@ fn run_point(
     // and apt-keyring existence) up front, so a bad layout or a missing file fails
     // before any stage runs rather than deep in the pipeline.
     preflight_config(root, &resolved)?;
+    // Who besides the builder reads the credential document, settled before any stage
+    // runs: a group the builder cannot give a file would otherwise fail after the image
+    // is assembled.
+    let credentials_group = credentials_group(&args, &resolved, recipe)?;
 
     // Snapshot activation: the effective mode is `--snapshot`, else the
     // lock's captured mode, else off. Resolve the archive here so a fallback/pin
@@ -828,6 +929,7 @@ fn run_point(
         // prepare the same `<work>/linux` tree, which is why they are one node.
         Stage {
             selectors: &[StageArg::Kernel, StageArg::Dtb],
+            packages: Some(Published::Kernel),
             applies: compiles_kernel,
             inapplicable: format!(
                 "recipe '{recipe}' uses kernel '{}', which is a distro package installed from \
@@ -837,7 +939,7 @@ fn run_point(
                     .map(|ib| ib.image.kernel.id())
                     .unwrap_or("(none — u-boot-only recipe)")
             ),
-            run: Box::new(|state: &mut BuildState| {
+            run: Box::new(|_state: &mut BuildState| {
                 let opts = kernel_opts
                     .as_ref()
                     .expect("`applies` is `compiles_kernel`, which resolves kernel options");
@@ -846,32 +948,36 @@ fn run_point(
                     emit_artifact(&sink, "dtb", "dtb", &dtb);
                     return Ok(());
                 }
+                crate::inventory::begin(&out_dir, &stem, Published::Kernel)?;
                 let artifacts = kernel::build_kernel(&resolved, &lock, opts, &build_env, &sink)?;
                 emit_artifact(&sink, "kernel", "image_deb", &artifacts.image_deb);
                 emit_artifact(&sink, "kernel", "headers_deb", &artifacts.headers_deb);
-                record_artifacts(
+                publish_packages(
                     &out_dir,
-                    &[artifacts.image_deb.clone(), artifacts.headers_deb.clone()],
+                    &stem,
+                    Published::Kernel,
+                    &lock_sha256,
+                    &[artifacts.image_deb, artifacts.headers_deb],
                     resolved.arch,
-                )?;
-                state.kernel_image_deb = Some(artifacts.image_deb);
-                Ok(())
+                )
             }),
         },
         // The kmod stage builds each board `device_kmods` module out-of-tree against the
         // kernel tree and stages a `<name>-modules-<kver>` `.deb`. It runs only when the
         // build compiles a kernel and the board declares kmods; a distro-kernel board is
-        // already rejected for any `device_kmods` at resolve. Its `.deb`s join the
-        // ledger, so the rootfs stage installs them from the local repo like the kernel
-        // deb.
+        // already rejected for any `device_kmods` at resolve. Its `.deb`s are published
+        // in the inventory, so the rootfs stage installs them from the local repo like
+        // the kernel deb.
         Stage {
             selectors: &[StageArg::Kmod],
+            packages: Some(Published::Kmod),
             applies: compiles_kernel && has_kmods,
             inapplicable: format!(
                 "recipe '{recipe}' declares no out-of-tree kernel modules — the requested \
                  kmod stage has nothing to build"
             ),
-            run: Box::new(|state: &mut BuildState| {
+            run: Box::new(|_state: &mut BuildState| {
+                crate::inventory::begin(&out_dir, &stem, Published::Kmod)?;
                 // `has_kmods` implies an image: only a build with a kernel to compile
                 // against declares one, and only an image resolves a kernel.
                 let ib = image.expect("a build with kmods resolves an image");
@@ -891,13 +997,19 @@ fn run_point(
                 for deb in &artifacts.debs {
                     emit_artifact(&sink, "kmod", "deb", deb);
                 }
-                record_artifacts(&out_dir, &artifacts.debs, resolved.arch)?;
-                state.kmod_debs = artifacts.debs;
-                Ok(())
+                publish_packages(
+                    &out_dir,
+                    &stem,
+                    Published::Kmod,
+                    &lock_sha256,
+                    &artifacts.debs,
+                    resolved.arch,
+                )
             }),
         },
         Stage {
             selectors: &[StageArg::Uboot],
+            packages: Some(Published::Uboot),
             applies: builds_uboot,
             inapplicable: format!(
                 "recipe '{recipe}' boots via '{}', whose firmware is the board's own — no \
@@ -935,15 +1047,11 @@ fn run_point(
                     emit_artifact(&sink, "uboot", "usb472", &m.usb472);
                     emit_artifact(&sink, "uboot", "maskrom_loader", &m.loader);
                 }
-                record_artifacts(
-                    &out_dir,
-                    std::slice::from_ref(&artifacts.deb),
-                    resolved.arch,
-                )?;
+                check_packages(std::slice::from_ref(&artifacts.deb), resolved.arch)?;
                 let mut published = vec![
                     crate::inventory::hashed(&artifacts.idbloader, role::IDBLOADER)?,
                     crate::inventory::hashed(&artifacts.uboot_itb, role::UBOOT_ITB)?,
-                    crate::inventory::hashed(&artifacts.deb, role::UBOOT_DEB)?,
+                    crate::inventory::hashed(&artifacts.deb, role::PACKAGE)?,
                 ];
                 if let Some(m) = &artifacts.maskrom {
                     published.push(crate::inventory::hashed(&m.usb471, role::USB471)?);
@@ -996,9 +1104,11 @@ fn run_point(
         // resolved image contains the SoC's transcode sources.
         Stage {
             selectors: &[StageArg::Userspace],
+            packages: Some(Published::Userspace),
             applies: media_accel,
             inapplicable: MEDIA_ACCEL_ABSENT.replace("{recipe}", recipe),
             run: Box::new(|_state: &mut BuildState| {
+                crate::inventory::begin(&out_dir, &stem, Published::Userspace)?;
                 let opts = userspace::UserspaceOptions {
                     trees: &userspace,
                     sources: &args.userspace_srcs,
@@ -1020,15 +1130,23 @@ fn run_point(
                 for deb in &artifacts.debs {
                     emit_artifact(&sink, "userspace", "deb", deb);
                 }
-                record_artifacts(&out_dir, &artifacts.debs, resolved.arch)?;
-                Ok(())
+                publish_packages(
+                    &out_dir,
+                    &stem,
+                    Published::Userspace,
+                    &lock_sha256,
+                    &artifacts.debs,
+                    resolved.arch,
+                )
             }),
         },
         Stage {
             selectors: &[StageArg::Ffmpeg],
+            packages: Some(Published::Ffmpeg),
             applies: media_accel,
             inapplicable: MEDIA_ACCEL_ABSENT.replace("{recipe}", recipe),
             run: Box::new(|_state: &mut BuildState| {
+                crate::inventory::begin(&out_dir, &stem, Published::Ffmpeg)?;
                 let ib = image.expect("`applies` is media_accel, which resolves an image");
                 let ff = ib
                     .image
@@ -1047,12 +1165,23 @@ fn run_point(
                 // same set, and a stage that runs alone must still get its own.
                 let ffmpeg_extra_debs =
                     materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?;
-                // ffmpeg build-depends on the userspace .debs; they are staged in
-                // out_dir by the userspace stage (run it first, or with --stage all).
+                // ffmpeg build-depends on the userspace .debs: the ones the userspace
+                // stage published for this lock, so it never compiles against another
+                // lock's libraries (run that stage first, or with --stage all).
+                let userspace_debs: Vec<PathBuf> = published_packages(
+                    &out_dir,
+                    &stem,
+                    recipe,
+                    &lock_sha256,
+                    &[Published::Userspace],
+                )?
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
                 let opts = ffmpeg::FfmpegOptions {
                     base_src: &ffmpeg_base_src,
                     patches: kernel_patches,
-                    userspace_debs: &out_dir,
+                    userspace_debs: &userspace_debs,
                     // The license flavor is resolved from the selected features, not
                     // chosen here: there is no `--nonfree` flag, because which FFmpeg an
                     // image contains is a property of the build point and belongs in the
@@ -1077,12 +1206,14 @@ fn run_point(
                     &sink,
                 )?;
                 emit_artifact(&sink, "ffmpeg", "deb", &artifacts.deb);
-                record_artifacts(
+                publish_packages(
                     &out_dir,
-                    std::slice::from_ref(&artifacts.deb),
+                    &stem,
+                    Published::Ffmpeg,
+                    &lock_sha256,
+                    &[artifacts.deb],
                     resolved.arch,
-                )?;
-                Ok(())
+                )
             }),
         },
         // Each application a selected feature compiles from source, in the host-arch
@@ -1090,14 +1221,19 @@ fn run_point(
         // image's stack rather than a part of it, and before the rootfs that installs it.
         Stage {
             selectors: &[StageArg::App],
+            packages: Some(Published::App),
             applies: !apps.is_empty(),
             inapplicable: format!(
                 "recipe '{recipe}' selects no feature that compiles an application from \
                  source, so there is no app stage to run"
             ),
             run: Box::new(|_state: &mut BuildState| {
+                crate::inventory::begin(&out_dir, &stem, Published::App)?;
                 let dotnet =
                     boot2deb_engine::dotnet::DotnetCache::open(&crate::config::cache_dir(root))?;
+                // One entry for every application, published once the last is built, so
+                // a run that fails part way leaves none of them current.
+                let mut debs = Vec::with_capacity(apps.len());
                 for (a, checkout) in apps.iter().zip(&app_checkouts) {
                     let (pin, pins) = app::dotnet_pins(&lock, &a.name)?;
                     // The sidecar beside the lock, checked against the digest the lock
@@ -1141,17 +1277,21 @@ fn run_point(
                         &sink,
                     )?;
                     emit_artifact(&sink, "app", "deb", &artifacts.deb);
-                    record_artifacts(
-                        &out_dir,
-                        std::slice::from_ref(&artifacts.deb),
-                        resolved.arch,
-                    )?;
+                    debs.push(artifacts.deb);
                 }
-                Ok(())
+                publish_packages(
+                    &out_dir,
+                    &stem,
+                    Published::App,
+                    &lock_sha256,
+                    &debs,
+                    resolved.arch,
+                )
             }),
         },
         Stage {
             selectors: &[StageArg::Rootfs],
+            packages: None,
             applies: image.is_some(),
             inapplicable: UBOOT_ONLY_ABSENT.replace("{recipe}", recipe),
             run: Box::new(|state: &mut BuildState| {
@@ -1174,10 +1314,6 @@ fn run_point(
                     keyring: &keyring,
                     toolchain: &toolchain,
                     pinned_plan,
-                    produces_debs: compiles_kernel
-                        || builds_uboot
-                        || media_accel
-                        || !apps.is_empty(),
                     json,
                     verbosity,
                     sink: &sink,
@@ -1186,6 +1322,7 @@ fn run_point(
         },
         Stage {
             selectors: &[StageArg::Image],
+            packages: None,
             applies: image.is_some(),
             inapplicable: UBOOT_ONLY_ABSENT.replace("{recipe}", recipe),
             run: Box::new(|state: &mut BuildState| {
@@ -1196,6 +1333,7 @@ fn run_point(
                     recipe,
                     stem: &stem,
                     lock_sha256: &lock_sha256,
+                    credentials_group: credentials_group.as_ref(),
                     args: &args,
                     resolved: &resolved,
                     out_dir: &out_dir,
@@ -1210,7 +1348,18 @@ fn run_point(
         },
     ];
 
-    let mut state = BuildState::default();
+    // Which compile stages the rootfs's local repository is made from: the nodes this
+    // build has that publish packages, read off the graph itself so the list and the
+    // nodes' `applies` cannot disagree. Decided before any node runs, so a standalone
+    // `--stage rootfs` asks for the same stages a full build runs.
+    let mut state = BuildState {
+        package_stages: stages
+            .iter()
+            .filter(|stage| stage.applies)
+            .filter_map(|stage| stage.packages)
+            .collect(),
+        ..BuildState::default()
+    };
     for stage in stages {
         let named = stage.selectors.contains(&args.stage);
         if !named && args.stage != StageArg::All {
@@ -1438,7 +1587,7 @@ struct Provenance<'a> {
     /// The resolved parallelism this build ran at.
     jobs: usize,
     /// The config tree's commit and dirtiness, probed at startup.
-    config_stamp: &'a Option<(String, bool)>,
+    config_stamp: &'a Option<crate::builder::ConfigStamp>,
     /// The target-arch build sandbox, if this build stood one up.
     sandbox: Option<&'a dyn BuildSandbox>,
     /// The host-arch cross root.
@@ -1655,8 +1804,8 @@ fn write_provenance(
             // whatever `--root` names, and which tree that was is not knowable until it
             // is named. Absent when the root is not a checkout, which a generated or
             // unpacked config tree legitimately is not.
-            config_commit: r.config_stamp.as_ref().map(|(commit, _)| commit.as_str()),
-            config_dirty: r.config_stamp.as_ref().is_some_and(|(_, dirty)| *dirty),
+            config_commit: r.config_stamp.as_ref().map(|stamp| stamp.commit.as_str()),
+            config_dirty: r.config_stamp.as_ref().is_some_and(|stamp| stamp.dirty()),
             // Reported by the image stage that formatted it, so the manifest states the
             // contract the rootfs actually has and the geometry that actually came
             // out — neither of them a value re-derived here from a declaration.
@@ -1715,15 +1864,9 @@ fn write_provenance(
 /// makes a partial build's provenance absent rather than wrong.
 #[derive(Default)]
 struct BuildState {
-    /// The `linux-image-*` `.deb` this run built, if the kernel stage ran here. The
-    /// rootfs stage installs the kernel by this exact artifact rather than by scanning
-    /// `out_dir`, so its package set never depends on stale debs left by earlier builds
-    /// of other kernel versions.
-    kernel_image_deb: Option<PathBuf>,
-    /// The out-of-tree module `.deb`s this run built, in declared order. Installed by
-    /// discovered name for the same reason the kernel deb is: the name embeds the
-    /// kernel release.
-    kmod_debs: Vec<PathBuf>,
+    /// The compile stages this build has whose packages the rootfs's local repository
+    /// is made from, in build order. Set before any node runs, from the graph.
+    package_stages: Vec<Published>,
     /// The solved manifest, captured when this run builds the rootfs; joins the image
     /// stage's outputs to emit the provenance manifest at the end.
     rootfs_manifest: Option<PathBuf>,
@@ -1781,6 +1924,9 @@ struct Stage<'a> {
     /// The `--stage` values that select this node. More than one where a node serves
     /// two: `--stage dtb` is the kernel node stopping after the device tree.
     selectors: &'static [StageArg],
+    /// The inventory stage this node publishes packages under for the rootfs's local
+    /// repository, or `None` for a node that publishes none.
+    packages: Option<Published>,
     /// Whether this build has this node at all.
     applies: bool,
     /// What to say when `--stage` names this node and it does not apply. Held even when
@@ -1844,10 +1990,6 @@ struct RootfsStage<'a> {
     toolchain: &'a boot2deb_engine::toolchain::HostToolchain,
     /// `reproduce`'s published plan, replayed instead of resolved.
     pinned_plan: Option<&'a std::path::Path>,
-    /// Whether any compile stage in this build stages `.deb`s of its own. A build that
-    /// compiles nothing has an empty ledger *correctly*, so the ledger is only consulted
-    /// where artifacts are actually produced.
-    produces_debs: bool,
     /// `--json`.
     json: bool,
     /// `--quiet`/`--verbose`.
@@ -1870,6 +2012,9 @@ struct ImageStage<'a> {
     /// The lock file's digest: the rootfs and u-boot artifacts the stage consumes must
     /// be this lock's, and its own inventory entry is bound to it.
     lock_sha256: &'a str,
+    /// The group the credential document is also readable by, from
+    /// `--credentials-group`.
+    credentials_group: Option<&'a CredentialGroup>,
     /// The command's own arguments.
     args: &'a BuildArgs,
     /// The resolved build.
@@ -1927,20 +2072,23 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
     // depthcharge the signed kernel's root= is derived from this rootfs's own
     // /etc/fstab, so the partition has to be named before the filesystem exists.
     let identity = image_identity(s.recipe, s.resolved);
-    // The local apt repo is seeded from the artifact ledger — the exact debs the
-    // compile stages recorded — not an extension-only scan of out_dir, so an
-    // unsigned stray never becomes trusted apt input.
+    // The local apt repo is seeded from what the compile stages published in the
+    // inventory under this lock, each file held to its recorded digest, never from a
+    // scan of out_dir: a stray, or a package an earlier build of another version left
+    // there, never becomes trusted apt input. Each stage's entry holds only its last
+    // run's packages, so the by-name installs below have one version to land on.
     //
-    // A build that compiles nothing stages no `.deb`s of its own, and then an empty
-    // ledger is the *correct* state, not a forgotten compile stage — so the ledger
-    // is only consulted where artifacts are actually produced. Its local repo is
-    // empty (or holds only `extra_debs`), and every package, kernel included, comes
-    // from the mirror.
-    let mut repo_debs = if s.produces_debs {
-        ledger_debs(s.out_dir)?
-    } else {
-        Vec::new()
-    };
+    // A build that compiles nothing asks for no stage. Its local repo is empty (or
+    // holds only `extra_debs`), and every package, kernel included, comes from the
+    // mirror.
+    let packages = published_packages(
+        s.out_dir,
+        s.stem,
+        s.recipe,
+        s.lock_sha256,
+        &s.state.package_stages,
+    )?;
+    let mut repo_debs: Vec<PathBuf> = packages.iter().map(|p| p.path.clone()).collect();
     // Materialize the pre-built extra_debs into the content store and
     // add them to the local apt repo's deb set — the way a feature's packages
     // reach the solve, but for bytes pulled from outside the mirror. They then
@@ -1954,25 +2102,10 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
         ExtraDebTarget::Image,
         s.sink,
     )?);
-    // Scope the local repo to the kernel and modules this build produced. The repo is
-    // `--multiversion` and both rootfs backends resolve a bare package name
-    // highest-version-wins, so a stale higher-versioned deb an earlier build left in
-    // out_dir would outrank the fresh one — and a kernel's `git describe` version
-    // *regresses* when patches are dropped, so a newer build can sort below older
-    // residue. Dropping the stale versions makes the by-name installs below land on
-    // this build's artifacts (and keeps the repo index honest for both backends).
-    scope_repo_to_current_artifacts(
-        &mut repo_debs,
-        &s.state.kernel_image_deb,
-        &s.state.kmod_debs,
-    );
-    // The kernel image is a build artifact with a version-specific package
-    // name, so install it by the name discovered from the built .deb, on top of
-    // the resolved set (the static config can't name a version it hasn't built).
-    // The out-of-tree modules debs join it — same rationale (their name embeds the
-    // kernel release), so they too are installed by discovered name from the ledger.
-    let mut extra_packages = kernel_packages(&s.state.kernel_image_deb, &repo_debs)?;
-    extra_packages.extend(kmod_packages(&s.state.kmod_debs, &repo_debs)?);
+    // The kernel image and the out-of-tree modules are build artifacts whose package
+    // names embed the kernel release, which the static config cannot name, so they are
+    // installed by the names their published `.deb`s carry, on top of the resolved set.
+    let extra_packages = installed_by_name(&packages)?;
     // Published under the point's stem, not the lock's `manifest` name: that name
     // is a bare leaf, correct beside the lock in its device folder and ambiguous in
     // a flat output directory two boards' `forky` recipes can share. The committed
@@ -2073,7 +2206,10 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
             layout: None,
             external_rootfs: false,
             first_boot_password: None,
-            inputs: Vec::new(),
+            // The packages its local repository held, as it took them, so the rootfs
+            // names the exact bytes it was built from and `verify-image` can hold them
+            // to the rules again.
+            inputs: packages.into_iter().map(|p| p.row).collect(),
             artifacts: vec![
                 crate::inventory::hashed(&artifacts.tar, role::ROOTFS_TAR)?,
                 crate::inventory::hashed(&artifacts.manifest, role::SOLVED_MANIFEST)?,
@@ -2246,6 +2382,7 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .to_toml()
                 .as_bytes(),
+                s.credentials_group,
             )?;
             Some(credential.as_path())
         }
@@ -2499,5 +2636,98 @@ mod tests {
         )
         .is_err());
         assert!(!tmp.path().join("w").exists());
+    }
+
+    /// `--credentials-group` resolves to a group the builder is in, and is refused
+    /// wherever the run writes no credential document.
+    #[test]
+    fn a_credentials_group_applies_only_where_a_document_is_written() {
+        let root = crate::testsupport::repo_root();
+        // The process's own effective group, which `/proc/self` is owned by.
+        let egid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self").unwrap().gid().to_string()
+        };
+        let image = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
+        let refusal = |argv: &[&str], resolved: &ResolvedBuild, recipe: &str| {
+            let (_, args, _) = build_args(argv);
+            credentials_group(&args, resolved, recipe)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let (_, args, _) = build_args(&["build", "turing-rk1/forky"]);
+        assert_eq!(
+            credentials_group(&args, &image, "turing-rk1/forky").unwrap(),
+            None
+        );
+        for argv in [
+            &["build", "turing-rk1/forky", "--credentials-group", &egid][..],
+            &[
+                "build",
+                "turing-rk1/forky",
+                "--stage",
+                "image",
+                "--credentials-group",
+                &egid,
+            ],
+        ] {
+            let (_, args, _) = build_args(argv);
+            let group = credentials_group(&args, &image, "turing-rk1/forky")
+                .unwrap()
+                .expect("the flag resolves a group");
+            assert_eq!(group.gid().to_string(), egid);
+        }
+
+        let err = refusal(
+            &[
+                "build",
+                "turing-rk1/forky",
+                "--stage",
+                "kernel",
+                "--credentials-group",
+                &egid,
+            ],
+            &image,
+            "turing-rk1/forky",
+        );
+        assert!(err.contains("does not run the image stage"), "{err}");
+
+        let uboot = resolve_recipe(&root, "turing-rk1/util", &Overrides::default()).unwrap();
+        let err = refusal(
+            &["build", "turing-rk1/util", "--credentials-group", &egid],
+            &uboot,
+            "turing-rk1/util",
+        );
+        assert!(err.contains("builds no image"), "{err}");
+
+        let mut supplied = image.clone();
+        supplied.image.as_mut().unwrap().first_boot_password.source = PasswordSource::Supplied {
+            hash: boot2deb_core::crypthash::CryptHash::parse(
+                "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3",
+            )
+            .unwrap(),
+        };
+        let err = refusal(
+            &["build", "turing-rk1/forky", "--credentials-group", &egid],
+            &supplied,
+            "turing-rk1/forky",
+        );
+        assert!(
+            err.contains("supplies its first-boot password hash"),
+            "{err}"
+        );
+
+        let err = refusal(
+            &[
+                "build",
+                "turing-rk1/forky",
+                "--credentials-group",
+                "boot2deb-test-no-such-group",
+            ],
+            &image,
+            "turing-rk1/forky",
+        );
+        assert!(err.contains("no group"), "{err}");
     }
 }

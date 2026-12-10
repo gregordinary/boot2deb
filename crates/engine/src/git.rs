@@ -129,7 +129,8 @@ pub(crate) fn is_clean(repo: &Path) -> Result<bool, EngineError> {
     Ok(!in_progress)
 }
 
-/// Whether `repo`'s tracked content differs from `HEAD`.
+/// Whether `repo`'s tracked content under `paths` differs from `HEAD`, staged or not.
+/// `None` is a read that failed.
 ///
 /// This is the *identity* notion of dirty, asking whether a commit still names what
 /// is on disk. It is deliberately narrower than this module's `is_clean`.
@@ -142,58 +143,15 @@ pub(crate) fn is_clean(repo: &Path) -> Result<bool, EngineError> {
 /// about to be patched and reset.
 ///
 /// `paths` narrows the question to the part of the tree the caller's identity depends
-/// on. An empty `paths` asks about the whole checkout.
+/// on. An empty `paths` asks about the whole checkout. Scoping matters where one repo
+/// holds both a program and its data. Editing a device `.toml` does not change a
+/// compiled binary. A check about the binary that answered "dirty" for it would fire on
+/// ordinary work.
 ///
-/// Scoping matters where one repo holds both a program and its data. Editing a device
-/// `.toml` does not change a compiled binary. A check about the binary that answered
-/// "dirty" for it would fire on ordinary work.
-///
-/// Best-effort, and false on anything that is not a clean question. `git diff --quiet`
-/// exits 1 for "differences" but 128 for "not a repository", and only the former is
-/// dirtiness. A path that is not a checkout has no commit to differ from.
-/// [`tracked_changes`] keeps a failed read apart from a clean answer.
-pub fn has_tracked_changes(repo: &Path, paths: &[&str]) -> bool {
-    let ctx = format!("diff --quiet HEAD in {}", repo.display());
-    let mut args = vec!["diff", "--quiet", "HEAD"];
-    if !paths.is_empty() {
-        args.push("--");
-        args.extend_from_slice(paths);
-    }
-    run(Some(repo), &args, &ctx)
-        .map(|out| out.status.code() == Some(1))
-        .unwrap_or(false)
-}
-
-/// Whether `repo` holds a file under `paths` that git does not track and does not
-/// ignore.
-///
-/// The complement of [`has_tracked_changes`] for a tree whose untracked files are input.
-/// A config tree is one. Its loader collects layer files and overlay trees by walking
-/// directories. A new file under a device's `overlay/` therefore ships in the image
-/// while `git diff` sees nothing. An ignored file is excluded the way `git status` excludes it. That
-/// keeps a build's own output under an ignored `build/` out of the answer.
-///
-/// Best-effort, and false on anything that is not a clean question, as
-/// [`has_tracked_changes`] is.
-pub fn has_untracked(repo: &Path, paths: &[&str]) -> bool {
-    let ctx = format!("ls-files --others in {}", repo.display());
-    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-    args.extend_from_slice(paths);
-    run(Some(repo), &args, &ctx)
-        .map(|out| out.status.success() && !out.stdout.is_empty())
-        .unwrap_or(false)
-}
-
-/// Whether `repo`'s tracked content under `paths` differs from `HEAD`, staged or not.
-/// `None` is a read that failed.
-///
-/// The three-valued form of [`has_tracked_changes`], for a caller that must not read a
-/// failed inspection as a clean tree. A builder's own identity is one: a stamp that says
-/// "clean" because git was missing names a commit nobody checked against what compiled.
-/// `git diff --quiet` exits 1 for differences and 0 for none. Any other exit, such as 128
-/// for "not a repository", is `None`, as is a git that does not spawn.
-///
-/// An empty `paths` asks about the whole checkout.
+/// Three-valued because every caller records an identity, and a stamp that says "clean"
+/// because git failed names a commit nobody checked against the tree. `git diff --quiet`
+/// exits 1 for differences and 0 for none. Any other exit, such as 128 for "not a
+/// repository" or a corrupt index, is `None`, as is a git that does not spawn.
 pub fn tracked_changes(repo: &Path, paths: &[&str]) -> Option<bool> {
     let ctx = format!("diff --quiet HEAD in {}", repo.display());
     let mut args = vec!["diff", "--quiet", "HEAD"];
@@ -206,6 +164,26 @@ pub fn tracked_changes(repo: &Path, paths: &[&str]) -> Option<bool> {
         Some(1) => Some(true),
         _ => None,
     }
+}
+
+/// Whether `repo` holds a file under `paths` that git does not track and does not
+/// ignore. `None` is a read that failed.
+///
+/// The complement of [`tracked_changes`] for a tree whose untracked files are input.
+/// A config tree is one. Its loader collects layer files and overlay trees by walking
+/// directories. A new file under a device's `overlay/` therefore ships in the image
+/// while `git diff` sees nothing. An ignored file is excluded the way `git status`
+/// excludes it. That keeps a build's own output under an ignored `build/` out of the
+/// answer.
+///
+/// Three-valued for the reason [`tracked_changes`] is: a listing that failed is not an
+/// empty one.
+pub fn has_untracked(repo: &Path, paths: &[&str]) -> Option<bool> {
+    let ctx = format!("ls-files --others in {}", repo.display());
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    args.extend_from_slice(paths);
+    let out = run(Some(repo), &args, &ctx).ok()?;
+    out.status.success().then_some(!out.stdout.is_empty())
 }
 
 /// Every file under `paths` that `repo` does not track, *ignored files included*, as
@@ -570,27 +548,28 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
         std::fs::write(repo.join(".gitignore"), "/build\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "one"]);
-        assert!(!has_untracked(repo, &["devices"]));
+        assert_eq!(has_untracked(repo, &["devices"]), Some(false));
 
         // A scratch file elsewhere, and a build's own output under an ignored path.
         std::fs::write(repo.join("notes.txt"), "x").unwrap();
         std::fs::create_dir_all(repo.join("build")).unwrap();
         std::fs::write(repo.join("build/devices"), "x").unwrap();
-        assert!(!has_untracked(repo, &["devices"]));
+        assert_eq!(has_untracked(repo, &["devices"]), Some(false));
 
         // A new overlay file is input the moment it exists.
         std::fs::write(repo.join("devices/board/overlay/etc/motd"), "x").unwrap();
-        assert!(has_untracked(repo, &["devices"]));
-        assert!(
-            !has_tracked_changes(repo, &[]),
+        assert_eq!(has_untracked(repo, &["devices"]), Some(true));
+        assert_eq!(
+            tracked_changes(repo, &[]),
+            Some(false),
             "and git diff alone does not see it"
         );
     }
 
-    /// The three-valued reads keep a failed read apart from a clean tree, and the
-    /// listing includes what git ignores under the paths asked about, and only there.
+    /// Every read keeps a failed read apart from a clean tree, and the listing includes
+    /// what git ignores under the paths asked about, and only there.
     #[test]
-    fn the_three_valued_reads_answer_none_on_failure_and_list_ignored_files() {
+    fn the_reads_answer_none_on_failure_and_the_listing_includes_ignored_files() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join("crates/cli/src")).unwrap();
@@ -624,19 +603,25 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
             untracked_files(&repo, &["crates"]),
             Some(vec!["crates/cli/src/table.gen.rs".to_string()])
         );
-        assert!(!has_untracked(&repo, &["crates"]));
+        assert_eq!(has_untracked(&repo, &["crates"]), Some(false));
 
         std::fs::write(repo.join("crates/cli/src/main.rs"), "fn main() { }").unwrap();
         assert_eq!(tracked_changes(&repo, &["crates"]), Some(true));
 
-        // A `.git` that git cannot read gives no answer, where the best-effort form
-        // answers "clean".
+        // A `.git` that git cannot read gives no answer, never "clean".
         let broken = tmp.path().join("broken");
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(".git"), "").unwrap();
         assert_eq!(tracked_changes(&broken, &["crates"]), None);
         assert_eq!(untracked_files(&broken, &["crates"]), None);
-        assert!(!has_tracked_changes(&broken, &["crates"]));
+        assert_eq!(has_untracked(&broken, &["crates"]), None);
+
+        // Nor does a checkout whose `HEAD` reads but whose index does not, which is
+        // the case a caller that has already read the commit meets.
+        std::fs::write(repo.join(".git/index"), "garbage").unwrap();
+        assert_eq!(tracked_changes(&repo, &["crates"]), None);
+        assert_eq!(has_untracked(&repo, &["crates"]), None);
+        assert_eq!(untracked_files(&repo, &["crates"]), None);
     }
 
     #[test]

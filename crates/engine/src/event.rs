@@ -153,6 +153,10 @@ pub enum Event {
         /// one, which has no document.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        /// The group the document is also readable by, from `--credentials-group`.
+        /// Absent when only its owner can read it, and for a supplied password.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         /// The supplied hash's fingerprint. Absent for a generated password.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hash_fingerprint: Option<String>,
@@ -338,6 +342,7 @@ mod tests {
             user: "debian".into(),
             expires: true,
             path: Some("/out/b.credentials.toml".into()),
+            group: None,
             hash_fingerprint: None,
         })
         .unwrap();
@@ -345,12 +350,27 @@ mod tests {
             generated,
             r#"{"event":"credential","step":"image","source":"generated","user":"debian","expires":true,"path":"/out/b.credentials.toml"}"#
         );
+        let shared = serde_json::to_string(&Event::Credential {
+            step: "press".into(),
+            source: boot2deb_core::model::PasswordSourceKind::Generated,
+            user: "debian".into(),
+            expires: true,
+            path: Some("/out/c.credentials.toml".into()),
+            group: Some("flashers".into()),
+            hash_fingerprint: None,
+        })
+        .unwrap();
+        assert_eq!(
+            shared,
+            r#"{"event":"credential","step":"press","source":"generated","user":"debian","expires":true,"path":"/out/c.credentials.toml","group":"flashers"}"#
+        );
         let supplied = serde_json::to_string(&Event::Credential {
             step: "image".into(),
             source: boot2deb_core::model::PasswordSourceKind::Supplied,
             user: "debian".into(),
             expires: false,
             path: None,
+            group: None,
             hash_fingerprint: Some("sha256:0123456789abcdef".into()),
         })
         .unwrap();

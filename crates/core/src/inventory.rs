@@ -12,10 +12,11 @@
 //! say which run wrote it, or whether that run's checks passed.
 //!
 //! The inventory says it. It has an entry for each stage whose outputs a later stage or
-//! command reads by name: the u-boot, rootfs and image stages. A stage removes its entry
-//! when it starts, and writes it back only once its outputs passed every check the stage
-//! makes. The entry names the lock the stage ran under by the digest of its bytes, and
-//! every file by its digest.
+//! command reads. Those are the compile stages, whose packages make up the rootfs
+//! stage's local apt repository, and the rootfs and image stages. A stage removes its
+//! entry when it starts, and writes it back only once its outputs passed every check the
+//! stage makes. The entry names the lock the stage ran under by the digest of its bytes,
+//! and every file by its digest.
 //!
 //! A consumer reads the entry and holds its lock digest to the
 //! lock it is acting on. It then holds each file it reads to the recorded digest. A file
@@ -56,8 +57,11 @@ pub mod role {
     pub const IDBLOADER: &str = "idbloader";
     /// The u-boot stage's `u-boot.itb` (u-boot proper, BL31 and the device tree).
     pub const UBOOT_ITB: &str = "uboot-itb";
-    /// The u-boot stage's `u-boot-<device>` package.
-    pub const UBOOT_DEB: &str = "uboot-deb";
+    /// A `.deb` a compile stage published for the image's local apt repository. It is
+    /// the kernel's image or headers, an out-of-tree module, the u-boot package, a
+    /// media-accel library, ffmpeg, or an application. The rootfs stage lists each one
+    /// it took under the same role among its inputs.
+    pub const PACKAGE: &str = "package";
     /// The u-boot stage's CODE471 maskrom payload.
     pub const USB471: &str = "usb471";
     /// The u-boot stage's CODE472 maskrom payload.
@@ -68,16 +72,24 @@ pub mod role {
     pub const FILES_MANIFEST: &str = "files-manifest";
 }
 
-/// A stage that records its outputs in the inventory.
-///
-/// Only the stages whose outputs something reads back by name have an entry. The compile
-/// stages' packages reach the rootfs through the artifact ledger instead, by package name.
+/// A stage that records its outputs in the inventory. Declared in the order a build
+/// runs them, which is the order the document lists their entries in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    /// The kernel's image and headers packages.
+    Kernel,
+    /// The out-of-tree module packages, built against the kernel tree.
+    Kmod,
     /// The bootloader payloads, the u-boot package, and the standalone boot image a
     /// u-boot deliverable or an explicit `--stage uboot` emits.
     Uboot,
+    /// The media-accel userspace libraries' packages.
+    Userspace,
+    /// The ffmpeg package built against them.
+    Ffmpeg,
+    /// The packages of the applications the selected features compile from source.
+    App,
     /// The rootfs tarball and the manifest and plan published with it.
     Rootfs,
     /// The disk images, their containers, and the rootfs file manifest.
@@ -89,7 +101,12 @@ impl Stage {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Stage::Kernel => "kernel",
+            Stage::Kmod => "kmod",
             Stage::Uboot => "uboot",
+            Stage::Userspace => "userspace",
+            Stage::Ffmpeg => "ffmpeg",
+            Stage::App => "app",
             Stage::Rootfs => "rootfs",
             Stage::Image => "image",
         }
@@ -136,9 +153,10 @@ pub struct StageEntry {
     /// they hold [`layout`](Self::layout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_boot_password: Option<crate::model::PasswordRecord>,
-    /// The files the stage consumed from earlier stages, as it consumed them. The image
-    /// stage lists the rootfs tar and the bootloader payloads it placed, which is what
-    /// binds the image's boot region to recorded bytes.
+    /// The files the stage consumed from earlier stages, as it consumed them. The rootfs
+    /// stage lists every package its local apt repository held. The image stage lists the
+    /// rootfs tar and the bootloader payloads it placed, which is what binds the image's
+    /// boot region to recorded bytes.
     #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InventoryFile>,
     /// The files the stage published, in the order it published them.
@@ -371,7 +389,7 @@ mod tests {
         assert!(text.contains("[stage.first_boot_password]"), "{text}");
         let back = Inventory::from_toml_str(&text, "p.artifacts.toml").unwrap();
         assert_eq!(back, inv);
-        assert!(Inventory::from_toml_str("[[stage]]\nstage = \"kernel\"\n", "x").is_err());
+        assert!(Inventory::from_toml_str("[[stage]]\nstage = \"dtb\"\n", "x").is_err());
     }
 
     /// Putting a stage's entry replaces its previous one, and removing it leaves the
@@ -451,5 +469,42 @@ mod tests {
         assert_eq!(inv.entry(Stage::Uboot).unwrap().lock_sha256, "older");
         assert_eq!(inv.entry(Stage::Rootfs).unwrap().lock_sha256, "saved");
         assert_eq!(inv.entry(Stage::Image).unwrap().lock_sha256, "saved");
+    }
+
+    /// Every stage reads and writes under its `--stage` name, and the entries sort in
+    /// the order a build runs the stages.
+    #[test]
+    fn the_stages_are_named_and_ordered_as_a_build_runs_them() {
+        let all = [
+            Stage::Kernel,
+            Stage::Kmod,
+            Stage::Uboot,
+            Stage::Userspace,
+            Stage::Ffmpeg,
+            Stage::App,
+            Stage::Rootfs,
+            Stage::Image,
+        ];
+        let mut inv = Inventory::default();
+        for stage in all.iter().rev() {
+            inv.put(entry(
+                *stage,
+                "l",
+                vec![file(
+                    role::PACKAGE,
+                    &format!("{}.deb", stage.as_str()),
+                    false,
+                )],
+            ));
+        }
+        let order: Vec<Stage> = inv.stages.iter().map(|e| e.stage).collect();
+        assert_eq!(order, all);
+        let back = Inventory::from_toml_str(&inv.to_toml(), "p.artifacts.toml").unwrap();
+        for stage in all {
+            let e = back.entry(stage).unwrap();
+            let named = format!("stage = \"{}\"", stage.as_str());
+            assert!(inv.to_toml().contains(&named), "{named}");
+            assert_eq!(e.files(role::PACKAGE).count(), 1);
+        }
     }
 }

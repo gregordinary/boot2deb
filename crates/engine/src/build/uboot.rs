@@ -265,7 +265,7 @@ pub fn build_uboot(
         let idbloader = publish(opts, idbloader)?;
         let uboot_itb = publish(opts, uboot_itb)?;
         // The deb contains a package name and version of its own, so it publishes
-        // unrenamed — the artifact ledger, not the file name, scopes a `.deb`.
+        // unrenamed: the stage's inventory entry, not the file name, scopes a `.deb`.
         let deb = stage_artifact(opts.out_dir, deb)?;
         let maskrom = match maskrom_in(&restored.0) {
             Some(m) => Some(MaskromImages {

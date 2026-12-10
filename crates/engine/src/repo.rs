@@ -95,7 +95,8 @@ impl LocalDistsRepo {
     ///
     /// Any prior contents of `dir` are removed first, so the repo reflects exactly
     /// `debs`. `Pool::publish` is incremental by design, and this repo is a
-    /// per-build view of one artifact ledger rather than an accumulating pool.
+    /// per-build view of one set of published packages rather than an accumulating
+    /// pool.
     /// A `.deb` whose `Architecture` is neither `arch` nor `all` is rejected
     /// rather than indexed where nothing can resolve it. A relative `dir` is made
     /// absolute for the mirror URL, which cannot spell a relative path.

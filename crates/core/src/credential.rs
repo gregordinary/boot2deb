@@ -5,10 +5,13 @@
 //! gets a password of its own. It is drawn when the image is assembled, and spliced into
 //! its `/etc/shadow` as a hash. The plaintext has to reach the operator, and it reaches
 //! them through this document and nowhere else. It is written beside the image as
-//! `<image stem>.credentials.toml`, created readable by its owner only, and named in the
-//! build's output by path. It is never in the provenance manifest, the bills of
-//! materials, the artifact inventory, or the event stream. Those are records made to be
-//! shared, uploaded, and kept.
+//! `<image stem>.credentials.toml` and named in the build's output by path. It is
+//! created readable by its owner only, or also by the one group `--credentials-group`
+//! names.
+//!
+//! It is never in the provenance manifest, the bills of materials, the artifact
+//! inventory, or the event stream. Those are records made to be shared, uploaded, and
+//! kept.
 //!
 //! An image whose password is supplied
 //! ([`PasswordSourceKind::Supplied`](crate::model::PasswordSourceKind::Supplied)) has no
@@ -27,8 +30,9 @@ use serde::{Deserialize, Serialize};
 /// Banner prepended to a serialized credential document.
 const BANNER: &str = "\
 # boot2deb first-boot credential. SECRET: this file is the only copy of the image's
-# generated password. It is created readable by its owner only; keep it that way, and
-# do not publish it with the image.
+# generated password. It is created readable by its owner only, or by its owner and
+# the group --credentials-group named; keep it that way, and do not publish it with the
+# image.
 ";
 
 /// The file name of an image's credential document: `<stem>.credentials.toml`, where

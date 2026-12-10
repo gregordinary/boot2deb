@@ -228,10 +228,11 @@ fn verify_point(
     // The image, as the inventory records it: the image stage's entry for this lock, in
     // the layout that stage laid out, and the artifact for the role that holds the rootfs.
     let inventory = crate::inventory::load(&dir, &stem)?;
+    let lock_sha256 = crate::inventory::lock_digest(root, reference.as_str())?;
     let entry = crate::inventory::current(
         &inventory,
         boot2deb_core::inventory::Stage::Image,
-        &crate::inventory::lock_digest(root, reference.as_str())?,
+        &lock_sha256,
         &dir,
         reference.as_str(),
     )?;
@@ -710,33 +711,19 @@ fn verify_point(
         checks.push(committed_check(&committed, host, &found));
     }
 
-    // 14. Every package the build recorded as local-repository input holds to the
-    //     package rules — the same check that admitted it, run again on the bytes that
-    //     are there now. A build that compiles nothing records no package, and its
-    //     every package came from the mirror.
+    // 14. Every package the rootfs stage took into its local repository holds to the
+    //     package rules: the same check that admitted it, run again on the bytes that
+    //     are there now, each held first to the digest the rootfs stage recorded. A
+    //     build that compiles nothing took no package, and its every package came from
+    //     the mirror.
     if build.compiles_from_source() {
-        checks.push(match crate::artifacts::ledger_debs(&dir) {
-            Err(e) => Check {
-                what: "packages",
-                detail: e.to_string(),
-                ok: false,
-            },
-            Ok(debs) => match crate::artifacts::check_packages(&debs, build.arch) {
-                Ok(()) => Check {
-                    what: "packages",
-                    detail: format!(
-                        "{} recorded .deb(s), each within the package rules",
-                        debs.len()
-                    ),
-                    ok: true,
-                },
-                Err(e) => Check {
-                    what: "packages",
-                    detail: e.to_string(),
-                    ok: false,
-                },
-            },
-        });
+        checks.push(packages_check(
+            &inventory,
+            &lock_sha256,
+            &dir,
+            reference.as_str(),
+            build.arch,
+        ));
     }
 
     Ok(PointReport {
@@ -744,6 +731,58 @@ fn verify_point(
         artifact: Some(image),
         checks,
     })
+}
+
+/// The package check: every package the rootfs stage recorded among its inputs is the
+/// recorded bytes and holds to the package rules for `arch`. A rootfs that recorded no
+/// package, in a build that compiles, fails it: a compiled kernel or bootloader that
+/// never reached the image's repository is what the check exists to catch.
+fn packages_check(
+    inventory: &boot2deb_core::inventory::Inventory,
+    lock_sha256: &str,
+    dir: &Path,
+    recipe: &str,
+    arch: boot2deb_core::model::Arch,
+) -> Check {
+    let held = || -> Result<usize, Box<dyn std::error::Error>> {
+        let rootfs = crate::inventory::current(
+            inventory,
+            boot2deb_core::inventory::Stage::Rootfs,
+            lock_sha256,
+            dir,
+            recipe,
+        )?;
+        let paths = rootfs
+            .inputs
+            .iter()
+            .filter(|f| f.role == boot2deb_core::inventory::role::PACKAGE)
+            .map(|f| crate::inventory::verified(dir, f))
+            .collect::<Result<Vec<_>, _>>()?;
+        if paths.is_empty() {
+            return Err(format!(
+                "the rootfs stage recorded no package it took from the build's own \
+                 stages — run `boot2deb build {recipe}`"
+            )
+            .into());
+        }
+        crate::artifacts::check_packages(&paths, arch)?;
+        Ok(paths.len())
+    };
+    match held() {
+        Ok(count) => Check {
+            what: "packages",
+            detail: format!(
+                "{count} package(s) the rootfs was built from, each the recorded bytes and \
+                 within the package rules"
+            ),
+            ok: true,
+        },
+        Err(e) => Check {
+            what: "packages",
+            detail: e.to_string(),
+            ok: false,
+        },
+    }
 }
 
 /// The boot-region check of one medium: each payload the image stage consumed, read at
