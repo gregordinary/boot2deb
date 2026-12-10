@@ -15,10 +15,12 @@ layout     = "combined"                  # omit -> device default_layout
 bl31       = "tfa"                       # omit -> device default_bl31 (rkbin)
 image_size = "2G"
 
-# The pins are nanopi-r6s/forky's, which says what v7.3.4 moves on this image's paths.
+# The pins are nanopi-r6s/forky's, which says what v7.3.8 moves on this image's paths,
+# `poweroff` among them. On this board one of the two PCIe 2.0 links holds the M.2 slot
+# rather than a second 2.5 GbE controller.
 #
 # `experimental` until an image from this pin boots on the board: nothing has, on either
 # BL31.
 [support]
 status = "experimental"
-date   = "2026-11-21"
+date   = "2026-12-09"

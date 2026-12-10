@@ -2,7 +2,7 @@
 
 The Radxa ZERO 3E is a credit-card-sized board built on the Rockchip **RK3566**: four
 Cortex-A55 cores, a Mali-G52 2EE GPU, and the RK3568's video blocks. boot2deb turns it
-into a mainline Debian box: kernel `v7.3.5` with no patch series, and u-boot `v2026.10`
+into a mainline Debian box: kernel `v7.3.8` with no patch series, and u-boot `v2026.10`
 from the board's own defconfig.
 
 | | |

@@ -4,19 +4,19 @@
 [kernel]
 id = "rk3288-libre-7.3"
 source = "git://linux-libre.fsfla.org/releases.git"
-ref = "sources/v7.3.1-gnu"
-commit = "3f87a38586c2598182a5c6b9ec41baa72891fa1f"
+ref = "sources/v7.3.8-gnu"
+commit = "24fbf7408c3e9e7824e8a0ca66790edf4a43f130"
 revision = 1
-config_sha256 = "6aaace0ae5da6791cb466371512a2e3f77fa90de336b446c5d217c1760ac8825"
+config_sha256 = "428efdcfb3a6838668d71cfaddd7980187b077958f34403e982f43e63aa01f6f"
 
 [patches]
 series = ["rk3288-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "339beaf35d5a81f861e4a2229365fb8f07ade50c"
+commit = "bb33e24d126a7dac127219e26a7e7b1859575068"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "libre-forky.pkgs.lock"
-source_date_epoch = 1793659760
+source_date_epoch = 1796865121

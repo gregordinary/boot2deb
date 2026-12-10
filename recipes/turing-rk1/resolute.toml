@@ -23,4 +23,4 @@ image_size = "2G"
 # this recipe has booted the board yet.
 [support]
 status = "expected"
-date   = "2026-11-21"
+date   = "2026-12-09"

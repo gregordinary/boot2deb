@@ -137,7 +137,7 @@ name  = "H96 SPDIF"
 
 [[expect]]
 check = "sound-card"
-name  = "HDMI"
+name  = "RK3576 HDMI"
 
 # HDMI-CEC (the cec-* units drive it) and the IR receiver (ir-keymap-h96
 # loads its keymap) — both exist on a fresh boot before any unit is enabled.

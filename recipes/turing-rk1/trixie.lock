@@ -4,35 +4,35 @@
 [kernel]
 id = "rk3588-mainline-7.3"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.3"
-commit = "d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
-revision = 2
-config_sha256 = "5364bdc5ce6839a5513883ae3311046d7223b57acac1adf3eb5449ab2a179037"
+ref = "v7.3.8"
+commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+revision = 1
+config_sha256 = "0ffa7b074bad79b3ef93260cac4db2b5b95d12d1f3635643b10497a2bb442a6e"
 
 [patches]
 series = ["rk3588-accel"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "39729e50f85eed4956341f7607ebc9058c90da00"
+commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 2
+revision = 3
 config_sha256 = "358c95844ad7276b9797d17ece25432e84bb9e9b286d99d0ff03f4b22457adf2"
 
 [uboot_patches]
 series = ["turing-rk1-recovery"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "39729e50f85eed4956341f7607ebc9058c90da00"
+commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
 
 [rootfs]
 distro = "debian"
 suite = "trixie"
 manifest = "trixie.pkgs.lock"
-source_date_epoch = 1795282924
+source_date_epoch = 1796869357
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

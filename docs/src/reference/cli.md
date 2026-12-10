@@ -796,7 +796,7 @@ ordering is the point. The cheap check tells you a series makes no claim about y
 kernel, and the expensive one tells you whether it would have worked anyway.
 
 ```
-note: kernel v7.4-rc5 is outside series 'rk3588-accel' (declared >=7.3.4, <7.4) — a build
+note: kernel v7.4-rc5 is outside series 'rk3588-accel' (declared >=7.3.8, <7.4) — a build
       will refuse it. Measure it first, which needs no re-pin:
   boot2deb verify-patches turing-rk1/forky --kernel v7.4-rc5 --kernel-path <checkout> --keep-going
 then widen applies_to_kernel in the series if it comes back clean, or retire the

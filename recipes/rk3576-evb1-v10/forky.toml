@@ -9,8 +9,8 @@ layout     = "combined"
 image_size = "2G"
 
 # The SoC-path validator: it builds end-to-end, but there is no EVB hardware to
-# boot it on, so the claim is "expected". Re-assessed over the 7.3 kernel; see
-# h96-max-m9/forky for what the bump moves on this SoC, none of which is board-coupled.
+# boot it on, so the claim is "expected". Re-assessed at v7.3.8; see h96-max-m9/forky
+# for what the pin moves on this SoC, none of which is board-coupled.
 [support]
 status = "expected"
-date   = "2026-11-07"
+date   = "2026-12-09"

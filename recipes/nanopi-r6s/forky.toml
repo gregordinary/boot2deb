@@ -15,13 +15,32 @@ layout     = "combined"                  # omit -> device default_layout
 bl31       = "tfa"                       # omit -> device default_bl31 (rkbin)
 image_size = "2G"
 
-# The pin is v7.3.4, the series' floor: 7.3.4 removes the gen_pool_destroy() call from
-# rkvdec's probe error path, a borrowed SRAM pool the driver never owned, and 044 is
+# The pin is v7.3.8, the series' floor. Its rocket driver keeps the IOVA allocator in
+# `rocket_vm`, the refcounted address space a file, its buffers and its jobs share, and
+# numbers the cores by devicetree position, so the series includes neither fix and its
+# NPU patches are written against `rocket_vm`. 7.3.4 removes the gen_pool_destroy() call
+# from rkvdec's probe error path, a borrowed SRAM pool the driver never owned, and 044 is
 # written against that function without it. On this image's other paths 7.3.4 fixes
 # allocation leaks in the AV1 decoder's init, disables hantro's runtime PM before its
 # teardown, guards hantro's MPEG-2 controls against a missing one, and gives an HEVC SPS
 # control a 4:2:0 default. It also removes the sata_inic162x driver, which the base
-# kconfig fragment no longer names.
+# kconfig fragment no longer names. 7.3.5 to 7.3.8 reach this board too:
+#
+# - The board's device tree reserves through pinctrl the pins it drives as the PCIe
+#   reset lines and reads as the microSD card-detect line.
+# - The combo PHYs behind both PCIe 2.0 links work around an erratum that can miss the
+#   far end's receiver termination at a temperature extreme.
+# - The HDMI sound card is named `RK3588 HDMI0`.
+# - The USB-DP PHY takes a run of fixes, most of them to DisplayPort mode switching,
+#   which this board does not use.
+# - ath11k's AHB driver selects QRTR and QRTR_SMD, so the base fragment leaves both to
+#   it and the kernel builds them as modules. Nothing on this board loads them.
+#
+# 7.3.6 moves the PMIC's power-off handler into the final phase of power-off, where
+# interrupts are off, and it runs ahead of PSCI's. This board's RK806 is on SPI, and the
+# Rockchip SPI controller completes a transfer on an interrupt, with no polled path, so
+# `poweroff` is the first thing to check on a new image: the board must switch off
+# rather than hang.
 #
 # u-boot v2026.10 builds from the board's own defconfig with one SoC patch, the RK3588
 # SPL clock fix, which sets SPLL on an eMMC boot as well. TF-A is v2.16-rc0, the
@@ -32,4 +51,4 @@ image_size = "2G"
 # BL31.
 [support]
 status = "experimental"
-date   = "2026-11-21"
+date   = "2026-12-09"

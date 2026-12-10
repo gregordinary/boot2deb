@@ -13,7 +13,13 @@ features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
+# The pin is v7.3.8. On this board's paths its point releases after 7.3.5 name the HDMI
+# sound card `RK3566 HDMI`, give panfrost a reset lock that closes its races between a
+# GPU reset and the performance counters, balance panfrost's runtime-PM count at probe
+# and remove, and run the RK817 PMIC's power-off handler in the final phase of power-off,
+# where the Rockchip I2C driver polls.
+#
 # `experimental` until an image from this pin boots on the board: nothing has.
 [support]
 status = "experimental"
-date   = "2026-11-18"
+date   = "2026-12-09"

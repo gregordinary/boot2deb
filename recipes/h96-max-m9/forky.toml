@@ -30,11 +30,34 @@ image_size = "2G"
 # board description: 5 Gbps, ~154 MB/s over 92 GB of continuous reads, no link error.
 # A device that enumerates at 480 Mb/s there is a seating problem — see the board page.
 #
-# What the move from the 7.2 generation changes on this SoC's paths. The pin is v7.3.3,
-# whose point releases touch none of the files the patch series does and no Rockchip
-# path. The fixes that reach this board are 7.3.2's to the remote-control core, which
-# the GPIO IR receiver registers with: races in device registration and removal, and a
-# use-after-free in raw-event handling.
+# The pin is v7.3.8. Through 7.3.3 its point releases touch no Rockchip path, and the
+# fixes that reach this board are 7.3.2's to the remote-control core, which the GPIO IR
+# receiver registers with: races in device registration and removal, and a
+# use-after-free in raw-event handling. 7.3.4 adds locking around the keymap the
+# receiver loads. 7.3.4 to 7.3.8 reach further on this board:
+#
+# - The rocket driver takes three fixes, two of which the NPU series included as 0014
+#   and 0018. The IOVA allocator lives in `rocket_vm`, the refcounted address space a
+#   file, its buffers and its jobs share; a failed CREATE_BO puts its reference; and each
+#   core is numbered by its devicetree position. The rest of the series is written
+#   against `rocket_vm`.
+# - The HDMI sound card is named `RK3576 HDMI`, the name the device's sound-card check
+#   looks for. The `dw_hdmi_qp` glue cancels its hotplug work on suspend and no longer
+#   reads invalid driver data in its PM callbacks, and the HDMI PHY reapplies its
+#   configuration after a module reload.
+# - Panfrost, which drives the Mali-G52, takes a reset lock that closes its races
+#   between a GPU reset and the performance counters, and balances its runtime-PM count
+#   at probe and remove.
+# - `rockchip_sai`, behind the analog and HDMI outputs, reports a failed runtime resume
+#   when it sets a format.
+# - The USB-DP PHY takes a run of fixes, most of them to DisplayPort mode switching,
+#   which this board does not use.
+# - The PMIC's power-off handler runs in the final phase of power-off, where interrupts
+#   are off. This board's RK806 is on I2C, whose Rockchip driver polls in that phase.
+# - ath11k's AHB driver selects QRTR and QRTR_SMD, so the base fragment leaves both to
+#   it and the kernel builds them as modules. Nothing on this board loads them.
+#
+# What the move from the 7.2 generation changes on this SoC's paths:
 #
 # The patch series gets shorter. 7.3 includes the Rockchip IOMMU's all-clocks and
 # stale-fault fixes, which the NPU series included as 0004 and 0005, so it no longer
@@ -85,4 +108,4 @@ image_size = "2G"
 # `expected` until an image from this pin boots.
 [support]
 status = "expected"
-date   = "2026-11-20"
+date   = "2026-12-09"

@@ -3,7 +3,7 @@
 The FriendlyElec NanoPi R6S and R6C are small routers built on the Rockchip **RK3588S**,
 the RK3588's smaller package. It has the same 4x Cortex-A76 + 4x Cortex-A55 CPU, Mali-G610
 GPU, NPU, video decoders, encoder and RGA, with fewer I/O lanes. boot2deb turns either
-board into a mainline Debian box: kernel `v7.3.4`, u-boot `v2026.10`, and Trusted
+board into a mainline Debian box: kernel `v7.3.8`, u-boot `v2026.10`, and Trusted
 Firmware-A as the BL31.
 
 | | R6S | R6C |

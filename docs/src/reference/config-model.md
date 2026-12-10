@@ -387,7 +387,7 @@ kernel = [
   "media-accel/kernel/040-vdpu381-multicore-v1-curated.patch",             # no range = always
   { path = "media-accel/kernel/050-av1-iommu-v14.patch", kernels = "<7.2" },
   { path = "media-accel/kernel/050-av1-iommu-v15.patch", kernels = ">=7.2" },  # reworked at 7.2
-  { path = "rocket/084-rocket-drv-fix-bo-mm-uaf.patch", kernels = "<7.3" },    # upstreamed in 7.3
+  { path = "rocket/084-rocket-drv-fix-bo-mm-uaf.patch", kernels = "<7.3.8" },  # upstreamed in 7.3.8
 ]
 ```
 

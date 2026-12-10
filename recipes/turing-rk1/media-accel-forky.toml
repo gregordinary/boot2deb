@@ -33,8 +33,10 @@ image_size = "2G"
 # of a 10-bit HEVC decode has no path through it and `librga`, `scale_rkrga` and
 # `vpp_rkrga` cannot speak to it at all. `rkvdec`'s `DIV_ROUND_UP()` CTB counts are the
 # same values. The `vulkan` feature is a userspace package set over panthor, whose 7.3
-# changes are bounds checks, a job-cleanup fix and a model check for Immortalis parts,
-# none of them specific to this board's G610.
+# changes are bounds checks, a job-cleanup fix and a model check for Immortalis parts.
+# Its point releases to v7.3.8 fix a race in group registration, the address-space
+# disable, cache invalidation, NO_MMAP buffers and the request locking on the reset
+# path. None of them is specific to this board's G610.
 #
 # An image from this recipe was booted and measured on the board on 2026-08-30, on the
 # v7.2 kernel with the `076-080` media series: VP9 decodes bit-exact against libvpx at
@@ -59,4 +61,4 @@ image_size = "2G"
 # are what have moved since.
 [support]
 status = "expected"
-date   = "2026-11-21"
+date   = "2026-12-09"

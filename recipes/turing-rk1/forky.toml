@@ -19,19 +19,42 @@ features   = []                          # base: accel kernel, no media userspac
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# The pin is v7.3.3. Its point releases change none of the files the patch series
-# touches and no Rockchip path. 7.3.1's fixes are in io_uring, signal delivery and
-# coredumps, the keys subsystem, tracing and Bluetooth L2CAP; 7.3.2's are mostly in XFS,
-# HID, the SMB server and client, KVM and io_uring; 7.3.3 fixes two Xen backends. The
-# one fix on this image's paths closes a race in panthor's group registration, which
-# the base image does not reach, since it installs no Mesa. What the move from the 7.2
-# generation changes, on the paths this image runs:
+# The pin is v7.3.8. Through 7.3.3 its point releases change no Rockchip path: their
+# fixes are in io_uring, signal delivery and coredumps, the keys subsystem, tracing,
+# Bluetooth L2CAP, XFS, HID, the SMB server and client, KVM and two Xen backends, and the
+# one on this image's paths closes a race in panthor's group registration, which the
+# base image does not reach, since it installs no Mesa. 7.3.4 to 7.3.8 reach further:
+#
+# - The rocket driver takes three fixes, two of which the series included as 084 and
+#   095. The IOVA allocator lives in `rocket_vm`, the refcounted address space a file,
+#   its buffers and its jobs share; a failed CREATE_BO puts its reference; and each core
+#   is numbered by its devicetree position. The NPU patches are written against
+#   `rocket_vm`.
+# - 7.3.4 removes rkvdec's gen_pool_destroy() of the SRAM pool it borrows, which 044 is
+#   written against. It also fixes allocation leaks in the AV1 decoder's init, disables
+#   hantro's runtime PM before its teardown, and guards hantro's MPEG-2 controls against
+#   a missing one.
+# - The combo PHY behind the second PCIe port works around an erratum that can miss the
+#   far end's receiver termination at a temperature extreme, and the PCIe 3.0 PHY behind
+#   the M.2 slot waits 20 ms rather than 500 us for its SRAM to initialize, which a cold
+#   power-up can need.
+# - The USB-DP PHYs behind the USB3 ports take a run of fixes, most of them to
+#   DisplayPort mode switching, which this board does not use.
+# - ath11k's AHB driver selects QRTR and QRTR_SMD, so the base fragment leaves both to
+#   it and the kernel builds them as modules. Nothing on this board loads them.
+#
+# 7.3.6 moves the PMIC's power-off handler into the final phase of power-off, where
+# interrupts are off, and it runs ahead of PSCI's. This board's RK806 is on SPI, and the
+# Rockchip SPI controller completes a transfer on an interrupt, with no polled path, so
+# `poweroff` is the first thing to check on a new image: the module must switch off
+# rather than hang.
+#
+# What the move from the 7.2 generation changes, on the paths this image runs:
 #
 # The patch series gets shorter. 7.3 includes the rocket driver's slot search on core
-# removal and on scheduler lookup, so the series no longer includes either; 095, which
-# numbers each core by its devicetree position, still applies on top. 101, the crypto
-# offloader, is regenerated only because 7.3 moved `qcom-rng` out of `drivers/crypto`,
-# a line its Makefile context named.
+# removal and on scheduler lookup, so the series no longer includes either. 101, the
+# crypto offloader, is regenerated only because 7.3 moved `qcom-rng` out of
+# `drivers/crypto`, a line its Makefile context named.
 #
 # `rockchip-iommu` keeps its page-table ops per device instead of in one global, takes
 # every clock the devicetree lists, and acknowledges a stale page fault before it asks a
@@ -84,4 +107,4 @@ image_size = "2G"
 # patch series and the SPL clock fix in the u-boot series are what have moved since.
 [support]
 status = "expected"
-date   = "2026-11-21"
+date   = "2026-12-09"

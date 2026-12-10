@@ -4,29 +4,29 @@
 [kernel]
 id = "rk3576-mainline-7.3"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.3"
-commit = "d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
+ref = "v7.3.8"
+commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
 revision = 1
-config_sha256 = "42abda1c8ad600030836b521d8c5653bdbfd17257e527ab0f6991a061ef93ddf"
+config_sha256 = "dbd6fbc4996c2e0bf8ed880512aa1cb67a8b8617c425f1038af8df4afe56d48d"
 
 [patches]
 series = ["rk3576-fixes", "rk3576-npu", "rk3576-rga", "rk3576-media"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "b1b8d2babd007a2224b7ef423a675d754e94c0b5"
+commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 1
+revision = 2
 config_sha256 = "c52f547ef4978e2cdd7e5b5c62d573f2818828619abde4bef71c49dff18bd737"
 
 [uboot_patches]
 series = ["rk3576-display"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "b1b8d2babd007a2224b7ef423a675d754e94c0b5"
+commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
 
 [[userspace]]
 name = "librga"
@@ -43,13 +43,13 @@ commit = "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
 name = "aic8800"
 source = "https://github.com/radxa-pkg/aic8800.git"
 ref = "main"
-commit = "5562c254b0231be34588dc608ec28c4f1d613285"
+commit = "09e8436256e4797706a4b87d30f54ec0ace2a8dd"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "media-accel.pkgs.lock"
-source_date_epoch = 1795188362
+source_date_epoch = 1796869395
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"
