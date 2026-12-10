@@ -7,12 +7,13 @@
 //! A reproduction is judged output by output against the original build's record:
 //!
 //! - An output whose bytes are a function of the lock compares by sha256.
-//! - An output that contains the per-image first-boot password
-//!   ([`per_image`](Output::per_image)) can never match byte for byte. It is compared
-//!   through the two images instead ([`ImageComparison`]). Their file manifests
-//!   ([`crate::files`]) must agree outside the password's content
-//!   ([`PER_IMAGE_PATHS`](crate::files::PER_IMAGE_PATHS)). The disk around the rootfs
-//!   must agree too.
+//! - An output that contains the image's first-boot password
+//!   ([`per_image`](Output::per_image)) is compared through the two images instead
+//!   ([`ImageComparison`]). Their file manifests ([`crate::files`]) must agree, and the
+//!   disk around the rootfs must agree too. The password's own file
+//!   ([`PER_IMAGE_PATHS`](crate::files::PER_IMAGE_PATHS)) is held to what the two
+//!   builds' passwords allow ([`ShadowRule`]). A generated password is drawn per image, so
+//!   its content is set aside. A supplied hash is the same in both, so it is compared.
 //!
 //! [`CommittedOutputs`] is the same comparison held to a record committed beside a lock,
 //! `recipes/<recipe>.outputs`. It names the bytes a validated pin was flashed from, so a
@@ -64,7 +65,7 @@ impl Output {
     }
 }
 
-/// Two builds' images compared, which is how the outputs that contain the per-image
+/// Two builds' images compared, which is how the outputs that contain the first-boot
 /// password are judged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageComparison {
@@ -73,6 +74,49 @@ pub struct ImageComparison {
     /// What differs in the disk around the rootfs, one sentence each: the partition
     /// table, the filesystem record, the disk's size. Empty when the two agree there.
     pub disk: Vec<String>,
+    /// What the two builds' first-boot passwords let the password's own file differ by.
+    pub shadow: ShadowRule,
+}
+
+/// How the first-boot passwords of two builds decide the comparison of
+/// [`PER_IMAGE_PATHS`](crate::files::PER_IMAGE_PATHS), the file the password is spliced
+/// into.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ShadowRule {
+    /// Both builds generated a password, drawn per image, with the same expiry. The
+    /// file's content is set aside, since it differs by design.
+    #[default]
+    PerImage,
+    /// Both builds spliced the same supplied hash with the same expiry. The file's
+    /// content is a function of the config, so it is compared like any other file.
+    Fixed,
+    /// The two passwords differ in source, hash or expiry, as the sentence says. The
+    /// file's content is set aside and the difference is reported instead. It then reads
+    /// as a changed password rather than as an unexplained change to `/etc/shadow`.
+    Differs(String),
+}
+
+impl ShadowRule {
+    /// The rule for an original whose password `original` records and a reproduction
+    /// whose password `reproduced` records, as their provenance manifests state them.
+    pub fn between(
+        original: &crate::model::PasswordRecord,
+        reproduced: &crate::model::PasswordRecord,
+    ) -> Self {
+        use crate::model::PasswordSourceKind;
+        if original != reproduced {
+            return ShadowRule::Differs(format!(
+                "the first-boot password differs: the original's is {}, the \
+                 reproduction's is {}",
+                original.describe(),
+                reproduced.describe()
+            ));
+        }
+        match original.source {
+            PasswordSourceKind::Generated => ShadowRule::PerImage,
+            PasswordSourceKind::Supplied => ShadowRule::Fixed,
+        }
+    }
 }
 
 /// What one output of the original build came to in the reproduction.
@@ -80,8 +124,8 @@ pub struct ImageComparison {
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
     /// The reproduction wrote the same bytes. For a [`per_image`](Output::per_image)
-    /// output, it wrote an image whose disk agrees, and whose files agree everywhere but
-    /// in the password's content.
+    /// output, it wrote an image whose disk agrees, and whose files agree everywhere the
+    /// [`ShadowRule`] does not set aside.
     Identical,
     /// The reproduction wrote something different.
     Differs {
@@ -129,6 +173,7 @@ pub struct Reproduction {
     /// added artifact is not silent.
     pub unrecorded: Vec<String>,
     /// The per-image paths whose difference the image comparison set aside, when it ran.
+    /// Empty when both builds supplied the same password ([`ShadowRule::Fixed`]).
     pub set_aside: Vec<String>,
 }
 
@@ -143,17 +188,26 @@ impl Reproduction {
 ///
 /// `images` compares the two builds' images, when both recorded a file manifest. It
 /// decides every [`per_image`](Output::per_image) output. The output is identical when
-/// the disks agree and the files agree outside the per-image content
-/// ([`FilesDiff::without_per_image`]), and different otherwise. Without it those outputs
-/// are not comparable.
+/// the disks agree, the passwords agree, and the files agree everywhere the
+/// [`ShadowRule`] does not set aside ([`FilesDiff::without_per_image`]). It is different
+/// otherwise. Without it those outputs are not comparable.
 pub fn judge(
     original: &[Output],
     reproduced: &[Output],
     images: Option<ImageComparison>,
 ) -> Reproduction {
     let images = images.map(|c| {
-        let (files, set_aside) = c.files.without_per_image();
-        (files, c.disk, set_aside)
+        let (files, set_aside) = match c.shadow {
+            ShadowRule::Fixed => (c.files, Vec::new()),
+            ShadowRule::PerImage | ShadowRule::Differs(_) => c.files.without_per_image(),
+        };
+        // A changed password leads the detail: it explains the set-aside file, and
+        // anything else that differs is a separate finding.
+        let differences = match c.shadow {
+            ShadowRule::Differs(why) => std::iter::once(why).chain(c.disk).collect(),
+            ShadowRule::PerImage | ShadowRule::Fixed => c.disk,
+        };
+        (files, differences, set_aside)
     });
     let set_aside = images
         .as_ref()
@@ -425,7 +479,13 @@ mod tests {
             }],
             ..FilesDiff::default()
         };
-        let images = |files: FilesDiff, disk: Vec<String>| Some(ImageComparison { files, disk });
+        let images = |files: FilesDiff, disk: Vec<String>| {
+            Some(ImageComparison {
+                files,
+                disk,
+                shadow: ShadowRule::PerImage,
+            })
+        };
         let r = judge(&original, &reproduced, images(shadow_only.clone(), vec![]));
         assert_eq!(r.outputs[0].verdict, Verdict::Identical);
         assert_eq!(r.set_aside, ["/etc/shadow"]);
@@ -447,6 +507,78 @@ mod tests {
         assert!(
             matches!(&r.outputs[0].verdict, Verdict::Differs { detail } if detail.contains("partition table"))
         );
+    }
+
+    /// Two builds that supplied the same hash wrote the same `/etc/shadow`, so it is
+    /// compared like any file. A changed password is reported as one, not as an
+    /// unexplained difference.
+    #[test]
+    fn the_shadow_file_is_held_to_what_the_two_passwords_allow() {
+        use crate::model::{PasswordRecord, PasswordSourceKind};
+        let generated = |expires| PasswordRecord {
+            source: PasswordSourceKind::Generated,
+            expires,
+            hash_fingerprint: None,
+        };
+        let supplied = |fp: &str| PasswordRecord {
+            source: PasswordSourceKind::Supplied,
+            expires: true,
+            hash_fingerprint: Some(fp.to_string()),
+        };
+        let a = supplied("sha256:aaaaaaaaaaaaaaaa");
+        assert_eq!(ShadowRule::between(&a, &a), ShadowRule::Fixed);
+        assert_eq!(
+            ShadowRule::between(&generated(true), &generated(true)),
+            ShadowRule::PerImage
+        );
+        for (x, y) in [
+            (a.clone(), supplied("sha256:bbbbbbbbbbbbbbbb")),
+            (generated(true), a.clone()),
+            (generated(true), generated(false)),
+        ] {
+            let ShadowRule::Differs(why) = ShadowRule::between(&x, &y) else {
+                panic!("{x:?} and {y:?} compared as the same password");
+            };
+            assert!(why.starts_with("the first-boot password differs"), "{why}");
+        }
+
+        let original = vec![out("x.img.xz", '1', true)];
+        let reproduced = vec![out("x.img.xz", '2', true)];
+        let shadow_only = FilesDiff {
+            changed: vec![ChangedFile {
+                path: "/etc/shadow".into(),
+                fields: vec!["sha256"],
+            }],
+            ..FilesDiff::default()
+        };
+        let compare = |files: &FilesDiff, shadow| {
+            judge(
+                &original,
+                &reproduced,
+                Some(ImageComparison {
+                    files: files.clone(),
+                    disk: Vec::new(),
+                    shadow,
+                }),
+            )
+        };
+        // The same supplied hash: a different shadow is a real difference.
+        let r = compare(&shadow_only, ShadowRule::Fixed);
+        assert!(
+            matches!(&r.outputs[0].verdict, Verdict::Differs { detail } if detail.contains("/etc/shadow"))
+        );
+        assert!(r.set_aside.is_empty());
+        let r = compare(&FilesDiff::default(), ShadowRule::Fixed);
+        assert_eq!(r.outputs[0].verdict, Verdict::Identical);
+        // A changed password: the file is set aside and the change is the finding.
+        let r = compare(
+            &shadow_only,
+            ShadowRule::between(&a, &supplied("sha256:bbbbbbbbbbbbbbbb")),
+        );
+        assert!(
+            matches!(&r.outputs[0].verdict, Verdict::Differs { detail } if detail.starts_with("the first-boot password differs") && !detail.contains("/etc/shadow"))
+        );
+        assert_eq!(r.set_aside, ["/etc/shadow"]);
     }
 
     /// An output only the reproduction wrote is named, and does not fail the comparison.

@@ -137,7 +137,7 @@ Resolve a device or recipe to a complete build (no build work)
 | `--ntp-server` | `<NTP_SERVERS>`, repeatable | NTP server the image prefers, repeatable (`--ntp-server ntp.lan`). Default: the recipe/base `ntp_servers`. When any is given, replaces that list. The distribution's own servers are kept either way, so this sets a preference rather than the only source. It is worth setting for a board that boots on a network the public servers cannot be reached from |
 | `--keymap` | `<KEYMAP>` | Console keyboard layout (e.g. `gb`). Default: the recipe/device `keymap`, and none at all on a headless board. Sets `XKBLAYOUT`. The model, variant, and options keep their defaults — set those in the device's `[keymap]` table |
 | `--sudo` | `<SUDO>` | What `sudo` asks of the default account: `nopasswd` (root with no prompt) or `password` (prompts for the account's own). Default: the recipe/base `sudo` |
-| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this |
+| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
 
 
 ## doctor
@@ -167,12 +167,12 @@ Preflight the host: arch/OS facts, and whether every tool a build needs is prese
 | `--ntp-server` | `<NTP_SERVERS>`, repeatable | NTP server the image prefers, repeatable (`--ntp-server ntp.lan`). Default: the recipe/base `ntp_servers`. When any is given, replaces that list. The distribution's own servers are kept either way, so this sets a preference rather than the only source. It is worth setting for a board that boots on a network the public servers cannot be reached from |
 | `--keymap` | `<KEYMAP>` | Console keyboard layout (e.g. `gb`). Default: the recipe/device `keymap`, and none at all on a headless board. Sets `XKBLAYOUT`. The model, variant, and options keep their defaults — set those in the device's `[keymap]` table |
 | `--sudo` | `<SUDO>` | What `sudo` asks of the default account: `nopasswd` (root with no prompt) or `password` (prompts for the account's own). Default: the recipe/base `sudo` |
-| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this |
+| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
 
 
 ## update
 
-Resolve upstream refs, pin the rkbin blobs, and write the recipe's `.lock`. The sole path that consults upstream. `build` reads only the lock
+Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU firmware), and write the recipe's `.lock`. The sole path that consults upstream. `build` reads only the lock
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -387,7 +387,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 
 ## diff
 
-Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one side can answer is reported unavailable rather than as a change. Offline — reads documents the build already wrote
+Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one side can answer is reported unavailable rather than as a change. Offline — reads documents the build already wrote
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -396,13 +396,13 @@ Compare two build points on the packages, the kernel pin and its requested confi
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `extra-debs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable). Default: all of them |
+| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable). Default: all of them |
 | `--patches-path` | `<PATCHES_PATH>` | `patches` checkout to resolve a moved patches commit into named files. Default: the config root's sibling `../patches` |
 
 
 ## sbom
 
-Export an image's bill of materials as SPDX 2.3 or CycloneDX 1.6 JSON, from the provenance manifest and solved package manifest a build published. Lists every installed package with its version and sha256, every pinned source tree the image was compiled from, every rkbin blob, and every externally-fetched `.deb`. Licenses are declared NOASSERTION — boot2deb records none, and inventing them would produce a field that looks authoritative and is not. Offline, and builds nothing
+Export an image's bill of materials as SPDX 2.3 or CycloneDX 1.6 JSON, from the provenance manifest and solved package manifest a build published. Lists every installed package with its version and sha256, and every pinned source tree the image was compiled from. It also lists every firmware blob (rkbin or GPU firmware) and every externally-fetched `.deb`. Licenses are declared NOASSERTION — boot2deb records none, and inventing them would produce a field that looks authoritative and is not. Offline, and builds nothing
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -504,7 +504,7 @@ Remove a recipe's build scratch (clones, sandbox, rootfs cache) under its work d
 | `--sandbox` |  | Remove only the provisioned roots (WORK_DIR/sandbox: the target-arch build sandbox and the host-arch packaging root). This is the largest reclaimable tree |
 | `--build-roots` |  | Remove the provisioned *build* roots and the layers staged over them, sparing the packaging root. The next build then provisions them against the archive as it stands now. This is the answer to `the <stage> build root does not satisfy its own dependencies`, where a cached base has aged past the archive its layer resolved from. `--sandbox` clears the same skew but takes the packaging root with it. That is a second bootstrap for a root that is never layered and cannot skew |
 | `--artifacts` |  | Prune the durable Tier-2 artifact store (`<root>/cache/artifacts`) down to the entries a build of some lock would restore. Each entry is keyed by its node's full input signature, so one no lock's build asks for is never read again and is dead. The keys are the ones `why-rebuild` predicts, taken for every lock and every selection of optional userspace trees. An entry only a `--patches-path` co-dev build wrote is dead by this rule. — Root-scoped. A lock whose keys cannot be computed aborts the sweep, since a narrower live set deletes entries that are still read. Pass the same `--overlay` flags a build uses, for the reason given under `--verify-trees`. `--all-caches` empties the store outright. |
-| `--verify-trees` |  | Prune the auto-fetched source checkouts (`<root>/cache/verify-trees`, the `patches` checkouts beside them, and the fetched rkbin blobs in `<root>/cache/rkbin`) down to what is still pinned. A checkout is commit-addressed, so one whose commit no `recipes/*/*.lock` names can only be re-fetched, never reconstructed from, and is dead. Root-scoped. Pinned checkouts stay, and `--all-caches` is what takes those too. Pass the same `--overlay` flags a build of these recipes uses. The pinned set is read from the search paths, so a sweep that omits an overlay calls its checkouts dead. The run reports how many locks it read, which is what makes a narrow set visible |
+| `--verify-trees` |  | Prune the auto-fetched source checkouts (`<root>/cache/verify-trees`, the `patches` checkouts beside them, and the fetched rkbin and GPU firmware blobs in `<root>/cache/blobs`) down to what is still pinned. A checkout is commit-addressed, so one whose commit no `recipes/*/*.lock` names can only be re-fetched, never reconstructed from, and is dead. Root-scoped. Pinned checkouts stay, and `--all-caches` is what takes those too. Pass the same `--overlay` flags a build of these recipes uses. The pinned set is read from the search paths, so a sweep that omits an overlay calls its checkouts dead. The run reports how many locks it read, which is what makes a narrow set visible |
 | `--kconfig` |  | Remove `verify-config`'s scratch tree (`<root>/cache/kconfig`), one work dir per recipe holding a provisioned cross root and a kbuild output dir. Pure scratch, since the next `verify-config` re-provisions. Root-scoped |
 | `--all-caches` |  | Remove the whole durable cache tree (`<root>/cache`) — artifacts, every auto-fetched checkout *including the pinned ones*, the kconfig scratch, and the pre-built extra-deb store. Root-scoped, and the nuclear option. Everything here is reclaimable by construction, but re-earning it costs a full re-fetch and a cache-cold rebuild |
 | `--dry-run` |  | Show what would be removed (with sizes) without removing anything |
@@ -563,7 +563,7 @@ Rewrite the per-unit seed partition of an already-pressed image file — the sam
 
 ## try
 
-Boot the built image under QEMU before it is flashed, and assert the userland works. It checks that systemd reaches multi-user with no failed unit and that the generated password logs in. It checks that first-boot completes, and that the on-image selftest passes in userland mode. A second boot of the same disk must still do all of that, which is the check no single-boot smoke test covers. Boots the suite's generic kernel as a fixture. The shipped kernel and the board are not under test
+Boot the built image under QEMU before it is flashed, and assert the userland works. It checks that systemd reaches multi-user with no failed unit, that the first-boot password logs in, and that first-boot completes. The first login must force a change exactly when the image is configured to expire it. The on-image selftest must pass in userland mode, and a second boot of the same disk must still do all of that. Boots the suite's generic kernel as a fixture. The shipped kernel and the board are not under test
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -577,4 +577,5 @@ Boot the built image under QEMU before it is flashed, and assert the userland wo
 | `--work-dir` | `<WORK_DIR>` | Build scratch directory (default `build/<recipe>` under the config root), where the disk copy and the fixture kernel live |
 | `--out-dir` | `<OUT_DIR>` | Where the build's artifacts were written, when not the default `<work-dir>/artifacts` |
 | `--keyring` | `<KEYRING>` | Debian archive keyring for the fixture-kernel root's bootstrap (default: the vendored `debian-archive-keyring.gpg`) |
+| `--password-file` | `<PATH>` | File whose first line is the plaintext of a supplied first-boot password (`first_boot_password = "supplied"`), which `try` logs in with. Required for a supplied password, since the build never saw it. Refused for a generated one, whose credential document beside the image is its only source. A file rather than a value, so the password never appears in a command line other users can read |
 

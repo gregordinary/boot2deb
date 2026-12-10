@@ -45,6 +45,7 @@ at the end of a build of that recipe.
 | `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.4` | `rk3588-accel` `main` (`bb33e24d126a`) | `rk3588-uboot-fixes` `main` (`bb33e24d126a`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-11-21 |
 | `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.4` | `rk3588-accel` `main` (`bb33e24d126a`) | `rk3588-uboot-fixes` `main` (`bb33e24d126a`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-11-21 |
 | `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline-7.3` `v7.3.5` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-11-18 |
+| `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline-7.3` `v7.3.8` | none | none | none | none | `experimental` | 2026-12-07 |
 | `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline-7.3` `v7.3.3` | `rk3576-fixes` `main` (`0465628c7167`) | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-11-07 |
 | `rk3576-generic/loader` | rk3576-generic | — | (u-boot only) | none | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
 | `rk3576-generic/util` | rk3576-generic | — | (u-boot only) | none | `rk3576-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
@@ -118,6 +119,11 @@ that cannot be checked from the running system.
 - *(SoC)* The NPU has no mainline driver.
 - *(board)* The board boots from microSD only. With no card holding a bootloader, the BootROM falls back to USB maskrom on the Type-C port that powers the board.
 - *(board)* Mainline's device tree describes this board as an RK3566T, so the CPU runs at up to 1.416 GHz and the GPU at up to 700 MHz. Radxa specifies a plain RK3566 at up to 1.6 GHz.
+
+### `raspberrypi-zero-w`
+
+- *(SoC)* Video decode and encode run in software. Mainline Linux has no driver for the VideoCore IV codec.
+- *(board)* The serial console is on GPIO 14 (TX) and 15 (RX), at 115200 baud. It is the mini UART, `ttyS1`. The PL011 UART is wired to the Bluetooth controller.
 
 ### `rk3576-evb1-v10`
 

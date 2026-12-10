@@ -7,6 +7,8 @@ Each `.gpg` file here is a binary (dearmored) OpenPGP keyring that verifies the
   the `debian` distro layer serves (the build roots and the image rootfs bootstrap).
 - `ubuntu-archive-keyring.gpg` — the Ubuntu archive, for every recipe whose suite the
   `ubuntu` distro layer serves.
+- `raspbian-archive-keyring.gpg` — the Raspbian archive, for every recipe whose suite
+  and architecture the `raspbian` distro layer serves (the image rootfs bootstrap).
 - `jellyfin.gpg` — the Jellyfin upstream repository the `jellyfin` feature adds.
 
 Keyrings are vendored because the build host is frequently not Debian — an

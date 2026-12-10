@@ -51,11 +51,12 @@ impl Verbosity {
 
     /// Whether this level renders `event`.
     ///
-    /// Errors and artifacts pass at every level: an error is why the command failed,
-    /// and an artifact path is the thing the command was run to produce.
+    /// Errors, artifacts and the first-boot credential pass at every level: an error is
+    /// why the command failed, an artifact path is the thing the command was run to
+    /// produce, and the credential is how the image it produced is opened.
     fn shows(self, event: &Event) -> bool {
         match event {
-            Event::Error { .. } | Event::Artifact { .. } => true,
+            Event::Error { .. } | Event::Artifact { .. } | Event::Credential { .. } => true,
             Event::Log {
                 origin: LogOrigin::Subprocess,
                 ..
@@ -87,8 +88,48 @@ pub(crate) fn print_event_at(verbosity: Verbosity, event: &Event) {
         Event::Artifact { role, path, .. } => {
             println!("{role:<width$}: {path}", width = LABEL_WIDTH)
         }
+        Event::Credential { .. } => println!(
+            "{:<width$}: {}",
+            "first-boot pw",
+            describe_credential(event).unwrap_or_default(),
+            width = LABEL_WIDTH
+        ),
         Event::Error { step, context } => eprintln!("==> [{step}] error: {context}"),
     }
+}
+
+/// The human half of a [`Event::Credential`] line, after its label: the document a
+/// generated password is in, or the fingerprint of a supplied one, then the account and
+/// what the first login does. `None` for any other event.
+fn describe_credential(event: &Event) -> Option<String> {
+    let Event::Credential {
+        user,
+        expires,
+        path,
+        hash_fingerprint,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(match (path, hash_fingerprint) {
+        (Some(path), _) => format!(
+            "{path} (user {user}, readable by you only; {})",
+            if *expires {
+                "the password is expired — change it at first login"
+            } else {
+                "the password does not expire"
+            }
+        ),
+        (None, fingerprint) => format!(
+            "supplied{} (user {user}), {}",
+            fingerprint
+                .as_deref()
+                .map(|fp| format!(" ({fp})"))
+                .unwrap_or_default(),
+            boot2deb_core::model::expiry_phrase(*expires)
+        ),
+    })
 }
 
 /// Width of the label column on every line a build labels.
@@ -117,6 +158,28 @@ pub(crate) fn emit_artifact(sink: &dyn EventSink, step: &str, role: &str, path: 
         step: step.to_string(),
         role: role.to_string(),
         path: path.display().to_string(),
+    });
+}
+
+/// Report where an assembled image's first-boot password is ([`Event::Credential`]):
+/// `path`, the private document a generated password was written to, or for a supplied
+/// one, the hash's fingerprint from `password`. The human sink renders it as the
+/// `first-boot pw` line and the `--json` sink as a structured event, so automation that
+/// hands the document on reads its path rather than rebuilding it from the naming rule.
+pub(crate) fn emit_credential(
+    sink: &dyn EventSink,
+    step: &str,
+    user: &str,
+    password: &boot2deb_core::model::PasswordRecord,
+    path: Option<&Path>,
+) {
+    sink.emit(Event::Credential {
+        step: step.to_string(),
+        source: password.source,
+        user: user.to_string(),
+        expires: password.expires,
+        path: path.map(|p| p.display().to_string()),
+        hash_fingerprint: password.hash_fingerprint.clone(),
     });
 }
 
@@ -255,6 +318,27 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
+/// A resolved first-boot password in a phrase, for the `access` line: the generated
+/// length, or a supplied hash's scheme and fingerprint, then what the first login does.
+/// Never the hash.
+fn describe_first_boot_password(password: &boot2deb_core::model::FirstBootPassword) -> String {
+    use boot2deb_core::model::PasswordSource;
+    let source = match &password.source {
+        PasswordSource::Generated { length } => {
+            format!("{length}-char generated first-boot password")
+        }
+        PasswordSource::Supplied { hash } => format!(
+            "supplied first-boot password ({}, {})",
+            hash.scheme(),
+            hash.fingerprint()
+        ),
+    };
+    format!(
+        "{source}, {}",
+        boot2deb_core::model::expiry_phrase(password.expire)
+    )
+}
+
 /// Render a [`ResolvedBuild`] as the `resolve` command's human report: every axis
 /// of the build point, in the order a reader checks them (device, hardware, kernel,
 /// rootfs, image, sources).
@@ -319,7 +403,16 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
         None => {}
     }
     if let Some(i) = image {
-        println!("suite        : {}", i.suite);
+        println!("suite        : {} ({})", i.suite, b.distro.name);
+    }
+    // The archive the cross and packaging roots provision from, only where it is not the
+    // build's own: a distribution that publishes only the board's architecture.
+    if b.host_distro != b.distro {
+        println!(
+            "host roots   : {} {} (the cross and packaging roots)",
+            b.host_distro.name,
+            b.host_distro.release().suite
+        );
     }
     // Which suite's `dpkg` archives this build's `.deb`s. Printed only where it is not
     // the image's own — that is the common case and would just restate the line above.
@@ -437,8 +530,9 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
             n => format!("{n} ssh keys"),
         };
         println!(
-            "access       : sudo {}, {}-char first-boot password, {keys}",
-            i.sudo, i.first_boot_password_length,
+            "access       : sudo {}, {}, {keys}",
+            i.sudo,
+            describe_first_boot_password(&i.first_boot_password),
         );
         // The groups are the account's hardware reach, and unlike the keys they are a
         // union across the layers rather than something the reader can find in one
@@ -462,9 +556,10 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
             println!("cmdline extra: {}", b.kernel_cmdline);
         }
     }
-    // The boot section is the boot method's, and the two methods have nothing in
-    // common to print: one compiles a bootloader out of blobs and writes it into a raw
-    // gap, the other signs a kernel into a partition the firmware picks by its bits.
+    // The boot section is the boot method's, and the methods have nothing in common to
+    // print: one compiles a bootloader out of blobs and writes it into a raw gap, one
+    // signs a kernel into a partition the firmware picks by its bits, and one formats a
+    // FAT volume the GPU firmware reads its configuration from.
     match &b.boot {
         ResolvedBoot::RockchipRkbin(boot) => {
             println!(
@@ -514,6 +609,24 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
                 "initramfs    : COMPRESS={} (the slot's budget chooses it)",
                 boot.initramfs_compress.as_str()
             );
+        }
+        ResolvedBoot::RpiFirmware(boot) => {
+            println!(
+                "boot volume  : {} @ {} (MBR, mounted at {})",
+                boot.boot_size,
+                boot.partition_offset,
+                boot2deb_core::model::FIRMWARE_MOUNT_POINT
+            );
+            println!(
+                "gpu firmware : {} ({} {}, {}/)",
+                boot.gpu_firmware.files.join(", "),
+                boot.gpu_firmware.upstream.git,
+                boot.gpu_firmware.upstream.git_ref,
+                boot.gpu_firmware.upstream.dir
+            );
+            if !boot.config_txt.is_empty() {
+                println!("config.txt   : {}", boot.config_txt.join("; "));
+            }
         }
     }
     // The modules the initramfs must contain, SoC first and then the board's. A build
@@ -656,6 +769,71 @@ mod tests {
             );
         }
         assert_eq!(LABEL_WIDTH, "packaging-manifest".len());
+    }
+
+    /// The credential line names the document for a generated password and the
+    /// fingerprint for a supplied one, says what the first login does, and passes at
+    /// every verbosity like an artifact.
+    #[test]
+    fn the_credential_line_says_where_the_password_is() {
+        use boot2deb_core::model::PasswordSourceKind;
+        let generated = Event::Credential {
+            step: "image".into(),
+            source: PasswordSourceKind::Generated,
+            user: "debian".into(),
+            expires: true,
+            path: Some("/out/b.credentials.toml".into()),
+            hash_fingerprint: None,
+        };
+        assert_eq!(
+            describe_credential(&generated).unwrap(),
+            "/out/b.credentials.toml (user debian, readable by you only; the password is \
+             expired — change it at first login)"
+        );
+        let supplied = Event::Credential {
+            step: "image".into(),
+            source: PasswordSourceKind::Supplied,
+            user: "debian".into(),
+            expires: false,
+            path: None,
+            hash_fingerprint: Some("sha256:0123456789abcdef".into()),
+        };
+        assert_eq!(
+            describe_credential(&supplied).unwrap(),
+            "supplied (sha256:0123456789abcdef) (user debian), does not expire"
+        );
+        assert!(Verbosity::Quiet.shows(&supplied));
+        assert!(describe_credential(&Event::StepStarted { step: "x".into() }).is_none());
+    }
+
+    /// `resolve`'s access line names the generated length, or the supplied hash's scheme
+    /// and fingerprint, never the hash.
+    #[test]
+    fn the_access_line_describes_the_password_without_its_hash() {
+        use boot2deb_core::crypthash::CryptHash;
+        use boot2deb_core::model::{FirstBootPassword, PasswordSource};
+        const HASH: &str =
+            "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+        assert_eq!(
+            describe_first_boot_password(&FirstBootPassword {
+                source: PasswordSource::Generated { length: 12 },
+                expire: true,
+            }),
+            "12-char generated first-boot password, expires at first login"
+        );
+        let hash = CryptHash::parse(HASH).unwrap();
+        let line = describe_first_boot_password(&FirstBootPassword {
+            source: PasswordSource::Supplied { hash: hash.clone() },
+            expire: false,
+        });
+        assert_eq!(
+            line,
+            format!(
+                "supplied first-boot password (yescrypt, {}), does not expire",
+                hash.fingerprint()
+            )
+        );
+        assert!(!line.contains("gvKlIol"), "{line}");
     }
 
     #[test]

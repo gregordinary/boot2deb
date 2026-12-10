@@ -1,0 +1,18 @@
+# Primary keys `raspbian-archive-keyring.gpg` is allowed to contain.
+#
+# The build fails closed unless the keyring holds exactly this set, so a swapped or
+# injected archive key is a review-visible line here rather than an invisible change
+# to a binary. The fingerprint below is published by Raspbian and can be checked
+# without trusting this repo:
+#
+#   http://archive.raspbian.org/raspbian.public.key
+#   /usr/share/keyrings/raspbian-archive-keyring.gpg on any Raspbian host
+#   gpgv --keyring ./raspbian-archive-keyring.gpg InRelease, for any release fetched
+#   from archive.raspbian.org
+#
+# Primary keys only. A subkey cannot enter a certificate without a binding signature
+# from its primary key, so pinning the primaries pins the whole keyring.
+#
+# <40-hex v4 fingerprint>  <uid>
+
+A0DA38D0D76E8B5D638872819165938D90FDDD2E  Mike Thompson (Raspberry Pi Debian armhf ARMv6+VFP) <mpthompson@gmail.com>

@@ -1,8 +1,8 @@
 # distros/ubuntu.toml — the Ubuntu archive: where its suites are served from, how a
 # release is verified, and what an Ubuntu image adds to the shared base set.
 #
-# A recipe never names this file. It names a suite, and resolution finds the one
-# distro layer whose `suites` list contains it.
+# A recipe never names this file. It names a suite, the board names an architecture,
+# and resolution finds the one distro layer whose `suites` and `arches` contain both.
 
 description = "Ubuntu"
 
@@ -10,6 +10,10 @@ description = "Ubuntu"
 # archive.ubuntu.com beside amd64. An earlier release keeps arm64 on a separate ports
 # archive, which this layer does not describe.
 suites = ["resolute"]
+
+# The board architectures this layer's images are built for: the archive above serves
+# arm64 alone among them.
+arches = ["arm64"]
 
 # Every Ubuntu release publishes its -updates, -backports and -security pockets.
 rolling = []

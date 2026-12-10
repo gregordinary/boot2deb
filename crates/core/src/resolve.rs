@@ -110,7 +110,10 @@ pub fn resolve_device(
         // to its distro like any suite that reaches the archive — `supported_suites` is
         // not consulted, since that list constrains which suites this board is *imaged*
         // for, and nothing here is imaged.
-        let (distro_name, distro) = root.distro_for_suite(&device.default_suite)?;
+        let (distro_name, distro) = root.distro_for_suite(&device.default_suite, soc.arch)?;
+        let (host_name, host_distro) =
+            root.host_distro_for(&distro_name, &distro, &device.default_suite)?;
+        let host_distro = host_distro.resolve(&host_name, &device.default_suite);
         let distro = distro.resolve(&distro_name, &device.default_suite);
         return Ok(ResolvedBuild {
             device: device_name.to_string(),
@@ -121,6 +124,7 @@ pub fn resolve_device(
             boot_method,
             packaging_suite: device.default_suite,
             distro,
+            host_distro,
             layout,
             boot,
             kernel_dtb: device.kernel_dtb,
@@ -237,8 +241,9 @@ pub fn resolve_device(
     // Shape and service first, the device's list second, so a malformed string is
     // named as malformed rather than reported as absent from a list it could never
     // join.
-    let (distro_name, distro_layer) = root.distro_for_suite(&suite)?;
+    let (distro_name, distro_layer) = root.distro_for_suite(&suite, soc.arch)?;
     check_suite_supported(device_name, &device.supported_suites, &suite)?;
+    let (host_name, host_layer) = root.host_distro_for(&distro_name, &distro_layer, &suite)?;
     // A feature that builds the media-accel stack (`requires_media_accel`) needs the
     // SoC to supply the `[userspace]`/`[ffmpeg]` source trees its `.deb`s compile
     // from. Gate here so a bad composition fails at resolve, not deep in the build.
@@ -336,13 +341,17 @@ pub fn resolve_device(
         })?
         .to_vec();
     // The initramfs generator: the recipe's pick, else the distro's default. A
-    // depthcharge board's initramfs settings are written for initramfs-tools alone, so
-    // any other generator would build an initrd without them.
+    // depthcharge board's initramfs settings are written for initramfs-tools alone, and
+    // the rpi-firmware kernel hook copies the initrd from initramfs-tools' own
+    // post-update hook, so any other generator would build an initrd the board never
+    // boots with those settings or never sees.
     let initramfs_generator = overrides
         .initramfs_generator
         .unwrap_or(distro_layer.initramfs_generator);
-    if boot_method == BootMethod::Depthcharge
-        && initramfs_generator != crate::distro::InitramfsGenerator::InitramfsTools
+    if matches!(
+        boot_method,
+        BootMethod::Depthcharge | BootMethod::RpiFirmware
+    ) && initramfs_generator != crate::distro::InitramfsGenerator::InitramfsTools
     {
         return Err(ConfigError::InitramfsGeneratorUnsupported {
             device: device_name.to_string(),
@@ -539,6 +548,7 @@ pub fn resolve_device(
         // forky's `dpkg` produced.
         packaging_suite: suite.clone(),
         distro: distro_layer.resolve(&distro_name, &suite),
+        host_distro: host_layer.resolve(&host_name, &suite),
         layout,
         boot,
         kernel_dtb: device.kernel_dtb,
@@ -577,7 +587,7 @@ pub fn resolve_device(
             ntp_servers,
             keymap,
             sudo: account.sudo,
-            first_boot_password_length: account.password_length,
+            first_boot_password: account.first_boot_password,
             ssh_authorized_keys: account.authorized_keys,
             groups: account.groups,
             initramfs_modules,
@@ -932,6 +942,9 @@ fn resolve_boot(
                 initramfs_compress: InitramfsCompress::for_kpart_size(kpart_size_bytes),
             }))
         }
+        BootMethodLayer::RpiFirmware(l) => Ok(ResolvedBoot::RpiFirmware(resolve_rpi_boot(
+            l, device, soc, point,
+        )?)),
     }
 }
 
@@ -1446,10 +1459,27 @@ fn resolve_rkbin(
         .upstream
         .clone()
         .or_else(|| soc.upstream.clone())
-        .ok_or_else(|| ConfigError::BadRkbinUpstream {
+        .ok_or_else(|| ConfigError::BadBlobUpstream {
             device: device_name.to_string(),
+            table: "rkbin.upstream",
             why: "no layer declares one, so there is nowhere to fetch the blobs from".into(),
         })?;
+    validate_blob_upstream(&upstream, "rkbin.upstream", device_name)?;
+    Ok(Rkbin {
+        tpl: require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?,
+        bl32: pick(&device.bl32, &soc.bl32),
+        upstream,
+    })
+}
+
+/// Refuse a blob repository the build could not fetch from: a non-empty `git` and `ref`,
+/// neither option-like, and a `dir` relative to the repository root that never steps
+/// through `.` or `..`. `table` names the TOML table in the error.
+fn validate_blob_upstream(
+    upstream: &BlobUpstream,
+    table: &'static str,
+    device_name: &str,
+) -> Result<(), ConfigError> {
     let why = if upstream.git.trim().is_empty() || upstream.git.starts_with('-') {
         Some("its git URL is empty or begins with '-'")
     } else if upstream.git_ref.trim().is_empty() || upstream.git_ref.starts_with('-') {
@@ -1465,17 +1495,151 @@ fn resolve_rkbin(
     } else {
         None
     };
-    if let Some(why) = why {
-        return Err(ConfigError::BadRkbinUpstream {
+    match why {
+        Some(why) => Err(ConfigError::BadBlobUpstream {
             device: device_name.to_string(),
+            table,
             why: why.into(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Resolve an `rpi-firmware` build's boot half: the boot method's geometry and
+/// `config.txt` lines, and the SoC's GPU firmware.
+///
+/// Refused here: a `split` layout (the boot ROM reads the firmware from the same card
+/// the rootfs is on, so there is no second medium), a BL31 selection (there is no
+/// trusted firmware to choose), a boot volume or offset that is not a whole number of
+/// MiB, a `config.txt` line [`validate_config_txt_line`] refuses, and a SoC that names
+/// no GPU firmware or names it badly.
+fn resolve_rpi_boot(
+    l: &RpiFirmwareLayer,
+    device: &DeviceLayer,
+    soc: &SocLayer,
+    point: &BootPoint,
+) -> Result<ResolvedRpiBoot, ConfigError> {
+    let device_name = point.device_name;
+    reject_bl31_selection(device, device_name, BootMethod::RpiFirmware, point.bl31)?;
+    if point.layout == Layout::Split {
+        return Err(ConfigError::UnsupportedLayout {
+            boot_method: BootMethod::RpiFirmware.as_str(),
+            layout: point.layout.to_string(),
+            why: "the boot ROM reads the firmware from the card the rootfs is on, so there \
+                  is no separate bootloader medium to emit",
         });
     }
-    Ok(Rkbin {
-        tpl: require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?,
-        bl32: pick(&device.bl32, &soc.bl32),
-        upstream,
+    const MIB: u64 = 1 << 20;
+    for (what, value) in [
+        ("partition_offset", &l.partition_offset),
+        ("boot_size", &l.boot_size),
+    ] {
+        let bytes = crate::size::parse_size(value)?;
+        if bytes == 0 || !bytes.is_multiple_of(MIB) {
+            return Err(ConfigError::InvalidField {
+                what,
+                value: value.clone(),
+                why: "must be a non-zero whole number of MiB",
+            });
+        }
+    }
+    for line in &l.config_txt {
+        validate_config_txt_line(line)?;
+    }
+    let gpu = soc
+        .gpu_firmware
+        .as_ref()
+        .ok_or(ConfigError::MissingBootField {
+            device: device_name.to_string(),
+            boot_method: BootMethod::RpiFirmware.as_str(),
+            what: "a [gpu_firmware] table on its SoC layer",
+        })?;
+    validate_blob_upstream(&gpu.upstream, "gpu_firmware.upstream", device_name)?;
+    if gpu.files.is_empty() {
+        return Err(ConfigError::InvalidField {
+            what: "gpu_firmware.files",
+            value: "[]".into(),
+            why: "names no file, so the boot volume would hold no firmware",
+        });
+    }
+    for (i, file) in gpu.files.iter().enumerate() {
+        if !is_bare_file_name(file) {
+            return Err(ConfigError::InvalidField {
+                what: "gpu_firmware.files",
+                value: file.clone(),
+                why: "must be a bare file name of [A-Za-z0-9._-]",
+            });
+        }
+        if gpu.files[..i].contains(file) {
+            return Err(ConfigError::InvalidField {
+                what: "gpu_firmware.files",
+                value: file.clone(),
+                why: "is listed twice",
+            });
+        }
+    }
+    Ok(ResolvedRpiBoot {
+        partition_offset: l.partition_offset.clone(),
+        boot_size: l.boot_size.clone(),
+        config_txt: l.config_txt.clone(),
+        gpu_firmware: GpuFirmware {
+            files: gpu.files.clone(),
+            upstream: gpu.upstream.clone(),
+        },
     })
+}
+
+/// The `config.txt` keys the `rpi-firmware` kernel hook writes itself, from the
+/// installed kernel. An authored line setting one would contradict the hook's.
+const RPI_HOOK_KEYS: &[&str] = &["kernel", "initramfs", "device_tree", "cmdline", "os_prefix"];
+
+/// Refuse a `config.txt` line the kernel hook could not write as authored: it must be
+/// one `key=value` directive whose key is a lowercase identifier and not one of
+/// [`RPI_HOOK_KEYS`], and whose value is non-empty printable ASCII with no whitespace,
+/// quote, `$`, backquote or backslash. The lines reach the hook through the
+/// shell-sourced `/etc/boot2deb/board.conf`, so anything else is refused rather than
+/// escaped.
+fn validate_config_txt_line(line: &str) -> Result<(), ConfigError> {
+    let bad = |why| {
+        Err(ConfigError::InvalidField {
+            what: "config_txt",
+            value: line.to_string(),
+            why,
+        })
+    };
+    let Some((key, value)) = line.split_once('=') else {
+        return bad("must be one key=value directive");
+    };
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return bad("must start with a key of lowercase letters, digits and _");
+    }
+    if RPI_HOOK_KEYS.contains(&key) {
+        return bad("sets a key the kernel hook writes from the installed kernel");
+    }
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '$' | '`' | '\\'))
+    {
+        return bad("must have a value of printable ASCII with no whitespace, quote, $, ` or \\");
+    }
+    Ok(())
+}
+
+/// Whether `name` is a bare file name: non-empty, drawn from `[A-Za-z0-9._-]`, not
+/// starting with `-`, and not `.` or `..`.
+fn is_bare_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// What [`resolve_bl31`] reads from the SoC and device layers.
@@ -2008,9 +2172,17 @@ pub fn resolve_recipe(
         ntp_servers: cli.ntp_servers.clone().or(recipe.ntp_servers),
         keymap: cli.keymap.clone().or(recipe.keymap),
         sudo: cli.sudo.or(recipe.sudo),
+        first_boot_password: cli.first_boot_password.or(recipe.first_boot_password),
         first_boot_password_length: cli
             .first_boot_password_length
             .or(recipe.first_boot_password_length),
+        first_boot_password_hash: cli
+            .first_boot_password_hash
+            .clone()
+            .or(recipe.first_boot_password_hash),
+        first_boot_password_expire: cli
+            .first_boot_password_expire
+            .or(recipe.first_boot_password_expire),
         ssh_authorized_keys: cli
             .ssh_authorized_keys
             .clone()
@@ -2257,7 +2429,7 @@ fn join<T: std::fmt::Display>(items: &[T]) -> String {
 ///
 /// Checked in flag order so the first-reported error is stable.
 fn reject_rootfs_overrides(device_name: &str, overrides: &Overrides) -> Result<(), ConfigError> {
-    let inapplicable: [(&'static str, bool); 15] = [
+    let inapplicable: [(&'static str, bool); 18] = [
         ("--kernel", overrides.kernel.is_some()),
         ("--suite", overrides.suite.is_some()),
         // Recipe-only, so named as the key that sets it.
@@ -2277,6 +2449,19 @@ fn reject_rootfs_overrides(device_name: &str, overrides: &Overrides) -> Result<(
         (
             "--password-length",
             overrides.first_boot_password_length.is_some(),
+        ),
+        // The password's source, hash and expiry have no flag: recipe keys.
+        (
+            "first_boot_password",
+            overrides.first_boot_password.is_some(),
+        ),
+        (
+            "first_boot_password_hash",
+            overrides.first_boot_password_hash.is_some(),
+        ),
+        (
+            "first_boot_password_expire",
+            overrides.first_boot_password_expire.is_some(),
         ),
         // No flag sets this one, so it is named as the recipe key that does.
         (
@@ -2398,16 +2583,16 @@ fn resolve_l10n(
 struct Account {
     /// What `sudo` asks of the default account.
     sudo: SudoPolicy,
-    /// Generated first-boot password length, validated in range.
-    password_length: u8,
+    /// The first-boot password, its source complete and validated.
+    first_boot_password: FirstBootPassword,
     /// Authorized `authorized_keys` lines, each validated, in config order.
     authorized_keys: Vec<String>,
     /// Supplementary group names, each validated, in config order, de-duplicated.
     groups: Vec<String>,
 }
 
-/// Resolve the account axis: the sudo policy, the generated first-boot password length,
-/// the SSH keys authorized for the default account, and its supplementary groups.
+/// Resolve the account axis: the sudo policy, the first-boot password, the SSH keys
+/// authorized for the default account, and its supplementary groups.
 ///
 /// The first three default at the **base** layer — they are distro/security policy, not
 /// properties of a board, and a board has no opinion about who its operator is. A
@@ -2422,7 +2607,8 @@ struct Account {
 ///
 /// Every part is validated here rather than at the point of use, because each failure
 /// is silent on the finished image: a malformed key is one `sshd` skips into its own
-/// log, and a too-short password looks exactly like a long one from the outside. The
+/// log, a too-short password looks exactly like a long one from the outside, and a
+/// mangled supplied hash is a password nobody can type. The
 /// keys keep config order — `authorized_keys` is a list `sshd` walks, and preserving
 /// the authored order keeps the file a readable statement of who was granted access.
 fn resolve_account(
@@ -2433,20 +2619,7 @@ fn resolve_account(
     overrides: &Overrides,
 ) -> Result<Account, ConfigError> {
     let sudo = overrides.sudo.unwrap_or(base.sudo);
-
-    let password_length = overrides
-        .first_boot_password_length
-        .unwrap_or(base.first_boot_password_length);
-    if !(crate::model::MIN_PASSWORD_LENGTH..=crate::model::MAX_PASSWORD_LENGTH)
-        .contains(&password_length)
-    {
-        return Err(ConfigError::InvalidPasswordLength {
-            value: password_length as u32,
-            min: crate::model::MIN_PASSWORD_LENGTH as u32,
-            max: crate::model::MAX_PASSWORD_LENGTH as u32,
-            default: crate::model::DEFAULT_PASSWORD_LENGTH as u32,
-        });
-    }
+    let first_boot_password = resolve_first_boot_password(base, overrides)?;
 
     let authorized_keys = overrides
         .ssh_authorized_keys
@@ -2483,9 +2656,62 @@ fn resolve_account(
 
     Ok(Account {
         sudo,
-        password_length,
+        first_boot_password,
         authorized_keys,
         groups,
+    })
+}
+
+/// Resolve the first-boot password: the source the selector names, with the one input
+/// that source reads, and the expiry.
+///
+/// A generated source reads the length and checks its range. A supplied one reads the
+/// hash and checks its shape; a length named for it is refused, since nothing is drawn.
+/// Each source ignores the other's input, so a hash an overlay supplies never reaches a
+/// point that returns to `generated`, and the base layer's default length never stands in
+/// the way of a supplied hash.
+fn resolve_first_boot_password(
+    base: &BaseLayer,
+    overrides: &Overrides,
+) -> Result<FirstBootPassword, ConfigError> {
+    let source = match overrides
+        .first_boot_password
+        .unwrap_or(base.first_boot_password)
+    {
+        PasswordSourceKind::Generated => {
+            let length = overrides
+                .first_boot_password_length
+                .unwrap_or(base.first_boot_password_length);
+            if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&length) {
+                return Err(ConfigError::InvalidPasswordLength {
+                    value: length as u32,
+                    min: MIN_PASSWORD_LENGTH as u32,
+                    max: MAX_PASSWORD_LENGTH as u32,
+                    default: DEFAULT_PASSWORD_LENGTH as u32,
+                });
+            }
+            PasswordSource::Generated { length }
+        }
+        PasswordSourceKind::Supplied => {
+            if overrides.first_boot_password_length.is_some() {
+                return Err(ConfigError::PasswordLengthNotApplicable);
+            }
+            let text = overrides
+                .first_boot_password_hash
+                .as_deref()
+                .or(base.first_boot_password_hash.as_deref())
+                .ok_or(ConfigError::MissingPasswordHash)?;
+            PasswordSource::Supplied {
+                hash: crate::crypthash::CryptHash::parse(text)
+                    .map_err(|why| ConfigError::InvalidPasswordHash { why })?,
+            }
+        }
+    };
+    Ok(FirstBootPassword {
+        source,
+        expire: overrides
+            .first_boot_password_expire
+            .unwrap_or(base.first_boot_password_expire),
     })
 }
 
@@ -2843,8 +3069,8 @@ mod tests {
         }
     }
 
-    fn upstream(dir: &str) -> Option<RkbinUpstream> {
-        Some(RkbinUpstream {
+    fn upstream(dir: &str) -> Option<BlobUpstream> {
+        Some(BlobUpstream {
             git: "https://example.invalid/rkbin.git".into(),
             git_ref: "master".into(),
             dir: dir.into(),
@@ -2872,11 +3098,11 @@ mod tests {
         };
         assert!(matches!(
             resolve_rkbin(&bare, &RkbinLayer::default(), "dev"),
-            Err(ConfigError::BadRkbinUpstream { .. })
+            Err(ConfigError::BadBlobUpstream { .. })
         ));
         for bad_ref in ["", " ", "--upload-pack=x"] {
             let dev = RkbinLayer {
-                upstream: upstream("bin/rk35").map(|u| RkbinUpstream {
+                upstream: upstream("bin/rk35").map(|u| BlobUpstream {
                     git_ref: bad_ref.into(),
                     ..u
                 }),
@@ -2885,7 +3111,7 @@ mod tests {
             assert!(
                 matches!(
                     resolve_rkbin(&soc, &dev, "dev"),
-                    Err(ConfigError::BadRkbinUpstream { .. })
+                    Err(ConfigError::BadBlobUpstream { .. })
                 ),
                 "{bad_ref:?}"
             );
@@ -2898,7 +3124,7 @@ mod tests {
             assert!(
                 matches!(
                     resolve_rkbin(&soc, &dev, "dev"),
-                    Err(ConfigError::BadRkbinUpstream { .. })
+                    Err(ConfigError::BadBlobUpstream { .. })
                 ),
                 "{bad:?}"
             );
@@ -3487,7 +3713,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    root.distro_for_suite(s),
+                    root.distro_for_suite(s, Arch::Arm64),
                     Err(ConfigError::InvalidField { what: "suite", .. })
                 ),
                 "{s} should be rejected as malformed"
@@ -3690,8 +3916,13 @@ mod tests {
         let b = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
         assert_eq!(image_of(&b).sudo, SudoPolicy::Password);
         assert_eq!(
-            image_of(&b).first_boot_password_length,
-            crate::model::DEFAULT_PASSWORD_LENGTH
+            image_of(&b).first_boot_password,
+            FirstBootPassword {
+                source: PasswordSource::Generated {
+                    length: crate::model::DEFAULT_PASSWORD_LENGTH
+                },
+                expire: true,
+            }
         );
         assert!(image_of(&b).ssh_authorized_keys.is_empty());
 
@@ -3704,13 +3935,20 @@ mod tests {
             &Overrides {
                 sudo: Some(SudoPolicy::Nopasswd),
                 first_boot_password_length: Some(24),
+                first_boot_password_expire: Some(false),
                 ssh_authorized_keys: Some(vec![TEST_KEY.to_string(), second.clone()]),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(image_of(&overridden).sudo, SudoPolicy::Nopasswd);
-        assert_eq!(image_of(&overridden).first_boot_password_length, 24);
+        assert_eq!(
+            image_of(&overridden).first_boot_password,
+            FirstBootPassword {
+                source: PasswordSource::Generated { length: 24 },
+                expire: false,
+            }
+        );
         assert_eq!(
             image_of(&overridden).ssh_authorized_keys,
             vec![TEST_KEY, &second]
@@ -3910,6 +4148,198 @@ mod tests {
         }
     }
 
+    /// A yescrypt hash as `mkpasswd -m yescrypt` writes it, for the supplied-password
+    /// cases.
+    const SUPPLIED_HASH: &str =
+        "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+
+    /// The shipped tree as primary root, under one overlay holding `base_toml` as its
+    /// `base.toml` — the shape an operator's private overlay has.
+    fn overlaid(base_toml: &str) -> (tempfile::TempDir, ConfigRoot) {
+        let overlay = tempfile::tempdir().unwrap();
+        std::fs::write(overlay.path().join("base.toml"), base_toml).unwrap();
+        let primary = repo_root().path().to_path_buf();
+        let root = ConfigRoot::with_overlays(primary, [overlay.path().to_path_buf()]).unwrap();
+        (overlay, root)
+    }
+
+    /// The case a private overlay exists for: its `base.toml` selects `supplied` and names
+    /// the hash, and every point under it resolves to that hash.
+    #[test]
+    fn an_overlay_supplies_the_first_boot_password_hash() {
+        let (_keep, root) = overlaid(&format!(
+            "first_boot_password = \"supplied\"\n\
+             first_boot_password_hash = \"{SUPPLIED_HASH}\"\n\
+             first_boot_password_expire = false\n"
+        ));
+        let b = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
+        let pw = &image_of(&b).first_boot_password;
+        let PasswordSource::Supplied { hash } = &pw.source else {
+            panic!("expected a supplied password, got {pw:?}");
+        };
+        assert_eq!(hash.shadow_field(), SUPPLIED_HASH);
+        assert!(!pw.expire);
+        assert_eq!(
+            pw.record(),
+            PasswordRecord {
+                source: PasswordSourceKind::Supplied,
+                expires: false,
+                hash_fingerprint: Some(hash.fingerprint()),
+            }
+        );
+        // `resolve --json` shows which hash, never the hash.
+        let json = serde_json::to_string(&b).unwrap();
+        assert!(!json.contains(SUPPLIED_HASH), "{json}");
+        assert!(json.contains(&hash.fingerprint()), "{json}");
+
+        // A recipe's own hash wins over the overlay's.
+        let other = "$6$ab$td.Yv18i64fuHSCSFfhcg9cvGN/q.1N72dPYEBvvVyQIQbX2mVX2dRrHRg.vLlqSchKS1d4urAkRbfv.vYLNE1";
+        let b = resolve_recipe(
+            &root,
+            "turing-rk1/forky",
+            &Overrides {
+                first_boot_password_hash: Some(other.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        match &image_of(&b).first_boot_password.source {
+            PasswordSource::Supplied { hash } => assert_eq!(hash.shadow_field(), other),
+            generated => panic!("expected the recipe's hash, got {generated:?}"),
+        }
+    }
+
+    /// Each source reads its own input only: a generated point drops a hash it inherits,
+    /// and a recipe can return to `generated` beneath an overlay that supplies one.
+    #[test]
+    fn a_generated_point_drops_an_inherited_hash() {
+        // An overlay that names a hash but leaves the selector alone.
+        let (_keep, root) = overlaid(&format!("first_boot_password_hash = \"{SUPPLIED_HASH}\"\n"));
+        let b = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
+        assert_eq!(
+            image_of(&b).first_boot_password.source,
+            PasswordSource::Generated {
+                length: crate::model::DEFAULT_PASSWORD_LENGTH
+            }
+        );
+        assert!(!serde_json::to_string(&b).unwrap().contains("sha256:"));
+
+        // An overlay that supplies, and a recipe that returns to generated with a length.
+        let (_keep, root) = overlaid(&format!(
+            "first_boot_password = \"supplied\"\n\
+             first_boot_password_hash = \"{SUPPLIED_HASH}\"\n"
+        ));
+        let b = resolve_recipe(
+            &root,
+            "turing-rk1/forky",
+            &Overrides {
+                first_boot_password: Some(PasswordSourceKind::Generated),
+                first_boot_password_length: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            image_of(&b).first_boot_password,
+            FirstBootPassword {
+                source: PasswordSource::Generated { length: 20 },
+                expire: true,
+            }
+        );
+    }
+
+    /// `supplied` never falls back to a generated password, a length is refused where
+    /// nothing is drawn, and a bad hash is refused without being quoted.
+    #[test]
+    fn a_supplied_point_needs_a_good_hash_and_no_length() {
+        let (_keep, root) = overlaid("first_boot_password = \"supplied\"\n");
+        assert!(matches!(
+            resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()),
+            Err(ConfigError::MissingPasswordHash)
+        ));
+
+        let (_keep, root) = overlaid(&format!(
+            "first_boot_password = \"supplied\"\n\
+             first_boot_password_hash = \"{SUPPLIED_HASH}\"\n"
+        ));
+        assert!(matches!(
+            resolve_recipe(
+                &root,
+                "turing-rk1/forky",
+                &Overrides {
+                    first_boot_password_length: Some(16),
+                    ..Default::default()
+                },
+            ),
+            Err(ConfigError::PasswordLengthNotApplicable)
+        ));
+
+        // A plaintext password pasted into the hash key: refused, and not repeated.
+        let pasted = "hunter2-correct-horse";
+        let err = resolve_recipe(
+            &root,
+            "turing-rk1/forky",
+            &Overrides {
+                first_boot_password_hash: Some(pasted.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidPasswordHash { .. }),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(!message.contains(pasted), "{message}");
+        assert!(message.contains("mkpasswd -m yescrypt"), "{message}");
+    }
+
+    /// boot2deb's own tree never ships a static password: no layer it contains selects
+    /// `supplied` or names a hash. An operator does that in a private overlay.
+    #[test]
+    fn the_shipped_tree_never_supplies_a_first_boot_password() {
+        let primary = repo_root().path().to_path_buf();
+        let mut files = vec![primary.join("base.toml")];
+        let mut dirs = vec![primary.join("recipes")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "toml") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(
+            files.len() > 2,
+            "found no recipes under {}",
+            primary.display()
+        );
+        for file in files {
+            let value: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert!(
+                value.get("first_boot_password_hash").is_none(),
+                "{} names a first-boot password hash",
+                file.display()
+            );
+            if let Some(source) = value.get("first_boot_password") {
+                assert_eq!(
+                    source.as_str(),
+                    Some("generated"),
+                    "{} selects a first-boot password source other than generated",
+                    file.display()
+                );
+            }
+        }
+        let b = resolve_recipe(&repo_root(), "turing-rk1/forky", &Overrides::default()).unwrap();
+        assert_eq!(
+            image_of(&b).first_boot_password.source.kind(),
+            PasswordSourceKind::Generated
+        );
+    }
+
     /// Keys are validated at resolution, so a key `sshd` would silently skip fails the
     /// build instead of shipping an image whose login does not work.
     #[test]
@@ -3963,6 +4393,27 @@ mod tests {
                 "--password-length",
                 Overrides {
                     first_boot_password_length: Some(24),
+                    ..Default::default()
+                },
+            ),
+            (
+                "first_boot_password",
+                Overrides {
+                    first_boot_password: Some(PasswordSourceKind::Generated),
+                    ..Default::default()
+                },
+            ),
+            (
+                "first_boot_password_hash",
+                Overrides {
+                    first_boot_password_hash: Some(SUPPLIED_HASH.to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "first_boot_password_expire",
+                Overrides {
+                    first_boot_password_expire: Some(false),
                     ..Default::default()
                 },
             ),
@@ -5028,12 +5479,20 @@ mod tests {
     fn a_shipped_rkbin_board_defaults_to_extlinux_and_resolves_efi() {
         let root = repo_root();
         let b = resolve_device(&root, "turing-rk1", &Overrides::default()).unwrap();
+        // extlinux reads its menu off the rootfs, so the image has no boot volume.
+        assert_eq!(b.as_image().unwrap().boot_volume(), None);
         assert_eq!(b.image.unwrap().loader, Some(ResolvedLoader::Extlinux));
         let ov = Overrides {
             loader: Some(Loader::Efi),
             ..Default::default()
         };
         let b = resolve_device(&root, "turing-rk1", &ov).unwrap();
+        let (kind, size) = b.as_image().unwrap().boot_volume().expect("efi has an ESP");
+        assert_eq!(kind, BootVolume::Esp);
+        assert_eq!(kind.mount_point(), ESP_MOUNT_POINT);
+        assert_eq!(kind.describe(), "EFI system partition");
+        assert!(size.ends_with("MiB"), "{size}");
+        assert_eq!(b.boot.partition_table().to_string(), "GPT");
         let image = b.image.unwrap();
         let Some(ResolvedLoader::Efi(efi)) = &image.loader else {
             panic!("efi was selected");
@@ -7414,10 +7873,18 @@ mod fixture_tests {
         let dir = recipe_on("noble").write();
         with_ubuntu(&dir);
         match resolve_recipe(&ConfigRoot::new(dir.path()), "rec", &Overrides::default()) {
-            Err(ConfigError::UnknownSuite { suite, served }) => {
+            Err(ConfigError::UnknownSuite {
+                suite,
+                arch,
+                served,
+            }) => {
                 assert_eq!(suite, "noble");
-                assert!(served.contains("ubuntu: resolute"), "{served}");
-                assert!(served.contains("debian: "), "{served}");
+                assert_eq!(arch, "arm64");
+                assert!(served.contains("ubuntu (arm64): resolute"), "{served}");
+                assert!(
+                    served.contains("debian (arm64, armv7, riscv64): "),
+                    "{served}"
+                );
             }
             other => panic!("expected UnknownSuite, got {other:?}"),
         }
@@ -7434,12 +7901,260 @@ mod fixture_tests {
         )
         .unwrap();
         match resolve_recipe(&ConfigRoot::new(dir.path()), "rec", &Overrides::default()) {
-            Err(ConfigError::AmbiguousSuite { suite, distros }) => {
+            Err(ConfigError::AmbiguousSuite {
+                suite,
+                arch,
+                distros,
+            }) => {
                 assert_eq!(suite, "forky");
+                assert_eq!(arch, "arm64");
                 assert_eq!(distros, "debian, ubuntu");
             }
             other => panic!("expected AmbiguousSuite, got {other:?}"),
         }
+    }
+
+    /// A Raspbian-shaped layer: ARMv6 only, one suite Debian also serves, and Debian's
+    /// archive for the host roots.
+    const TEST_RASPBIAN: &str = r#"
+description = "Raspbian"
+suites = ["forky"]
+arches = ["armv6"]
+host_distro = "debian"
+mirror = "http://archive.raspbian.org/raspbian"
+components = ["main", "contrib", "non-free", "rpi"]
+free_components = ["main"]
+keyring = "raspbian-archive-keyring.gpg"
+image_keyring = "/usr/share/keyrings/raspbian-archive-keyring.gpg"
+default_user = "debian"
+initramfs_generator = "initramfs-tools"
+time_client = "systemd-timesyncd"
+"#;
+
+    /// The default fixture tree plus an ARMv6 board on `rpi-firmware`: its arch, SoC,
+    /// boot method, kernel, device and the Raspbian layer. `bm_extra` and `soc_extra`
+    /// are appended to the boot method and SoC as the [`Tree`] fields are.
+    fn rpi_tree(bm_extra: &str, soc_extra: &str, device_extra: &str) -> TempDir {
+        let dir = Tree::default().write();
+        let p = dir.path();
+        fs::write(p.join("distros/raspbian.toml"), TEST_RASPBIAN).unwrap();
+        fs::write(
+            p.join("arches/armv6.toml"),
+            "kernel_arch = \"arm\"\nkbuild_image = \"arch/arm/boot/zImage\"\n\
+             cross_compile = \"arm-linux-gnueabihf-\"\n",
+        )
+        .unwrap();
+        fs::write(
+            p.join("socs/bcm2835.toml"),
+            format!("description = \"soc\"\narch = \"armv6\"\ndt_dir = \"broadcom\"\n{soc_extra}"),
+        )
+        .unwrap();
+        fs::write(
+            p.join("boot-methods/rpi-firmware.toml"),
+            format!(
+                "description = \"bm\"\npartition_offset = \"4MiB\"\nboot_size = \"256MiB\"\n\
+                 config_txt = [\"enable_uart=1\"]\n{bm_extra}"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            p.join("kernels/kpi.toml"),
+            "flavor = \"mainline\"\nsource = \"linux-stable\"\nbase_defconfig = \"defconfig\"\n\
+             config_fragments = []\npatch_series = []\nsupported_socs = [\"bcm2835\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            p.join("devices/zero.toml"),
+            format!(
+                "description = \"zero\"\nsoc = \"bcm2835\"\nboot_method = \"rpi-firmware\"\n\
+                 supported_boot_methods = [\"rpi-firmware\"]\n\
+                 kernel_dtb = \"broadcom/bcm2835-rpi-zero-w.dtb\"\ndevice_config_fragments = []\n\
+                 supported_kernels = [\"kpi\"]\ndefault_kernel = \"kpi\"\n\
+                 supported_suites = [\"*\"]\ndefault_suite = \"forky\"\n\
+                 default_layout = \"combined\"\nhostname = \"zero\"\nimage_size = \"2G\"\n{device_extra}"
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The SoC's GPU firmware, as `socs/bcm2835.toml` states it.
+    const GPU_FIRMWARE: &str = "[gpu_firmware]\n\
+        files = [\"bootcode.bin\", \"start.elf\", \"fixup.dat\"]\n\
+        [gpu_firmware.upstream]\ngit = \"https://example.invalid/firmware.git\"\n\
+        ref = \"1.20260915\"\ndir = \"boot\"\n";
+
+    /// One suite, two archives: an ARMv6 board resolves forky to Raspbian and provisions
+    /// its host roots from Debian, while an arm64 board on the same tree keeps Debian
+    /// for both.
+    #[test]
+    fn a_suite_resolves_per_architecture_and_a_host_distro_serves_the_host_roots() {
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        let root = ConfigRoot::new(dir.path());
+        let b = resolve_device(&root, "zero", &Overrides::default()).unwrap();
+        assert_eq!(b.arch, Arch::Armv6);
+        assert_eq!(b.distro.name, "raspbian");
+        assert_eq!(
+            b.distro.release().mirror,
+            "http://archive.raspbian.org/raspbian"
+        );
+        assert_eq!(b.host_distro.name, "debian");
+        assert_eq!(b.host_distro.release().suite, "forky");
+        assert_eq!(b.host_distro.keyring, "debian-archive-keyring.gpg");
+
+        let b = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+        assert_eq!(b.distro.name, "debian");
+        assert_eq!(b.host_distro, b.distro);
+    }
+
+    /// A host distro has to serve the suite the image is built from, since its roots
+    /// compile what the image installs.
+    #[test]
+    fn a_host_distro_that_lacks_the_suite_is_refused() {
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        fs::write(
+            dir.path().join("distros/raspbian.toml"),
+            TEST_RASPBIAN.replace("[\"forky\"]", "[\"forky\", \"bullseye\"]"),
+        )
+        .unwrap();
+        let overrides = Overrides {
+            suite: Some("bullseye".into()),
+            ..Default::default()
+        };
+        match resolve_device(&ConfigRoot::new(dir.path()), "zero", &overrides) {
+            Err(ConfigError::BadHostDistro { distro, host, .. }) => {
+                assert_eq!((distro.as_str(), host.as_str()), ("raspbian", "debian"));
+            }
+            other => panic!("expected BadHostDistro, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_rpi_firmware_build_resolves_its_boot_volume_and_gpu_firmware() {
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        let b =
+            resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()).unwrap();
+        assert_eq!(b.boot.partition_table(), PartitionTable::Mbr);
+        assert_eq!(b.boot.partition_offset(), "4MiB");
+        let rpi = b.boot.rpi_firmware().expect("the board boots rpi-firmware");
+        assert_eq!(rpi.boot_size, "256MiB");
+        assert_eq!(rpi.config_txt, ["enable_uart=1"]);
+        assert_eq!(
+            rpi.gpu_firmware.files,
+            ["bootcode.bin", "start.elf", "fixup.dat"]
+        );
+        assert_eq!(rpi.gpu_firmware.upstream.git_ref, "1.20260915");
+        // No loader: the firmware reads config.txt itself, off the boot volume the boot
+        // method sizes.
+        assert!(image_of(&b).loader.is_none());
+        assert_eq!(
+            b.as_image().unwrap().boot_volume(),
+            Some((BootVolume::Firmware, "256MiB"))
+        );
+        assert_eq!(BootVolume::Firmware.mount_point(), "/boot/firmware");
+        assert_eq!(BootVolume::Firmware.describe(), "boot volume");
+        assert_eq!(b.boot.partition_table().to_string(), "MBR");
+    }
+
+    #[test]
+    fn an_rpi_firmware_build_refuses_what_the_firmware_cannot_act_on() {
+        let refused = |bm: &str, soc: &str, overrides: Overrides| {
+            let dir = rpi_tree(bm, soc, "");
+            resolve_device(&ConfigRoot::new(dir.path()), "zero", &overrides)
+                .expect_err("the build is refused")
+        };
+        let what = |e: ConfigError| match e {
+            ConfigError::InvalidField { what, .. } => what,
+            other => panic!("expected InvalidField, got {other:?}"),
+        };
+        // The SoC must name its firmware.
+        assert!(matches!(
+            refused("", "", Overrides::default()),
+            ConfigError::MissingBootField { .. }
+        ));
+        // A key the hook writes, a quote, and a line that is no directive.
+        for line in ["kernel=zImage", "dtparam=\"x\"", "disable_splash"] {
+            let bm = format!("config_txt = [\"enable_uart=1\", {line:?}]\n");
+            let dir = rpi_tree("", GPU_FIRMWARE, "");
+            fs::write(
+                dir.path().join("boot-methods/rpi-firmware.toml"),
+                format!(
+                    "description = \"bm\"\npartition_offset = \"4MiB\"\n\
+                     boot_size = \"256MiB\"\n{bm}"
+                ),
+            )
+            .unwrap();
+            let e = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default())
+                .expect_err(line);
+            assert_eq!(what(e), "config_txt", "{line}");
+        }
+        // A firmware file that is a path, and one named twice.
+        for files in [
+            "[\"boot/start.elf\"]",
+            "[\"start.elf\", \"start.elf\"]",
+            "[]",
+        ] {
+            let soc =
+                GPU_FIRMWARE.replace("[\"bootcode.bin\", \"start.elf\", \"fixup.dat\"]", files);
+            assert_eq!(
+                what(refused("", &soc, Overrides::default())),
+                "gpu_firmware.files",
+                "{files}"
+            );
+        }
+        // A blob repository the build could not fetch from.
+        let soc = GPU_FIRMWARE.replace("dir = \"boot\"", "dir = \"../boot\"");
+        assert!(matches!(
+            refused("", &soc, Overrides::default()),
+            ConfigError::BadBlobUpstream {
+                table: "gpu_firmware.upstream",
+                ..
+            }
+        ));
+        // No second medium, no loader to choose, no u-boot to build, and only the
+        // generator whose hook the boot volume follows.
+        let split = Overrides {
+            layout: Some(Layout::Split),
+            ..Default::default()
+        };
+        assert!(matches!(
+            refused("", GPU_FIRMWARE, split),
+            ConfigError::UnsupportedLayout { .. }
+        ));
+        let efi = Overrides {
+            loader: Some(Loader::Efi),
+            ..Default::default()
+        };
+        assert!(matches!(
+            refused("", GPU_FIRMWARE, efi),
+            ConfigError::LoaderWithoutChoice { .. }
+        ));
+        let uboot = Overrides {
+            deliverable: Deliverable::Uboot,
+            ..Default::default()
+        };
+        assert!(matches!(
+            refused("", GPU_FIRMWARE, uboot),
+            ConfigError::UbootOnlyWithoutBootloader { .. }
+        ));
+        let dracut = Overrides {
+            initramfs_generator: Some(crate::distro::InitramfsGenerator::Dracut),
+            ..Default::default()
+        };
+        assert!(matches!(
+            refused("", GPU_FIRMWARE, dracut),
+            ConfigError::InitramfsGeneratorUnsupported { .. }
+        ));
+        // A boot volume that is not a whole number of MiB.
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        fs::write(
+            dir.path().join("boot-methods/rpi-firmware.toml"),
+            "description = \"bm\"\npartition_offset = \"4MiB\"\nboot_size = \"1000KiB\"\n",
+        )
+        .unwrap();
+        let e = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default())
+            .unwrap_err();
+        assert_eq!(what(e), "boot_size");
     }
 
     /// A Linux-libre kernel needs a free-only archive to provision from, and a

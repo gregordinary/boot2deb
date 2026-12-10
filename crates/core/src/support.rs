@@ -435,6 +435,15 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
         v.push(("blob tpl".into(), Some(b.tpl.clone())));
         v.push(("blob bl32".into(), b.bl32.clone()));
     }
+    // The GPU firmware likewise, one axis per file, keyed by its name.
+    if let Some(g) = &lock.gpu_firmware {
+        for pin in &g.files {
+            v.push((
+                format!("gpu firmware {}", crate::lock::blob_pin_file(pin)),
+                Some(pin.clone()),
+            ));
+        }
+    }
     v
 }
 

@@ -195,6 +195,22 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// Two packages a resolution would install together that cannot be installed together:
+/// one states a `Conflicts` or `Breaks` entry naming the other.
+///
+/// Kept apart from a [`Refusal`]: neither package is missing, so there is no
+/// requirement to supply. The remedy is to drop one of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The package stating the entry, as `name version`.
+    pub stated_by: String,
+    /// The entry as its field states it: `Conflicts: mail-transport-agent`, or
+    /// `Breaks: libfoo1 (<< 2.0)`.
+    pub relation: String,
+    /// The package the entry names, as `name version`.
+    pub against: String,
+}
+
 /// What resolving a recipe's package set against the configured archives produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosureReport {
@@ -207,13 +223,17 @@ pub struct ClosureReport {
     pub installed: Option<usize>,
     /// Every dependency the resolution refused, in the order it met them.
     pub refusals: Vec<Refusal>,
+    /// Every pair of packages the resolution would select that clash, in the order it
+    /// met them.
+    pub conflicts: Vec<Conflict>,
 }
 
 impl ClosureReport {
-    /// Whether the package set closes — every dependency of everything it names is
-    /// satisfiable from the archives this build resolves against.
+    /// Whether the package set closes. Every dependency of everything it names is
+    /// satisfiable from the archives this build resolves against. Nothing it would
+    /// select clashes with anything else it would select.
     pub fn is_complete(&self) -> bool {
-        self.refusals.is_empty()
+        self.refusals.is_empty() && self.conflicts.is_empty()
     }
 }
 
@@ -229,15 +249,17 @@ impl ClosureReport {
 /// stopped before the first `.deb`. So this costs what [`available`] costs plus the
 /// closure, and answers before any node has compiled.
 ///
-/// A refused resolve is reported, not raised: the refusals *are* the answer, and a
-/// caller wants all of them rather than the first. Anything else that goes wrong is
-/// still an error, whether an unreachable mirror or an unverifiable release. That is a
-/// failure to ask the question rather than an answer to it.
+/// A refused resolve is reported, not raised: the refusals and conflicts *are* the
+/// answer, and a caller wants all of them rather than the first. Anything else that goes
+/// wrong is still an error, whether an unreachable mirror or an unverifiable release.
+/// That is a failure to ask the question rather than an answer to it.
 ///
 /// # Errors
 ///
 /// [`EngineError::Bootstrap`] when the archives cannot be configured, or when the
-/// release or an index cannot be fetched or verified.
+/// release or an index cannot be fetched or verified. Also when the resolution is
+/// refused without naming a refusal or a conflict, since a report could not tell that
+/// from a set that closes.
 pub fn closure(
     ib: ImageBuild,
     archive: &Archive,
@@ -245,30 +267,40 @@ pub fn closure(
     apt_sources: &[AptRepo],
     names: &[String],
 ) -> Result<ClosureReport, EngineError> {
-    /// Collects the refusals a resolution reports on its way to failing.
+    /// Collects the refusals and conflicts a resolution reports on its way to failing.
     ///
     /// The events and the error contain the same set, and neither is a summary of the
-    /// other — but only the events keep the three fields apart, so they are what this
-    /// reads.
+    /// other — but only the events keep the fields apart, so they are what this reads.
     #[derive(Default)]
     struct Refused {
         refusals: Vec<Refusal>,
+        conflicts: Vec<Conflict>,
     }
 
     impl DebianObserver for Refused {
         fn progress(&mut self, event: DebianEvent<'_>) {
-            if let DebianEvent::Unsatisfiable {
-                requirement,
-                required_by,
-                reason,
-                ..
-            } = event
-            {
-                self.refusals.push(Refusal {
+            match event {
+                DebianEvent::Unsatisfiable {
+                    requirement,
+                    required_by,
+                    reason,
+                    ..
+                } => self.refusals.push(Refusal {
                     requirement: requirement.to_string(),
                     required_by: required_by.to_string(),
                     reason: reason.to_string(),
-                });
+                }),
+                DebianEvent::Conflict {
+                    stated_by,
+                    relation,
+                    against,
+                    ..
+                } => self.conflicts.push(Conflict {
+                    stated_by: stated_by.to_string(),
+                    relation: relation.to_string(),
+                    against: against.to_string(),
+                }),
+                _ => {}
             }
         }
     }
@@ -297,13 +329,48 @@ pub fn closure(
         Ok(plan) => Ok(ClosureReport {
             installed: Some(plan.packages.len()),
             refusals: refused.refusals,
+            conflicts: refused.conflicts,
         }),
         // The resolver's own refusal, already collected above as events. Reported rather
-        // than raised, so the caller renders the list.
-        Err(DebianError::Resolve { .. }) => Ok(ClosureReport {
-            installed: None,
-            refusals: refused.refusals,
-        }),
+        // than raised, so the caller renders the list. One that named nothing is raised:
+        // as a report it would read as a set that closes.
+        Err(DebianError::Resolve { .. })
+            if !refused.refusals.is_empty() || !refused.conflicts.is_empty() =>
+        {
+            Ok(ClosureReport {
+                installed: None,
+                refusals: refused.refusals,
+                conflicts: refused.conflicts,
+            })
+        }
         Err(other) => Err(fail("resolve the recipe's package set")(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clash between two packages leaves nothing missing, so a report holding one and
+    /// no refusal must still read as a set that does not close.
+    #[test]
+    fn a_conflict_alone_keeps_the_closure_incomplete() {
+        let closes = ClosureReport {
+            installed: Some(212),
+            refusals: Vec::new(),
+            conflicts: Vec::new(),
+        };
+        assert!(closes.is_complete());
+
+        let clashes = ClosureReport {
+            installed: None,
+            refusals: Vec::new(),
+            conflicts: vec![Conflict {
+                stated_by: "exim4-daemon-light 4.98-1".into(),
+                relation: "Conflicts: mail-transport-agent".into(),
+                against: "postfix 3.9.1-1".into(),
+            }],
+        };
+        assert!(!clashes.is_complete());
     }
 }

@@ -37,6 +37,9 @@ are fetched at, and by each file's sha256. The hash decides the bytes. The commi
 decides only where they come from. rkbin publishes no tags, so the commit is always on a
 branch, and `verify-sources` reports whether it is still reachable.
 
+A Raspberry Pi's GPU firmware is pinned the same two ways, by a commit resolved from a
+release tag and by each file's sha256.
+
 A commit is only re-fetchable if its remote still advertises it, so pins fall into
 durability classes:
 
@@ -191,7 +194,9 @@ silent. A board that installs Debian's kernel and compiles nothing has no such d
 Snapshot has three modes:
 
 - `off`, the live mirror only.
-- `fallback`, live first, with the snapshot backfilling anything that 404s.
+- `fallback`, live first, with the snapshot backfilling anything that 404s. The live
+  mirror's release is still held to its `Valid-Until`, and only the snapshot's is
+  accepted past it.
 - `pin`, the snapshot only, for a fully deterministic userland.
 
 Capture a timestamp with `--save-snapshot`, and activate a mode with
@@ -428,8 +433,8 @@ What is kept out:
   `KAFLAGS` contain the build's own path map (see [Time and paths](#time-and-paths)) and
   nothing of yours. A flag exported in your shell therefore cannot shape kernel bytes
   that a lock-keyed cache entry claims to reproduce.
-- **Your `openssl`.** The image's first-boot `/etc/shadow` entry is hashed in-process. No
-  host binary sits on the credential path.
+- **Your `openssl`.** A generated first-boot password is hashed in-process, and a
+  supplied hash is written as given. No host binary sits on the credential path.
 
 What is recorded, because it genuinely does reach the image:
 
@@ -571,8 +576,9 @@ What is recorded, because it genuinely does reach the image:
   `--stage image`, writes a provenance manifest whose rows are that run's outputs.
 
   `per_image = true` marks an output that contains the first-boot password: the image,
-  each compressed copy of it, and its file manifest. No rebuild can match those byte for
-  byte. [`reproduce`](#reproducing-a-frozen-image) judges a rebuild against these rows.
+  each compressed copy of it, and its file manifest. A rebuild with a generated password
+  cannot match those byte for byte. [`reproduce`](#reproducing-a-frozen-image) judges a
+  rebuild against these rows.
 - **`[sandbox]`, `[sandbox_env]` and `[[sandbox_mounts]]`** — the posture, the environment
   and the complete mount series every sandboxed build command runs under, as the sandbox
   library resolves them. All three sit outside that library's compatibility promise, so
@@ -742,7 +748,7 @@ to it.
 Three commands read it:
 
 - `reproduce` compares two images through their listings, with the content of
-  `/etc/shadow` set aside.
+  `/etc/shadow` set aside when the password is generated.
 - `diff` reports the files two images differ in, path by path.
 - `verify-image` walks the image's rootfs again, and checks the result against the
   published listing.
@@ -847,16 +853,20 @@ verdict:
 | `missing` | the rebuild wrote no such output |
 | `not comparable` | the two records cannot decide it, and the reason says why |
 
-An output that contains the per-image password never matches byte for byte. The image,
-each compressed copy of it, and its file manifest are that kind. They are judged
-through the two images instead, in two parts:
+An output that contains the first-boot password is judged through the two images rather
+than byte for byte. The image, each compressed copy of it, and its file manifest are that
+kind. The judgment has three parts:
 
 - **The disk.** The partition tables, the `[filesystem]` records and the disk sizes must
   agree.
+- **The password.** The two provenance manifests must record the same source, the same
+  expiry, and for a supplied password, the same hash fingerprint. A different password is
+  reported as one.
 - **The files.** The two [file manifests](#the-rootfs-file-manifest) must agree on every
-  path. The one exception is the content of `/etc/shadow`, which the password splice
-  rewrites. A `/etc/shadow` that is missing, or whose mode or owner moved, is still a
-  difference.
+  path. The one exception is the content of `/etc/shadow` under a generated password,
+  which is drawn per image. When both builds supplied the same hash, `/etc/shadow` is
+  compared like any other file. A `/etc/shadow` that is missing, or whose mode or owner
+  moved, is a difference either way.
 
 A `differs` or a `missing` exits non-zero. `--json` prints the verdicts as one
 `reproduction` record after the build's own event stream.
@@ -883,10 +893,12 @@ mechanical. Freeze fewer and it is reproducible to whatever strength you chose.
 
 ## What is deliberately outside the claim
 
-The per-image first-boot password is unique per build by design. `/etc/shadow` is
-therefore never byte-reproducible, and neither is an output that contains it: the image,
-its compressed copies, and its file manifest. `reproduce` compares those through the
-file manifests, with the content of `/etc/shadow` set aside.
+A generated first-boot password is unique per build by design. `/etc/shadow` is then
+never byte-reproducible, and neither is an output that contains it: the image, its
+compressed copies, and its file manifest. `reproduce` compares those through the file
+manifests, with the content of `/etc/shadow` set aside. A
+[supplied](../access.md#supplying-your-own-password) hash is the same in every image,
+with no date in its line, so `/etc/shadow` is then part of what `reproduce` compares.
 
 The package install itself leaves no record of when it ran. The provisioning library,
 ferroday-cage, removes `/var/log/dpkg.log`, `/var/log/alternatives.log` and

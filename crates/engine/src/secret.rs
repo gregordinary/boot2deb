@@ -1,13 +1,14 @@
 //! Per-image build secrets.
 //!
-//! The shipped image's default account gets a **unique per built image** first-boot
-//! password. It is generated here from the kernel CSPRNG (`/dev/urandom`), so there
-//! is no guessable root-capable login on the network before the forced change
-//! (`passwd -e`). This is side-effecting (it reads the RNG), hence in the engine
-//! rather than the pure core.
+//! Unless the config supplies a hash, the shipped image's default account gets a
+//! **unique per built image** first-boot password. It is generated here from the kernel
+//! CSPRNG (`/dev/urandom`), so there is no guessable root-capable login on
+//! the network before the forced change (`passwd -e`). This is side-effecting (it reads
+//! the RNG), hence in the engine rather than the pure core.
 //!
 //! A fresh secret per build deliberately places the rootfs `/etc/shadow` outside the
-//! byte-reproducibility claim. The package content-pin is unaffected.
+//! byte-reproducibility claim. The package content-pin is unaffected. A supplied hash is
+//! the same in every image, so it leaves `/etc/shadow` reproducible.
 //!
 //! Expiry forces the *operator* to replace the password. It does not hold off anyone
 //! else, since a login against an expired account is allowed to set the new password.
@@ -20,6 +21,7 @@
 //! depend on which host built it.
 
 use crate::error::EngineError;
+use boot2deb_core::model::{FirstBootPassword, PasswordSource};
 use sha_crypt::{PasswordHasher, ShaCrypt};
 use std::fs::File;
 use std::io::Read;
@@ -53,9 +55,9 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), EngineError> {
 /// Each symbol encodes log2(56) ≈ 5.81 bits, so the length the config resolved to
 /// *is* the entropy statement. Fails only if the CSPRNG cannot be read.
 ///
-/// `len` comes from
-/// [`ResolvedImage::first_boot_password_length`](boot2deb_core::model::ResolvedImage::first_boot_password_length),
-/// which resolution has already bounded — so this imposes no minimum of its own. It has
+/// `len` comes from a generated
+/// [`PasswordSource`](boot2deb_core::model::PasswordSource::Generated), whose length
+/// resolution has already bounded — so this imposes no minimum of its own. It has
 /// no business second-guessing a validated config value, and a second, quieter bound
 /// here would be a place for the two to disagree.
 pub fn generate_password(len: usize) -> Result<String, EngineError> {
@@ -114,6 +116,42 @@ pub(crate) fn crypt_password(pass: &str) -> Result<String, EngineError> {
         });
     }
     Ok(hash)
+}
+
+/// The first-boot credential an assembled image gets: the hash spliced into its
+/// `/etc/shadow`, and the plaintext when the build drew the password itself.
+#[derive(Debug)]
+pub(crate) struct FirstBootSecret {
+    /// The crypt hash for the account's shadow line.
+    pub(crate) hash: String,
+    /// The generated password, for the image's credential document. `None` for a
+    /// supplied hash, whose plaintext the build never sees.
+    pub(crate) password: Option<String>,
+}
+
+/// The credential for one assembled image under the resolved `password`.
+///
+/// A generated source draws a fresh password of its resolved length and hashes it, so
+/// every image a build or a press assembles gets its own. A supplied source passes the
+/// operator's hash through as given: resolution already checked its shape
+/// ([`CryptHash::parse`](boot2deb_core::crypthash::CryptHash::parse)), and the image has
+/// to hold the string the config names, byte for byte.
+pub(crate) fn first_boot_secret(
+    password: &FirstBootPassword,
+) -> Result<FirstBootSecret, EngineError> {
+    match &password.source {
+        PasswordSource::Generated { length } => {
+            let plain = generate_password(*length as usize)?;
+            Ok(FirstBootSecret {
+                hash: crypt_password(&plain)?,
+                password: Some(plain),
+            })
+        }
+        PasswordSource::Supplied { hash } => Ok(FirstBootSecret {
+            hash: hash.shadow_field().to_string(),
+            password: None,
+        }),
+    }
 }
 
 /// Write `contents` to `path` readable and writable by its owner only, replacing any file
@@ -257,6 +295,38 @@ mod tests {
             generate_password(len).unwrap(),
             generate_password(len).unwrap()
         );
+    }
+
+    /// A generated source draws a password of its length and a hash the supplied-hash
+    /// check would also admit. A supplied source passes the operator's hash through as
+    /// given and draws nothing, so there is no plaintext to write anywhere.
+    #[test]
+    fn the_first_boot_secret_follows_the_resolved_source() {
+        use boot2deb_core::crypthash::CryptHash;
+        let generated = first_boot_secret(&FirstBootPassword {
+            source: PasswordSource::Generated { length: 14 },
+            expire: true,
+        })
+        .unwrap();
+        let plain = generated.password.as_deref().unwrap();
+        assert_eq!(plain.len(), 14);
+        assert!(
+            CryptHash::parse(&generated.hash).is_ok(),
+            "{}",
+            generated.hash
+        );
+
+        const HASH: &str =
+            "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+        let supplied = first_boot_secret(&FirstBootPassword {
+            source: PasswordSource::Supplied {
+                hash: CryptHash::parse(HASH).unwrap(),
+            },
+            expire: false,
+        })
+        .unwrap();
+        assert_eq!(supplied.hash, HASH);
+        assert!(supplied.password.is_none());
     }
 
     /// The hash the image's `/etc/shadow` contains: `sha512crypt`, salted per call,

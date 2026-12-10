@@ -17,8 +17,9 @@
 //! - Which build points a change reaches ([`affected`]).
 //! - The rules a produced `.deb` is held to ([`debcheck`]), and the record of how the
 //!   newest build of a point ended ([`buildrecord`]).
-//! - What each stage of a point last published ([`inventory`]), and the private
-//!   first-boot credential document ([`credential`]).
+//! - What each stage of a point last published ([`inventory`]), the private
+//!   first-boot credential document ([`credential`]), and the check on a supplied
+//!   first-boot password hash ([`crypthash`]).
 //! - Source-pin durability form ([`sources`]), and re-pin ref selection ([`repin`]).
 //! - The upgrade survey's comparison ([`outdated`]), over the tag spellings
 //!   [`version`] parses.
@@ -37,6 +38,7 @@ pub mod buildpoint;
 pub mod buildrecord;
 pub mod chromeos;
 pub mod credential;
+pub mod crypthash;
 pub mod datavolume;
 pub mod datetime;
 pub mod debcheck;

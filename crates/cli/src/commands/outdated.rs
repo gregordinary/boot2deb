@@ -15,7 +15,8 @@
 //! Every pin a lock holds is surveyed against the listing its upstream gives
 //! ([`Source`]):
 //!
-//! - A git source, against the refs its remote advertises.
+//! - A git source, against the refs its remote advertises. A Raspberry Pi's GPU
+//!   firmware is one: its ref is a release tag of the firmware repository.
 //! - An rkbin blob, against the files of its upstream directory at the head of its ref.
 //! - A pool `.deb`, against its pool directory's index.
 //! - A .NET SDK, against its channel's releases.
@@ -29,7 +30,7 @@
 //! [`boot2deb_core::outdated`], which is pure — all the deciding is there, and this
 //! module fetches and prints.
 
-use crate::config::source_axes;
+use crate::config::{source_axes, GPU_FIRMWARE_AXIS};
 use crate::render::{print_columns, short};
 use boot2deb_core::model::Overrides;
 use boot2deb_core::outdated::{
@@ -262,7 +263,8 @@ fn judge(source: &Source, fetched: Option<&std::result::Result<Fetched, String>>
 struct Pin {
     /// Recipe the pin belongs to.
     recipe: String,
-    /// Axis name (`kernel`, `u-boot`, `patches`, `kmod:<name>`, `rkbin:atf`, …).
+    /// Axis name (`kernel`, `u-boot`, `patches`, `kmod:<name>`, `rkbin:atf`,
+    /// `gpu-firmware`, …).
     axis: String,
     /// Where it is surveyed against.
     source: Source,
@@ -531,8 +533,9 @@ fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
         unknown
     );
     let behind_kind = |kind: &str| {
-        rows.iter()
-            .any(|r| r.upgrade.is_behind() && r.pin.source.kind() == kind)
+        rows.iter().any(|r| {
+            r.upgrade.is_behind() && r.pin.source.kind() == kind && r.pin.axis != GPU_FIRMWARE_AXIS
+        })
     };
     if behind_kind("git") {
         // `update` re-pins per axis, and an omitted flag preserves the previous
@@ -540,6 +543,16 @@ fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
         println!(
             "re-pin one axis at a time, e.g. `boot2deb update <recipe> --kernel-ref <tag>`; \
              `boot2deb verify-patches` first if the move leaves a series' declared envelope."
+        );
+    }
+    if rows
+        .iter()
+        .any(|r| r.upgrade.is_behind() && r.pin.axis == GPU_FIRMWARE_AXIS)
+    {
+        println!(
+            "a newer GPU firmware release is taken by naming its tag as the ref of the SoC \
+             layer's [gpu_firmware.upstream]; `boot2deb update` then pins it with each file's \
+             sha256."
         );
     }
     if behind_kind("tree-file") {
@@ -755,6 +768,71 @@ mod tests {
             by_axis("dotnet-sdk:jellyfin"),
             Source::DotnetSdk { .. }
         ));
+    }
+
+    /// A Raspberry Pi's GPU firmware is a git pin at a release tag, surveyed against
+    /// the repository its SoC layer names, with the release and commit its lock pins.
+    #[test]
+    fn the_gpu_firmware_is_collected_as_a_release_tag_pin() {
+        let root = crate::testsupport::repo_root();
+        let recipe = "raspberrypi-zero-w/forky";
+        let lock = root.lock(recipe).unwrap();
+        let gpu = lock.gpu_firmware.as_ref().unwrap();
+        let pins = collect(&root, recipe).unwrap();
+        let firmware = pins
+            .iter()
+            .find(|p| p.axis == GPU_FIRMWARE_AXIS)
+            .expect("the GPU firmware is surveyed");
+        assert_eq!(
+            firmware.source,
+            Source::Git {
+                url: gpu.source.clone(),
+                reference: gpu.reference.clone(),
+                commit: gpu.commit.clone(),
+            }
+        );
+        assert!(!pins.iter().any(|p| p.axis.starts_with("rkbin")));
+
+        let rk1 = collect(&root, "turing-rk1/forky").unwrap();
+        assert!(!rk1.iter().any(|p| p.axis == GPU_FIRMWARE_AXIS));
+    }
+
+    /// The firmware repository's `1.YYYYMMDD` release tags order by date, so a newer
+    /// release reads as behind, naming the newest tag and the commit it points at.
+    /// Every release is its own line, and a ref of another spelling is no candidate.
+    #[test]
+    fn a_newer_gpu_firmware_release_reads_as_behind() {
+        let pinned = Source::Git {
+            url: "https://example.invalid/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: "a".repeat(40),
+        };
+        let tag = |name: &str, sha: char| LsRef {
+            sha: sha.to_string().repeat(40),
+            name: name.into(),
+        };
+        let listed = |refs: Vec<LsRef>| Ok(Fetched::Refs(refs));
+        let current = listed(vec![
+            tag("refs/tags/1.20260801", 'b'),
+            tag("refs/tags/1.20260915", 'a'),
+            tag("refs/heads/master", 'c'),
+            tag("refs/heads/stable", 'a'),
+        ]);
+        assert_eq!(judge(&pinned, Some(&current)), Upgrade::Current);
+
+        let moved = listed(vec![
+            tag("refs/tags/1.20260915", 'a'),
+            tag("refs/tags/1.20261020", 'd'),
+            tag("refs/tags/1.20261103", 'e'),
+            tag("refs/tags/raspberrypi-kernel_1.20261201-1", 'f'),
+        ]);
+        let Upgrade::Behind { line, latest } = judge(&pinned, Some(&moved)) else {
+            panic!("expected behind");
+        };
+        assert_eq!(line, None);
+        assert_eq!(latest.tag, "1.20261103");
+        assert_eq!(latest.commit, Some("e".repeat(40)));
+        assert_eq!(latest.count, 2);
     }
 
     #[test]

@@ -30,16 +30,22 @@ grep -q "^root='$root'$" "$work/hook" \
 
 # Stubs for the commands that would touch the real system. Each records its call in
 # $calls and reads its scenario from STUB_* variables. The seed partition is found on
-# root's disk and "mounted" by copying the case's seed.txt into the hook's mount point.
+# root's disk, by its GPT name or, with STUB_TABLE=dos, by its FAT label, and
+# "mounted" by copying the case's seed.txt into the hook's mount point.
 cat > "$stubs/findmnt" <<'S'
 #!/bin/sh
 echo /dev/mmcblk0p2
 S
 cat > "$stubs/lsblk" <<'S'
 #!/bin/sh
-case "$1" in
-    -lnspo) printf '/dev/mmcblk0p2 part\n/dev/mmcblk0 disk\n' ;;
-    -lnpo)  printf '/dev/mmcblk0 \n/dev/mmcblk0p1 b2d-seed\n/dev/mmcblk0p2 rootfs\n' ;;
+case "$1 $2:$STUB_TABLE" in
+    "-lnspo path,type:"*) printf '/dev/mmcblk0p2 part\n/dev/mmcblk0 disk\n' ;;
+    "-dno pttype:dos")    echo dos ;;
+    "-dno pttype:"*)      echo gpt ;;
+    "-lnpo path,partlabel:gpt")
+        printf '/dev/mmcblk0 \n/dev/mmcblk0p1 b2d-seed\n/dev/mmcblk0p2 rootfs\n' ;;
+    "-lnpo path,label:dos")
+        printf '/dev/mmcblk0 \n/dev/mmcblk0p1 BOOT\n/dev/mmcblk0p2 B2D-SEED\n/dev/mmcblk0p3 rootfs\n' ;;
     *)      exit 99 ;;
 esac
 S
@@ -135,7 +141,7 @@ run() {
     (
         export STUB_SEED="$work/seed.txt" STUB_ROOT="$root" STUB_CALLS="$calls" \
             STUB_STAGED="$work/staged.yaml" STUB_NETPLAN_REFUSES='' STUB_APPLY_REFUSES='' \
-            STUB_DHCPCD_REFUSES=''
+            STUB_DHCPCD_REFUSES='' STUB_TABLE=gpt
         for kv; do export "$kv"; done
         PATH="$stubs:$PATH" sh "$work/hook" > "$work/out" 2>&1
     ) || rc=$?
@@ -280,6 +286,10 @@ check "a bad static_ip does not stop the hostname" called "hostnamectl set-hostn
 check "  ...or /etc/hosts" line_in etc/hosts "127.0.1.1${tab}rk1-07"
 check "  ...or the SSH key" line_in home/user/.ssh/authorized_keys "$ed25519"
 check "  ...and is itself not applied" absent "$seeded"
+
+run nm "hostname=zero-w-07" STUB_TABLE=dos
+check "on an MBR disk the seed is the volume labelled B2D-SEED" \
+    called "hostnamectl set-hostname zero-w-07"
 
 run netplan "hostname=rk1_07
 static_ip=192.168.1.50/24"

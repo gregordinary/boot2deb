@@ -219,8 +219,8 @@ fn read_entries<R: Read + Seek>(
         let index = u32::try_from(i + 1).expect("bounded by MAX_ENTRIES");
         let entry = TableEntry {
             index,
-            type_guid: guid(&raw[0..16]).hyphenated().to_string(),
-            part_guid: guid(&raw[16..32]).hyphenated().to_string(),
+            part_type: guid(&raw[0..16]).hyphenated().to_string(),
+            partuuid: guid(&raw[16..32]).hyphenated().to_string(),
             first_lba: le64(raw, 32),
             last_lba: le64(raw, 40),
             flags: le64(raw, 48),
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(table.entries[1].name, "rootfs");
         assert_eq!(table.entries[1].flags, 1 << 2);
         assert_eq!(
-            table.entries[1].type_guid,
+            table.entries[1].part_type,
             "0fc63daf-8483-4772-8e79-3d69d8477de4"
         );
         check_backup(&mut dev, len, &table).unwrap();

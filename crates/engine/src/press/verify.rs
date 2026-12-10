@@ -1,6 +1,6 @@
 //! Verify a written image file. It re-reads what was written and holds it to the
-//! digest computed during the write. It then re-reads the partition table and holds
-//! it to the one the source artifact contains.
+//! digest computed during the write. It then re-reads the partition table, a GPT or an
+//! MBR, and holds it to the one the source artifact contains.
 //!
 //! The two checks catch different faults with the same symptom. One is a truncated
 //! copy, from a filesystem that ran out of space mid-write. The other is a table
@@ -11,7 +11,7 @@
 //! An image written to a medium larger than itself contains its *backup* GPT at the
 //! image's end rather than the medium's. Every tool reports that until first boot
 //! moves it, and it is not a fault. Both reads therefore judge the primary table
-//! only, which is the one the backup is reconstructed from.
+//! only, which is the one the backup is reconstructed from. An MBR has no backup.
 
 use crate::blobs::hex;
 use crate::error::EngineError;
@@ -22,28 +22,29 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Sectors the primary GPT occupies (protective MBR + header + entry array), and
-/// so the prefix a table comparison needs.
+/// so the prefix a table comparison needs. An MBR is the first of them.
 const GPT_PREFIX_BYTES: usize = 34 * 512;
 
 /// One partition entry as the table comparison sees it: the fields the firmware and
-/// the kernel act on. The partition GUID is deliberately included, because on
-/// depthcharge it is how the booted slot knows itself. The attribute word contains
-/// the boot selection.
+/// the kernel act on, from a GPT or an MBR. The PARTUUID is deliberately included,
+/// because on depthcharge it is how the booted slot knows itself. The flags contain the
+/// boot selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableEntry {
     /// Entry index (1-based).
     pub index: u32,
-    /// Entry label.
+    /// Entry label. Empty under an MBR, which has none.
     pub name: String,
     /// First LBA.
     pub first_lba: u64,
     /// Last LBA (inclusive).
     pub last_lba: u64,
-    /// Type GUID, lowercase hyphenated.
-    pub type_guid: String,
-    /// Partition GUID, lowercase hyphenated.
-    pub part_guid: String,
-    /// The 64-bit attribute word.
+    /// The entry's type: a GPT type GUID, lowercase hyphenated, or an MBR type byte as
+    /// `0x` and two lowercase hex digits.
+    pub part_type: String,
+    /// The PARTUUID, as [`PartUuid`](crate::image::PartUuid) spells it.
+    pub partuuid: String,
+    /// A GPT entry's 64-bit attribute word, or an MBR entry's status byte.
     pub flags: u64,
 }
 
@@ -101,12 +102,12 @@ pub fn verify_digest(
     Ok(())
 }
 
-/// The partition table the image itself plans: its primary GPT, parsed from the
-/// (decompressed) head of the artifact.
+/// The partition table the image itself plans: its primary GPT or its MBR, parsed from
+/// the (decompressed) head of the artifact.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] when the artifact contains no readable primary
+/// [`EngineError::ImageVerifyTable`] when the artifact contains no readable primary
 /// table, which a `-boot.img` legitimately does not. The caller skips the table
 /// comparison for an artifact this refuses.
 pub fn planned_table(artifact: &Path) -> Result<Vec<TableEntry>, EngineError> {
@@ -117,42 +118,33 @@ pub fn planned_table(artifact: &Path) -> Result<Vec<TableEntry>, EngineError> {
     )
 }
 
-/// The whole-image size the artifact's own GPT states. The backup header sits on
-/// the image's last LBA, so `backup_lba + 1` sectors *is* the image. That is how
-/// large a medium the pressed file needs, read without decompressing anything past
-/// the table.
+/// The whole-image size the artifact's own table states. A GPT's backup header sits
+/// on the image's last LBA, so `backup_lba + 1` sectors *is* the image. An MBR image
+/// ends with its last partition. That is how large a medium the pressed file needs,
+/// read without decompressing anything past the table.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] when the artifact has no readable primary
+/// [`EngineError::ImageVerifyTable`] when the artifact has no readable primary
 /// table — a `-boot.img`, which states no size.
 pub fn planned_image_bytes(artifact: &Path) -> Result<u64, EngineError> {
     let prefix = decompressed_prefix(artifact, GPT_PREFIX_BYTES)?;
     let len = prefix.len() as u64;
-    let table = crate::image::gptread::read_primary(&mut std::io::Cursor::new(prefix), len)
-        .map_err(|detail| EngineError::ImageVerifyGpt {
-            target: artifact.display().to_string(),
-            detail,
-        })?;
-    table
-        .header
-        .other_lba
-        .checked_add(1)
-        .and_then(|sectors| sectors.checked_mul(512))
-        .ok_or_else(|| EngineError::ImageVerifyGpt {
-            target: artifact.display().to_string(),
-            detail: format!(
-                "the primary GPT header places its backup at LBA {}, past any disk",
-                table.header.other_lba
-            ),
-        })
+    let fail = |detail| EngineError::ImageVerifyTable {
+        target: artifact.display().to_string(),
+        detail,
+    };
+    crate::image::table::read_primary(&mut std::io::Cursor::new(prefix), len)
+        .map_err(fail)?
+        .stated_bytes()
+        .map_err(fail)
 }
 
 /// The partition table `target` actually contains, read back from the medium.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] when no valid primary table comes back — after
+/// [`EngineError::ImageVerifyTable`] when no valid primary table comes back — after
 /// a write that placed one, that is a verification failure, not a formatting
 /// choice.
 pub fn read_back_table(target: &Path) -> Result<Vec<TableEntry>, EngineError> {
@@ -164,7 +156,7 @@ pub fn read_back_table(target: &Path) -> Result<Vec<TableEntry>, EngineError> {
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] naming the first entry that differs.
+/// [`EngineError::ImageVerifyTable`] naming the first entry that differs.
 pub fn compare_tables(
     target: &str,
     planned: &[TableEntry],
@@ -192,15 +184,15 @@ pub fn compare_tables(
                 read_back.len()
             )
         });
-    Err(EngineError::ImageVerifyGpt {
+    Err(EngineError::ImageVerifyTable {
         target: target.to_string(),
         detail,
     })
 }
 
-/// Parse the primary GPT out of any readable source, with the strict reader the image
-/// gates use. The backup header is expected to be absent or misplaced (see the module
-/// doc) and is not judged.
+/// Parse the primary table out of any readable source, with the strict readers the image
+/// gates use. A GPT's backup header is expected to be absent or misplaced (see the
+/// module doc) and is not judged.
 fn read_table_from<D: Read + Seek>(
     mut device: D,
     name: &str,
@@ -208,9 +200,9 @@ fn read_table_from<D: Read + Seek>(
     let len = device
         .seek(SeekFrom::End(0))
         .map_err(|e| EngineError::io(Path::new(name), e))?;
-    crate::image::gptread::read_primary(&mut device, len)
-        .map(|table| table.entries)
-        .map_err(|detail| EngineError::ImageVerifyGpt {
+    crate::image::table::read_primary(&mut device, len)
+        .map(crate::image::table::Table::into_entries)
+        .map_err(|detail| EngineError::ImageVerifyTable {
             target: name.to_string(),
             detail,
         })
@@ -380,8 +372,8 @@ mod tests {
         let planned = planned_table(&img).unwrap();
         let read_back = read_back_table(&other).unwrap();
         let err = compare_tables("t", &planned, &read_back).unwrap_err();
-        let EngineError::ImageVerifyGpt { detail, .. } = err else {
-            panic!("expected ImageVerifyGpt, got {err}");
+        let EngineError::ImageVerifyTable { detail, .. } = err else {
+            panic!("expected ImageVerifyTable, got {err}");
         };
         assert!(detail.contains("entry 1"), "{detail}");
     }
@@ -395,7 +387,7 @@ mod tests {
         std::fs::write(&img, vec![0u8; 64 * 1024]).unwrap();
         let err = planned_table(&img).unwrap_err();
         assert!(
-            matches!(err, EngineError::ImageVerifyGpt { .. }),
+            matches!(err, EngineError::ImageVerifyTable { .. }),
             "got {err}"
         );
     }

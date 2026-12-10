@@ -1,0 +1,12 @@
+# arches/armv6.toml — invariants shared by every 32-bit Arm v6 target with VFPv2
+# hard-float, such as the BCM2835's ARM1176JZF-S.
+#
+# The rootfs bootstraps as `armhf`, the Debian architecture name Raspbian's ARMv6
+# rebuild publishes under; the kernel builds as ARCH=arm. Debian's own armhf requires
+# ARMv7, so the distro layer's `arches` keeps these boards on Raspbian.
+kernel_arch   = "arm"                    # ARCH= for kbuild
+kbuild_image  = "arch/arm/boot/zImage"   # KBUILD_IMAGE — zImage, not Image
+cross_compile = "arm-linux-gnueabihf-"   # used only when host arch != armhf
+
+# Debian's armhf cross compiler defaults to ARMv7, which the kernel never sees: kbuild
+# passes its own -march for the CPU the configuration selects (ARMv6K here).

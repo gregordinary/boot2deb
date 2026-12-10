@@ -138,10 +138,11 @@ this file would go stale. See [Producing images](../press.md).
 
 boot2deb also emits a **provenance manifest** (a `.provenance.toml`) beside the
 image. It records every source pin, the toolchain, the solved package manifest's
-digest, and the image's initial first-boot password. That document stays with the build.
+digest, and who can reach the image's account. That document stays with the build.
 
 It never ships inside an image. `image.toml` is a deliberately chosen subset of it, with
-the credential left out, along with everything else an image has no business containing.
+the account's access record left out, along with everything else an image has no
+business containing.
 
 Two values that are in the manifest cannot be in `image.toml` even in principle. The
 solved-manifest digest and the package count are *produced by* the rootfs bootstrap.

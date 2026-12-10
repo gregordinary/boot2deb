@@ -361,12 +361,15 @@ pub enum ConfigError {
         what: String,
     },
 
-    /// No layer declares an `[rkbin.upstream]`, or the one declared cannot name a place
-    /// to fetch blobs from.
-    #[error("device '{device}' has no usable [rkbin.upstream]: {why}")]
-    BadRkbinUpstream {
+    /// No layer declares the blob repository a boot method fetches from
+    /// (`[rkbin.upstream]`, `[gpu_firmware.upstream]`), or the one declared cannot name a
+    /// place to fetch blobs from.
+    #[error("device '{device}' has no usable [{table}]: {why}")]
+    BadBlobUpstream {
         /// The device being resolved.
         device: String,
+        /// The TOML table, such as `rkbin.upstream`.
+        table: &'static str,
         /// What is wrong with it.
         why: String,
     },
@@ -1112,25 +1115,43 @@ pub enum ConfigError {
         why: &'static str,
     },
 
-    /// No distro layer lists the suite, so nothing says which archive serves it. The
-    /// fix is a line in the right `distros/<name>.toml`, written by someone who checked
-    /// that archive.
-    #[error("suite '{suite}' is served by no distro layer ({served})")]
+    /// No distro layer lists the suite for the board's architecture, so nothing says
+    /// which archive serves it. The fix is a line in the right `distros/<name>.toml`,
+    /// written by someone who checked that archive.
+    #[error("suite '{suite}' is served for {arch} by no distro layer ({served})")]
     UnknownSuite {
         /// The requested suite.
         suite: String,
-        /// Each distro layer and the suites it serves, for the message.
+        /// The board's architecture.
+        arch: &'static str,
+        /// Each distro layer, its architectures and the suites it serves, for the
+        /// message.
         served: String,
     },
 
-    /// More than one distro layer lists the suite, so the archive it resolves against
-    /// would depend on which file was read first.
-    #[error("suite '{suite}' is listed by more than one distro layer: {distros}")]
+    /// More than one distro layer lists the suite for the board's architecture. The
+    /// archive it resolves against would then depend on which file was read first.
+    #[error("suite '{suite}' is listed for {arch} by more than one distro layer: {distros}")]
     AmbiguousSuite {
         /// The requested suite.
         suite: String,
+        /// The board's architecture.
+        arch: &'static str,
         /// Comma-separated layers that list it.
         distros: String,
+    },
+
+    /// A distro layer's `host_distro` cannot provision the build's host roots.
+    #[error("distro '{distro}' names host distro '{host}', which {why} ('{suite}')")]
+    BadHostDistro {
+        /// The distro layer naming it.
+        distro: String,
+        /// The host distro it names.
+        host: String,
+        /// The suite being built.
+        suite: String,
+        /// Why it is refused, as a phrase completing the message.
+        why: &'static str,
     },
 
     /// A Linux-libre kernel on a distribution whose layer names no free component set.
@@ -1278,6 +1299,40 @@ pub enum ConfigError {
         /// The length a config root that says nothing gets.
         default: u32,
     },
+
+    /// `first_boot_password = "supplied"` with no `first_boot_password_hash` in any
+    /// layer. Refused rather than falling back to a generated password, which would
+    /// leave the operator expecting a password the image does not have.
+    #[error(
+        "first_boot_password is \"supplied\", and no layer sets first_boot_password_hash \
+         — add the hash beside it (`mkpasswd -m yescrypt` or `openssl passwd -6` makes \
+         one), or set first_boot_password = \"generated\""
+    )]
+    MissingPasswordHash,
+
+    /// A `first_boot_password_hash` that is not an accepted crypt hash.
+    ///
+    /// The value is never quoted. It can be a mistyped hash or a plaintext password
+    /// pasted into the wrong key. An error that quoted either puts it in a build log.
+    #[error(
+        "first_boot_password_hash is not usable: {why}. boot2deb accepts yescrypt ($y$) \
+         and sha512crypt ($6$); `mkpasswd -m yescrypt` (package whois) or \
+         `openssl passwd -6` makes one"
+    )]
+    InvalidPasswordHash {
+        /// The rule the value breaks.
+        why: crate::crypthash::CryptHashError,
+    },
+
+    /// A first-boot password length named for a point whose password is supplied. No
+    /// password is drawn there, so the length would change nothing, and a setting that
+    /// changes nothing misleads whoever reads it.
+    #[error(
+        "first_boot_password_length (or --password-length) is set, and this point's \
+         first_boot_password is \"supplied\" — a supplied password has no generated \
+         length; drop the length or set first_boot_password = \"generated\""
+    )]
+    PasswordLengthNotApplicable,
 }
 
 /// `value` truncated to `max` characters with a trailing `…`, for an error message that

@@ -61,11 +61,13 @@ pub const RESERVED_NAME: &str = "Uapi16Manifest";
 
 /// The paths whose content differs between two images built from one lock by design.
 ///
-/// `/etc/shadow` holds the per-image first-boot password, generated fresh for every image
-/// and spliced in after the rootfs is cached. Two builds of one lock that agree everywhere
-/// else have reproduced each other. A comparison of their manifests sets this set aside
-/// to say so. It is a constant rather than a flag, because what the password
-/// splice touches is a property of the build, not of the question.
+/// `/etc/shadow` holds the first-boot password, spliced in after the rootfs is cached.
+/// A generated password is drawn fresh for every image. Two builds of one lock that agree
+/// everywhere else have reproduced each other. A comparison of their manifests sets this
+/// set aside to say so ([`FilesDiff::without_per_image`]). Which paths the password
+/// splice touches is a property of the build, not of the question, hence a constant. A
+/// supplied hash is the same in every image, and `reproduce` then compares the file
+/// instead ([`ShadowRule`](crate::outputs::ShadowRule)).
 ///
 /// Only the content is set aside, the [`PER_IMAGE_FIELDS`]. The splice rewrites the
 /// file's bytes and nothing else. Such a path that appears or disappears is still a

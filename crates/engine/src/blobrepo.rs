@@ -1,20 +1,26 @@
-//! Fetching rkbin blobs from their upstream repository at a pinned commit.
+//! Fetching prebuilt firmware blobs from their upstream repository at a pinned commit.
 //!
-//! The Rockchip blobs are fetched, never stored beside the config. A SoC or device
-//! layer names each file and the repository it comes from ([`RkbinUpstream`]). The
-//! lock's [`BlobsPin`] pins a commit of that repository plus each file's sha256. This
-//! module is the one place those files cross the network:
+//! Firmware blobs are fetched, never stored beside the config: the rkbin files a
+//! Rockchip u-boot packs and the GPU firmware a Raspberry Pi boots through. A layer
+//! names each file and the repository it comes from ([`BlobUpstream`]). The lock pins a
+//! commit of that repository plus each file's sha256
+//! ([`BlobsPin`](boot2deb_core::lock::BlobsPin),
+//! [`GpuFirmwarePin`](boot2deb_core::lock::GpuFirmwarePin)). This module is the one
+//! place those files cross the network:
 //!
 //! - [`resolve`] is `update`'s half. It picks the commit to pin and returns the named
 //!   files' bytes there, for [`blobs::pin`] to hash.
-//! - [`ensure_files`] is the u-boot stage's half. It materializes the lock's files
-//!   into a commit-addressed cache and refuses any whose hash differs from its pin.
+//! - [`ensure_files`] is the build's half. It materializes the lock's files into a
+//!   commit-addressed cache and refuses any whose hash differs from its pin.
+//!   [`gpu_firmware`] is that half for a Raspberry Pi's boot volume, which also stages
+//!   the verified files for the rootfs stage.
 //!
-//! The rkbin repository holds every Rockchip SoC's firmware, well over a hundred
-//! megabytes at one commit. Both halves therefore fetch the commit depth-1 with no
-//! file contents (`--filter=blob:none`), which costs a commit and its trees. They then
-//! read only the named files, which git fetches one object at a time. A server without
-//! partial-clone support sends the whole commit instead: slower, same bytes.
+//! Both repositories are large: rkbin holds every Rockchip SoC's firmware, and
+//! Raspberry Pi's firmware repository every kernel module it has shipped. Both halves
+//! therefore fetch the commit depth-1 with no file contents (`--filter=blob:none`),
+//! which costs a commit and its trees. They then read only the named files, which git
+//! fetches one object at a time. A server without partial-clone support sends the
+//! whole commit instead: slower, same bytes.
 //!
 //! Linux side effects: `git` subprocesses in a scratch repository and writes under the
 //! cache root. Every network call is bounded against a stalled transfer, as every
@@ -24,38 +30,38 @@ use crate::blobs;
 use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
-use boot2deb_core::lock::BlobsPin;
-use boot2deb_core::model::RkbinUpstream;
+use boot2deb_core::lock::Lock;
+use boot2deb_core::model::{BlobUpstream, ResolvedBuild};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 /// The commit `update` pins and the named files' bytes at it, in the order asked for.
 #[derive(Debug)]
 pub struct Resolved {
-    /// The rkbin commit every file was read at.
+    /// The commit every file was read at.
     pub commit: String,
     /// `(filename, bytes)` for each requested file.
     pub files: Vec<(String, Vec<u8>)>,
 }
 
-/// Pick the rkbin commit to pin for `files` and read each one there.
+/// Pick the commit to pin for `files` and read each one there.
 ///
 /// `keep` is the commit the previous lock pinned from this same repository and ref.
 /// It is kept while it still contains every named file, so an `update` that moves an
-/// unrelated axis leaves the rkbin pin where it was. Otherwise the head of
-/// `upstream.git_ref` is pinned. rkbin deletes a blob's older versions when it
-/// publishes a newer one. Following the branch on every update would therefore make
-/// the next blob release fail the update of every recipe still naming the old file.
-/// A `keep` commit the server will not serve falls through to the head too: the
-/// hashes are recomputed from whichever commit is pinned.
+/// unrelated axis leaves the blob pin where it was. Otherwise the head of
+/// `upstream.git_ref` is pinned (the tag's commit, for a tag). rkbin deletes a blob's
+/// older versions when it publishes a newer one. Following the branch on every update
+/// would therefore make the next blob release fail the update of every recipe still
+/// naming the old file. A `keep` commit the server will not serve falls through to the
+/// head too: the hashes are recomputed from whichever commit is pinned.
 ///
 /// # Errors
 ///
-/// [`EngineError::RkbinFileMissing`] when the pinned commit lacks a named file: the
-/// layer names a file rkbin has deleted, and `outdated` lists what it has now.
+/// [`EngineError::BlobFileMissing`] when the pinned commit lacks a named file: the
+/// layer names a file the repository has deleted, or misspells one.
 /// [`EngineError::GitFailed`] or [`EngineError::GitSpawn`] when the fetch fails.
 pub fn resolve(
-    upstream: &RkbinUpstream,
+    upstream: &BlobUpstream,
     keep: Option<&str>,
     files: &[&str],
 ) -> Result<Resolved, EngineError> {
@@ -74,8 +80,10 @@ pub fn resolve(
     scratch.read_all(upstream, &head, files)
 }
 
-/// Make the files `pin` names available under `cache_root/<commit>/` and return that
-/// directory, ready for [`blobs::verify_to`].
+/// Make the files `pins` name, each `"<file>@sha256:<hex>"` at `commit`, available
+/// under `cache_root/<commit>/` and return that directory, ready for
+/// [`blobs::verify_to`]. `label` names the blob set in log lines (`rkbin`,
+/// `gpu firmware`).
 ///
 /// The cache is durable and commit-addressed. A file is written there only after its
 /// bytes hash to the pin, through a temp sibling of the writer's own and an atomic
@@ -84,72 +92,119 @@ pub fn resolve(
 /// re-hashed and reused without touching the network, and a damaged one is fetched
 /// again. A build that names one more file of the same commit fetches only that file.
 ///
-/// `dir` is the resolved `[rkbin.upstream].dir` the files live in, and `upstream` the
-/// resolved upstream, whose URL the drift gate has already held equal to
-/// `pin.source`.
+/// `upstream` is the resolved upstream the files live in, whose URL the drift gate has
+/// already held equal to the lock's source.
 ///
 /// # Errors
 ///
 /// - [`EngineError::BlobPinMalformed`] for a pin not in `"<file>@sha256:<hex>"` form.
-/// - [`EngineError::RkbinFileMissing`] when the commit lacks a named file.
+/// - [`EngineError::BlobFileMissing`] when the commit lacks a named file.
 /// - [`EngineError::BlobMismatch`] when the fetched bytes differ from the pin.
 /// - A git or I/O error from the fetch or the cache write.
 pub fn ensure_files(
-    pin: &BlobsPin,
-    upstream: &RkbinUpstream,
+    label: &str,
+    commit: &str,
+    pins: &[&str],
+    upstream: &BlobUpstream,
     cache_root: &Path,
     step: &Step,
 ) -> Result<PathBuf, EngineError> {
-    let dest = cache_root.join(&pin.commit);
-    let wanted: Vec<(&str, &str)> = [
-        pin.atf.as_deref(),
-        Some(pin.tpl.as_str()),
-        pin.bl32.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|p| {
-        blobs::parse_pin(p).ok_or_else(|| EngineError::BlobPinMalformed { pin: p.to_string() })
-    })
-    .collect::<Result<_, _>>()?;
+    let dest = cache_root.join(commit);
+    let wanted: Vec<(&str, &str)> = pins
+        .iter()
+        .map(|p| {
+            blobs::parse_pin(p).ok_or_else(|| EngineError::BlobPinMalformed { pin: p.to_string() })
+        })
+        .collect::<Result<_, _>>()?;
     let absent: Vec<(&str, &str)> = wanted
         .into_iter()
         .filter(|(file, hex)| !cached(&dest.join(file), hex))
         .collect();
     if absent.is_empty() {
         step.log(format!(
-            "rkbin: reusing cached blobs at {}",
-            short(&pin.commit)
+            "{label}: reusing cached blobs at {}",
+            short(commit)
         ));
         return Ok(dest);
     }
     std::fs::create_dir_all(&dest).map_err(|s| EngineError::io(&dest, s))?;
     crate::gc::sweep_stale_temps(&dest);
     step.log(format!(
-        "rkbin: fetching {} from {} at {}",
+        "{label}: fetching {} from {} at {}",
         absent
             .iter()
             .map(|(f, _)| *f)
             .collect::<Vec<_>>()
             .join(", "),
-        pin.source,
-        short(&pin.commit)
+        upstream.git,
+        short(commit)
     ));
     let scratch = Scratch::new()?;
-    scratch.fetch_commit(upstream, &pin.commit)?;
+    scratch.fetch_commit(upstream, commit)?;
     let names: Vec<&str> = absent.iter().map(|(f, _)| *f).collect();
-    if let Some(file) = scratch.missing(&pin.commit, &upstream.dir, &names)?.first() {
-        return Err(missing(upstream, &pin.commit, file));
+    if let Some(file) = scratch.missing(commit, &upstream.dir, &names)?.first() {
+        return Err(missing(upstream, commit, file));
     }
     for (file, expected) in absent {
-        let bytes = scratch.read(&pin.commit, &upstream.dir, file)?;
+        let bytes = scratch.read(commit, &upstream.dir, file)?;
         publish(&dest, file, expected, &bytes)?;
     }
-    step.log(format!(
-        "rkbin: verified and cached at {}",
-        short(&pin.commit)
-    ));
+    step.log(format!("{label}: verified and cached at {}", short(commit)));
     Ok(dest)
+}
+
+/// An `rpi-firmware` build's GPU firmware: fetched at the lock's commit into
+/// `cache_root` ([`ensure_files`]), then verified again and copied into `stage_dir`.
+/// Returns one path per file the SoC names, in that order, which is what the rootfs
+/// stage takes
+/// ([`RootfsOptions::gpu_firmware`](crate::rootfs::RootfsOptions::gpu_firmware)).
+/// Empty under any other boot method.
+///
+/// The staged copies are the bytes that were hashed, so a cache file replaced after
+/// the check is not what the rootfs stage reads ([`blobs::verify_to`]).
+///
+/// # Errors
+///
+/// [`EngineError::MissingPin`] when the lock pins no GPU firmware, or no file the SoC
+/// names. Otherwise what [`ensure_files`] and [`blobs::verify_to`] return.
+pub fn gpu_firmware(
+    build: &ResolvedBuild,
+    lock: &Lock,
+    cache_root: &Path,
+    stage_dir: &Path,
+    step: &Step,
+) -> Result<Vec<PathBuf>, EngineError> {
+    let Some(rpi) = build.boot.rpi_firmware() else {
+        return Ok(Vec::new());
+    };
+    let unpinned = || EngineError::MissingPin {
+        what: "gpu_firmware",
+        stage: "rootfs",
+    };
+    let pin = lock.gpu_firmware.as_ref().ok_or_else(unpinned)?;
+    let pins = rpi
+        .gpu_firmware
+        .files
+        .iter()
+        .map(|name| {
+            pin.files
+                .iter()
+                .map(String::as_str)
+                .find(|p| blobs::parse_pin(p).is_some_and(|(file, _)| file == name))
+                .ok_or_else(unpinned)
+        })
+        .collect::<Result<Vec<&str>, _>>()?;
+    let dir = ensure_files(
+        "gpu firmware",
+        &pin.commit,
+        &pins,
+        &rpi.gpu_firmware.upstream,
+        cache_root,
+        step,
+    )?;
+    pins.iter()
+        .map(|p| blobs::verify_to(&dir, p, stage_dir))
+        .collect()
 }
 
 /// Publish `bytes` as `dir/file` once they hash to `expected`, the pin's hex digest.
@@ -212,8 +267,8 @@ fn cached(path: &Path, hex: &str) -> bool {
 }
 
 /// The error for a named file the commit does not contain.
-fn missing(upstream: &RkbinUpstream, commit: &str, file: &str) -> EngineError {
-    EngineError::RkbinFileMissing {
+fn missing(upstream: &BlobUpstream, commit: &str, file: &str) -> EngineError {
+    EngineError::BlobFileMissing {
         file: file.to_string(),
         dir: upstream.dir.clone(),
         repo: upstream.git.clone(),
@@ -234,13 +289,13 @@ struct Scratch {
 impl Scratch {
     fn new() -> Result<Self, EngineError> {
         let tmp = tempfile::Builder::new()
-            .prefix("boot2deb-rkbin-")
+            .prefix("boot2deb-blobs-")
             .tempdir()
             .map_err(|s| EngineError::io(&std::env::temp_dir(), s))?;
         let scratch = Scratch { tmp };
         scratch.git(
             &["init", "-q"],
-            "init a scratch repository for rkbin",
+            "init a scratch repository for blobs",
             false,
         )?;
         Ok(scratch)
@@ -278,10 +333,10 @@ impl Scratch {
         let mut args = vec!["fetch", "--quiet", "--filter=blob:none"];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--end-of-options", url, rev]);
-        self.git(&args, &format!("fetch rkbin {rev} from {url}"), true)?;
+        self.git(&args, &format!("fetch {rev} from {url}"), true)?;
         let out = self.git(
             &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-            "read the fetched rkbin commit",
+            "read the fetched blob commit",
             false,
         )?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -291,7 +346,7 @@ impl Scratch {
     /// (GitHub does) takes one depth-1 fetch. One that does not is asked for the
     /// whole history of the upstream's ref, still without file contents, and the
     /// commit must be in it.
-    fn fetch_commit(&self, upstream: &RkbinUpstream, commit: &str) -> Result<(), EngineError> {
+    fn fetch_commit(&self, upstream: &BlobUpstream, commit: &str) -> Result<(), EngineError> {
         if self
             .fetch(&upstream.git, commit, &["--depth", "1"])
             .is_ok_and(|got| got == commit)
@@ -301,7 +356,7 @@ impl Scratch {
         self.fetch(&upstream.git, &upstream.git_ref, &[])?;
         self.git(
             &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-            &format!("find rkbin commit {commit} in {} history", upstream.git_ref),
+            &format!("find commit {commit} in {} history", upstream.git_ref),
             false,
         )
         .map(drop)
@@ -318,7 +373,7 @@ impl Scratch {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
         let out = self.git(
             &["ls-tree", "--end-of-options", commit, "--", &prefix],
-            &format!("list {prefix} at rkbin {commit}"),
+            &format!("list {prefix} at {commit}"),
             false,
         )?;
         let listing = String::from_utf8_lossy(&out.stdout);
@@ -342,18 +397,14 @@ impl Scratch {
     fn read(&self, commit: &str, dir: &str, file: &str) -> Result<Vec<u8>, EngineError> {
         let path = format!("{commit}:{}/{file}", dir.trim_end_matches('/'));
         Ok(self
-            .git(
-                &["cat-file", "blob", &path],
-                &format!("read rkbin {path}"),
-                true,
-            )?
+            .git(&["cat-file", "blob", &path], &format!("read {path}"), true)?
             .stdout)
     }
 
     /// Read every file, which [`missing`](Self::missing) has already found present.
     fn read_all(
         &self,
-        upstream: &RkbinUpstream,
+        upstream: &BlobUpstream,
         commit: &str,
         files: &[&str],
     ) -> Result<Resolved, EngineError> {
@@ -372,6 +423,7 @@ impl Scratch {
 mod tests {
     use super::*;
     use crate::event::Event;
+    use boot2deb_core::lock::{BlobsPin, GpuFirmwarePin};
     use std::process::Command;
 
     /// Run git in `dir`, asserting success, and return trimmed stdout.
@@ -392,14 +444,14 @@ mod tests {
 
     /// An rkbin-shaped origin: `bin/rk35/` holding the given files, one commit per
     /// call to [`commit`]. It serves partial clones and commits by id, as GitHub does.
-    fn origin(dir: &Path) -> RkbinUpstream {
+    fn origin(dir: &Path) -> BlobUpstream {
         std::fs::create_dir_all(dir.join("bin/rk35")).unwrap();
         git_in(dir, &["init", "-q", "-b", "master"]);
         git_in(dir, &["config", "user.email", "t@t"]);
         git_in(dir, &["config", "user.name", "t"]);
         git_in(dir, &["config", "uploadpack.allowFilter", "true"]);
         git_in(dir, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        RkbinUpstream {
+        BlobUpstream {
             git: format!("file://{}", dir.display()),
             git_ref: "master".into(),
             dir: "bin/rk35".into(),
@@ -420,7 +472,7 @@ mod tests {
         git_in(dir, &["rev-parse", "HEAD"])
     }
 
-    fn lock_pin(up: &RkbinUpstream, commit: &str, tpl: &str, bytes: &[u8]) -> BlobsPin {
+    fn lock_pin(up: &BlobUpstream, commit: &str, tpl: &str, bytes: &[u8]) -> BlobsPin {
         BlobsPin {
             source: up.git.clone(),
             reference: up.git_ref.clone(),
@@ -466,11 +518,11 @@ mod tests {
 
         // A file the head no longer has is named in the error.
         match resolve(&up, None, &["bl31_v1.elf"]) {
-            Err(EngineError::RkbinFileMissing { file, commit, .. }) => {
+            Err(EngineError::BlobFileMissing { file, commit, .. }) => {
                 assert_eq!(file, "bl31_v1.elf");
                 assert_eq!(commit, second);
             }
-            other => panic!("expected RkbinFileMissing, got {other:?}"),
+            other => panic!("expected BlobFileMissing, got {other:?}"),
         }
     }
 
@@ -486,19 +538,115 @@ mod tests {
         let pin = lock_pin(&up, &first, "ddr.bin", b"ddr");
 
         // A historical commit, fetched by id; only the named file is materialized.
-        let dir = ensure_files(&pin, &up, &cache, &Step::start(&sink, "t")).unwrap();
+        let dir = ensure_files(
+            "rkbin",
+            &pin.commit,
+            &[pin.tpl.as_str()],
+            &up,
+            &cache,
+            &Step::start(&sink, "t"),
+        )
+        .unwrap();
         assert_eq!(dir, cache.join(&first));
         assert_eq!(std::fs::read(dir.join("ddr.bin")).unwrap(), b"ddr");
         assert!(!dir.join("other.bin").exists());
 
         // A hit reads no network: the origin is gone and the call still succeeds.
         std::fs::remove_dir_all(&o).unwrap();
-        let again = ensure_files(&pin, &up, &cache, &Step::start(&sink, "t")).unwrap();
+        let again = ensure_files(
+            "rkbin",
+            &pin.commit,
+            &[pin.tpl.as_str()],
+            &up,
+            &cache,
+            &Step::start(&sink, "t"),
+        )
+        .unwrap();
         assert_eq!(again, dir);
 
         // A damaged cache entry is not trusted: it is fetched again, which now fails.
         std::fs::write(dir.join("ddr.bin"), b"damaged").unwrap();
-        assert!(ensure_files(&pin, &up, &cache, &Step::start(&sink, "t")).is_err());
+        assert!(ensure_files(
+            "rkbin",
+            &pin.commit,
+            &[pin.tpl.as_str()],
+            &up,
+            &cache,
+            &Step::start(&sink, "t")
+        )
+        .is_err());
+    }
+
+    /// The GPU firmware comes back in the order the SoC names it, whatever order the
+    /// lock lists its pins in, each a verified copy in the stage directory. A board on
+    /// another boot method has none, and a lock without the pin is named.
+    #[test]
+    fn gpu_firmware_stages_the_files_the_soc_names_in_its_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o = tmp.path().join("firmware");
+        let up = origin(&o);
+        let mut build = boot2deb_core::resolve_recipe(
+            &crate::test_support::repo_root(),
+            "raspberrypi-zero-w/forky",
+            &boot2deb_core::Overrides::default(),
+        )
+        .unwrap();
+        let boot2deb_core::model::ResolvedBoot::RpiFirmware(rpi) = &mut build.boot else {
+            panic!("the Zero W boots through the GPU firmware");
+        };
+        rpi.gpu_firmware.upstream = up.clone();
+        let named = rpi.gpu_firmware.files.clone();
+        let mut files: Vec<(&str, Vec<u8>)> = named
+            .iter()
+            .map(|name| (name.as_str(), format!("{name} bytes").into_bytes()))
+            .collect();
+        let c = {
+            let mut all: Vec<(&str, &[u8])> =
+                files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+            all.push(("start_x.elf", b"not named"));
+            commit(&o, &all)
+        };
+        files.reverse();
+        let mut lock = crate::test_support::rk1_lock();
+        lock.gpu_firmware = Some(GpuFirmwarePin {
+            source: up.git.clone(),
+            reference: up.git_ref.clone(),
+            commit: c.clone(),
+            files: files.iter().map(|(n, b)| blobs::pin(n, b)).collect(),
+        });
+        let sink = |_e: Event| {};
+        let step = Step::start(&sink, "t");
+        let cache = tmp.path().join("cache");
+        let stage = tmp.path().join("stage");
+
+        let staged = gpu_firmware(&build, &lock, &cache, &stage, &step).unwrap();
+        let names: Vec<&str> = staged
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, named);
+        for path in &staged {
+            assert!(path.starts_with(&stage));
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                format!("{name} bytes").into_bytes()
+            );
+        }
+        assert!(!cache.join(&c).join("start_x.elf").exists());
+
+        let rk1 = crate::test_support::rk1_build();
+        assert!(gpu_firmware(&rk1, &lock, &cache, &stage, &step)
+            .unwrap()
+            .is_empty());
+        lock.gpu_firmware = None;
+        assert!(matches!(
+            gpu_firmware(&build, &lock, &cache, &stage, &step),
+            Err(EngineError::MissingPin {
+                what: "gpu_firmware",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -511,7 +659,14 @@ mod tests {
         let sink = |_e: Event| {};
         let pin = lock_pin(&up, &c, "ddr.bin", b"what the lock expects");
         assert!(matches!(
-            ensure_files(&pin, &up, &cache, &Step::start(&sink, "t")),
+            ensure_files(
+                "rkbin",
+                &pin.commit,
+                &[pin.tpl.as_str()],
+                &up,
+                &cache,
+                &Step::start(&sink, "t")
+            ),
             Err(EngineError::BlobMismatch { .. })
         ));
         // Nothing unverified is left for a later build to trust.

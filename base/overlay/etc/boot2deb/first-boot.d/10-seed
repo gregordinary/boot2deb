@@ -1,5 +1,6 @@
 #!/bin/sh
-# Apply the per-unit seed (PARTLABEL=b2d-seed): a FAT volume holding seed.txt
+# Apply the per-unit seed (PARTLABEL=b2d-seed, or on an MBR disk the FAT volume
+# labelled B2D-SEED): a FAT volume holding seed.txt
 # with `key=value` lines (hostname, authorized_key, wifi_ssid, wifi_psk,
 # static_ip). `boot2deb press`/`boot2deb seed` write it, and an operator can
 # edit it from any laptop before first boot.
@@ -34,11 +35,17 @@ export LC_ALL
 # link names whichever of the two udev saw last, and this unit would take the
 # other one's hostname and keys. `lsblk -s` walks from the root up through
 # any device-mapper layer to the disk that holds it. `findmnt -v` names the
-# device alone, without the `[/subvolume]` suffix a btrfs root adds to it.
+# device alone, without the `[/subvolume]` suffix a btrfs root adds to it. An
+# MBR names no partition, so there the seed is the partition whose FAT volume
+# has the label `press` and `seed` give it.
 rootdev=$(findmnt -nvo SOURCE /) || exit 0
 disk=$(lsblk -lnspo path,type "$rootdev" | awk '$2 == "disk" { print $1; exit }')
 [ -n "$disk" ] || exit 0
-dev=$(lsblk -lnpo path,partlabel "$disk" | awk '$2 == "b2d-seed" { print $1; exit }')
+if [ "$(lsblk -dno pttype "$disk")" = dos ]; then
+    dev=$(lsblk -lnpo path,label "$disk" | awk '$2 == "B2D-SEED" { print $1; exit }')
+else
+    dev=$(lsblk -lnpo path,partlabel "$disk" | awk '$2 == "b2d-seed" { print $1; exit }')
+fi
 [ -n "$dev" ] || exit 0
 
 mnt=$(mktemp -d) || exit 0

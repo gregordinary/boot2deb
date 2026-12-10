@@ -48,6 +48,8 @@ pub(crate) enum SectionArg {
     Sources,
     /// rkbin blob pins.
     Blobs,
+    /// GPU firmware file pins, by file name.
+    GpuFirmware,
     /// Pre-built `.deb`s from outside the suite's archive, by URL or path.
     ExtraDebs,
     /// What built each side, and the archive state it resolved against.
@@ -112,6 +114,9 @@ pub(crate) fn run(
     }
     if wanted(SectionArg::Blobs) {
         quiet &= section("blobs", &report.blobs, |c| print_blobs(c));
+    }
+    if wanted(SectionArg::GpuFirmware) {
+        quiet &= section("gpu firmware", &report.gpu_firmware, |c| print_blobs(c));
     }
     if wanted(SectionArg::ExtraDebs) {
         quiet &= section("extra debs", &report.extra_debs, |c| print_extra_debs(c));
@@ -530,6 +535,8 @@ fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
     rows
 }
 
+/// The blob pins that moved, one `from -> to` row each: the rkbin pins by role, the GPU
+/// firmware by file name.
 fn print_blobs(changes: &[Change]) {
     let rows: Vec<Vec<String>> = changes.iter().map(|c| vec![arrow(c)]).collect();
     print_columns(&rows);
@@ -682,5 +689,14 @@ mod tests {
             }),
             "aaaaaaaaaaaa -> bbbbbbbbbbbb"
         );
+    }
+
+    /// The GPU firmware is a section of its own, selected as `--section gpu-firmware`
+    /// beside the rkbin `blobs`.
+    #[test]
+    fn the_gpu_firmware_section_is_selectable_by_name() {
+        let name = |s: SectionArg| s.to_possible_value().unwrap().get_name().to_owned();
+        assert_eq!(name(SectionArg::GpuFirmware), "gpu-firmware");
+        assert!(SectionArg::from_str("gpu-firmware", false) == Ok(SectionArg::GpuFirmware));
     }
 }

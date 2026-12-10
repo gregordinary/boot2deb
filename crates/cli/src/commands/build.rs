@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::fsutil::absolutize;
 use crate::render::{
-    emit_artifact, note, print_event_at, print_event_json, short, Verbosity, LABEL_WIDTH,
+    emit_artifact, emit_credential, note, print_event_at, print_event_json, short, Verbosity,
 };
 use crate::timing::Timeline;
 use crate::workdir::mark_work_dir;
@@ -416,10 +416,10 @@ fn run_point(
     // artifact dir before the compile stages publish into it. No-op when the
     // dir does not exist yet.
     boot2deb_engine::gc::sweep_stale_temps(&out_dir);
-    let rkbin_cache = crate::config::rkbin_cache(root);
+    let blob_cache = crate::config::blob_cache(root);
     let blobs = match &args.blobs_dir {
         Some(dir) => uboot::BlobSource::Dir(dir),
-        None => uboot::BlobSource::Fetch(&rkbin_cache),
+        None => uboot::BlobSource::Fetch(&blob_cache),
     };
     // Which compile nodes this build even has. Both are properties of the resolved
     // build, not of the stage flags: a distro-package kernel is installed from the
@@ -610,6 +610,7 @@ fn run_point(
     // `dpkg-shlibdeps` reading the libraries present at build time, which is only correct
     // at the target's architecture. It is `None` for a build that resolves no image
     // suite, which is also a build whose stages never ask for it.
+    let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
     let crate::sandboxes::Roots {
         target: sandbox,
         cross,
@@ -624,6 +625,8 @@ fn run_point(
             // them, must come from the same point-in-time archive their runtime does.
             archive: &archive,
             keyring: keyring.clone(),
+            host_archive: &host_archive,
+            host_keyring: crate::sandboxes::host_keyring(root, &resolved, &keyring)?,
             deb_cache: deb_cache.clone(),
         },
     );
@@ -981,6 +984,7 @@ fn run_point(
                         finished: now_rfc3339(),
                         layout: None,
                         external_rootfs: false,
+                        first_boot_password: None,
                         inputs: Vec::new(),
                         artifacts: published,
                     },
@@ -1165,6 +1169,7 @@ fn run_point(
                     out_dir: &out_dir,
                     work_dir: &work_dir,
                     cache_dir: &cache_dir,
+                    blob_cache: &blob_cache,
                     archive: &archive,
                     keyring: &keyring,
                     toolchain: &toolchain,
@@ -1387,8 +1392,11 @@ fn run_point(
         if !hint.is_empty() {
             // Before the flash commands, because it comes before flashing: a
             // QEMU boot catches a broken userland while the fix is still a
-            // rebuild rather than a reflash-and-serial-console session.
-            println!("\nnext: boot it under QEMU first: boot2deb try {recipe}");
+            // rebuild rather than a reflash-and-serial-console session. Offered only
+            // where `try` can boot the image.
+            if boot2deb_engine::tryboot::can_boot(&resolved.distro, resolved.arch) {
+                println!("\nnext: boot it under QEMU first: boot2deb try {recipe}");
+            }
             println!();
             for line in hint {
                 println!("{line}");
@@ -1471,7 +1479,7 @@ fn write_provenance(
     // directory, whose manifest is not knowable here.
     let (image_manifest, image_plan) = match (&r.state.rootfs_manifest, &r.state.rootfs_plan) {
         (Some(manifest), Some(plan)) => (Some(manifest.clone()), Some(plan.clone())),
-        _ if r.args.rootfs_tar.is_some() || r.state.credential.is_none() => (None, None),
+        _ if r.args.rootfs_tar.is_some() || r.state.password.is_none() => (None, None),
         _ => {
             let inventory = crate::inventory::load(r.out_dir, r.stem)?;
             let entry = crate::inventory::current(
@@ -1499,7 +1507,7 @@ fn write_provenance(
     // access record into one "exactly what went into this image" document for
     // support/security. It contains no secret.
     let prov_path = r.out_dir.join(format!("{}.provenance.toml", r.stem));
-    if r.state.credential.is_some() && image_manifest.is_none() {
+    if r.state.password.is_some() && image_manifest.is_none() {
         // An image was built and no manifest describes it. Any document here belongs to
         // an earlier image; removing it beats leaving one that reads as authoritative.
         if prov_path.exists() {
@@ -1524,7 +1532,7 @@ fn write_provenance(
     // describe does not exist.
     if let (Some(manifest_path), Some(_), Some(filesystem), Some(image_bytes)) = (
         &image_manifest,
-        &r.state.credential,
+        &r.state.password,
         &r.state.rootfs_filesystem,
         r.state.image_bytes,
     ) {
@@ -1726,10 +1734,10 @@ struct BuildState {
     /// The freshly-solved manifest's sha256, set by the rootfs stage — verified against
     /// the committed pin and recorded into the lock by `--save-manifest`.
     solved_manifest_digest: Option<String>,
-    /// The private credential document the image stage wrote for the image this run
-    /// assembled. Its presence is what says this run assembled an image; the password
-    /// in it reaches no other record.
-    credential: Option<PathBuf>,
+    /// The first-boot password the image stage spliced into the image this run
+    /// assembled, as a record: source, expiry, a supplied hash's fingerprint. Its
+    /// presence is what says this run assembled an image.
+    password: Option<boot2deb_core::model::PasswordRecord>,
     /// Which checks the image stage ran over the finished rootfs filesystem — reported
     /// by that stage rather than re-probed here, since one of them depends on a host
     /// tool being present. Recorded in the provenance manifest.
@@ -1826,6 +1834,8 @@ struct RootfsStage<'a> {
     work_dir: &'a std::path::Path,
     /// The durable download cache.
     cache_dir: &'a std::path::Path,
+    /// The commit-addressed firmware blob cache the GPU firmware is fetched into.
+    blob_cache: &'a std::path::Path,
     /// The build's archive: every pocket of its suite at its resolved mirrors.
     archive: &'a boot2deb_engine::Archive,
     /// The distribution's archive keyring.
@@ -1984,11 +1994,29 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
     // toolchain probed above — `None` on a native build, where nothing is
     // interpreted. Bound here so the borrow outlives `opts`.
     let interpreter_id = s.toolchain.qemu_identity();
+    // An rpi-firmware board's GPU firmware, at the lock's commit, verified, for the
+    // rootfs to hold at the boot volume's root. Nothing for any other boot method.
+    let gpu_firmware = match s.resolved.boot.rpi_firmware() {
+        None => Vec::new(),
+        Some(_) => {
+            let step = Step::start(s.sink, "gpu-firmware");
+            let files = boot2deb_engine::blobrepo::gpu_firmware(
+                s.resolved,
+                s.lock,
+                s.blob_cache,
+                &s.work_dir.join("gpu-firmware"),
+                &step,
+            )?;
+            step.finish();
+            files
+        }
+    };
     let opts = rootfs::RootfsOptions {
         repo_debs: &repo_debs,
         overlay_dirs: &overlay_dirs,
         preinstall_overlay_dirs: &preinstall_overlay_dirs,
         boot_config,
+        gpu_firmware: &gpu_firmware,
         image_identity: &system_identity,
         partitions: boot2deb_engine::image::partitions(s.ib, &identity)?,
         out_dir: s.out_dir,
@@ -2044,6 +2072,7 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
             finished: now_rfc3339(),
             layout: None,
             external_rootfs: false,
+            first_boot_password: None,
             inputs: Vec::new(),
             artifacts: vec![
                 crate::inventory::hashed(&artifacts.tar, role::ROOTFS_TAR)?,
@@ -2108,7 +2137,8 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
     // through its inventory entry under the same rule as the tar; a depthcharge board's
     // signed kernel needs nothing here, because it is already inside the rootfs tarball
     // (`depthchargectl` built it there, so the same tool re-signs it on the running
-    // board).
+    // board). An rpi-firmware board's GPU firmware is in the tarball too, under the boot
+    // volume's mount point, where the rootfs stage staged it.
     let payloads = match &s.resolved.boot {
         ResolvedBoot::RockchipRkbin(_) => {
             let entry = crate::inventory::current(
@@ -2128,7 +2158,7 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some((paths.remove(0), paths.remove(0)))
         }
-        ResolvedBoot::Depthcharge(_) => None,
+        ResolvedBoot::Depthcharge(_) | ResolvedBoot::RpiFirmware(_) => None,
     };
     // Matched on the resolved boot method, not on a boolean, so adding a third
     // method is a compile error here rather than a silent route into the wrong arm.
@@ -2141,6 +2171,7 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
         }
         (ResolvedBoot::RockchipRkbin(_), None) => unreachable!("payloads resolved above"),
         (ResolvedBoot::Depthcharge(_), _) => image::BootPayload::Depthcharge,
+        (ResolvedBoot::RpiFirmware(_), _) => image::BootPayload::RpiFirmware,
     };
     let opts = image::ImageOptions {
         rootfs_tar: &rootfs_tar,
@@ -2189,41 +2220,53 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     s.state.flashables = crate::nextstep::flashables(&artifacts.output, &artifacts.compressed);
 
-    // The per-image first-boot password: unique per build, expired so it must be changed
-    // at first login. It goes to one private file beside the image and nowhere else,
-    // since this stream, the provenance manifest and the inventory are records made to
-    // be shared. The note names the file, not the secret.
+    // The first-boot password. A generated one, unique per build, goes to one private
+    // file beside the image and nowhere else, since this stream, the provenance manifest
+    // and the inventory are records made to be shared. The event names the file, not the
+    // secret. A supplied one has no file, since the operator holds the password. A
+    // document an earlier generated build left under the same name would sit beside an
+    // image it does not open, so it goes before the stage publishes.
+    let password = s.ib.image.first_boot_password.record();
     let credential = s
         .out_dir
         .join(boot2deb_core::credential::credential_name(s.stem));
-    let image_name = rootfs_image
-        .file_name()
-        .and_then(|n| n.to_str())
-        .expect("the image node names its images");
-    boot2deb_engine::secret::write_private(
-        &credential,
-        boot2deb_core::credential::FirstBootCredential::new(
-            image_name,
-            &s.ib.image.user,
-            &artifacts.password,
-        )
-        .to_toml()
-        .as_bytes(),
-    )?;
-    note(
-        s.json,
-        s.verbosity,
-        s.sink,
-        "image",
-        format!(
-            "{:<width$}: {} (user {}, readable by you only; the password is expired — \
-             change it at first login)",
-            "first-boot pw",
-            credential.display(),
-            s.ib.image.user,
-            width = LABEL_WIDTH
-        ),
-    );
+    let written = match &artifacts.password {
+        Some(plain) => {
+            let image_name = rootfs_image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("the image node names its images");
+            boot2deb_engine::secret::write_private(
+                &credential,
+                boot2deb_core::credential::FirstBootCredential::new(
+                    image_name,
+                    &s.ib.image.user,
+                    plain,
+                    password.expires,
+                )
+                .to_toml()
+                .as_bytes(),
+            )?;
+            Some(credential.as_path())
+        }
+        None => {
+            if crate::fsutil::remove_if_present(&credential)? {
+                note(
+                    s.json,
+                    s.verbosity,
+                    s.sink,
+                    "image",
+                    format!(
+                        "removed {}: an earlier build's password, which this image, built \
+                         with a supplied one, does not have",
+                        credential.display()
+                    ),
+                );
+            }
+            None
+        }
+    };
+    emit_credential(s.sink, "image", &s.ib.image.user, &password, written);
 
     // The stage's inventory entry, written last: the images by role, each container with
     // the disk it holds, and the listing.
@@ -2270,12 +2313,13 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
             finished: now_rfc3339(),
             layout: Some(s.resolved.layout),
             external_rootfs: s.args.rootfs_tar.is_some(),
+            first_boot_password: Some(password.clone()),
             inputs,
             artifacts: published,
         },
     )?;
 
-    s.state.credential = Some(credential);
+    s.state.password = Some(password);
     s.state.rootfs_verified_with = artifacts.rootfs_verified_with;
     s.state.rootfs_filesystem = Some(artifacts.rootfs_filesystem);
     s.state.image_bytes = Some(artifacts.image_bytes);

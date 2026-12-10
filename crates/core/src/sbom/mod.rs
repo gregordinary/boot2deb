@@ -53,8 +53,8 @@ pub enum ComponentKind {
     /// A pinned source tree the build compiled from. Not *in* the image. The image
     /// was generated from it.
     Source,
-    /// A boot blob consumed by the boot chain (rkbin ATF / TPL / BL32),
-    /// identified by its sha256 rather than by a version.
+    /// A boot blob consumed by the boot chain (rkbin ATF / TPL / BL32, or a Raspberry
+    /// Pi's GPU firmware), identified by its sha256 rather than by a version.
     Blob,
     /// A pre-built `.deb` pulled from outside the Debian mirror and content-pinned by
     /// sha256.
@@ -210,32 +210,46 @@ impl Sbom {
                 relation: Relation::GeneratedFrom,
             });
         }
+        // Every blob pin, with the repository it was fetched from and what to call it.
+        // The rkbin blobs and the GPU firmware are both a commit of a repository plus
+        // each file's hash, so both become the one kind of component.
+        let mut blob_pins: Vec<(&String, &str, &str, String)> = Vec::new();
         if let Some(blobs) = &manifest.blobs {
             let pins = [blobs.atf.as_ref(), Some(&blobs.tpl), blobs.bl32.as_ref()];
-            for (i, pin) in pins.into_iter().flatten().enumerate() {
-                // A blob pin is `"<file>@sha256:<hex>"`; a malformed one would be a
-                // hand-edited manifest, and the whole pin is then the name so nothing
-                // is silently dropped from the document.
-                let (file, digest) = match pin.rsplit_once("@sha256:") {
-                    Some((file, digest)) => (file, Some(digest.to_string())),
-                    None => (pin.as_str(), None),
-                };
-                components.push(Component {
-                    id: format!("Blob-{i}"),
-                    name: file.to_string(),
-                    version: None,
-                    kind: ComponentKind::Blob,
-                    purl: None,
-                    sha256: digest,
-                    sha512: None,
-                    download: Some(format!("git+{}@{}", blobs.source, blobs.commit)),
-                    description: Some(format!(
-                        "Rockchip boot blob, fetched from rkbin at {}",
-                        blobs.commit
-                    )),
-                    relation: Relation::Contains,
-                });
+            let about = format!("Rockchip boot blob, fetched from rkbin at {}", blobs.commit);
+            for pin in pins.into_iter().flatten() {
+                blob_pins.push((pin, &blobs.source, &blobs.commit, about.clone()));
             }
+        }
+        if let Some(gpu) = &manifest.gpu_firmware {
+            let about = format!(
+                "Raspberry Pi GPU firmware {}, fetched at {}",
+                gpu.reference, gpu.commit
+            );
+            for pin in &gpu.files {
+                blob_pins.push((pin, &gpu.source, &gpu.commit, about.clone()));
+            }
+        }
+        for (i, (pin, source, commit, about)) in blob_pins.into_iter().enumerate() {
+            // A blob pin is `"<file>@sha256:<hex>"`; a malformed one would be a
+            // hand-edited manifest, and the whole pin is then the name so nothing is
+            // silently dropped from the document.
+            let (file, digest) = match pin.rsplit_once("@sha256:") {
+                Some((file, digest)) => (file, Some(digest.to_string())),
+                None => (pin.as_str(), None),
+            };
+            components.push(Component {
+                id: format!("Blob-{i}"),
+                name: file.to_string(),
+                version: None,
+                kind: ComponentKind::Blob,
+                purl: None,
+                sha256: digest,
+                sha512: None,
+                download: Some(format!("git+{source}@{commit}")),
+                description: Some(about),
+                relation: Relation::Contains,
+            });
         }
         for (i, deb) in manifest.extra_debs.iter().enumerate() {
             let name = deb
@@ -747,6 +761,68 @@ pub(crate) mod tests {
         let purl = plain.purl.as_deref().expect("a package has a purl");
         assert!(!purl.contains("upstream="), "{purl}");
         assert_eq!(plain.description, None);
+    }
+
+    /// A Raspberry Pi's GPU firmware files are blobs like the rkbin ones: each named by
+    /// its file, identified by its sha256, and downloaded from the firmware repository
+    /// at the pinned commit. The image's boot volume holds them, so the image contains
+    /// them.
+    #[test]
+    fn gpu_firmware_files_are_blob_components() {
+        let mut m = manifest();
+        m.blobs = None;
+        m.gpu_firmware = Some(crate::provenance::GpuFirmwareProvenance {
+            source: "https://github.com/raspberrypi/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: "6".repeat(40),
+            files: ["bootcode.bin", "start.elf"]
+                .iter()
+                .map(|f| format!("{f}@sha256:{}", "7".repeat(64)))
+                .collect(),
+        });
+        let sbom = Sbom::from_provenance(
+            &m,
+            &packages(),
+            &sources(),
+            &[],
+            "rpi",
+            "2026-08-05T00:00:00Z",
+        );
+        let blobs: Vec<&Component> = sbom
+            .components
+            .iter()
+            .filter(|c| c.kind == ComponentKind::Blob)
+            .collect();
+        assert_eq!(
+            blobs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["bootcode.bin", "start.elf"]
+        );
+        for blob in &blobs {
+            assert_eq!(blob.sha256.as_deref(), Some("7".repeat(64).as_str()));
+            assert_eq!(
+                blob.download.as_deref(),
+                Some(
+                    format!(
+                        "git+https://github.com/raspberrypi/firmware.git@{}",
+                        "6".repeat(40)
+                    )
+                    .as_str()
+                )
+            );
+            assert!(blob.description.as_deref().unwrap().contains("1.20260915"));
+            assert_eq!(blob.relation, Relation::Contains);
+        }
+
+        // Beside rkbin blobs the ids still count on, so neither set reuses one.
+        m.blobs = manifest().blobs;
+        let both = Sbom::from_provenance(&m, &[], &sources(), &[], "x", "2026-08-05T00:00:00Z");
+        let ids: Vec<&str> = both
+            .components
+            .iter()
+            .filter(|c| c.kind == ComponentKind::Blob)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["Blob-0", "Blob-1", "Blob-2", "Blob-3"]);
     }
 
     #[test]

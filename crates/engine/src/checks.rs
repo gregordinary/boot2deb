@@ -13,11 +13,13 @@
 //! lock names rather than a fact about the machine. What is asked of the host is what
 //! no root can provide:
 //!
-//! - **Every build:** unprivileged user namespaces. Each root a build provisions is
-//!   bootstrapped and entered in-process through the ferroday-cage library, which
-//!   needs the capability and no binary at all. That covers the OS rootfs, the
-//!   target-arch build sandbox, the host-arch cross root and the packaging root. No
-//!   `dpkg`, no `fakeroot`, no external sandbox helper.
+//! - **Every build:** unprivileged user namespaces, and a seccomp filter. Each root a
+//!   build provisions is bootstrapped and entered in-process through the ferroday-cage
+//!   library, which needs the capability and no binary at all. That covers the OS
+//!   rootfs, the target-arch build sandbox, the host-arch cross root and the packaging
+//!   root. No `dpkg`, no `fakeroot`, no external sandbox helper. Every launch into one
+//!   holds a network namespace of its own and installs the library's network filter,
+//!   which is a seccomp program.
 //! - **A build that compiles**
 //!   ([`compiles_from_source`](boot2deb_core::model::ResolvedBuild::compiles_from_source)):
 //!   host `git` and an unprivileged **overlay**. `git` clones the pinned trees and
@@ -243,8 +245,8 @@ pub fn tool_checks(needs: &ToolNeeds) -> Vec<Check> {
 ///
 /// Membership is decided by one question: does the answer change with the recipe? Host
 /// `git` does (a board installing Debian's kernel and booting its own firmware clones
-/// nothing), so it is not here. Unprivileged user namespaces do not. Every build
-/// provisions at least one Debian root through them. That root is the userland its
+/// nothing), so it is not here. Unprivileged user namespaces and seccomp do not. Every
+/// build provisions at least one Debian root through them. That root is the userland its
 /// `.deb`s are compiled in, the one whose `dpkg` archives them, or the one that
 /// becomes the image. None of that needs a binary on the host.
 ///
@@ -269,9 +271,9 @@ pub fn host_checks_on(_host: HostInfo) -> Vec<Check> {
     // ferroday-cage — the *OS* rootfs that becomes the image ([`crate::rootfs`]), the
     // target-arch *build sandbox*, the host-arch *cross root* and the *packaging root*
     // ([`crate::sandbox`]) — so none of them needs a binary of its own. What all four
-    // need is unprivileged user namespaces, and that is the one thing every build
-    // requires of every host.
-    vec![userns_check()]
+    // need is unprivileged user namespaces, and a launch into any of them installs a
+    // seccomp filter. Those two are what every build requires of every host.
+    vec![userns_check(), seccomp_check()]
 }
 
 /// [`tool_checks`] against an explicit host.
@@ -522,6 +524,40 @@ fn userns_blocker_detail() -> String {
         .to_string()
 }
 
+/// Whether this process can install the seccomp filter every sandbox launch installs.
+///
+/// Every launch, whether a maintainer script the rootfs bootstrap runs or a build step
+/// in a build root, holds a network namespace of its own. ferroday-cage closes the
+/// routes out of the host that such a namespace does not cover with a seccomp filter,
+/// and a launch whose filter cannot be installed fails. So a kernel built without
+/// `CONFIG_SECCOMP_FILTER`, or a seccomp policy this process already runs under that
+/// refuses the `seccomp` syscall, as a container runtime's profile can, fails every
+/// build.
+///
+/// The probe is the library's
+/// [`seccomp_available`](ferroday_cage::host::seccomp_available). It forks a child that
+/// installs the filter a launch installs, so it answers what a launch would meet rather
+/// than what the kernel was configured with.
+fn seccomp_check() -> Check {
+    let status = if ferroday_cage::host::seccomp_available() {
+        CheckStatus::Present("a launch's network filter installs".into())
+    } else {
+        CheckStatus::Missing(
+            "cannot install a seccomp filter: the kernel lacks CONFIG_SECCOMP_FILTER, or a \
+             seccomp policy this process runs under refuses the `seccomp` syscall, as a \
+             container runtime's profile can; build outside the container, or under a \
+             profile that allows `seccomp`"
+                .into(),
+        )
+    };
+    Check {
+        name: "seccomp filter".into(),
+        purpose: "the network filter every sandbox launch installs",
+        required: true,
+        status,
+    }
+}
+
 /// Whether an unprivileged overlay can be established with its upper layer on the
 /// filesystem hosting `uppers` — what a build root is rooted on.
 ///
@@ -751,6 +787,26 @@ mod tests {
         }
     }
 
+    /// The seccomp probe answers for this host either way, and its answer decides
+    /// whether a build can start: a host that cannot install the filter blocks, with a
+    /// remedy, rather than failing at the first launch.
+    #[test]
+    fn the_seccomp_check_blocks_exactly_when_the_filter_cannot_install() {
+        let check = seccomp_check();
+        assert!(check.required, "every launch installs the filter");
+        match &check.status {
+            CheckStatus::Present(_) => assert!(!check.is_blocking()),
+            CheckStatus::Missing(remedy) => {
+                assert!(check.is_blocking());
+                assert!(remedy.contains("seccomp"), "names the capability: {remedy}");
+            }
+        }
+        assert_eq!(
+            matches!(check.status, CheckStatus::Present(_)),
+            ferroday_cage::host::seccomp_available()
+        );
+    }
+
     /// The RK1 shape: compiles a kernel, a bootloader and the media-accel stack, and
     /// assembles an image.
     fn compiling_build() -> ToolNeeds {
@@ -824,6 +880,7 @@ mod tests {
             [
                 "git",
                 "user namespaces",
+                "seccomp filter",
                 "unprivileged overlay",
                 "tar",
                 "cp",
@@ -835,6 +892,25 @@ mod tests {
             "the host requirement list is a documented claim; a new entry belongs in \
              docs/src/getting-started.md too"
         );
+    }
+
+    /// Whether `name` names `tool` as a whole word: `libssl-dev` names `libssl`, and
+    /// `seccomp filter` does not name `cc`.
+    fn names_tool(name: &str, tool: &str) -> bool {
+        name.match_indices(tool).any(|(at, _)| {
+            let before = name[..at].chars().next_back();
+            let after = name[at + tool.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    }
+
+    #[test]
+    fn a_tool_is_named_as_a_whole_word() {
+        assert!(names_tool("libssl-dev", "libssl"));
+        assert!(names_tool("python3-setuptools", "setuptools"));
+        assert!(names_tool("dpkg-deb", "dpkg-deb"));
+        assert!(!names_tool("seccomp filter", "cc"));
+        assert!(!names_tool("gcc", "cc"));
     }
 
     #[test]
@@ -880,7 +956,7 @@ mod tests {
             "fakeroot",
         ] {
             assert!(
-                !checks.iter().any(|c| c.name.contains(gone)),
+                !checks.iter().any(|c| names_tool(&c.name, gone)),
                 "{gone} is a package of a provisioned root, not a host requirement"
             );
         }
@@ -943,6 +1019,12 @@ mod tests {
                 .iter()
                 .any(|c| c.name.contains("user namespace") && c.required),
             "every build requires unprivileged user namespaces"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "seccomp filter" && c.required),
+            "every launch installs a seccomp filter"
         );
         // The overlay each compile root layers its stage's build-deps on is the one host
         // capability beyond those namespaces, and it belongs to compiling rather than to
@@ -1016,13 +1098,15 @@ mod tests {
         //
         // It is also the case that makes "boot2deb needs no dpkg-family host" a plain
         // claim rather than a technicality: for this recipe the whole host list is
-        // `tar`, `cp`, user namespaces, and — on a host that cannot run armhf — qemu.
+        // `tar`, `cp`, user namespaces, seccomp, and — on a host that cannot run armhf —
+        // qemu.
         // The tail is the two optional entries — the ext4 cross-check and the `try`
         // emulator — which block nothing.
         assert_eq!(
             check_names(&assembling_build()),
             [
                 "user namespaces",
+                "seccomp filter",
                 "tar",
                 "cp",
                 "qemu-arm-static",

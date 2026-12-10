@@ -1,10 +1,11 @@
-//! rkbin blob hashing and verification.
+//! Firmware blob hashing and verification.
 //!
-//! Blobs (the ATF/BL31 ELF, DDR TPL and OP-TEE BL32) are read through a
-//! `(filename, sha256)` key. `boot2deb update` records each as a lock pin
-//! `"<filename>@sha256:<hex>"` ([`pin`]) from the bytes [`rkbin`](crate::rkbin)
-//! fetched. The u-boot build [`verify`]s the file it reads, fetched or from
-//! `--blobs-dir`, against that pin before consuming it. A swapped or corrupted blob is
+//! Blobs are read through a `(filename, sha256)` key: rkbin's ATF/BL31 ELF, DDR TPL and
+//! OP-TEE BL32, and a Raspberry Pi's GPU firmware. `boot2deb update` records each as a
+//! lock pin `"<filename>@sha256:<hex>"` ([`pin`]) from the bytes
+//! [`blobrepo`](crate::blobrepo) fetched. The u-boot build [`verify`]s the file it
+//! reads, fetched or from `--blobs-dir`, against that pin before consuming it. The
+//! rootfs stage does the same for the GPU firmware. A swapped or corrupted blob is
 //! therefore a typed error rather than a silently different bootloader.
 //!
 //! Hashing is pure-Rust (`sha2`). The pure helpers ([`sha256_hex`], [`parse_pin`]) are

@@ -62,7 +62,7 @@
 //!
 //! Every structure is read by the code that writes it, or by the strict reader that
 //! checks it. [`image::inspect`](boot2deb_engine::image::inspect) reads the tables, the
-//! superblock and the ESP, and [`ProvenanceManifest`] reads the record. The gate
+//! superblock and the boot volume, and [`ProvenanceManifest`] reads the record. The gate
 //! therefore cannot drift from the build by parsing the same bytes differently.
 //!
 //! It needs no root, and changes nothing it verifies. The disk checks read the image by
@@ -72,11 +72,11 @@
 //! package check reads each recorded package's members.
 
 use boot2deb_core::buildrecord::BuildRecord;
-use boot2deb_core::model::Overrides;
+use boot2deb_core::model::{BootVolume, Overrides};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::ProvenanceManifest;
 use boot2deb_core::{resolve_recipe, ConfigRoot};
-use boot2deb_engine::image::inspect::{self, EspReport, RawImage};
+use boot2deb_engine::image::inspect::{self, RawImage, VolumeReport};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -401,46 +401,57 @@ fn verify_point(
         ok: lengths_agree && !raw.is_empty(),
     });
 
-    // 6. Both copies of the partition table, read strictly: the primary validates, and
-    //    the backup sits on the disk's last LBA and agrees with it.
+    // 6. The partition table the boot method writes, read strictly: the primary
+    //    validates, and a GPT's backup sits on the disk's last LBA and agrees with it.
+    let ib = build.as_image().expect("an image build has its image half");
+    let ids = boot2deb_engine::image::part_uuids(ib, &identity)?;
+    let want_table = build.boot.partition_table();
     let table = inspect::read_table(&raw);
     checks.push(Check {
-        what: "gpt",
+        what: "partition table",
         detail: match &table {
             Err(e) => e.to_string(),
+            Ok(t) if t.kind != want_table => {
+                format!(
+                    "the disk's partition table is {}, and the boot method writes {want_table}",
+                    t.kind
+                )
+            }
             Ok(t) => match &t.backup {
-                Ok(()) => format!(
-                    "{} entries; the backup on the last LBA agrees with the primary",
+                None => format!("{}, {} entries", t.kind, t.entries.len()),
+                Some(Ok(())) => format!(
+                    "{}, {} entries; the backup on the last LBA agrees with the primary",
+                    t.kind,
                     t.entries.len()
                 ),
-                Err(why) => why.clone(),
+                Some(Err(why)) => why.clone(),
             },
         },
-        ok: table.as_ref().is_ok_and(|t| t.backup.is_ok()),
+        ok: table
+            .as_ref()
+            .is_ok_and(|t| t.kind == want_table && t.backup.as_ref().is_none_or(Result::is_ok)),
     });
 
     // 7. The rootfs partition, found by the PARTUUID the image's identity gives it, so a
     //    `--rootfs-label` is no obstacle. Its type is a separate fact.
-    let part = table.as_ref().map_err(|e| e.to_string()).and_then(|t| {
-        t.by_guid(&raw, identity.rootfs_partuuid)
-            .map_err(|e| e.to_string())
-    });
+    let part = table
+        .as_ref()
+        .map_err(|e| e.to_string())
+        .and_then(|t| t.by_partuuid(&raw, &ids.rootfs).map_err(|e| e.to_string()));
     checks.push(Check {
         what: "rootfs partition",
         detail: match &part {
             Err(e) => e.clone(),
-            Ok(p) if p.type_guid == inspect::LINUX_FS_TYPE => format!(
+            Ok(p) if p.part_type.is_linux_fs() => format!(
                 "entry {} ({:?}), PARTUUID {}, Linux filesystem type",
-                p.index, p.name, identity.rootfs_partuuid
+                p.index, p.name, ids.rootfs
             ),
             Ok(p) => format!(
                 "entry {} has type {}, not a Linux filesystem's",
-                p.index, p.type_guid
+                p.index, p.part_type
             ),
         },
-        ok: part
-            .as_ref()
-            .is_ok_and(|p| p.type_guid == inspect::LINUX_FS_TYPE),
+        ok: part.as_ref().is_ok_and(|p| p.part_type.is_linux_fs()),
     });
 
     // 8. The ext4 filesystem is exactly its partition, as the superblock on the disk
@@ -473,78 +484,86 @@ fn verify_point(
             if sb.bytes() == Some(p.bytes) && p.bytes == recorded_bytes),
     });
 
-    // 9. The partition a bootloader will look inside is marked so. U-Boot's
-    //    `bootflow scan` considers only partitions marked bootable once any is
-    //    marked, and only partition 1 when none is — and partition 1 is the seed.
-    //    Nothing about a filesystem's contents says whether the bootloader will ever
-    //    open it, so the attribute is its own check. Under the efi loader the
-    //    partition is the ESP, found by its PARTUUID and held to the EFI type, and read
-    //    back with what the firmware loads from it.
-    let efi = build
-        .image
-        .as_ref()
-        .and_then(|i| i.loader.as_ref())
-        .and_then(|l| l.efi());
-    match efi {
+    // 9. The partition the firmware or bootloader will look inside is marked so.
+    //    Without a boot volume that is the rootfs: U-Boot's `bootflow scan` considers
+    //    only partitions marked bootable once any is marked, and only partition 1 when
+    //    none is, and partition 1 is the seed. Nothing about a filesystem's contents says
+    //    whether the bootloader will ever open it, so the attribute is its own check.
+    //    With a boot volume, the volume is found by its PARTUUID, held to the type the
+    //    firmware selects it by, and read back with what the firmware loads from it.
+    match ib.boot_volume() {
         None => checks.push(Check {
             what: "rootfs bootable",
             detail: match &part {
                 Err(e) => format!("could not read the rootfs partition: {e}"),
-                Ok(p) if p.bootable => "the GPT entry has the bootable attribute".into(),
-                Ok(_) => "the rootfs GPT entry is not marked bootable — a scanning \
+                Ok(p) if p.bootable => "the table entry is marked bootable".into(),
+                Ok(_) => "the rootfs table entry is not marked bootable — a scanning \
                           bootloader will never open it"
                     .into(),
             },
             ok: part.as_ref().is_ok_and(|p| p.bootable),
         }),
-        Some(efi) => {
-            let required = [
-                format!("/EFI/BOOT/{}", efi.arch.removable_file),
-                format!("/dtb/{}", efi.dtb),
-            ];
-            let esp = table
-                .as_ref()
-                .map_err(|e| e.to_string())
-                .and_then(|t| {
-                    t.by_guid(&raw, identity.esp_partuuid)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|p| inspect::esp(&raw, &p, &required).map_err(|e| e.to_string()));
+        Some((kind, _)) => {
+            let name = kind.describe();
+            let volume = match (&table, &ids.boot_volume) {
+                (Err(e), _) => Err(e.to_string()),
+                (Ok(_), None) => Err(format!("the image's identity gives no {name} PARTUUID")),
+                (Ok(t), Some(id)) => t
+                    .by_partuuid(&raw, id)
+                    .and_then(|p| inspect::boot_volume(&raw, &p, ib, kind))
+                    .map_err(|e| e.to_string()),
+            };
+            // The rpi boot ROM reads the first MBR entry by its type and ignores the
+            // active flag; u-boot's UEFI scan reads only a partition marked bootable.
+            let marked = |v: &VolumeReport| v.typed && (kind == BootVolume::Firmware || v.bootable);
             checks.push(Check {
-                what: "esp bootable",
-                detail: match &esp {
-                    Err(e) => format!("could not read the EFI system partition: {e}"),
-                    Ok(e) if !e.efi_type => {
-                        "the EFI system partition's entry does not have the EFI system type \
-                         — firmware will not select it"
-                            .into()
+                what: match kind {
+                    BootVolume::Esp => "esp bootable",
+                    BootVolume::Firmware => "boot volume type",
+                },
+                detail: match &volume {
+                    Err(e) => format!("could not read the {name}: {e}"),
+                    Ok(v) if !v.typed => match kind {
+                        BootVolume::Esp => "the EFI system partition's entry does not have \
+                                            the EFI system type — firmware will not select it"
+                            .into(),
+                        BootVolume::Firmware => "the boot volume is not the MBR's first entry \
+                                                 typed FAT32 by LBA (0x0c) — the boot ROM \
+                                                 will not read it"
+                            .into(),
+                    },
+                    Ok(_) if kind == BootVolume::Firmware => {
+                        "the MBR's first entry, typed FAT32 by LBA (0x0c)".into()
                     }
-                    Ok(e) if e.bootable => "the EFI system partition has the EFI system type \
+                    Ok(v) if v.bootable => "the EFI system partition has the EFI system type \
                                             and the bootable attribute"
                         .into(),
                     Ok(_) => "the EFI system partition is not marked bootable — u-boot's \
                               scan will never open it"
                         .into(),
                 },
-                ok: esp.as_ref().is_ok_and(|e| e.efi_type && e.bootable),
+                ok: volume.as_ref().is_ok_and(marked),
             });
             checks.push(Check {
-                what: "esp contents",
-                detail: match &esp {
-                    Err(e) => format!("could not read the EFI system partition: {e}"),
-                    Ok(e) if !e.fat32 => "the volume is not FAT32".into(),
-                    Ok(EspReport {
+                what: match kind {
+                    BootVolume::Esp => "esp contents",
+                    BootVolume::Firmware => "boot volume contents",
+                },
+                detail: match &volume {
+                    Err(e) => format!("could not read the {name}: {e}"),
+                    Ok(v) if !v.fat32 => "the volume is not FAT32".into(),
+                    Ok(VolumeReport {
                         findings: Some(found),
                         ..
                     }) => format!("the volume does not scan clean:\n{found}"),
-                    Ok(e) if !e.missing.is_empty() => {
-                        format!("the volume holds no {}", e.missing.join(", "))
+                    Ok(v) if !v.missing.is_empty() => {
+                        format!("the volume holds no {}", v.missing.join(", "))
                     }
-                    Ok(_) => format!("FAT32, scans clean, holds {}", required.join(" and ")),
+                    Ok(v) => format!("FAT32, scans clean, holds {}", v.required.join(", ")),
                 },
-                ok: esp
+                ok: volume
                     .as_ref()
-                    .is_ok_and(|e| e.fat32 && e.findings.is_none() && e.missing.is_empty()),
+                    .is_ok_and(|v| v.fat32 && v.findings.is_none() && v.missing.is_empty()),
             });
         }
     }

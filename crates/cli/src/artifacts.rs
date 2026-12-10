@@ -332,7 +332,7 @@ impl EmittedArtifacts {
     /// The artifacts recorded so far as `[[outputs]]` rows, sized and hashed, sorted by
     /// file name. A file announced twice is one row, as its last announcement names it.
     ///
-    /// `per_image` holds the paths that contain the per-image first-boot password, which the
+    /// `per_image` holds the paths that contain the image's first-boot password, which the
     /// image stage names ([`Output::per_image`](boot2deb_core::outputs::Output::per_image)).
     pub(crate) fn rows(
         &self,

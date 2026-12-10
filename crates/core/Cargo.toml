@@ -14,6 +14,8 @@ serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 semver.workspace = true
+# The fingerprint a supplied first-boot password hash is recorded and compared by.
+sha2.workspace = true
 
 [dev-dependencies]
 # Fixture config roots for resolution tests, decoupled from the shipped layers.

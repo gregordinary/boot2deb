@@ -126,6 +126,16 @@ pub struct StageEntry {
     /// listed like any other, and is not vouched for as the lock's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external_rootfs: bool,
+    /// The first-boot password the image stage spliced into the image: its source, its
+    /// expiry and a supplied hash's fingerprint. Present on the image stage's entry only.
+    ///
+    /// The password is config, not a pin, so a lock digest does not cover it. An image
+    /// built before the operator changed the hash or the expiry is still current under
+    /// the same lock. `try` and `press` hold this to what the recipe resolves to now
+    /// ([`PasswordRecord::mismatch`](crate::model::PasswordRecord::mismatch)), the way
+    /// they hold [`layout`](Self::layout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_boot_password: Option<crate::model::PasswordRecord>,
     /// The files the stage consumed from earlier stages, as it consumed them. The image
     /// stage lists the rootfs tar and the bootloader payloads it placed, which is what
     /// binds the image's boot region to recorded bytes.
@@ -328,6 +338,11 @@ mod tests {
             finished: "2026-11-21T00:00:00Z".into(),
             layout: (stage == Stage::Image).then_some(Layout::Combined),
             external_rootfs: false,
+            first_boot_password: (stage == Stage::Image).then(|| crate::model::PasswordRecord {
+                source: crate::model::PasswordSourceKind::Supplied,
+                expires: false,
+                hash_fingerprint: Some("sha256:0123456789abcdef".into()),
+            }),
             inputs: Vec::new(),
             artifacts,
         }
@@ -353,6 +368,7 @@ mod tests {
         assert_eq!(inv.stages[0].stage, Stage::Rootfs);
         let text = inv.to_toml();
         assert!(text.contains("[[stage.artifact.disk]]") || text.contains("[stage.artifact.disk]"));
+        assert!(text.contains("[stage.first_boot_password]"), "{text}");
         let back = Inventory::from_toml_str(&text, "p.artifacts.toml").unwrap();
         assert_eq!(back, inv);
         assert!(Inventory::from_toml_str("[[stage]]\nstage = \"kernel\"\n", "x").is_err());

@@ -348,6 +348,34 @@ pub struct SandboxPosture {
     /// offers none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock_abi: Option<i32>,
+    /// The syscalls the sandbox's network filter refuses, in the order the filter
+    /// checks them. The library installs the filter on every sandbox with a network
+    /// namespace of its own ([`network`](Self::network) `isolated` or `none`). It keeps a
+    /// vsock socket or an io_uring from reaching past the namespace.
+    ///
+    /// Recorded because a build's output can depend on it: a configure test that probes
+    /// one of these calls reads the refusal as an absent feature. The list follows the
+    /// library's version and the build host's architecture, so two hosts can record
+    /// different lists for the same profile. Omitted where no filter is installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_filter: Vec<SandboxSyscallRefusal>,
+}
+
+/// One syscall the sandbox's network filter refuses, for `[[sandbox.network_filter]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSyscallRefusal {
+    /// The syscall, by its name in the kernel's syscall table. The refusal covers each
+    /// entry point the host's kernel presents: 64-bit, x32 and 32-bit. The number
+    /// differs between them, so the record names the call.
+    pub syscall: String,
+    /// The low 32 bits of the call's first argument where the call is refused: the
+    /// address family for `socket`, the call number for `socketcall`. Absent where the
+    /// call is refused whatever its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_argument: Option<u32>,
+    /// The errno the command reads in place of the call's result, as the kernel numbers
+    /// it.
+    pub errno: u16,
 }
 
 /// The identity a sandboxed build command switches to, for `[sandbox.run_as]`.
@@ -498,6 +526,12 @@ pub struct ProvenanceManifest {
     /// its boot chain to record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<BlobsProvenance>,
+    /// Verified GPU firmware pins. Present exactly when the lock pins
+    /// `[gpu_firmware]`, which is when the boot method is `rpi-firmware`. The boot ROM
+    /// loads these files from the boot volume, so no bootloader is built and no
+    /// [`blobs`](Self::blobs) sit beside them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_firmware: Option<GpuFirmwareProvenance>,
     /// Build host / toolchain identity.
     pub toolchain: ToolchainProvenance,
     /// Which boot2deb produced the image — the builder axis of provenance.
@@ -1055,9 +1089,11 @@ pub struct ArchiveProvenance {
     pub suite: String,
     /// The components resolved from this repository.
     pub components: Vec<String>,
-    /// Lowercase-hex sha256 of the release body that was verified. For a signed
-    /// repository this is the digest of the cleartext the signature covers, so it
-    /// names the exact archive state that signature vouched for.
+    /// Lowercase-hex sha256 of the release file that was verified, as the mirror served
+    /// it. For a signed repository that is the `InRelease` file, signature included, so
+    /// `sha256sum` over a copy of the file gives the same value. It names the exact
+    /// archive state that signature vouched for. For a repository trusted unsigned it
+    /// is the `Release` file.
     pub release_sha256: String,
     /// The release's `Date` field, as written. Absent where the release contains none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1239,6 +1275,23 @@ pub struct BlobsProvenance {
     /// OP-TEE BL32 blob pin, present only when the build has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bl32: Option<String>,
+}
+
+/// The GPU firmware on a Raspberry Pi image's boot volume, copied from the lock's
+/// [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin). It names the repository, the
+/// release, the commit, and each file by name and sha256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuFirmwareProvenance {
+    /// Clone URL of the firmware repository.
+    pub source: String,
+    /// The ref the commit was resolved from (a release tag, `1.20260915`).
+    pub reference: String,
+    /// The commit the files were fetched at. The build held each file to its hash in
+    /// [`files`](Self::files), so the bytes on the boot volume are this commit's.
+    pub commit: String,
+    /// One `"<filename>@sha256:<hex>"` pin per file the boot volume holds at its root,
+    /// in the SoC layer's order.
+    pub files: Vec<String>,
 }
 
 /// Which checks the finished rootfs filesystem passed before it shipped.
@@ -1434,16 +1487,29 @@ pub struct BuiltWithProvenance {
 /// What can reach the image's default account. It is the whole answer to "who can log
 /// in to this image, and what does reaching root cost them", short of the password.
 ///
-/// The generated password itself is not here. It is the one secret a build produces. It
-/// is written to the image's credential document ([`crate::credential`]), created
-/// readable by its owner only. This manifest, and everything rendered from it, can
-/// therefore be shared.
+/// The password itself is not here, and neither is a supplied password's hash. A
+/// generated password is the one secret a build produces. It is written to the image's
+/// credential document ([`crate::credential`]), created readable by its owner only. A
+/// supplied hash stays in the operator's config. This manifest, and everything rendered
+/// from it, can therefore be shared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialsProvenance {
     /// Default account name.
     pub user: String,
-    /// How the generated password behaves on the shipped image, and where it is.
+    /// How the first-boot password behaves on the shipped image, and where it is.
     pub note: String,
+    /// Where the first-boot password came from: drawn by the build, or supplied by the
+    /// operator as a hash.
+    pub password_source: crate::model::PasswordSourceKind,
+    /// Whether the image ships the first-boot password expired, so the first login must
+    /// set a new one.
+    pub expires: bool,
+    /// For a supplied password, the [fingerprint](crate::crypthash::CryptHash::fingerprint)
+    /// of its hash: which hash the image has, so an operator who rotates it can tell the
+    /// images apart. Absent for a generated password, which has a credential document
+    /// instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_fingerprint: Option<String>,
     /// What `sudo` asks of the account, as
     /// [`SudoPolicy::as_str`](crate::model::SudoPolicy::as_str) spells it. Recorded
     /// because it decides what the generated password is worth: under `nopasswd` it is
@@ -1456,6 +1522,35 @@ pub struct CredentialsProvenance {
     /// material, so recording the value costs nothing. A reader auditing who can reach a
     /// built image is better served by it than by a digest they would have to resolve.
     pub authorized_keys: Vec<String>,
+}
+
+impl CredentialsProvenance {
+    /// The first-boot password as this record states it. The image stage's inventory
+    /// entry and a resolved build state it in the same form, so the three compare
+    /// directly.
+    pub fn password_record(&self) -> crate::model::PasswordRecord {
+        crate::model::PasswordRecord {
+            source: self.password_source,
+            expires: self.expires,
+            hash_fingerprint: self.hash_fingerprint.clone(),
+        }
+    }
+}
+
+/// The `[credentials]` note for a first-boot password: where a generated one is, or that a
+/// supplied one is the operator's own, and how it behaves on the image.
+fn credentials_note(password: &crate::model::PasswordRecord) -> String {
+    match password.source {
+        crate::model::PasswordSourceKind::Generated => format!(
+            "the generated password is in the image's private credentials file, not here; {}",
+            crate::credential::note(password.expires)
+        ),
+        crate::model::PasswordSourceKind::Supplied => format!(
+            "the operator supplied the password as a hash, which stays in their config; \
+             the image has no credentials file; {}",
+            crate::model::expiry_phrase(password.expires)
+        ),
+    }
 }
 
 /// Assemble the image's on-device [`SystemIdentity`] from the resolved build and its
@@ -1547,9 +1642,7 @@ impl SystemIdentity {
 
 /// Read just the `[credentials]` table out of a provenance manifest.
 ///
-/// For a reader that wants the account's access record and nothing else. `boot2deb try`
-/// reads the account and its sudo policy from it, and the password from the image's
-/// credential document.
+/// For a reader that wants the account's access record and nothing else.
 ///
 /// Scoped to the one table it reads rather than deserializing the whole
 /// [`ProvenanceManifest`]. A reader of the credential is then a reader of the credential,
@@ -1680,6 +1773,12 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
             tpl: b.tpl.clone(),
             bl32: b.bl32.clone(),
         }),
+        gpu_firmware: lock.gpu_firmware.as_ref().map(|g| GpuFirmwareProvenance {
+            source: g.source.clone(),
+            reference: g.reference.clone(),
+            commit: g.commit.clone(),
+            files: g.files.clone(),
+        }),
         toolchain: ToolchainProvenance {
             host_arch: facts.host_arch.to_string(),
             target_arch: ib.build.arch.to_string(),
@@ -1696,17 +1795,19 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
             config_dirty: facts.config_dirty,
             ferroday_cage: facts.cage_version.to_string(),
         },
-        credentials: CredentialsProvenance {
-            user: facts.user.to_string(),
-            note: format!(
-                "the generated password is in the image's private credentials file, not \
-                 here; {}",
-                crate::credential::NOTE
-            ),
-            // From the resolved build rather than from `BuildFacts`: both are properties
+        credentials: {
+            // From the resolved build rather than from `BuildFacts`: these are properties
             // of the build point, known before anything is built.
-            sudo: ib.image.sudo.as_str().to_string(),
-            authorized_keys: ib.image.ssh_authorized_keys.clone(),
+            let password = ib.image.first_boot_password.record();
+            CredentialsProvenance {
+                user: facts.user.to_string(),
+                note: credentials_note(&password),
+                password_source: password.source,
+                expires: password.expires,
+                hash_fingerprint: password.hash_fingerprint,
+                sudo: ib.image.sudo.as_str().to_string(),
+                authorized_keys: ib.image.ssh_authorized_keys.clone(),
+            }
         },
         // The one fact the engine hands over as a unit, split here because its three
         // parts sit on opposite sides of the table/array-of-tables boundary.
@@ -1758,12 +1859,14 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
 }
 
 /// The `[[source_durability]]` rows for a lock — one per source the build fetches
-/// from git: the kernel and u-boot when they are compiled, the four media-accel trees
+/// from git: the kernel and u-boot when they are compiled, TF-A where the BL31 is built
+/// from it, a Raspberry Pi's GPU firmware, the four media-accel trees
 /// (mpp/librga/libmali/ffmpeg-base) when the transcode stack is built, the kernel and
 /// u-boot patch series, each out-of-tree module, and each app's tree, packaging tree
 /// and patch series.
 ///
-/// The same set `verify-sources` probes online, classified here offline by pin form.
+/// The same set `update` grades at pin time, classified here offline by pin form.
+/// `verify-sources` probes that set online, and the rkbin commit besides.
 fn source_durability_rows(lock: &Lock) -> Vec<SourceDurability> {
     let mut rows = Vec::new();
     if let Some(k) = &lock.kernel {
@@ -1771,6 +1874,12 @@ fn source_durability_rows(lock: &Lock) -> Vec<SourceDurability> {
     }
     if let Some(u) = &lock.uboot {
         rows.push(source_durability("uboot", &u.reference, &u.commit));
+    }
+    if let Some(t) = &lock.tfa {
+        rows.push(source_durability("tf-a", &t.reference, &t.commit));
+    }
+    if let Some(g) = &lock.gpu_firmware {
+        rows.push(source_durability("gpu-firmware", &g.reference, &g.commit));
     }
     // Only the trees this build compiles: a row for a tree the SoC does not have would
     // claim a fetch that never happens.
@@ -1991,6 +2100,7 @@ pub(crate) mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         }
     }
@@ -2113,6 +2223,20 @@ pub(crate) mod tests {
                 landlock_net: Vec::new(),
                 landlock_scope: None,
                 landlock_abi: None,
+                // A vsock socket refused by its address family, and an io_uring refused
+                // whatever its arguments: both shapes a refusal takes.
+                network_filter: vec![
+                    SandboxSyscallRefusal {
+                        syscall: "socket".into(),
+                        first_argument: Some(40),
+                        errno: 97,
+                    },
+                    SandboxSyscallRefusal {
+                        syscall: "io_uring_setup".into(),
+                        first_argument: None,
+                        errno: 38,
+                    },
+                ],
             },
             env: [
                 ("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
@@ -2316,8 +2440,8 @@ pub(crate) mod tests {
         assert_eq!(creds, manifest.credentials);
 
         let scoped = "[image]\nnot_a_real_key = 1\n\n[credentials]\nuser = \"debian\"\n\
-                      note = \"n\"\nsudo = \"nopasswd\"\n\
-                      authorized_keys = []\n";
+                      note = \"n\"\npassword_source = \"generated\"\nexpires = true\n\
+                      sudo = \"nopasswd\"\nauthorized_keys = []\n";
         assert_eq!(
             manifest_credentials(scoped, "m.toml").unwrap().user,
             "debian"
@@ -2682,6 +2806,7 @@ pub(crate) mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         }
     }
@@ -2789,6 +2914,7 @@ pub(crate) mod tests {
         // The writer really does skip them; without that this half proves nothing.
         let text = bare.to_toml_string().unwrap();
         assert!(!text.contains("[blobs]"), "{text}");
+        assert!(!text.contains("[gpu_firmware]"), "{text}");
         assert!(!text.contains("[[archives]]"), "{text}");
         assert_eq!(
             ProvenanceManifest::from_toml_str(&text, "bare.provenance.toml").unwrap(),
@@ -2800,6 +2926,73 @@ pub(crate) mod tests {
         let err =
             ProvenanceManifest::from_toml_str("device = \"x\"\n", "elsewhere.toml").unwrap_err();
         assert!(err.to_string().contains("elsewhere.toml"), "{err}");
+    }
+
+    /// A Raspberry Pi's lock pins its GPU firmware and no rkbin blobs, and its manifest
+    /// records exactly that: a `[gpu_firmware]` table with the repository, the ref, the
+    /// commit and every file's hash, no `[blobs]`, and a document that reads back to the
+    /// value that wrote it. A board that boots any other way records no such table.
+    #[test]
+    fn a_gpu_firmware_pin_is_recorded_and_parses_back() {
+        let root = config_root();
+        let recipe = "raspberrypi-zero-w/forky";
+        let build = crate::resolve_recipe(&root, recipe, &crate::Overrides::default()).unwrap();
+        let lock = root.lock(recipe).unwrap();
+        let pin = lock
+            .gpu_firmware
+            .clone()
+            .expect("the recipe pins its GPU firmware");
+        let facts = BuildFacts {
+            restored_nodes: &[],
+            outputs: &[],
+            host_arch: "x86_64",
+            cross: true,
+            manifest_sha256: "abc123",
+            package_count: 223,
+            plan: "rpi.plan",
+            image_bytes: 2 << 30,
+            plan_sha256: "beef",
+            archives: &[],
+            user: "debian",
+            builder_version: "0.4.2",
+            cage_version: "0.4.4",
+            builder_commit: None,
+            builder_dirty: false,
+            config_commit: None,
+            config_dirty: false,
+            filesystem: sample_filesystem(),
+            rootfs_verified_with: &[],
+            qemu: None,
+            jobs: 8,
+            sandbox: sample_sandbox(),
+            build_sandbox: None,
+            cross_sandbox: None,
+            packaging_root: None,
+        };
+        let prov = assembled(build, &lock, &facts);
+        assert_eq!(
+            prov.gpu_firmware,
+            Some(GpuFirmwareProvenance {
+                source: pin.source,
+                reference: pin.reference,
+                commit: pin.commit,
+                files: pin.files,
+            })
+        );
+        assert_eq!(prov.blobs, None);
+
+        let text = prov.to_toml_string().unwrap();
+        assert!(text.contains("[gpu_firmware]"), "{text}");
+        assert!(text.contains("bootcode.bin@sha256:"), "{text}");
+        assert!(!text.contains("[blobs]"), "{text}");
+        assert_eq!(
+            ProvenanceManifest::from_toml_str(&text, "rpi.provenance.toml").unwrap(),
+            prov
+        );
+
+        let rk1 = assembled(sample_build(), &sample_lock(), &facts);
+        assert_eq!(rk1.gpu_firmware, None);
+        assert!(!rk1.to_toml_string().unwrap().contains("[gpu_firmware]"));
     }
 
     /// The identity document is parsed by programs versioned independently of
@@ -3059,6 +3252,36 @@ pub(crate) mod tests {
             .any(|r| r.source.contains("patches")));
     }
 
+    /// TF-A and a Raspberry Pi's GPU firmware are fetched from git, so each pin gets a
+    /// row where the lock has it, and none where it does not.
+    #[test]
+    fn the_tfa_and_gpu_firmware_pins_get_durability_rows() {
+        let mut lock = sample_lock();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        lock.tfa = Some(TfaPin {
+            source: "https://example.invalid/trusted-firmware-a.git".into(),
+            reference: "v2.14".into(),
+            commit: commit.into(),
+        });
+        lock.gpu_firmware = Some(GpuFirmwarePin {
+            source: "https://example.invalid/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: commit.into(),
+            files: vec![format!("start.elf@sha256:{}", "a".repeat(64))],
+        });
+        let rows = source_durability_rows(&lock);
+        for (source, reference) in [("tf-a", "v2.14"), ("gpu-firmware", "1.20260915")] {
+            let row = rows.iter().find(|r| r.source == source).unwrap();
+            assert_eq!(row.reference, reference);
+            assert_eq!(row.form, "named-ref");
+        }
+        lock.tfa = None;
+        lock.gpu_firmware = None;
+        assert!(!source_durability_rows(&lock)
+            .iter()
+            .any(|r| r.source == "tf-a" || r.source == "gpu-firmware"));
+    }
+
     /// An app fetches three sources, and each is graded on its own: the app's tree,
     /// its packaging tree, and its patch series, which like the kernel's is a local
     /// checkout's HEAD. A build with no app contributes none of the three.
@@ -3185,6 +3408,88 @@ pub(crate) mod tests {
         assert!(!identity.contains("sudo"));
     }
 
+    /// A supplied password is recorded by its source, its expiry and its hash's
+    /// fingerprint. The hash stays in the operator's config: neither the manifest nor the
+    /// on-device identity contains it, and the note says there is no credentials file.
+    #[test]
+    fn a_supplied_password_is_recorded_by_fingerprint_and_never_by_hash() {
+        const HASH: &str =
+            "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+        let build = crate::resolve_recipe(
+            &config_root(),
+            "turing-rk1/forky",
+            &crate::Overrides {
+                first_boot_password: Some(crate::model::PasswordSourceKind::Supplied),
+                first_boot_password_hash: Some(HASH.to_string()),
+                first_boot_password_expire: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fingerprint = crate::crypthash::CryptHash::parse(HASH)
+            .unwrap()
+            .fingerprint();
+        let facts = BuildFacts {
+            restored_nodes: &[],
+            outputs: &[],
+            host_arch: "x86_64",
+            cross: true,
+            manifest_sha256: "abc",
+            package_count: 1,
+            plan: "sample.plan",
+            image_bytes: 2 << 30,
+            plan_sha256: "0d0e",
+            archives: &sample_archives(),
+            user: "debian",
+            builder_version: "0.0.0-test",
+            cage_version: "0.4.4",
+            builder_commit: None,
+            builder_dirty: false,
+            config_commit: None,
+            config_dirty: false,
+            filesystem: sample_filesystem(),
+            rootfs_verified_with: &sample_verified_with(),
+            qemu: None,
+            jobs: 8,
+            sandbox: sample_sandbox(),
+            build_sandbox: None,
+            cross_sandbox: None,
+            packaging_root: None,
+        };
+        let prov = assembled(build.clone(), &sample_lock(), &facts);
+        let creds = &prov.credentials;
+        assert_eq!(
+            creds.password_source,
+            crate::model::PasswordSourceKind::Supplied
+        );
+        assert!(!creds.expires);
+        assert_eq!(
+            creds.hash_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert!(creds.note.contains("supplied"), "{}", creds.note);
+        assert!(creds.note.contains("does not expire"), "{}", creds.note);
+        assert_eq!(
+            creds.password_record(),
+            build.image.as_ref().unwrap().first_boot_password.record()
+        );
+
+        let text = prov.to_toml_string().unwrap();
+        assert!(!text.contains(HASH), "{text}");
+        assert!(
+            !text.contains("gvKlIol.znHQIkCtXFT1S0"),
+            "the salt leaked:\n{text}"
+        );
+        assert!(!text.contains("password ="), "{text}");
+        assert!(text.contains("password_source = \"supplied\""), "{text}");
+        assert!(text.contains(&fingerprint), "{text}");
+        assert_eq!(&parse_manifest(&text, "m.toml").unwrap().credentials, creds);
+
+        let identity = identity_of(build, &sample_lock()).to_toml_string().unwrap();
+        assert!(!identity.contains(HASH), "{identity}");
+        assert!(!identity.contains(&fingerprint), "{identity}");
+    }
+
     #[test]
     fn extra_debs_are_joined_and_serialize_after_the_tables() {
         let build = sample_build();
@@ -3293,12 +3598,19 @@ pub(crate) mod tests {
             .to_toml_string()
             .unwrap();
 
-        // `[sandbox_env]` is a table, so it must precede every array-of-tables or the
-        // rows that follow would land inside it.
+        // `[sandbox_env]` is a table, so it must precede the mount rows or they would
+        // land inside it.
         let env_table = text.find("[sandbox_env]").expect("the env table");
-        assert!(env_table < text.find("[[").expect("an array-of-tables"));
+        assert!(env_table < text.find("[[sandbox_mounts]]").expect("the mount rows"));
 
         let parsed: toml::Value = toml::from_str(&text).unwrap();
+        // The network filter's refusals are rows of `[sandbox]` itself, and a refusal
+        // whatever its arguments states no argument rather than an empty one.
+        let refusals = parsed["sandbox"]["network_filter"].as_array().unwrap();
+        assert_eq!(refusals.len(), 2);
+        assert_eq!(refusals[0]["first_argument"].as_integer(), Some(40));
+        assert!(refusals[1].get("first_argument").is_none());
+        assert_eq!(refusals[1]["errno"].as_integer(), Some(38));
         // The environment is the whole of what a compile sees, declared by boot2deb
         // rather than composed over the sandbox library's base.
         let env = parsed["sandbox_env"].as_table().unwrap();

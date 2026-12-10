@@ -1,9 +1,9 @@
-//! Read back what a *finished* image artifact says about itself. That is both copies of
-//! its partition table, its rootfs superblock, its EFI system partition, and the bytes of
-//! its boot region.
+//! Read back what a *finished* image artifact says about itself. That is its partition
+//! table (both copies of a GPT, or the MBR), its rootfs superblock, its boot volume, and
+//! the bytes of its boot region.
 //!
-//! The counterpart of this module's `ext4`, `esp` and `gpt` siblings, which write those
-//! structures. This module exists so the acceptance gate asks the questions in the same
+//! The counterpart of this module's `ext4`, `bootvol`, `gpt` and `mbr` siblings, which
+//! write those structures. This module exists so the acceptance gate asks the questions in the same
 //! language the image was written in. The alternative is a second implementation of every
 //! parser, in a second language, that nothing tests.
 //!
@@ -12,15 +12,15 @@
 //! temporary file. Every structure is then reached by seeking, not by decompressing
 //! everything ahead of it.
 //!
-//! The table is read by this crate's strict GPT reader (the `gptread` module). Every
-//! partition extent is held to the image's length with checked arithmetic before anything
-//! is read inside it. Each read is of a fixed size (a superblock), or of an extent the
+//! The table is read by this crate's strict readers (the `gptread` and `mbr` modules).
+//! Every partition extent is held to the image's length with checked arithmetic before
+//! anything is read inside it. Each read is of a fixed size (a superblock), or of an extent the
 //! table and the image both bound. A corrupt or truncated
 //! artifact is an error that says what is wrong with it. It is never an allocation the
 //! size of a field's claim.
 //!
-//! Partitions are found by their partition GUID, which the image's identity fixes, and
-//! their type is a separate fact checked against it. Finding them by name would tie the
+//! Partitions are found by their PARTUUID, which the image's identity fixes, and their
+//! type is a separate fact checked against it. Finding them by name would tie the
 //! reader to a label the recipe can choose (`--rootfs-label`). It would also accept an
 //! entry of the wrong type under the right name.
 //!
@@ -28,8 +28,10 @@
 //! no loop device, no root.
 
 use super::gptread::{self, SECTOR};
+use super::{bootvol, mbr, table, PartUuid};
 use crate::error::EngineError;
 use crate::press::verify::TableEntry;
+use boot2deb_core::model::{BootVolume, ImageBuild, PartitionTable};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -85,6 +87,9 @@ const MAX_LOG_BLOCK_SIZE: u32 = 6;
 /// GPT attribute bit 2, "legacy BIOS bootable", read back here as the writer's
 /// [`gpt`](super::gpt) side sets it.
 const LEGACY_BIOS_BOOTABLE: u64 = 1 << 2;
+
+/// An MBR entry's status byte when the entry is marked active, the MBR's "bootable".
+const MBR_ACTIVE: u64 = 0x80;
 
 /// A finished image, readable by offset.
 ///
@@ -233,12 +238,43 @@ impl RawImage {
 /// An image's partition table as the strict reader found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskTable {
+    /// Which table the image has.
+    pub kind: PartitionTable,
     /// The used entries of the primary table, in index order.
     pub entries: Vec<TableEntry>,
-    /// What the backup copy came to: `Ok` when it sits on the image's last LBA and
+    /// What a GPT's backup copy came to: `Ok` when it sits on the image's last LBA and
     /// agrees with the primary, otherwise why not. An image file is exactly its disk, so
-    /// anything but `Ok` is a defect in the file.
-    pub backup: Result<(), String>,
+    /// anything but `Ok` is a defect in the file. `None` under an MBR, which has no
+    /// backup.
+    pub backup: Option<Result<(), String>>,
+}
+
+/// A partition entry's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartType {
+    /// A GPT type GUID.
+    Gpt(Uuid),
+    /// An MBR type byte.
+    Mbr(u8),
+}
+
+impl PartType {
+    /// Whether the type is a Linux filesystem's, the type the image node gives the
+    /// rootfs: [`LINUX_FS_TYPE`] or MBR type `83`.
+    #[must_use]
+    pub fn is_linux_fs(&self) -> bool {
+        *self == PartType::Gpt(LINUX_FS_TYPE) || *self == PartType::Mbr(mbr::LINUX_TYPE)
+    }
+}
+
+impl std::fmt::Display for PartType {
+    /// A GPT type GUID hyphenated, an MBR type as `0x` and two hex digits.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PartType::Gpt(guid) => write!(f, "{}", guid.hyphenated()),
+            PartType::Mbr(byte) => write!(f, "{byte:#04x}"),
+        }
+    }
 }
 
 /// One partition, its extent resolved and held to the image.
@@ -246,15 +282,16 @@ pub struct DiskTable {
 pub struct Partition {
     /// The entry's index (1-based).
     pub index: u32,
-    /// The entry's label.
+    /// The entry's label. Empty under an MBR.
     pub name: String,
     /// Byte offset of the partition's first sector.
     pub start: u64,
     /// The partition's length in bytes.
     pub bytes: u64,
-    /// The entry's type GUID.
-    pub type_guid: Uuid,
-    /// Whether the entry has the legacy-BIOS-bootable attribute.
+    /// The entry's type.
+    pub part_type: PartType,
+    /// Whether the entry is marked bootable: a GPT entry's legacy-BIOS-bootable
+    /// attribute, or an MBR entry's active status.
     ///
     /// U-Boot's `bootflow scan` narrows to the partitions marked with it as soon as any
     /// partition on the medium is. It scans partition 1 alone when none is, and
@@ -264,42 +301,46 @@ pub struct Partition {
     pub bootable: bool,
 }
 
-/// Read `image`'s partition table: the primary, strictly, and the backup against it.
+/// Read `image`'s partition table: the primary, strictly, and a GPT's backup against it.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] when the primary table does not validate.
+/// [`EngineError::ImageVerifyTable`] when the primary table does not validate.
 pub fn read_table(image: &RawImage) -> Result<DiskTable, EngineError> {
     let mut dev = image.device()?;
-    let primary = gptread::read_primary(&mut dev, image.len).map_err(|detail| {
-        EngineError::ImageVerifyGpt {
+    let primary = table::read_primary(&mut dev, image.len).map_err(|detail| {
+        EngineError::ImageVerifyTable {
             target: image.artifact.display().to_string(),
             detail,
         }
     })?;
-    let backup = gptread::check_backup(&mut dev, image.len, &primary);
+    let backup = match &primary {
+        table::Table::Gpt(gpt) => Some(gptread::check_backup(&mut dev, image.len, gpt)),
+        table::Table::Mbr(_) => None,
+    };
     Ok(DiskTable {
-        entries: primary.entries,
+        kind: primary.kind(),
+        entries: primary.into_entries(),
         backup,
     })
 }
 
 impl DiskTable {
-    /// The partition whose GUID is `guid`, its extent held to `image`.
+    /// The partition whose PARTUUID is `id`, its extent held to `image`.
     ///
     /// # Errors
     ///
-    /// [`EngineError::ImageVerifyGpt`] when no entry has the GUID, and
+    /// [`EngineError::ImageVerifyTable`] when no entry has the PARTUUID, and
     /// [`EngineError::ImageFileInvalid`] when its extent runs past the image's end.
-    pub fn by_guid(&self, image: &RawImage, guid: Uuid) -> Result<Partition, EngineError> {
-        let want = guid.hyphenated().to_string();
+    pub fn by_partuuid(&self, image: &RawImage, id: &PartUuid) -> Result<Partition, EngineError> {
+        let want = id.to_string();
         let entry = self
             .entries
             .iter()
-            .find(|e| e.part_guid == want)
-            .ok_or_else(|| EngineError::ImageVerifyGpt {
+            .find(|e| e.partuuid == want)
+            .ok_or_else(|| EngineError::ImageVerifyTable {
                 target: image.artifact.display().to_string(),
-                detail: format!("no partition with GUID {want} in the primary GPT"),
+                detail: format!("no partition with PARTUUID {want} in the primary table"),
             })?;
         // The table reader already held first <= last; the byte extent is what the image
         // must contain.
@@ -314,13 +355,25 @@ impl DiskTable {
             )));
         };
         image.check_extent(start, bytes, &format!("partition {}", entry.index))?;
+        let (part_type, bootable) = match self.kind {
+            PartitionTable::Gpt => (
+                PartType::Gpt(Uuid::parse_str(&entry.part_type).unwrap_or(Uuid::nil())),
+                entry.flags & LEGACY_BIOS_BOOTABLE != 0,
+            ),
+            PartitionTable::Mbr => (
+                PartType::Mbr(
+                    u8::from_str_radix(entry.part_type.trim_start_matches("0x"), 16).unwrap_or(0),
+                ),
+                entry.flags == MBR_ACTIVE,
+            ),
+        };
         Ok(Partition {
             index: entry.index,
             name: entry.name.clone(),
             start,
             bytes,
-            type_guid: Uuid::parse_str(&entry.type_guid).unwrap_or(Uuid::nil()),
-            bootable: entry.flags & LEGACY_BIOS_BOOTABLE != 0,
+            part_type,
+            bootable,
         })
     }
 }
@@ -394,46 +447,60 @@ pub fn superblock(image: &RawImage, part: &Partition) -> Result<Superblock, Engi
     })
 }
 
-/// What an image's EFI system partition holds, read back from the artifact.
+/// What an image's boot volume holds, read back from the artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EspReport {
-    /// Whether the entry's type is the EFI system partition's, which is what firmware
-    /// selects the partition by.
-    pub efi_type: bool,
-    /// Whether the entry has the legacy-BIOS-bootable attribute. Under the `efi` loader
-    /// it is the partition u-boot's scan has to open.
+pub struct VolumeReport {
+    /// Which volume it is.
+    pub kind: BootVolume,
+    /// Whether the entry has the type the firmware selects the volume by. That is the EFI
+    /// system type for an EFI system partition. A firmware volume needs FAT32 by LBA
+    /// (`0x0c`) on the MBR's first entry, the one the boot ROM reads.
+    pub typed: bool,
+    /// Whether the entry is marked bootable. Under the `efi` loader it is the partition
+    /// u-boot's scan has to open. The Raspberry Pi boot ROM does not read it.
     pub bootable: bool,
-    /// Whether the volume reads as FAT32, which the UEFI specification requires of a
-    /// system partition on fixed media.
+    /// Whether the volume reads as FAT32. The UEFI specification requires it of a system
+    /// partition on fixed media, and the image node formats every boot volume as FAT32.
     pub fat32: bool,
     /// The reader's scan of the whole volume, rendered, or `None` for a clean one.
     pub findings: Option<String>,
-    /// The paths asked for that the volume does not hold as files.
+    /// The files the firmware reads from the volume, as paths from its root. They are the
+    /// files the image node requires when it formats the volume. A firmware volume's
+    /// include what its `config.txt` loads.
+    pub required: Vec<String>,
+    /// The required paths the volume does not hold as files.
     pub missing: Vec<String>,
 }
 
-/// Read the EFI system partition `part` back, and look for each of `required` (paths from
-/// the volume's root) as a file. The volume is read where it sits, bounded to the
-/// partition.
+/// Read the boot volume `part` of `ib`'s image back, and look for each file the firmware
+/// reads from it. The volume is read where it sits, bounded to the partition.
 ///
 /// # Errors
 ///
 /// [`EngineError::ImageFileInvalid`] when its bytes do not open as a FAT volume.
-pub fn esp(
+pub fn boot_volume(
     image: &RawImage,
     part: &Partition,
-    required: &[String],
-) -> Result<EspReport, EngineError> {
+    ib: ImageBuild,
+    kind: BootVolume,
+) -> Result<VolumeReport, EngineError> {
     use ferrosys::fat::{FatType, OpenOptions, Reader};
     let options = OpenOptions::new().base(part.start).len(part.bytes);
-    let mut reader = Reader::open_with(image.handle()?, &options).map_err(|e| {
-        image.invalid(format!(
-            "the EFI system partition does not open as FAT: {e}"
-        ))
-    })?;
+    let mut reader = Reader::open_with(image.handle()?, &options)
+        .map_err(|e| image.invalid(format!("the {} does not open as FAT: {e}", kind.describe())))?;
     let fat32 = reader.layout().fat_type == FatType::Fat32;
     let scan = reader.scan();
     let findings = (!scan.is_clean()).then(|| scan.to_report().to_table());
+    let config = match kind {
+        BootVolume::Esp => None,
+        BootVolume::Firmware => reader
+            .lookup(format!("/{}", bootvol::CONFIG_TXT).as_bytes())
+            .ok()
+            .filter(|node| !node.is_dir())
+            .and_then(|node| reader.read_data(&node).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok()),
+    };
+    let required = bootvol::required_files(ib, kind, config.as_deref());
     let missing = required
         .iter()
         .filter(|path| {
@@ -443,11 +510,19 @@ pub fn esp(
         })
         .cloned()
         .collect();
-    Ok(EspReport {
-        efi_type: part.type_guid == EFI_SYSTEM_TYPE,
+    let typed = match kind {
+        BootVolume::Esp => part.part_type == PartType::Gpt(EFI_SYSTEM_TYPE),
+        BootVolume::Firmware => {
+            part.part_type == PartType::Mbr(mbr::BOOT_VOLUME_TYPE) && part.index == 1
+        }
+    };
+    Ok(VolumeReport {
+        kind,
+        typed,
         bootable: part.bootable,
         fat32,
         findings,
+        required,
         missing,
     })
 }
@@ -489,7 +564,8 @@ mod tests {
     /// partition, and the free-block count is a plausible fraction of it.
     ///
     /// `#[ignore]` because it needs a built image, which a plain `cargo test` has no
-    /// business producing. Run it with an artifact and the build point's root PARTUUID:
+    /// business producing. Run it with an artifact of a GPT image and the build point's
+    /// root PARTUUID:
     /// `IMAGE=build/<recipe>/artifacts/<stem>.img.xz PARTUUID=<uuid> cargo test -- --ignored`.
     #[test]
     #[ignore = "needs a built image artifact; set IMAGE=<path> PARTUUID=<uuid>"]
@@ -501,11 +577,11 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let image = RawImage::open(Path::new(&image), scratch.path()).unwrap();
         let table = read_table(&image).unwrap();
-        assert_eq!(table.backup, Ok(()));
+        assert_eq!(table.backup, Some(Ok(())));
         let part = table
-            .by_guid(&image, Uuid::parse_str(&guid).unwrap())
+            .by_partuuid(&image, &PartUuid::Gpt(Uuid::parse_str(&guid).unwrap()))
             .unwrap();
-        assert_eq!(part.type_guid, LINUX_FS_TYPE);
+        assert!(part.part_type.is_linux_fs());
         let sb = superblock(&image, &part).unwrap();
         assert_eq!(sb.bytes(), Some(part.bytes));
         assert!(sb.free_blocks > 0 && sb.free_blocks < sb.blocks);
@@ -555,23 +631,26 @@ mod tests {
         assert!(image.sha256_at(4000, 97).is_err());
         assert!(image.sha256_at(u64::MAX, 2).is_err());
         let table = DiskTable {
+            kind: PartitionTable::Gpt,
             entries: vec![TableEntry {
                 index: 1,
                 name: "rootfs".into(),
                 first_lba: 4,
                 last_lba: 1 << 40,
-                type_guid: LINUX_FS_TYPE.hyphenated().to_string(),
-                part_guid: Uuid::from_bytes([7; 16]).hyphenated().to_string(),
+                part_type: LINUX_FS_TYPE.hyphenated().to_string(),
+                partuuid: Uuid::from_bytes([7; 16]).hyphenated().to_string(),
                 flags: 0,
             }],
-            backup: Ok(()),
+            backup: Some(Ok(())),
         };
         let err = table
-            .by_guid(&image, Uuid::from_bytes([7; 16]))
+            .by_partuuid(&image, &PartUuid::Gpt(Uuid::from_bytes([7; 16])))
             .unwrap_err()
             .to_string();
         assert!(err.contains("past the image's end"), "{err}");
-        assert!(table.by_guid(&image, Uuid::from_bytes([8; 16])).is_err());
+        assert!(table
+            .by_partuuid(&image, &PartUuid::Gpt(Uuid::from_bytes([8; 16])))
+            .is_err());
     }
 
     /// A partition too short for a superblock, and one whose superblock is not ext4, are
@@ -587,7 +666,7 @@ mod tests {
             name: "x".into(),
             start: 0,
             bytes,
-            type_guid: LINUX_FS_TYPE,
+            part_type: PartType::Gpt(LINUX_FS_TYPE),
             bootable: true,
         };
         assert!(superblock(&image, &part(1024))
@@ -598,5 +677,45 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no ext4 superblock"));
+    }
+
+    /// An MBR entry reads back with its type byte, its active status as the bootable
+    /// flag, and the PARTUUID the kernel derives, and its type answers the Linux check.
+    #[test]
+    fn an_mbr_entry_reads_back_by_its_partuuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbr.img");
+        std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+        let image = RawImage::open(&path, dir.path()).unwrap();
+        let entry = |index: u32, part_type: &str, flags| TableEntry {
+            index,
+            name: String::new(),
+            first_lba: u64::from(index) * 100,
+            last_lba: u64::from(index) * 100 + 49,
+            part_type: part_type.into(),
+            partuuid: PartUuid::Mbr {
+                signature: 0xfeed_beef,
+                entry: index,
+            }
+            .to_string(),
+            flags,
+        };
+        let table = DiskTable {
+            kind: PartitionTable::Mbr,
+            entries: vec![entry(1, "0x0c", 0x80), entry(3, "0x83", 0)],
+            backup: None,
+        };
+        let at = |entry| PartUuid::Mbr {
+            signature: 0xfeed_beef,
+            entry,
+        };
+        let volume = table.by_partuuid(&image, &at(1)).unwrap();
+        assert_eq!(volume.part_type, PartType::Mbr(0x0c));
+        assert!(volume.bootable);
+        let rootfs = table.by_partuuid(&image, &at(3)).unwrap();
+        assert!(rootfs.part_type.is_linux_fs());
+        assert!(!rootfs.bootable);
+        assert_eq!((rootfs.start, rootfs.bytes), (300 * 512, 50 * 512));
+        assert!(table.by_partuuid(&image, &at(2)).is_err());
     }
 }

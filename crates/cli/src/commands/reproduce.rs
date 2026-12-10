@@ -28,10 +28,13 @@
 //! restored output is the earlier build's and says nothing about this one.
 //!
 //! Each output the original's provenance manifest recorded then gets a [`Verdict`] from
-//! [`boot2deb_core::outputs::judge`]. An image contains a fresh first-boot password, so it
-//! is judged through its file manifest and the disk around it. The disk is the partition
-//! table, the filesystem record, and the disk's size. A difference or a missing output
-//! exits non-zero.
+//! [`boot2deb_core::outputs::judge`]. An image contains its first-boot password, so it is
+//! judged through its file manifest and the disk around it. The disk is the partition
+//! table, the filesystem record, and the disk's size. The password's own file is held to
+//! what the two builds' passwords allow. It is set aside for generated ones and compared
+//! for the same supplied hash, and a changed password is reported as one.
+//!
+//! A difference or a missing output exits non-zero.
 
 use crate::args::BuildArgs;
 use crate::render::{note, Verbosity};
@@ -191,6 +194,12 @@ fn judge(
         (Some(a), Some(b)) => Some(boot2deb_core::outputs::ImageComparison {
             files: boot2deb_core::files::compare(&a, &b),
             disk: disk_differences(&original, published, &rebuild, rebuilt),
+            // `/etc/shadow` is compared when both builds supplied the same password, set
+            // aside when they generated theirs, and a changed password is named as one.
+            shadow: boot2deb_core::outputs::ShadowRule::between(
+                &original.credentials.password_record(),
+                &rebuild.credentials.password_record(),
+            ),
         }),
         _ => None,
     };

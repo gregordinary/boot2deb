@@ -31,8 +31,8 @@ fi
 
 # The partition, not the directory under it: a DTB written to an empty mount point is
 # one the firmware never reads. The image build writes into the directory before the
-# partition exists, and says so with BOOT2DEB_ESP_STAGED.
-if [ -z "${BOOT2DEB_ESP_STAGED:-}" ] && ! mountpoint -q "${esp}"; then
+# partition exists, and says so with BOOT2DEB_BOOT_VOLUME_STAGED.
+if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ] && ! mountpoint -q "${esp}"; then
 	echo >&2 "E: esp_dtb: ${esp} is not mounted; mount the EFI system partition and reinstall the kernel"
 	exit 5
 fi

@@ -49,8 +49,8 @@ formats a new rootfs, so it writes a manifest of that one. Seed keys are written
 the seed partition, outside the rootfs, and leave the manifest true.
 
 Every file a press writes is checked as one set before any of it is written.
-That is each image, its file manifest, and for a re-assembled image its
-credentials file (below):
+That is each image, its file manifest, and its credentials file (below). The
+credentials file is in the set whether or not the press writes it:
 
 - A destination must be a regular file or not exist yet. A symlink is not
   written through, and a block device, directory or FIFO is refused by kind:
@@ -71,8 +71,16 @@ A re-assembled image gets a first-boot password of its own. The press writes it
 to `<output stem>.credentials.toml` beside the image (`card.img` gets
 `card.credentials.toml`), readable by you only, and prints the file's path, not
 the password. A streamed image is the build's, password included, so its
-password is in the build's own credentials file. See
-[The password](access.md#the-password).
+password is in the build's own credentials file. A press that writes no
+credentials file of its own removes one already at that name when it publishes.
+A file from an earlier press then never sits beside an image it does not open.
+See [The password](access.md#the-password).
+
+With a [supplied password](access.md#supplying-your-own-password) there is no
+credentials file. A re-assembly splices the hash the recipe resolves to now. A
+streamed image has the build's, so the press first checks that the build's
+recorded password is still the recipe's. When you have changed the hash or the
+expiry since, it refuses with the instruction to rebuild.
 
 ## Flashing the pressed file
 
@@ -158,9 +166,9 @@ template. It refuses block devices (boot2deb does not write them). A card that
 is already written is re-personalized by editing `seed.txt` directly.
 
 The first-boot password stays per *image*, not per unit. Boards pressed from
-one streamed artifact share that build's expired password, and `--ssh-key` is
-the answer to a fleet. (A press that re-assembles draws a fresh password of its
-own, printed when it happens.)
+one streamed artifact share that build's password, and `--ssh-key` is the answer
+to a fleet. (A press that re-assembles draws a fresh password of its own,
+printed when it happens, unless the password is supplied.)
 
 ## Giving a medium its own identifiers
 

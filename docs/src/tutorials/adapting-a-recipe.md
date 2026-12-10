@@ -14,7 +14,7 @@ already built a shipped recipe once ([Getting started](../getting-started.md)).
 | Which features are in the image | `update <recipe> --feature …`, then build the variant reference | a variant lock beside the recipe |
 | Adding an app or capability of your own | a `features/<name>.toml` of your own — no code | your feature, selectable at once |
 | Suite, kernel, u-boot series, board profile, locale, timezone, keymap | a recipe file of your own | your recipe plus its lock |
-| Who can log in: SSH keys, the sudo policy, the generated password's length | a recipe file of your own, or a `base.toml` in your overlay for every image | your recipe plus its lock |
+| Who can log in: SSH keys, the sudo policy, the first-boot password (its length, your own hash, its expiry) | a recipe file of your own, or a `base.toml` in your overlay for every image | your recipe plus its lock |
 | A hardware fact of the board | a device file, usually `extends` another | your device plus a recipe |
 
 ## Where your files go

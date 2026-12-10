@@ -82,8 +82,9 @@ ntp_servers = []
 # `ubuntu` on Ubuntu. Every key here is overridable per recipe.
 #
 # Each image gets its own randomly generated first-boot password, expired so it must be
-# changed at first login. Three facts about the shipped base decide how much that
-# password is protecting, and they are worth knowing before changing anything below:
+# changed at first login, unless you supply your own (first_boot_password below). Three
+# facts about the shipped base decide how much that password is protecting, and they are
+# worth knowing before changing anything below:
 # openssh-server is installed and enabled, a DHCP client brings the board onto
 # the network before anyone has logged in, and the account can reach root through
 # `sudo`, whose prompt asks for that same password. So the generated password is root on
@@ -105,15 +106,30 @@ ntp_servers = []
 # the account's file under /etc/sudoers.d/ — so this is a default, not a commitment.
 sudo = "password"
 
+# Where the first-boot password comes from:
+#   "generated" — the build draws a password per image and writes it to the image's
+#                 private <image>.credentials.toml, readable by the account that built it.
+#   "supplied"  — you choose it: first_boot_password_hash below holds its crypt hash, the
+#                 build puts that hash into the image as given, and no credentials file
+#                 is written.
+# Supply one when another account builds your images (a service account, CI), since
+# nobody then has to hand that account's private file to whoever flashes the board, or
+# when you want to choose the password. Set it in a base.toml in a private overlay of
+# your own, never in a public config tree: the hash of a password a person chose is the
+# one thing in such an image worth attacking offline, and publishing it hands it out
+# without the image. boot2deb cannot see how strong a supplied password is, so its
+# strength is yours to choose.
+first_boot_password = "generated"
+
 # Length of the generated per-image first-boot password, in characters drawn from a
 # 56-symbol alphabet with the ambiguous glyphs (0/O/o, 1/l/I) removed — so ~5.8 bits
-# each. Accepted range is 8 to 64.
+# each. Accepted range is 8 to 64. Read only when the password is generated; setting it
+# for a supplied one is an error.
 #
 # 12 is ~70 bits. That is far past what anyone can reach by guessing at the login, and
 # the reason it is not lower is the *other* attack: /etc/shadow travels inside the
-# image file, so anyone holding a copy of an image — or of the .provenance.toml beside
-# it — can attack the hash offline, with no rate limit and no board involved. 12
-# characters puts that out of reach as well.
+# image file, so anyone holding a copy of an image can attack the hash offline, with no
+# rate limit and no board involved. 12 characters puts that out of reach as well.
 #
 # Before shortening this: the friction is transcribing a password at a console, and
 # `ssh_authorized_keys` below removes that entirely without giving anything up. Reach
@@ -122,6 +138,23 @@ sudo = "password"
 # with the offline margin spent. It suits an image one operator flashes and boots, not
 # one that is copied or published.
 first_boot_password_length = 12
+
+# The crypt hash of a supplied first-boot password, read only when first_boot_password
+# is "supplied". yescrypt ($y$) and sha512crypt ($6$) are accepted; make one with
+#   mkpasswd -m yescrypt          (package whois; prompts for the password)
+#   openssl passwd -6
+# The hash, never the password: a value that is not one of the two is refused, and no
+# message repeats it. Records of the build name the hash by a short fingerprint only.
+#
+#   first_boot_password_hash = "$y$j9T$..."
+
+# Whether images ship the first-boot password expired, so the first login must set a
+# new one. Applies to a generated and a supplied password alike. With `false` the
+# password stands until the account changes it, and password aging is off for the
+# account. That suits a supplied password you mean to keep, on a board that is
+# reachable only by you; with a generated one it leaves a password that lives in a file
+# as the account's standing password.
+first_boot_password_expire = true
 
 # SSH public keys authorized for the default account, one authorized_keys line each —
 # the key material itself, not a path to it (a path would resolve differently on another

@@ -1,0 +1,36 @@
+# socs/bcm2835.toml — Broadcom BCM2835 SoC invariants: the original Raspberry Pi and
+# the Pi Zero family.
+description = "Broadcom BCM2835 (ARM1176JZF-S, VideoCore IV)"
+arch        = "armv6"
+dt_dir      = "broadcom"                 # arch/arm/boot/dts/<dt_dir>
+
+# What no build on this silicon lifts.
+caveats = [
+  "Video decode and encode run in software. Mainline Linux has no driver for the VideoCore IV codec.",
+]
+
+# No [rkbin]: the boot ROM loads the VideoCore GPU firmware below from the first
+# partition, and that firmware loads the kernel. The `rpi-firmware` boot method
+# compiles nothing.
+
+# The GPU firmware every BCM2835 board boots through. The boot ROM reads
+# bootcode.bin; bootcode.bin reads start.elf and its memory-split companion
+# fixup.dat. LICENCE.broadcom is the redistribution licence those three ship under,
+# which requires the notice to travel with them, so it lands on the boot volume
+# beside them.
+#
+# Raspberry Pi's firmware repository is the only source of these files; each release
+# is a tag. `update` pins a commit of the tag and each file's sha256, and the build
+# fetches exactly those bytes.
+[gpu_firmware]
+files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+
+[gpu_firmware.upstream]
+git = "https://github.com/raspberrypi/firmware.git"
+ref = "1.20260915"
+dir = "boot"
+
+# The initramfs. The SD card's controller (sdhost) is built into the kernel, so the
+# root device needs no module; the root filesystem's does.
+[initramfs]
+modules = ["ext4"]

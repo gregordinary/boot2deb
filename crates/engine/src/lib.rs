@@ -61,6 +61,7 @@
 pub mod archfetch;
 pub mod archive;
 pub mod artstore;
+pub mod blobrepo;
 pub mod blobs;
 pub mod bootstrap;
 pub mod build;
@@ -87,7 +88,6 @@ pub mod pins;
 pub mod plan;
 pub mod press;
 pub mod repo;
-pub mod rkbin;
 pub mod rootcache;
 pub mod rootfs;
 pub mod sandbox;

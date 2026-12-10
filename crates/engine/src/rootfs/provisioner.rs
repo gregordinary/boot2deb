@@ -143,6 +143,7 @@ pub fn build_rootfs(
         ib,
         opts.partitions,
         opts.image_identity,
+        opts.gpu_firmware,
         opts.source_date_epoch,
         &step,
     )?;
@@ -483,7 +484,7 @@ fn archive_records(plan: &Plan) -> Vec<boot2deb_core::provenance::ArchiveProvena
                 mirror: (!local).then(|| archive.mirror.clone()),
                 suite: archive.suite.clone(),
                 components: archive.components.clone(),
-                release_sha256: archive.release_sha256.clone(),
+                release_sha256: archive.release_sha256.hex().to_string(),
                 date: archive.date.clone(),
                 valid_until: archive.valid_until.clone(),
                 signed_by: archive.signed_by.clone(),
@@ -734,9 +735,9 @@ fn rootfs_key(
     let repo_fp = rootcache::file_fingerprints(opts.repo_debs)?;
     let apt_fp = apt_source_records(opts.apt_sources)?;
     let arch = build.arch.to_string();
-    // What the customize step installs the loader from, as it hands the values over.
-    // Empty under a loader that takes none, which keys like a tree with no such step.
-    let loader: Vec<String> = grub_env(image, &opts.partitions)
+    // What the customize step installs the boot files from, as it hands the values over.
+    // Empty under a boot that takes none, which keys like a tree with no such step.
+    let loader: Vec<String> = boot_env(image, &opts.partitions)
         .into_iter()
         .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| format!("{name}={value}"))
@@ -1120,7 +1121,7 @@ fn customize_env(image: &ResolvedImage, inputs: &CustomizeInputs) -> Vec<(String
         ),
     ]
     .into_iter()
-    .chain(grub_env(image, partitions))
+    .chain(boot_env(image, partitions))
     .chain([("SOURCE_DATE_EPOCH".into(), source_date_epoch.to_string())])
     .collect()
 }
@@ -1144,18 +1145,26 @@ struct CustomizeInputs<'a> {
 /// ext2, ext3 and ext4 alike.
 const GRUB_ROOTFS_MODULE: &str = "ext2";
 
-/// The `B2D_GRUB_*` values [`CUSTOMIZE`] installs GRUB from under the `efi` loader:
-/// the architecture's GRUB names, where the EFI system partition is mounted, and the
-/// rootfs partition the image node will write. Every value is the empty string under
-/// any other loader, which is what skips the step.
+/// The values [`CUSTOMIZE`] writes the boot files from. `B2D_BOOT_VOLUME_MOUNT` is
+/// where the boot volume is mounted on the board, the empty string when the image has
+/// none. The `B2D_GRUB_*` and `B2D_ROOTFS_*` values install GRUB under the `efi`
+/// loader: the architecture's GRUB names and the rootfs partition the image node will
+/// write. Each is the empty string under any other loader, which is what skips the step.
 ///
 /// The partition values reach GRUB's core image and update-grub's menu, which the tree
 /// keeps, so [`rootfs_key`] folds these same records into the cache key.
-fn grub_env(image: &ResolvedImage, partitions: &Partitions) -> Vec<(String, String)> {
+fn boot_env(image: &ResolvedImage, partitions: &Partitions) -> Vec<(String, String)> {
     let efi = image.loader.as_ref().and_then(|l| l.efi());
     let value =
         |f: &dyn Fn(&boot2deb_core::model::ResolvedEfi) -> String| efi.map(f).unwrap_or_default();
     vec![
+        (
+            "B2D_BOOT_VOLUME_MOUNT".into(),
+            partitions
+                .boot_volume
+                .map(|(kind, _)| kind.mount_point().to_string())
+                .unwrap_or_default(),
+        ),
         (
             "B2D_GRUB_PLATFORM".into(),
             value(&|e| e.arch.grub_platform.to_string()),
@@ -1177,16 +1186,12 @@ fn grub_env(image: &ResolvedImage, partitions: &Partitions) -> Vec<(String, Stri
             value(&|_| GRUB_ROOTFS_MODULE.to_string()),
         ),
         (
-            "B2D_ESP_MOUNT".into(),
-            value(&|_| boot2deb_core::model::ESP_MOUNT_POINT.to_string()),
-        ),
-        (
             "B2D_ROOTFS_PARTITION".into(),
             value(&|_| partitions.rootfs_index.to_string()),
         ),
         (
             "B2D_ROOTFS_PARTUUID".into(),
-            value(&|_| partitions.rootfs_partuuid.hyphenated().to_string()),
+            value(&|_| partitions.rootfs_partuuid.to_string()),
         ),
         (
             "B2D_ROOTFS_FS_UUID".into(),
@@ -1306,10 +1311,10 @@ mod tests {
     /// The partitions every customize test hands over: the raw-gap layout, seed then
     /// rootfs.
     const PARTITIONS: Partitions = Partitions {
-        rootfs_partuuid: uuid::Uuid::nil(),
+        rootfs_partuuid: crate::image::PartUuid::Gpt(uuid::Uuid::nil()),
         rootfs_fs_uuid: uuid::Uuid::nil(),
         rootfs_index: 2,
-        esp_partuuid: None,
+        boot_volume: None,
     };
 
     /// The customize inputs a test passes alongside a resolved image.
@@ -1394,12 +1399,13 @@ mod tests {
             overlay_dirs: &[],
             preinstall_overlay_dirs: &[],
             boot_config: None,
+            gpu_firmware: &[],
             image_identity: identity,
             partitions: Partitions {
-                rootfs_partuuid: uuid::Uuid::nil(),
+                rootfs_partuuid: crate::image::PartUuid::Gpt(uuid::Uuid::nil()),
                 rootfs_fs_uuid: uuid::Uuid::nil(),
                 rootfs_index: 2,
-                esp_partuuid: None,
+                boot_volume: None,
             },
             out_dir: dir,
             stem: "sample",

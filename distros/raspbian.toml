@@ -1,0 +1,61 @@
+# distros/raspbian.toml — the Raspbian archive: Debian rebuilt for ARMv6 with VFPv2
+# hard-float, where its suites are served from, how a release is verified, and what a
+# Raspbian image adds to the shared base set.
+#
+# A recipe never names this file. It names a suite, the board names an architecture,
+# and resolution finds the one distro layer whose `suites` and `arches` contain both.
+# Raspbian publishes Debian's codenames, so an ARMv6 board resolving `forky` lands
+# here and an ARMv7 board resolving `forky` lands on Debian.
+
+description = "Raspbian"
+
+# The suites this layer's archive facts hold for. `forky` tracks Debian testing.
+suites = ["trixie", "forky"]
+
+# Raspbian's armhf is built for ARMv6 + VFPv2, the baseline of the BCM2835's
+# ARM1176JZF-S. It runs on every later 32-bit Arm core as well, but those boards take
+# Debian's own armhf, which is built for ARMv7.
+arches = ["armv6"]
+
+# Raspbian publishes armhf alone, so the roots that compile and archive on the build
+# host (amd64 or arm64) come from Debian's archive, at the same suite.
+host_distro = "debian"
+
+# The archive serving each suite. Raspbian publishes no -updates or -security pocket:
+# fixes land in the suite itself, so both suites are rolling here.
+rolling = ["trixie", "forky"]
+
+# apt verifies every Release signature against the archive keyring, so plain http
+# has no integrity burden. Raspbian runs no point-in-time snapshot service, so this
+# layer names none and a build asking for a snapshot fails.
+mirror = "http://archive.raspbian.org/raspbian"
+
+# Raspbian's standard set. non-free contains the Wi-Fi and Bluetooth firmware; `rpi`
+# contains Raspbian's own small additions.
+components = ["main", "contrib", "non-free", "rpi"]
+# The components a Linux-libre image resolves against and offers on the board.
+free_components = ["main"]
+
+# Verifies each Release signature during the build. A file name under
+# `blobs/keyrings/`, held to its fingerprint manifest there.
+keyring = "raspbian-archive-keyring.gpg"
+# The keyring the image's apt sources name in `Signed-By`. The raspbian-archive-keyring
+# package, priority important, installs it and keeps it current.
+image_keyring = "/usr/share/keyrings/raspbian-archive-keyring.gpg"
+
+# The account a Raspbian image is created with: it is Debian userland, and the login
+# matches the Debian images'.
+default_user = "debian"
+
+# The initramfs generator Debian's kernel packaging expects.
+initramfs_generator = "initramfs-tools"
+
+# SNTP from systemd, as on Debian.
+time_client = "systemd-timesyncd"
+
+# The same light DHCP client a Debian image takes, for the same reason; see
+# distros/debian.toml. This layer's overlay/ contains the same /etc/resolv.conf
+# placeholder.
+packages = ["dhcpcd"]
+# The DHCP client the important set would otherwise install beside dhcpcd.
+exclude = ["isc-dhcp-client"]

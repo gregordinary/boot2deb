@@ -201,8 +201,11 @@ fn clone_at_commit_inner(
         opts,
     )
     .map_err(|e| format!("checkout: {e}"))?;
+    // The clone is a private cache entry, so its index takes the process umask like
+    // every other file in it: the default sharing policy, not a `core.sharedRepository`
+    // one.
     index
-        .write(gix::index::write::Options::default())
+        .write(gix::index::write::Options::default(), Default::default())
         .map_err(|e| format!("write index: {e}"))?;
 
     // Detach HEAD at the pinned commit: a detached HEAD is just the raw sha in the

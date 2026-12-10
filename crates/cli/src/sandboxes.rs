@@ -10,6 +10,11 @@
 //! second tree and open a session in a root the build never used.
 //!
 //! One definition of the three, here, is what makes that impossible.
+//!
+//! The two host-arch roots provision from the build's host distribution
+//! ([`ResolvedBuild::host_distro`]). It is the build's own distribution unless that one
+//! publishes only the board's architecture, as Raspbian does. For every other build the
+//! three roots therefore share one archive.
 
 use boot2deb_core::distro::ResolvedDistro;
 use boot2deb_core::model::ResolvedBuild;
@@ -59,11 +64,16 @@ pub(crate) struct RootInputs<'a> {
     /// The **host's** Debian architecture, which the cross and packaging roots are
     /// provisioned at so their commands run natively.
     pub(crate) host_deb_arch: &'a str,
-    /// The build's own archive: every pocket of its suite, at its resolved mirrors.
+    /// The build's own archive: every pocket of its suite, at its resolved mirrors. The
+    /// target root provisions from it.
     pub(crate) archive: &'a boot2deb_engine::Archive,
-    /// The distribution's archive keyring verifying each bootstrap's `Release`
+    /// The distribution's archive keyring verifying each target bootstrap's `Release`
     /// signature, from [`keyring`].
     pub(crate) keyring: PathBuf,
+    /// The archive the cross and packaging roots provision from, from [`host_archive`].
+    pub(crate) host_archive: &'a boot2deb_engine::Archive,
+    /// The keyring verifying it, from [`host_keyring`].
+    pub(crate) host_keyring: PathBuf,
     /// Where downloaded `.deb`s are cached, shared with the rootfs node's provisioner.
     pub(crate) deb_cache: PathBuf,
 }
@@ -105,23 +115,23 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
                 inputs.work_dir,
                 cross_role,
                 inputs.host_deb_arch,
-                inputs.archive,
+                inputs.host_archive,
             ),
             arch: inputs.host_deb_arch.to_string(),
-            archive: inputs.archive.clone(),
-            components: build.distro.components.clone(),
-            keyring: inputs.keyring.clone(),
+            archive: inputs.host_archive.clone(),
+            components: build.host_distro.components.clone(),
+            keyring: inputs.host_keyring.clone(),
             cache_dir: Some(inputs.deb_cache.clone()),
         },
         build_root_uppers(inputs.work_dir),
     );
 
     let packaging = PackagingSandbox::new(SandboxSpec {
-        rootfs: packaging_root_dir(inputs.work_dir, inputs.host_deb_arch, inputs.archive),
+        rootfs: packaging_root_dir(inputs.work_dir, inputs.host_deb_arch, inputs.host_archive),
         arch: inputs.host_deb_arch.to_string(),
-        archive: inputs.archive.clone(),
-        components: build.distro.components.clone(),
-        keyring: inputs.keyring.clone(),
+        archive: inputs.host_archive.clone(),
+        components: build.host_distro.components.clone(),
+        keyring: inputs.host_keyring.clone(),
         cache_dir: Some(inputs.deb_cache.clone()),
     });
 
@@ -166,6 +176,41 @@ pub(crate) fn keyring(
         })?;
     boot2deb_engine::keyring::verify(&vendored)?;
     Ok(vendored)
+}
+
+/// The archive the host-arch roots provision from: `archive`, the build's own, when the
+/// build's distribution is its own host distribution
+/// ([`ResolvedBuild::host_distro`]), and otherwise the host distribution's live archive.
+///
+/// A snapshot the lock captured is of the build's distribution, so it does not reach a
+/// host distribution's archive: those roots then provision from its live mirror.
+pub(crate) fn host_archive(
+    build: &ResolvedBuild,
+    archive: &boot2deb_engine::Archive,
+) -> Result<boot2deb_engine::Archive, Box<dyn std::error::Error>> {
+    if build.host_distro == build.distro {
+        return Ok(archive.clone());
+    }
+    Ok(boot2deb_engine::Archive::resolve(
+        &build.host_distro,
+        None,
+        boot2deb_core::lock::SnapshotMode::Off,
+    )?)
+}
+
+/// The keyring verifying [`host_archive`]'s: `keyring`, the build's own, when the
+/// build's distribution is its own host distribution, and otherwise the host
+/// distribution's vendored keyring, held to its fingerprint manifest ([`keyring`]). An
+/// explicit `--keyring` anchors the build's own archive alone.
+pub(crate) fn host_keyring(
+    root: &ConfigRoot,
+    build: &ResolvedBuild,
+    keyring: &std::path::Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if build.host_distro == build.distro {
+        return Ok(keyring.to_path_buf());
+    }
+    self::keyring(root, &build.host_distro, None, false)
 }
 
 /// The host's Debian architecture, or a refusal naming why a build needs one.

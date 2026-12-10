@@ -1,17 +1,22 @@
 //! The first-boot credential document: the one file that holds an image's generated
 //! password.
 //!
-//! Every image a build or a press assembles gets a password of its own. It is drawn when
-//! the image is assembled, and spliced into its `/etc/shadow` as a hash. The plaintext has
-//! to reach the operator, and it reaches them through this document and nowhere else. It
-//! is written beside the image as `<image stem>.credentials.toml`, created readable by its
-//! owner only, and named in the build's output by path. It is never in the provenance
-//! manifest, the bills of materials, the artifact inventory, or the event stream. Those
-//! are records made to be shared, uploaded, and kept.
+//! Unless the config supplies a password hash, every image a build or a press assembles
+//! gets a password of its own. It is drawn when the image is assembled, and spliced into
+//! its `/etc/shadow` as a hash. The plaintext has to reach the operator, and it reaches
+//! them through this document and nowhere else. It is written beside the image as
+//! `<image stem>.credentials.toml`, created readable by its owner only, and named in the
+//! build's output by path. It is never in the provenance manifest, the bills of
+//! materials, the artifact inventory, or the event stream. Those are records made to be
+//! shared, uploaded, and kept.
 //!
-//! Expiry is not a substitute for keeping it private. The image ships the password
-//! expired, which forces whoever logs in first to change it, and that is not
-//! necessarily the owner.
+//! An image whose password is supplied
+//! ([`PasswordSourceKind::Supplied`](crate::model::PasswordSourceKind::Supplied)) has no
+//! such document: the build never sees the plaintext.
+//!
+//! Expiry is not a substitute for keeping it private. An image that ships the password
+//! expired forces whoever logs in first to change it, and that is not necessarily the
+//! owner.
 //!
 //! Pure: the document type and its TOML form. The engine creates the file privately and
 //! the CLI names it.
@@ -47,17 +52,25 @@ pub struct FirstBootCredential {
     pub note: String,
 }
 
-/// How every generated password behaves on the image it was drawn for.
-pub const NOTE: &str = "expired at first login (passwd -e); unique per assembled image";
+/// How a generated password behaves on the image it was drawn for, by whether the image
+/// ships it expired.
+pub fn note(expire: bool) -> &'static str {
+    if expire {
+        "expired at first login (passwd -e); unique per assembled image"
+    } else {
+        "does not expire; unique per assembled image"
+    }
+}
 
 impl FirstBootCredential {
-    /// The credential for `user` on the image `image`.
-    pub fn new(image: &str, user: &str, password: &str) -> Self {
+    /// The credential for `user` on the image `image`, which ships it expired when
+    /// `expire` is set.
+    pub fn new(image: &str, user: &str, password: &str, expire: bool) -> Self {
         Self {
             image: image.to_string(),
             user: user.to_string(),
             password: password.to_string(),
-            note: NOTE.to_string(),
+            note: note(expire).to_string(),
         }
     }
 
@@ -86,7 +99,11 @@ mod tests {
 
     #[test]
     fn a_credential_round_trips_and_says_it_is_secret() {
-        let c = FirstBootCredential::new("board-forky.img", "debian", "Kp7rTx");
+        let c = FirstBootCredential::new("board-forky.img", "debian", "Kp7rTx", true);
+        assert!(c.note.starts_with("expired at first login"));
+        assert!(FirstBootCredential::new("b.img", "debian", "Kp7rTx", false)
+            .note
+            .starts_with("does not expire"));
         let text = c.to_toml();
         assert!(text.starts_with("# boot2deb first-boot credential. SECRET"));
         assert_eq!(

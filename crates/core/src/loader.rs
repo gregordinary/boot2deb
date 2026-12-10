@@ -462,6 +462,7 @@ impl ConfigRoot {
                 BootMethodLayer::RockchipRkbin(deserialize_at(value, &path)?)
             }
             BootMethod::Depthcharge => BootMethodLayer::Depthcharge(deserialize_at(value, &path)?),
+            BootMethod::RpiFirmware => BootMethodLayer::RpiFirmware(deserialize_at(value, &path)?),
         })
     }
 
@@ -549,21 +550,22 @@ impl ConfigRoot {
         Ok(layer)
     }
 
-    /// The one distro layer serving `suite`, with its stem.
+    /// The one distro layer serving `suite` for `arch` boards, with its stem.
     ///
     /// Every layer under `distros/` is read, because the answer is only sound if no
-    /// second layer also claims the suite. Only the layer returned is recorded as a
+    /// second layer also claims the pair. Only the layer returned is recorded as a
     /// [probed](Self::record_probes) input. The others can decide whether this build
     /// resolves, never what it builds, which is the rule the feature-capability scan
     /// in resolution follows too.
     ///
     /// The suite's shape is checked first, so a malformed string is named as
-    /// malformed. A suite no layer lists is [`ConfigError::UnknownSuite`], naming what
+    /// malformed. A pair no layer lists is [`ConfigError::UnknownSuite`], naming what
     /// each layer does serve. One that two layers list is
     /// [`ConfigError::AmbiguousSuite`]. Only the layer returned is validated in full.
     pub fn distro_for_suite(
         &self,
         suite: &str,
+        arch: Arch,
     ) -> Result<(String, crate::distro::DistroLayer), ConfigError> {
         crate::distro::check_suite(suite)?;
         let (found, served) = self.unprobed(|| -> Result<_, ConfigError> {
@@ -571,8 +573,13 @@ impl ConfigRoot {
             let mut served = Vec::new();
             for name in self.list("distros")? {
                 let layer: crate::distro::DistroLayer = self.load("distro", "distros", &name)?;
-                served.push(format!("{name}: {}", layer.suites.join(", ")));
-                if layer.serves(suite) {
+                let arches: Vec<&str> = layer.arches.iter().map(|a| a.as_str()).collect();
+                served.push(format!(
+                    "{name} ({}): {}",
+                    arches.join(", "),
+                    layer.suites.join(", ")
+                ));
+                if layer.serves(suite) && layer.builds_for(arch) {
                     found.push(name);
                 }
             }
@@ -581,6 +588,7 @@ impl ConfigRoot {
         match found.as_slice() {
             [] => Err(ConfigError::UnknownSuite {
                 suite: suite.to_string(),
+                arch: arch.as_str(),
                 served: if served.is_empty() {
                     "no distros/ layers exist".to_string()
                 } else {
@@ -590,8 +598,44 @@ impl ConfigRoot {
             [name] => Ok((name.clone(), self.distro(name)?)),
             _ => Err(ConfigError::AmbiguousSuite {
                 suite: suite.to_string(),
+                arch: arch.as_str(),
                 distros: found.join(", "),
             }),
+        }
+    }
+
+    /// The distro layer whose archive provisions the host-architecture roots of a build
+    /// of `suite` from `distro` (stem `name`): its
+    /// [`host_distro`](crate::distro::DistroLayer::host_distro), else itself.
+    ///
+    /// A host distro is held to serve the same suite, since the roots it provisions
+    /// compile what the image installs. It is also held to name no host distro of its
+    /// own.
+    pub fn host_distro_for(
+        &self,
+        name: &str,
+        distro: &crate::distro::DistroLayer,
+        suite: &str,
+    ) -> Result<(String, crate::distro::DistroLayer), ConfigError> {
+        let Some(host) = &distro.host_distro else {
+            return Ok((name.to_string(), distro.clone()));
+        };
+        let layer = self.distro(host)?;
+        let why = if !layer.serves(suite) {
+            Some("does not serve the suite")
+        } else if layer.host_distro.is_some() {
+            Some("names a host distro of its own")
+        } else {
+            None
+        };
+        match why {
+            Some(why) => Err(ConfigError::BadHostDistro {
+                distro: name.to_string(),
+                host: host.clone(),
+                suite: suite.to_string(),
+                why,
+            }),
+            None => Ok((host.clone(), layer)),
         }
     }
 

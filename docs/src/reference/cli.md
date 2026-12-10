@@ -240,9 +240,12 @@ wrong. Verify them before `update`/`build`. See
 boot2deb update turing-rk1/forky --kernel-ref v7.1.1
 ```
 
-Resolves upstream refs to commits and pins the rkbin blobs (a commit of the rkbin
-repository plus each file's sha256), writing `recipes/<device>/<leaf>.lock`. This is the **only** command that consults upstream.
+Resolves upstream refs to commits and pins the firmware blobs, writing
+`recipes/<device>/<leaf>.lock`. This is the **only** command that consults upstream.
 `build` reads only the lock, so a build is reproducible from its committed pins.
+
+A Rockchip board's firmware blobs are the rkbin blobs, and a Raspberry Pi's are its GPU
+firmware. Either pin is a commit of the firmware repository plus each file's sha256.
 
 The lock also records the rootfs's `source_date_epoch`, the time every rootfs timestamp
 takes. An `update` that moves a pin sets it to the current time. One that moves nothing
@@ -385,9 +388,9 @@ unchanged restores the bootstrapped tree instead of re-running the multi-minute
 bootstrap. The key is the solved set rather than the requested one, so a moved mirror
 resolves new versions and rebuilds automatically. A hit is never stale.
 
-The unique per-image first-boot password is applied on restore rather than cached, so
-every image still gets its own credential. The *rest* of the account policy is part of
-the tree and part of the key: the sudo drop-in and the authorized keys. Authorizing a
+The first-boot password is applied after restore rather than cached. Every image still
+gets its own generated credential, and a supplied hash never enters the cache. The
+*rest* of the account policy is part of the tree and part of the key: the sudo drop-in and the authorized keys. Authorizing a
 key or tightening `sudo` therefore rebuilds, rather than restoring a tree with the old
 rules. `--refresh-rootfs` forces a clean bootstrap.
 
@@ -462,10 +465,20 @@ a whole OS. The `split` layout emits the same image as part of a full build. See
 
 ```sh
 # Boot the built image twice under QEMU and assert the userland works —
-# multi-user with no failed units, the generated password logs in, first-boot
+# multi-user with no failed units, the first-boot password logs in, first-boot
 # completes and does not re-run, and the on-image selftest passes.
 boot2deb try turing-rk1/forky
+
+# A supplied first-boot password: the plaintext's file, first line.
+boot2deb --overlay ~/b2d-private try turing-rk1/forky --password-file ~/b2d-private/pw
 ```
+
+`try` logs in with a generated password from the image's credentials file, and with a
+[supplied](../access.md#supplying-your-own-password) one from `--password-file`. The flag
+is required for a supplied password and refused for a generated one. Before booting,
+`try` checks the password the build recorded against the one the recipe resolves to now,
+and refuses with "rebuild" when they differ. The first login must force a password change
+exactly when the image is configured to expire the password.
 
 The step between `build` and `press`. It catches the image that flashes fine and is
 quietly broken, such as a userland fault or a brick-on-second-boot. It catches it while
@@ -616,12 +629,15 @@ never over the build it is judged against. Both caches are off, since a restored
 proves nothing about this run. `--with-caches` turns them back on.
 
 When the build ends, every output the original's provenance manifest recorded gets a
-verdict: `identical`, `differs`, `missing` or `not comparable`. An image contains a fresh
+verdict: `identical`, `differs`, `missing` or `not comparable`. An image contains its
 first-boot password, so it is compared through its disk and its
 [file manifest](reproducibility.md#the-rootfs-file-manifest). The partition tables must
-agree, and the files must agree everywhere but in the content of `/etc/shadow`. A
-`differs` or a `missing` exits non-zero. `--json` adds one `reproduction`
-record after the build's event stream.
+agree, and the files must agree everywhere but in the content of `/etc/shadow` when the
+password is generated. When both builds supplied the same hash with the same expiry,
+`/etc/shadow` is compared too, and a changed password is reported as one.
+
+A `differs` or a `missing` exits non-zero. `--json` adds one `reproduction` record after
+the build's event stream.
 
 The provenance manifest beside it is read for one advisory line: which boot2deb produced
 the image, and how the running checkout compares. That is advice and never a gate. A
@@ -717,7 +733,18 @@ UNSATISFIED: jellyfin-server requires libicu76, and no configured archive offers
 ```
 
 Every refusal is reported, not just the first, because the list is what a user has to
-correct. The closure runs only when the name check passed. A name the archive does not
+correct.
+
+The closure is also held to `Conflicts` and `Breaks`, as apt holds an install to them.
+Two packages the set would install that cannot be installed together fail the recipe,
+each pair on a line of its own. Neither package is missing, so the remedy is to drop
+one of them, or the package that pulls it in:
+
+```text
+CONFLICT : exim4-daemon-light 4.98-1 states Conflicts: mail-transport-agent, which names postfix 3.9.1-1
+```
+
+The closure runs only when the name check passed. A name the archive does not
 contain refuses its own dependency group as well, and reporting that twice would bury
 whatever else was found.
 
@@ -1016,15 +1043,16 @@ Each side is a **recipe name**, a path to a **`.lock`**, or a path to a
 **`.provenance.toml`**. The two sides need not be the same kind. Everything it
 reads is a document the build already wrote, so it runs offline and builds nothing.
 
-Eight sections, in the order they answer the question:
+Nine sections, in the order they answer the question:
 
 | section | what it compares |
 | --- | --- |
 | `packages` | the solved manifest: added, removed, re-versioned, and *rebuilt* (same version, different `.deb`) |
 | `kernel` | the pin — id, flavor, clone URL, ref, commit, package revision — and the requested kconfig, symbol by symbol |
 | `patches` | series membership, each axis's ref and commit, and the patch **files** behind a moved commit |
-| `sources` | every other pinned tree: u-boot with its package revision, the rkbin commit, MPP, RGA, Mali, ffmpeg, each out-of-tree module |
+| `sources` | every other pinned tree: u-boot with its package revision, the rkbin commit, the GPU firmware release, MPP, RGA, Mali, ffmpeg, each out-of-tree module |
 | `blobs` | the rkbin pins, by sha256 |
+| `gpu-firmware` | a Raspberry Pi's GPU firmware files, by name and sha256 |
 | `extra-debs` | each pre-built `.deb` from outside the suite's archive, by URL or path: its sha256 and where it is staged |
 | `builder` | which boot2deb ran, the host it cross-compiled from, and the archive state the rootfs resolved against |
 | `files` | every file the image's rootfs holds: added, removed, and changed, with the fields that changed |
@@ -1056,7 +1084,7 @@ files:
 ```
 
 That `/etc/shadow` line is the per-image first-boot password, which differs between
-any two builds. `reproduce` is the command that sets it aside.
+any two builds of a generated password. `reproduce` is the command that sets it aside.
 
 Two sections answer more when you name a **recipe** than when you name a document.
 The kconfig delta is one. A fragment set is resolved from the config tree, and no
@@ -1112,6 +1140,7 @@ documents state the same facts. What is in them:
 | every installed package | name, exact version, sha256, and a `pkg:deb/debian/...` purl — containing `&upstream=<source>` where the source package is named separately |
 | every pinned source tree | the ref and the exact commit — kernel, u-boot, the patch series, the media-accel trees, and each compiled app's tree, packaging tree and series |
 | every rkbin blob | its sha256, and the rkbin commit it was fetched at as its download location |
+| every GPU firmware file | its sha256, and the firmware commit it was fetched at as its download location |
 | every externally-fetched `.deb` | its URL and sha256 |
 | every NuGet package a compiled app ships | id, exact version, sha512, and a `pkg:nuget/...` purl |
 
@@ -1223,7 +1252,7 @@ upstream gives:
 
 | pin | compared against |
 | --- | --- |
-| a git source | the refs its remote advertises |
+| a git source, or a Raspberry Pi's GPU firmware release | the refs its remote advertises |
 | an rkbin blob | the files of the directory its SoC layer names in `[rkbin.upstream]`, at the head of that table's `ref` |
 | an `extra_debs` entry fetched by URL | the index of the pool directory the URL is in |
 | a compiled app's .NET SDK | the SDK versions its channel has released |
@@ -1270,6 +1299,9 @@ architecture, in dpkg's version order. Its line is its upstream version, so a De
 rebuild such as `76.1-4+b1` is the in-line move. An SDK's line is its feature band
 (`10.0.4xx`).
 
+The Raspberry Pi GPU firmware tags each release by date. `1.20260915` is compared with
+the later `1.YYYYMMDD` tags, and every release is a line of its own.
+
 Being behind is not a failure. `outdated` always exits zero. It is a survey, and
 whether to move is a decision with hardware evidence behind it.
 
@@ -1287,8 +1319,8 @@ A pin with no upstream to ask is a row too, `unknown` with the reason, so the su
 states everything it does not cover. A `.deb` vendored in the config tree is one. The
 apt archive is pinned by the solved manifest rather than by a ref, and moves only when
 someone changes the config, which [`diff`](#comparing-two-build-points) shows. A blob,
-pool `.deb` or SDK that is behind moves by editing the config that names it, after which
-`update` pins it.
+GPU firmware release, pool `.deb` or SDK that is behind moves by editing the config that
+names it, after which `update` pins it.
 
 ## What a change reaches
 

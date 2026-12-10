@@ -19,7 +19,7 @@
 //! shares:
 //!
 //! - `--artifacts`, the Tier-2 artifact store, pruned to what some lock reaches.
-//! - `--verify-trees`, the auto-fetched source checkouts and rkbin blobs, pruned to
+//! - `--verify-trees`, the auto-fetched source checkouts and firmware blobs, pruned to
 //!   what some lock pins.
 //! - `--kconfig`, `verify-config`'s scratch tree.
 //! - `--all-caches`, the whole durable cache tree.
@@ -51,7 +51,7 @@
 //! `--verify-trees` and `--artifacts` prune *within* a store rather than removing it,
 //! because both stores are addressed by something a lock decides:
 //!
-//! - The three fetch caches (verify trees, `patches` checkouts, rkbin blobs) are
+//! - The three fetch caches (verify trees, `patches` checkouts, firmware blobs) are
 //!   commit-addressed. An entry whose commit no lock in the config tree names can only
 //!   be re-fetched, never read back from, and is dead.
 //! - The artifact store is addressed by each node's output signature. An entry whose
@@ -67,7 +67,7 @@
 use super::why_rebuild::{predict, PredictOptions};
 use crate::args::CleanArgs;
 use crate::config::{
-    artifact_cache, cache_dir, kconfig_cache, lock_files, patches_cache, rkbin_cache,
+    artifact_cache, blob_cache, cache_dir, kconfig_cache, lock_files, patches_cache,
     verify_trees_cache,
 };
 use crate::fsutil::dir_size;
@@ -341,7 +341,7 @@ pub(crate) fn run(
         for store in [
             verify_trees_cache(root),
             patches_cache(root),
-            rkbin_cache(root),
+            blob_cache(root),
         ] {
             targets.extend(
                 unpinned_checkouts(&store, &pinned)
@@ -639,10 +639,10 @@ mod tests {
         // The sibling patches cache is swept by the same rule, off the same pinned set.
         let patches = tmp.path().join("cache/patches");
         std::fs::create_dir_all(patches.join(&dead)).unwrap();
-        // And the rkbin blob cache, keyed on the lock's `[blobs] commit`.
-        let rkbin = tmp.path().join("cache/rkbin");
-        std::fs::create_dir_all(rkbin.join(&dead)).unwrap();
-        std::fs::create_dir_all(rkbin.join(&pinned)).unwrap();
+        // And the firmware blob cache, keyed on the lock's `[blobs] commit`.
+        let blobs = tmp.path().join("cache/blobs");
+        std::fs::create_dir_all(blobs.join(&dead)).unwrap();
+        std::fs::create_dir_all(blobs.join(&pinned)).unwrap();
 
         run(
             &ConfigRoot::new(tmp.path()),
@@ -654,10 +654,10 @@ mod tests {
         assert!(trees.join(&pinned).exists(), "a pinned checkout is live");
         assert!(!trees.join(&dead).exists(), "an unpinned checkout is dead");
         assert!(!patches.join(&dead).exists(), "and so is its patches twin");
-        assert!(!rkbin.join(&dead).exists(), "and its rkbin twin");
+        assert!(!blobs.join(&dead).exists(), "and its blob twin");
         assert!(
-            rkbin.join(&pinned).exists(),
-            "while a pinned rkbin commit is live"
+            blobs.join(&pinned).exists(),
+            "while a pinned blob commit is live"
         );
         assert!(trees.join(".fetch-abc123").exists());
         assert!(trees.join("NOTES").exists());

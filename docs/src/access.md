@@ -1,15 +1,18 @@
 # The account, sudo, and SSH keys
 
-Every image contains one account, `debian`. Four settings decide who can use it, what it
-costs them to become root, and what hardware they can reach. All four are config,
-resolved before the build.
+Every image contains one account, `debian`. The settings below decide who can use it,
+what it costs them to become root, and what hardware they can reach. All of them are
+config, resolved before the build.
 
 ## The settings
 
 | field | layer | default | what it sets |
 |---|---|---|---|
 | `sudo` | `base.toml` | `password` | `/etc/sudoers.d/debian` — whether `sudo` prompts |
+| `first_boot_password` | `base.toml` | `generated` | where the first-boot password comes from: `generated` or `supplied` |
 | `first_boot_password_length` | `base.toml` | `12` | length of the generated per-image password |
+| `first_boot_password_hash` | your overlay's `base.toml` | none | the crypt hash of a supplied password |
+| `first_boot_password_expire` | `base.toml` | `true` | whether the first login must replace the password |
 | `ssh_authorized_keys` | `base.toml` | none | `~debian/.ssh/authorized_keys` |
 | `groups` | `base.toml` + the hardware layers | `video`, `render` | the account's supplementary groups |
 
@@ -24,7 +27,8 @@ boot2deb resolve turing-rk1/forky --sudo password --password-length 16
 resolved against, so changing them means changing `base.toml` or the recipe. `resolve`
 prints the recipe to write, with the keys already filled in.
 
-`ssh_authorized_keys` and `groups` have no flag at all, deliberately — see below.
+`ssh_authorized_keys`, `groups`, and the three other first-boot password keys have no
+flag at all, deliberately — see below.
 
 ## Groups
 
@@ -62,12 +66,16 @@ created, since that is always a typo.
 
 ## The password
 
-Each built image gets its own randomly generated password for `debian`. The build writes
-it to one file beside the image, `<stem>.credentials.toml`, created readable by you only,
-and names that file on its last lines. The password itself is printed nowhere else. It is
-not in the build's output or its `--json` stream. Nor is it in the provenance manifest,
-the bills of materials, or the artifact inventory, which are records made to be kept and
-shared. It is **expired**, so the first login has to replace it.
+Unless you [supply your own](#supplying-your-own-password), each built image gets its own
+randomly generated password for `debian`. The build writes it to one file beside the
+image, `<stem>.credentials.toml`, created readable by you only, and names that file on its
+last lines. The password itself is printed nowhere else. It is not in the build's output
+or its `--json` stream. Nor is it in the provenance manifest, the bills of materials, or
+the artifact inventory, which are records made to be kept and shared. It is **expired**,
+so the first login has to replace it ([unless you turn that off](#turning-expiry-off)).
+
+Under `--json` the same line is a `credential` event. Its `path` field names the
+credentials file, so a pipeline that hands the file on reads the path from the stream.
 
 ```
 first-boot pw : .../artifacts/turing-rk1-forky.credentials.toml (user debian, readable by you only; ...)
@@ -120,6 +128,83 @@ operator flashes and boots directly, where the hash never leaves the build host.
 **Before shortening it:** the friction here is typing a password at a console, and an
 authorized key removes that friction entirely without giving anything up. Reach for a key
 first.
+
+### Supplying your own password
+
+Set `first_boot_password = "supplied"` and give the password's crypt hash in
+`first_boot_password_hash`. The build puts that hash into the image's `/etc/shadow` as
+given. It never sees the password, and it writes no credentials file.
+
+Two cases call for it:
+
+- **Another account builds your images**, such as a service account or CI. Only that account
+  can read the generated password's file, so handing it to whoever flashes the board
+  means moving a secret out of the build. A supplied password leaves nothing to hand
+  over.
+- **You want to choose the password**, rather than read a new one from a file after each
+  build.
+
+Make the hash with `mkpasswd -m yescrypt` (package `whois`, which prompts for the
+password) or `openssl passwd -6`. boot2deb accepts yescrypt (`$y$`) and sha512crypt
+(`$6$`), which every suite it builds reads. Any other value is refused without being
+repeated, because a refused value is sometimes a password pasted into the wrong key.
+
+Put the two keys in a `base.toml` in a private overlay of your own, so every image you
+build has the password:
+
+```toml
+# ~/b2d-private/base.toml
+first_boot_password = "supplied"
+first_boot_password_hash = "$y$j9T$...the whole line mkpasswd printed..."
+```
+
+```sh
+boot2deb --overlay ~/b2d-private build turing-rk1/forky
+```
+
+Keep that overlay out of any public repository. The hash of a password a person chose is
+the one thing in such an image worth attacking offline. A published config tree hands it
+out without the image. boot2deb cannot see how strong the password behind a hash is,
+so the length rules above do not apply: the strength is yours to choose. Setting
+`first_boot_password_length` or `--password-length` for a supplied password is an error,
+since nothing is generated.
+
+A recipe can set `first_boot_password = "generated"` to return to a generated password
+under an overlay that supplies one. A hash the config names for a generated point is
+ignored.
+
+`resolve`, the build's last lines and the provenance manifest name a supplied hash by a
+short fingerprint, never by the hash. The fingerprint is `sha256:` and the first 16 hex
+digits of the hash's sha256. It tells you which hash an image has after you change it:
+
+```
+access       : sudo password, supplied first-boot password (yescrypt, sha256:b1efe1c9419b28f5), expires at first login, no ssh keys
+```
+
+`press` splices the same hash into an image it re-assembles. `try` needs the password
+itself to log in. It reads it from the first line of a file you name, so the password
+never appears on a command line:
+
+```sh
+boot2deb --overlay ~/b2d-private try turing-rk1/forky --password-file ~/b2d-private/pw
+```
+
+`try` and `press` check the password the build recorded for its image against the one the
+recipe resolves to now. An image built before you changed the hash or the expiry is
+refused with the instruction to rebuild. It does not fail later as a login that does not
+work.
+
+### Turning expiry off
+
+`first_boot_password_expire = false` ships the password as it is. The first login does
+not have to replace it, and password aging is off for the account. The setting applies to
+a generated and a supplied password alike. It suits a supplied password you mean to keep,
+on a board only you can reach. With a generated password it leaves the value in the
+credentials file as the account's standing password.
+
+`try` holds the image to the setting in both directions. An image that should force a
+change at the first login and does not fails. So does one that forces a change it is
+configured not to.
 
 ## Authorizing an SSH key
 
@@ -213,24 +298,30 @@ through `sudo`.
 ## What the provenance records
 
 The `.provenance.toml` beside each image contains the access picture in
-`[credentials]`: the account, the sudo policy, and every authorized key. It names where
-the generated password is and does not contain it, so the manifest can be shared with
-the image:
+`[credentials]`. That is the account, the first-boot password's source and expiry, the
+sudo policy, and every authorized key. It names where a generated password
+is, and a supplied hash by its fingerprint. It contains neither the password nor the hash,
+so the manifest can be shared with the image:
 
 ```toml
 [credentials]
 user = "debian"
 note = "the generated password is in the image's private credentials file, not here; expired at first login (passwd -e); unique per assembled image"
+password_source = "generated"
+expires = true
 sudo = "password"
 authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9... operator@workstation"]
 ```
+
+A supplied password records `password_source = "supplied"` and a `hash_fingerprint`.
 
 The image's own `/etc/boot2deb/image.toml` deliberately contains none of this. It is readable by anyone
 holding the disk. An image that inventoried its own access rules would hand a reader the
 list of what to go after.
 
-Because the password is fresh per build, it is also the one thing that puts a built
-image's `/etc/shadow` outside the byte-reproducibility claim. The keys and the sudo
-policy are ordinary resolved config, so they are part of what a rebuild reproduces. They
+A generated password is fresh per build, so it is the one thing that puts a built image's
+`/etc/shadow` outside the byte-reproducibility claim. A supplied hash is the same in every
+image, and `reproduce` then compares `/etc/shadow` like any other file. The keys and the
+sudo policy are ordinary resolved config, so they are part of what a rebuild reproduces. They
 are part of the rootfs cache key too. Adding a key or tightening `sudo` therefore
 rebuilds the rootfs, rather than reusing the tree that had the old rules.

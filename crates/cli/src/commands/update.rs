@@ -77,13 +77,17 @@ impl AppNuget<'_> {
             None,
             boot2deb_core::lock::SnapshotMode::Off,
         )?;
+        let host_archive = crate::sandboxes::host_archive(build, &archive)?;
+        let keyring = crate::sandboxes::keyring(root, &build.distro, None, false)?;
         let roots = crate::sandboxes::roots(
             build,
             &crate::sandboxes::RootInputs {
                 work_dir: &work_dir,
                 host_deb_arch,
                 archive: &archive,
-                keyring: crate::sandboxes::keyring(root, &build.distro, None, false)?,
+                host_archive: &host_archive,
+                host_keyring: crate::sandboxes::host_keyring(root, build, &keyring)?,
+                keyring,
                 deb_cache: work_dir.join("cache").join("provisioner-debs"),
             },
         );
@@ -351,6 +355,7 @@ pub(crate) fn run(
         ffmpeg_rockchip_ref: &ffmpeg_rockchip_ref,
         kmod_refs: &kmod_refs,
         previous_blobs: prev.as_ref().and_then(|l| l.blobs.as_ref()),
+        previous_gpu_firmware: prev.as_ref().and_then(|l| l.gpu_firmware.as_ref()),
         patches_path: &patches_path,
         rootfs_manifest: &manifest,
         source_date_epoch: std::time::SystemTime::now()
@@ -473,7 +478,10 @@ pub(crate) fn run(
         }
     }
     match &lock.rootfs {
-        Some(r) => println!("  rootfs   {} (manifest {})", r.suite, r.manifest),
+        Some(r) => println!(
+            "  rootfs   {} {} (manifest {})",
+            r.distro, r.suite, r.manifest
+        ),
         None => println!("  rootfs   (none — u-boot-only build)"),
     }
     if let Some(blobs) = &lock.blobs {
@@ -484,6 +492,12 @@ pub(crate) fn run(
         println!("  blob tpl {}", blobs.tpl);
         if let Some(bl32) = &blobs.bl32 {
             println!("  blob bl32 {bl32}");
+        }
+    }
+    if let Some(gpu) = &lock.gpu_firmware {
+        println!("  gpu fw   {} {}", gpu.reference, short(&gpu.commit));
+        for file in &gpu.files {
+            println!("  blob     {file}");
         }
     }
     for d in &lock.extra_debs {

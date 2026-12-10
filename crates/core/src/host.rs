@@ -50,10 +50,12 @@ impl HostInfo {
     /// compiler from the host at all. This decides which package a provisioned root
     /// contains, rather than which package the operator installs.
     ///
-    /// Strict arch equality: an aarch64 compiler cannot emit armhf even though the same
-    /// CPU executes armhf fine.
+    /// Decided on the Debian architecture, which names the compiler package a root is
+    /// given. An aarch64 compiler cannot emit armhf, even though the same CPU executes
+    /// armhf fine. An armhf compiler emits both 32-bit Arm targets, since the kernel and
+    /// u-boot pass their own `-march`.
     pub fn needs_cross_toolchain(&self, target: Arch) -> bool {
-        self.as_target_arch() != Some(target)
+        self.debian_arch() != Some(target.debian_arch())
     }
 
     /// True when *running* a `target` binary on this host needs a qemu-user
@@ -114,12 +116,20 @@ impl HostInfo {
 
 /// True when a `host`-arch CPU executes `target`-arch userspace with no interpreter.
 ///
-/// Beyond the identity case there is exactly one: arm64 executing armhf, via the
-/// AArch32 execution state that `CONFIG_COMPAT=y` exposes. x86_64 does *not* get an
-/// entry for i386 — no target uses it, and adding an unexercised one would be a claim
-/// nothing here can check.
+/// Beyond the identity case there are two:
+///
+/// - arm64 executing ARMv7 armhf, via the AArch32 execution state that
+///   `CONFIG_COMPAT=y` exposes.
+/// - a 32-bit Arm host executing ARMv6 code, which every later 32-bit Arm CPU runs.
+///
+/// arm64 executing ARMv6 is *not* an entry. ARMv6 userspace orders memory with CP15
+/// barrier instructions, which AArch32 executes only where the host kernel emulates
+/// them. x86_64 gets no entry for i386 either — no target uses it, and adding an
+/// unexercised one would be a claim nothing here can check.
 fn runs_natively(host: Arch, target: Arch) -> bool {
-    host == target || (host == Arch::Arm64 && target == Arch::Armv7)
+    host == target
+        || (host == Arch::Arm64 && target == Arch::Armv7)
+        || (host == Arch::Armv7 && target == Arch::Armv6)
 }
 
 #[cfg(test)]
@@ -137,13 +147,18 @@ mod tests {
         let matrix = [
             ("x86_64", Arch::Arm64, true, true),
             ("x86_64", Arch::Armv7, true, true),
+            ("x86_64", Arch::Armv6, true, true),
             ("x86_64", Arch::Riscv64, true, true),
             ("aarch64", Arch::Arm64, false, false),
             // The case the two answers come apart on: an aarch64 gcc cannot emit
             // armhf, but an arm64 kernel with CONFIG_COMPAT=y runs armhf binaries.
             ("aarch64", Arch::Armv7, true, false),
+            // ARMv6 userspace needs CP15 barriers AArch32 does not execute unaided.
+            ("aarch64", Arch::Armv6, true, true),
             ("aarch64", Arch::Riscv64, true, true),
             ("arm", Arch::Armv7, false, false),
+            // One armhf compiler emits both 32-bit Arm targets, and the CPU runs both.
+            ("arm", Arch::Armv6, false, false),
             ("arm", Arch::Arm64, true, true),
             ("riscv64", Arch::Riscv64, false, false),
         ];
@@ -168,7 +183,7 @@ mod tests {
         // is a build that dies inside the sandbox.
         let h = host("powerpc64");
         assert_eq!(h.as_target_arch(), None);
-        for target in [Arch::Arm64, Arch::Armv7, Arch::Riscv64] {
+        for target in [Arch::Arm64, Arch::Armv7, Arch::Armv6, Arch::Riscv64] {
             assert!(h.needs_cross_toolchain(target));
             assert!(h.needs_interpreter(target));
         }

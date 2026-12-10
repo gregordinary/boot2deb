@@ -133,6 +133,30 @@ pub enum Event {
         /// Its path on the build host.
         path: String,
     },
+    /// Where an assembled image's first-boot password is, for whoever flashes it. That
+    /// is the private credential document of a generated password, or the fingerprint of
+    /// a supplied hash. Never the password or the hash.
+    ///
+    /// The structured form of the `first-boot pw` status line. Automation that hands the
+    /// document on, such as a CI job, reads its path here rather than rebuilding it from
+    /// the naming rule.
+    Credential {
+        /// The step that assembled the image.
+        step: String,
+        /// Where the password came from.
+        source: boot2deb_core::model::PasswordSourceKind,
+        /// The account it is for.
+        user: String,
+        /// Whether the image ships it expired, so the first login must set a new one.
+        expires: bool,
+        /// The credential document holding a generated password. Absent for a supplied
+        /// one, which has no document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// The supplied hash's fingerprint. Absent for a generated password.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash_fingerprint: Option<String>,
+    },
     /// A build step failed and the build stops. `context` is a human-readable summary
     /// (the typed [`EngineError`](crate::EngineError) is returned separately to the
     /// caller).
@@ -306,6 +330,36 @@ mod tests {
         // Round-trips, for the consumer side of the same enum.
         let back: Event = serde_json::from_str(&artifact).unwrap();
         assert!(matches!(back, Event::Artifact { .. }));
+        // A credential names the document for a generated password and the fingerprint
+        // for a supplied one, and leaves the other key out rather than writing a null.
+        let generated = serde_json::to_string(&Event::Credential {
+            step: "image".into(),
+            source: boot2deb_core::model::PasswordSourceKind::Generated,
+            user: "debian".into(),
+            expires: true,
+            path: Some("/out/b.credentials.toml".into()),
+            hash_fingerprint: None,
+        })
+        .unwrap();
+        assert_eq!(
+            generated,
+            r#"{"event":"credential","step":"image","source":"generated","user":"debian","expires":true,"path":"/out/b.credentials.toml"}"#
+        );
+        let supplied = serde_json::to_string(&Event::Credential {
+            step: "image".into(),
+            source: boot2deb_core::model::PasswordSourceKind::Supplied,
+            user: "debian".into(),
+            expires: false,
+            path: None,
+            hash_fingerprint: Some("sha256:0123456789abcdef".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            supplied,
+            r#"{"event":"credential","step":"image","source":"supplied","user":"debian","expires":false,"hash_fingerprint":"sha256:0123456789abcdef"}"#
+        );
+        let back: Event = serde_json::from_str(&supplied).unwrap();
+        assert!(matches!(back, Event::Credential { path: None, .. }));
     }
 
     #[test]

@@ -33,7 +33,7 @@
 #   B2D_GRUB_REMOVABLE          the removable-media loader's file name (BOOTAA64.EFI)
 #   B2D_GRUB_FILE               the loader's file name under the distributor's directory
 #   B2D_GRUB_FS_MODULE          the GRUB module that reads the rootfs filesystem
-#   B2D_ESP_MOUNT               where the EFI system partition is mounted on the board
+#   B2D_BOOT_VOLUME_MOUNT       where the boot volume is mounted on the board, else empty
 #   B2D_ROOTFS_PARTITION        the rootfs partition's GPT entry number
 #   B2D_ROOTFS_PARTUUID         the rootfs partition's PARTUUID
 #   B2D_ROOTFS_FS_UUID          the rootfs filesystem's UUID
@@ -124,12 +124,13 @@ else
 fi
 
 # --exit-on-error fails the build rather than shipping a kernel with nothing to boot
-# it. Under the efi loader the EFI system partition does not exist yet: its hooks write
-# into the directory the image node formats it from, and BOOT2DEB_ESP_STAGED says so.
+# it. Where the image has a boot volume, the EFI system partition or the GPU firmware's
+# volume, it does not exist yet: the hooks write into the directory the image node
+# formats it from, and BOOT2DEB_BOOT_VOLUME_STAGED says so.
 kver="$(linux-version list | linux-version sort --reverse | head -n1)"
-if [ -n "$B2D_GRUB_PLATFORM" ]; then
-    mkdir -p "$B2D_ESP_MOUNT"
-    BOOT2DEB_ESP_STAGED=1 run-parts --exit-on-error --arg="$kver" /etc/kernel/postinst.d
+if [ -n "$B2D_BOOT_VOLUME_MOUNT" ]; then
+    mkdir -p "$B2D_BOOT_VOLUME_MOUNT"
+    BOOT2DEB_BOOT_VOLUME_STAGED=1 run-parts --exit-on-error --arg="$kver" /etc/kernel/postinst.d
 else
     run-parts --exit-on-error --arg="$kver" /etc/kernel/postinst.d
 fi
@@ -139,7 +140,7 @@ fi
 # Install GRUB as `grub-install --force-extra-removable --no-nvram` would. That command
 # probes the block devices under /boot and the EFI system partition, and this cage has
 # none: the partition does not exist until the image node formats it from what this
-# step writes under $B2D_ESP_MOUNT. So each of its steps is taken here directly, from
+# step writes under $B2D_BOOT_VOLUME_MOUNT. So each of its steps is taken here directly, from
 # the same package. On the board, the GRUB package's postinst runs grub-install itself
 # on every upgrade, against the real devices, because the core image below exists.
 # Skipped under any other loader.
@@ -197,9 +198,9 @@ if [ -n "$B2D_GRUB_PLATFORM" ]; then
     )
     [ -n "$distributor" ] ||
         { echo 'GRUB_DISTRIBUTOR is empty: no directory to install GRUB under' >&2; exit 1; }
-    mkdir -p "$B2D_ESP_MOUNT/EFI/BOOT" "$B2D_ESP_MOUNT/EFI/$distributor"
-    cp "$grub_dir/core.efi" "$B2D_ESP_MOUNT/EFI/$distributor/$B2D_GRUB_FILE"
-    cp "$grub_dir/core.efi" "$B2D_ESP_MOUNT/EFI/BOOT/$B2D_GRUB_REMOVABLE"
+    mkdir -p "$B2D_BOOT_VOLUME_MOUNT/EFI/BOOT" "$B2D_BOOT_VOLUME_MOUNT/EFI/$distributor"
+    cp "$grub_dir/core.efi" "$B2D_BOOT_VOLUME_MOUNT/EFI/$distributor/$B2D_GRUB_FILE"
+    cp "$grub_dir/core.efi" "$B2D_BOOT_VOLUME_MOUNT/EFI/BOOT/$B2D_GRUB_REMOVABLE"
 
     # What the GRUB package's postinst asks debconf on every upgrade on the board:
     # reinstall into the removable path as well as the distributor's, and write no

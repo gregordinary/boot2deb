@@ -412,6 +412,7 @@ mod tests {
             apps: vec![],
             rootfs: None,
             blobs: None,
+            gpu_firmware: None,
             extra_debs: vec![],
             snapshot: None,
         }

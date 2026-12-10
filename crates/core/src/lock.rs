@@ -56,6 +56,35 @@ where
     Ok(s)
 }
 
+/// [`de_blob_pin`] for a non-empty list of pins naming distinct files (the GPU
+/// firmware).
+fn de_blob_pins<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pins = Vec::<String>::deserialize(d)?;
+    if pins.is_empty() {
+        return Err(serde::de::Error::custom("pins no file"));
+    }
+    for (i, pin) in pins.iter().enumerate() {
+        check_blob_pin(pin)
+            .map_err(|why| serde::de::Error::custom(format!("blob pin '{pin}' {why}")))?;
+        let file = blob_pin_file(pin);
+        if pins[..i].iter().any(|p| blob_pin_file(p) == file) {
+            return Err(serde::de::Error::custom(format!(
+                "blob pin '{pin}' names a file already pinned"
+            )));
+        }
+    }
+    Ok(pins)
+}
+
+/// The file name of a `"<filename>@sha256:<hex64>"` blob pin, or the whole string where
+/// it has no digest.
+pub fn blob_pin_file(pin: &str) -> &str {
+    pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file)
+}
+
 /// [`de_blob_pin`] for an optional pin (the rkbin BL31, the BL32).
 fn de_opt_blob_pin<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
@@ -206,6 +235,11 @@ pub struct Lock {
     /// committed lock otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<BlobsPin>,
+    /// The GPU firmware commit and file hashes. Present iff the build's boot method is
+    /// `rpi-firmware`, whose image node places the files on the boot volume. Omitted
+    /// from the committed lock otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_firmware: Option<GpuFirmwarePin>,
     /// Pre-built `.deb`s pulled from outside the Debian mirror,
     /// content-pinned by sha256 — the resolved [`ExtraDeb`] set recorded verbatim
     /// (the sha256 is already exact, so there is nothing to resolve). `update`
@@ -254,11 +288,12 @@ impl Lock {
     }
 
     /// Check what the per-field deserializers cannot: that the tables agree about the
-    /// BL31. A lock with `[blobs]` builds u-boot and pins exactly one BL31, the
+    /// boot firmware. A lock with `[blobs]` builds u-boot and pins exactly one BL31, the
     /// `[blobs].atf` blob or the `[tfa]` table. A lock with no `[blobs]` builds no
-    /// u-boot and pins neither. Every path that parses a lock runs this. A hand-edited
-    /// lock that names two BL31s, or none, then fails at load rather than in the u-boot
-    /// node.
+    /// u-boot and pins neither. A lock with `[gpu_firmware]` boots through the GPU
+    /// firmware and pins neither as well. Every path that parses a lock runs this. A
+    /// hand-edited lock that names two BL31s, or none, or both kinds of boot firmware,
+    /// then fails at load rather than in a build node.
     ///
     /// # Errors
     ///
@@ -272,6 +307,9 @@ impl Lock {
                 Some("[blobs] pins no BL31 ([blobs].atf) and there is no [tfa] table")
             }
             (None, Some(_)) => Some("it pins a [tfa] BL31 but no [blobs] DDR TPL to pack it with"),
+            _ if self.gpu_firmware.is_some() && (self.blobs.is_some() || self.uboot.is_some()) => {
+                Some("it pins both [gpu_firmware] and a u-boot build")
+            }
             _ => None,
         };
         match why {
@@ -442,6 +480,7 @@ impl Lock {
         out.extend(self.uboot_patches.iter().map(|p| p.commit.as_str()));
         out.extend(self.tfa.iter().map(|p| p.commit.as_str()));
         out.extend(self.blobs.iter().map(|p| p.commit.as_str()));
+        out.extend(self.gpu_firmware.iter().map(|p| p.commit.as_str()));
         out.extend(self.userspace.iter().map(|p| p.commit.as_str()));
         out.extend(self.kmods.iter().map(|p| p.commit.as_str()));
         for app in &self.apps {
@@ -887,6 +926,50 @@ pub struct BlobsPin {
     pub bl32: Option<String>,
 }
 
+impl BlobsPin {
+    /// Every file pin this table holds, in the order the u-boot build reads them. That
+    /// is the rkbin BL31 where there is one, then the DDR TPL, then the BL32 where there
+    /// is one.
+    pub fn file_pins(&self) -> Vec<&str> {
+        [
+            self.atf.as_deref(),
+            Some(self.tpl.as_str()),
+            self.bl32.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// The GPU firmware a Raspberry Pi boots from, pinned. The table names the repository,
+/// the ref `update` resolved and the commit. It pins each file as
+/// `"<filename>@sha256:<hex>"`, in the SoC layer's order.
+///
+/// The commit says where the bytes come from and the sha256 says what they are. The
+/// build fetches each named file at `commit` into the commit-addressed cache the rkbin
+/// blobs share, and refuses one whose hash differs. The rootfs stage places the files
+/// on the boot volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuFirmwarePin {
+    /// Clone URL the commit was pinned from (the resolved `[gpu_firmware.upstream].git`).
+    /// The drift gate compares it against a fresh resolve.
+    pub source: String,
+    /// The ref `update` resolved the commit from (TOML key `ref`).
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The commit every file below is fetched at. Deserialization enforces the
+    /// full-hex-sha shape. `update` keeps it while the ref is unchanged and it still
+    /// contains every named file.
+    #[serde(deserialize_with = "de_commit")]
+    pub commit: String,
+    /// One pin per file. Deserialization enforces the `"<filename>@sha256:<hex64>"`
+    /// shape, a non-empty list, and distinct file names.
+    #[serde(deserialize_with = "de_blob_pins")]
+    pub files: Vec<String>,
+}
+
 /// How a captured snapshot participates in a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1019,6 +1102,7 @@ mod tests {
                     targets: vec![crate::model::ExtraDebTarget::Image],
                 },
             ],
+            gpu_firmware: None,
             snapshot: Some(SnapshotPin {
                 timestamp: "20260628T083000Z".into(),
                 mode: SnapshotMode::Off,
@@ -1113,6 +1197,7 @@ mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         }
     }
@@ -1661,6 +1746,74 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    /// The GPU firmware's commit addresses the same blob cache the rkbin one does.
+    #[test]
+    fn the_gpu_firmware_commit_is_pinned() {
+        let mut lock = base_lock();
+        lock.blobs = None;
+        lock.uboot = None;
+        lock.gpu_firmware = Some(gpu_firmware_pin());
+        assert!(lock.pinned_commits().contains("9".repeat(40).as_str()));
+    }
+
+    /// A GPU firmware pin as `update` writes one.
+    fn gpu_firmware_pin() -> GpuFirmwarePin {
+        GpuFirmwarePin {
+            source: "https://github.com/raspberrypi/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: "9".repeat(40),
+            files: vec![
+                format!("bootcode.bin@sha256:{}", "1".repeat(64)),
+                format!("start.elf@sha256:{}", "2".repeat(64)),
+            ],
+        }
+    }
+
+    /// The table round-trips through the committed form, and a hand-edited one that
+    /// pins no file, a file twice, or a malformed pin fails at the parse; so does a
+    /// lock that pins both boot firmwares.
+    #[test]
+    fn a_gpu_firmware_pin_round_trips_and_its_shape_is_enforced() {
+        let mut lock = base_lock();
+        lock.blobs = None;
+        lock.uboot = None;
+        lock.tfa = None;
+        lock.gpu_firmware = Some(gpu_firmware_pin());
+        let text = lock.to_toml_string().unwrap();
+        assert!(text.contains("[gpu_firmware]"), "{text}");
+        assert_eq!(Lock::from_toml_str(&text, "x").unwrap(), lock);
+
+        let pin = |files: &str| {
+            let mut t = text.clone();
+            let start = t.find("files = [").unwrap();
+            let end = start + t[start..].find(']').unwrap() + 1;
+            t.replace_range(start..end, files);
+            Lock::from_toml_str(&t, "x")
+        };
+        let ok = format!("files = [\"start.elf@sha256:{}\"]", "2".repeat(64));
+        assert!(pin(&ok).is_ok());
+        for bad in [
+            "files = []".to_string(),
+            format!(
+                "files = [\"start.elf@sha256:{h}\", \"start.elf@sha256:{h}\"]",
+                h = "2".repeat(64)
+            ),
+            "files = [\"start.elf\"]".to_string(),
+            format!("files = [\"boot/start.elf@sha256:{}\"]", "2".repeat(64)),
+        ] {
+            assert!(pin(&bad).is_err(), "{bad}");
+        }
+
+        let mut both = lock.clone();
+        both.blobs = base_lock().blobs;
+        both.tfa = base_lock().tfa;
+        let text = both.to_toml_string().unwrap();
+        assert!(matches!(
+            Lock::from_toml_str(&text, "x"),
+            Err(crate::ConfigError::LockShape { .. })
+        ));
+    }
+
     #[test]
     fn a_lock_that_fetches_nothing_pins_no_commits() {
         // The C201 shape (distro kernel, depthcharge, no blobs): the rootfs pin is a
@@ -1685,6 +1838,7 @@ mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         };
         assert!(lock.pinned_commits().is_empty());
@@ -1716,6 +1870,7 @@ mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         };
         let text = lock.to_toml_string().unwrap();

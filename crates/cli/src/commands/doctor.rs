@@ -160,9 +160,15 @@ pub(crate) fn run(
         assembles_image: build.produces_image(),
     };
     let checks = boot2deb_engine::checks::tool_checks(&needs);
+    // The build's archive keyring, and its host distribution's when the host-arch roots
+    // provision from another archive.
+    let mut keyrings = vec![build.distro.keyring.clone()];
+    if !keyrings.contains(&build.host_distro.keyring) {
+        keyrings.push(build.host_distro.keyring.clone());
+    }
     let anchors = trust_anchors(
         root,
-        std::slice::from_ref(&build.distro.keyring),
+        &keyrings,
         build
             .image
             .as_ref()

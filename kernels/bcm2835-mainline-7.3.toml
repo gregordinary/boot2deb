@@ -1,0 +1,31 @@
+# kernels/bcm2835-mainline-7.3.toml — mainline Linux 7.3.y for the BCM2835.
+#
+# bcm2835_defconfig is the in-tree ARMv6 Raspberry Pi base; base/debian-rpi brings
+# Debian's modular policy for the same SoC and soc/bcm2835 names the drivers a board
+# on it needs. Every driver the Pi Zero W uses is mainline, so no patch series applies.
+flavor           = "mainline"
+source           = "linux-stable"          # 7.3.y releases live in linux-stable
+track            = "7.3.y"                 # the lock pins the exact tag (update --kernel-ref)
+base_defconfig   = "bcm2835_defconfig"     # in-tree ARMv6 Raspberry Pi base; fragments merge onto it
+config_fragments = ["base/debian-rpi", "soc/bcm2835"]
+patch_series     = []
+supported_socs   = ["bcm2835"]
+
+# The radio firmware the Pi Zero W's CYW43438 requests, from Raspbian's
+# firmware-brcm80211 and bluez-firmware. brcmfmac loads the .bin, its regulatory
+# .clm_blob and the board's NVRAM .txt; the Bluetooth driver loads the patchram .hcd.
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43430-sdio.bin"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43430-sdio.clm_blob"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43430-sdio.raspberrypi,model-zero-w.txt"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/BCM43430A1.hcd"

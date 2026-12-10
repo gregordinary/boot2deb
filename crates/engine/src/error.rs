@@ -272,8 +272,9 @@ pub enum EngineError {
         source: ferroday_cage::Error,
     },
 
-    /// A `boot2deb try` run failed. The guest never reached a login prompt, or
-    /// authentication with the generated password was refused. Or a unit failed,
+    /// A `boot2deb try` run failed. The guest never reached a login prompt,
+    /// authentication with the first-boot password was refused, or the first login did
+    /// not match the image's expiry setting. Or a unit failed,
     /// the selftest failed, or first-boot re-ran on the second boot. It contains
     /// the phase and what the console showed. The message is the whole diagnosis,
     /// since the guest is gone by the time the error is read.
@@ -395,17 +396,18 @@ pub enum EngineError {
         stderr: String,
     },
 
-    /// The rkbin commit being pinned or fetched has no file a layer names. Either the
-    /// layer names a file rkbin has since replaced with a newer version (`outdated`
-    /// lists what the repository has now), or the name is misspelled.
+    /// The blob-repository commit being pinned or fetched has no file a layer names.
+    /// Either the layer names a file the repository has since replaced with a newer
+    /// version (`outdated` lists what rkbin has now), or the name is misspelled.
     #[error(
-        "rkbin blob {file} is not in {dir}/ of {repo} at {commit} — name a file that \
-         commit has in the SoC or device [rkbin] (`boot2deb outdated` lists newer ones)"
+        "blob {file} is not in {dir}/ of {repo} at {commit} — name a file that commit \
+         has in the layer's [rkbin] or [gpu_firmware] (`boot2deb outdated` lists newer \
+         rkbin ones)"
     )]
-    RkbinFileMissing {
+    BlobFileMissing {
         /// The filename the resolved build names.
         file: String,
-        /// The `[rkbin.upstream].dir` it was looked for in.
+        /// The upstream's `dir` it was looked for in.
         dir: String,
         /// The repository's clone URL.
         repo: String,
@@ -708,17 +710,18 @@ pub enum EngineError {
         message: String,
     },
 
-    /// The solved rootfs manifest could not be fully content-pinned: some
-    /// installed packages had no captured `.deb` to hash, so their sha256 is
-    /// unknown. Surfaced rather than shipping a partially pinned manifest,
-    /// naming a bounded sample of the offenders.
+    /// A solved manifest could not be fully content-pinned. The archive's index records
+    /// only a SHA-512 for some packages, and a manifest line states a SHA-256. Surfaced
+    /// rather than writing a partially pinned manifest, naming a bounded sample of the
+    /// offenders.
     #[error(
-        "solved manifest incomplete: {count} installed package(s) had no captured .deb sha256 ({sample})"
+        "solved manifest incomplete: the archive records no sha256 for {count} package(s) \
+         ({sample})"
     )]
     ManifestIncomplete {
-        /// How many installed packages lacked a captured `.deb` hash.
+        /// How many planned packages the archive records no SHA-256 for.
         count: usize,
-        /// A bounded, comma-joined sample of the missing `name version arch`.
+        /// A bounded, comma-joined sample of their `name version arch`.
         sample: String,
     },
 
@@ -827,10 +830,23 @@ pub enum EngineError {
         actual: String,
     },
 
+    /// The GPU firmware handed to the rootfs stage is not the set the build names. An
+    /// `rpi-firmware` build needs each file its SoC lists, in that order. Any other build
+    /// has no boot volume to hold one. A caller defect, named rather than staged.
+    #[error(
+        "the rootfs stage was handed GPU firmware {supplied:?}, and the build names {named:?}"
+    )]
+    GpuFirmwareSet {
+        /// The files the build names, in order: empty off `rpi-firmware`.
+        named: Vec<String>,
+        /// The paths the caller supplied.
+        supplied: Vec<std::path::PathBuf>,
+    },
+
     /// The partition table in the written file does not match the one the source
     /// artifact contains (or could not be read back at all).
     #[error("partition-table verification failed on {target}: {detail}")]
-    ImageVerifyGpt {
+    ImageVerifyTable {
         /// The written file (or the artifact, for the planned-table half).
         target: String,
         /// What differed or failed to parse.

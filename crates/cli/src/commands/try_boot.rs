@@ -3,24 +3,30 @@
 //! driven.
 //!
 //! This module handles the config half. It locates the recipe's image artifact through
-//! the point's artifact inventory, and the password in the image's credential document.
-//! It says where the fixture root is provisioned from, and reports the result.
+//! the point's artifact inventory. It holds the first-boot password the image stage
+//! recorded to the one the recipe resolves to now. It takes the password to log in with
+//! from the image's credential document, or for a supplied password from the operator's
+//! `--password-file`. It says where the fixture root is provisioned from, and reports the
+//! result.
 
 use crate::args::TryArgs;
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, Verbosity};
-use boot2deb_core::model::Overrides;
+use boot2deb_core::model::{Overrides, PasswordRecord, PasswordSource, ResolvedImage};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::tryboot;
+use std::path::Path;
 use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) fn run(
     root: &ConfigRoot,
     recipe: &str,
     args: TryArgs,
     verbosity: Verbosity,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<()> {
     let point = crate::config::build_point(recipe, Vec::new())?;
     let reference = point.reference();
     let recipe = reference.as_str();
@@ -76,29 +82,24 @@ pub(crate) fn run(
     })?;
     let image = crate::inventory::verified(&out_dir, row)?;
 
-    // `try` logs in with the generated password, which is the assertion that it works.
-    // It is in the image's private credential document and nowhere else.
-    let cred_path = out_dir.join(boot2deb_core::credential::credential_name(&stem));
-    let cred_text = std::fs::read_to_string(&cred_path).map_err(|e| {
-        format!(
-            "no credential document at {} ({e}) — `try` logs in with the generated \
-             first-boot password recorded there; run `boot2deb build {recipe}` first",
-            cred_path.display()
-        )
-    })?;
-    let credentials = boot2deb_core::credential::FirstBootCredential::from_toml_str(
-        &cred_text,
-        &cred_path.display().to_string(),
+    // The image must still have the password the recipe resolves to. The password is
+    // config, not a pin, so an image built before the hash or the expiry changed is still
+    // current under the same lock, and would otherwise fail as a login that does not work.
+    check_password(
+        entry.first_boot_password.as_ref(),
+        &resolved_image.first_boot_password.record(),
+        recipe,
     )?;
-    if credentials.image != role.file_name(&stem) {
-        return Err(format!(
-            "{} is the password for {}, not for the {} — rebuild: boot2deb build {recipe}",
-            cred_path.display(),
-            credentials.image,
-            role.describe()
-        )
-        .into());
-    }
+
+    // `try` logs in with the first-boot password, which is the assertion that it works.
+    let cred_path = out_dir.join(boot2deb_core::credential::credential_name(&stem));
+    let (user, password) = login_credential(
+        resolved_image,
+        args.password_file.as_deref(),
+        &cred_path,
+        &role.file_name(&stem),
+        recipe,
+    )?;
 
     // Where the fixture root is provisioned from. It is the image's own suite and
     // architecture, resolved against the same archive and cached in the same download
@@ -157,8 +158,8 @@ pub(crate) fn run(
         image: &image,
         disk: try_dir.join(format!("{stem}.try.img")),
         fixture: &fixture,
-        user: &credentials.user,
-        password: &credentials.password,
+        user: &user,
+        password: &password,
         boot_timeout: Duration::from_secs(args.timeout),
         keep_disk: args.keep_disk,
     };
@@ -183,9 +184,195 @@ pub(crate) fn run(
         println!(
             "  disk kept at {} (account '{}', password now '{}')",
             opts.disk.display(),
-            credentials.user,
+            user,
             report.disk_password
         );
     }
     Ok(())
+}
+
+/// Hold the first-boot password the image stage recorded (`built`) to the one the recipe
+/// resolves to now, refusing with "rebuild" when they differ or nothing was recorded.
+fn check_password(
+    built: Option<&PasswordRecord>,
+    now: &PasswordRecord,
+    recipe: &str,
+) -> Result<()> {
+    let why = match built {
+        Some(built) => match built.mismatch(now) {
+            Some(why) => why,
+            None => return Ok(()),
+        },
+        None => "the build recorded no first-boot password for its image".to_string(),
+    };
+    Err(format!("{why} — rebuild: boot2deb build {recipe}").into())
+}
+
+/// The account and password `try` logs in with.
+///
+/// A generated password is read from the image's credential document at `cred_path`, its
+/// only source, which must name `image_file` as the image it opens. A supplied one is the
+/// first line of `password_file`, since the build never saw it. Each source refuses the
+/// other's input: a password file beside a generated password would test a password the
+/// image does not have.
+fn login_credential(
+    image: &ResolvedImage,
+    password_file: Option<&Path>,
+    cred_path: &Path,
+    image_file: &str,
+    recipe: &str,
+) -> Result<(String, String)> {
+    match (&image.first_boot_password.source, password_file) {
+        (PasswordSource::Generated { .. }, Some(_)) => Err(format!(
+            "--password-file is for a supplied first-boot password, and {recipe} generates \
+             one: `try` logs in with the password in {}",
+            cred_path.display()
+        )
+        .into()),
+        (PasswordSource::Generated { .. }, None) => {
+            let text = std::fs::read_to_string(cred_path).map_err(|e| {
+                format!(
+                    "no credential document at {} ({e}) — `try` logs in with the generated \
+                     first-boot password recorded there; run `boot2deb build {recipe}` first",
+                    cred_path.display()
+                )
+            })?;
+            let credential = boot2deb_core::credential::FirstBootCredential::from_toml_str(
+                &text,
+                &cred_path.display().to_string(),
+            )?;
+            if credential.image != image_file {
+                return Err(format!(
+                    "{} is the password for {}, not for {image_file} — rebuild: boot2deb \
+                     build {recipe}",
+                    cred_path.display(),
+                    credential.image,
+                )
+                .into());
+            }
+            Ok((credential.user, credential.password))
+        }
+        (PasswordSource::Supplied { .. }, None) => Err(format!(
+            "{recipe}'s first-boot password is supplied, so the build never saw it — pass \
+             the plaintext's file: boot2deb try {recipe} --password-file <path>"
+        )
+        .into()),
+        (PasswordSource::Supplied { .. }, Some(path)) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read --password-file {} ({e})", path.display()))?;
+            let line = text.lines().next().unwrap_or_default();
+            if line.is_empty() {
+                return Err(format!(
+                    "--password-file {}: the first line is empty; it holds the plaintext of \
+                     the supplied first-boot password",
+                    path.display()
+                )
+                .into());
+            }
+            Ok((image.user.clone(), line.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boot2deb_core::model::PasswordSourceKind;
+
+    const HASH: &str = "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+
+    /// The fixture recipe's image, with its first-boot password from `overrides`.
+    fn image(overrides: Overrides) -> ResolvedImage {
+        resolve_recipe(
+            &crate::testsupport::repo_root(),
+            "turing-rk1/forky",
+            &overrides,
+        )
+        .unwrap()
+        .image
+        .unwrap()
+    }
+
+    fn supplied() -> Overrides {
+        Overrides {
+            first_boot_password: Some(PasswordSourceKind::Supplied),
+            first_boot_password_hash: Some(HASH.to_string()),
+            ..Overrides::default()
+        }
+    }
+
+    /// A supplied password comes from the operator's file and nowhere else; a generated
+    /// one from the credential document and nowhere else.
+    #[test]
+    fn each_source_takes_its_password_from_its_own_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cred = tmp.path().join("p.credentials.toml");
+        let file = tmp.path().join("pw");
+        std::fs::write(&file, "correct horse\nignored\n").unwrap();
+
+        let supplied = image(supplied());
+        let err = login_credential(&supplied, None, &cred, "p.img", "r/x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--password-file <path>"), "{err}");
+        assert_eq!(
+            login_credential(&supplied, Some(&file), &cred, "p.img", "r/x").unwrap(),
+            ("debian".to_string(), "correct horse".to_string())
+        );
+        std::fs::write(&file, "\nsecond line\n").unwrap();
+        assert!(
+            login_credential(&supplied, Some(&file), &cred, "p.img", "r/x")
+                .unwrap_err()
+                .to_string()
+                .contains("first line is empty")
+        );
+
+        let generated = image(Overrides::default());
+        let err = login_credential(&generated, Some(&file), &cred, "p.img", "r/x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("generates one"), "{err}");
+        std::fs::write(
+            &cred,
+            boot2deb_core::credential::FirstBootCredential::new("p.img", "debian", "Kp7", true)
+                .to_toml(),
+        )
+        .unwrap();
+        assert_eq!(
+            login_credential(&generated, None, &cred, "p.img", "r/x").unwrap(),
+            ("debian".to_string(), "Kp7".to_string())
+        );
+        // A document for another image is not this image's password.
+        assert!(login_credential(&generated, None, &cred, "q.img", "r/x")
+            .unwrap_err()
+            .to_string()
+            .contains("not for q.img"));
+    }
+
+    /// An image whose recorded password is not the recipe's is refused before booting,
+    /// and the refusal names both, never the hash.
+    #[test]
+    fn an_image_built_with_another_password_is_refused_before_booting() {
+        let now = image(supplied()).first_boot_password.record();
+        assert!(check_password(Some(&now), &now, "r/x").is_ok());
+
+        let generated = image(Overrides::default()).first_boot_password.record();
+        let err = check_password(Some(&generated), &now, "r/x")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the image's first-boot password is generated"),
+            "{err}"
+        );
+        assert!(err.ends_with("rebuild: boot2deb build r/x"), "{err}");
+        assert!(!err.contains(HASH), "{err}");
+
+        let mut standing = now.clone();
+        standing.expires = false;
+        assert!(check_password(Some(&standing), &now, "r/x").is_err());
+        assert!(check_password(None, &now, "r/x")
+            .unwrap_err()
+            .to_string()
+            .contains("recorded no first-boot password"));
+    }
 }

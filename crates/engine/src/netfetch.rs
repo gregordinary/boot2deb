@@ -16,6 +16,10 @@
 //! - **Bounded redirects.** At most `MAX_REDIRECTS` hops before giving up.
 //! - **Direct connections.** Proxy variables in the environment are not read. The
 //!   fetch connects to the host its URL names.
+//! - **The resource's own bytes.** Every request asks for `Accept-Encoding: identity`,
+//!   and a response that applies a content coding anyway is refused. A body a server
+//!   or CDN compressed on the way out is a different byte sequence from the resource.
+//!   It would fail the digest the resource is pinned by.
 //!
 //! Integrity of a fetched `extra_deb` still comes from its pinned sha256. This
 //! is the transport-hardening layer beneath that pin.
@@ -27,22 +31,43 @@ use std::time::Duration;
 pub(crate) const MAX_REDIRECTS: u32 = 5;
 
 /// How long one connection attempt may take, TLS handshake included, before the fetch
-/// fails. It is the bound the sandbox library's own client sets for the same step, so
-/// an unreachable host fails every fetch on one clock rather than on the kernel's
-/// SYN-retry span.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// fails. The archive transport holds the sandbox library's own client to it as well
+/// ([`ArchiveFetch`](crate::archfetch::ArchiveFetch)), so an unreachable host fails every
+/// fetch on one clock rather than on the kernel's SYN-retry span.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The configuration every `ureq` agent in this crate starts from: a bounded connect
-/// and no proxy. ureq reads `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` from the
-/// environment unless a proxy is set explicitly, so `None` is what keeps these agents
-/// connecting directly, as the sandbox library's own client beside them in
-/// [`ArchiveFetch`](crate::archfetch::ArchiveFetch) does. TLS is ureq's default for the
-/// `rustls` feature: rustls, verifying against the bundled webpki roots and never the
-/// host's certificate store.
+/// The configuration every `ureq` agent in this crate starts from: a bounded connect,
+/// no proxy, and a request for the resource's own bytes.
+///
+/// ureq reads `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` from the environment unless a
+/// proxy is set explicitly, so `None` is what keeps these agents connecting directly, as
+/// the sandbox library's own client beside them in
+/// [`ArchiveFetch`](crate::archfetch::ArchiveFetch) does. That client also asks for
+/// `Accept-Encoding: identity`, and so do these: ureq is built without a decoder, so
+/// identity is the one coding a body can be read in. [`content_coding`] names a
+/// response that applies one regardless. TLS is ureq's default for the `rustls`
+/// feature: rustls, verifying against the bundled webpki roots and never the host's
+/// certificate store.
 pub(crate) fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .proxy(None)
+        .accept_encoding("identity")
+}
+
+/// The content coding `response` applies to its body, if any but `identity`.
+///
+/// A body under a coding is not the resource's bytes, however faithfully it decodes,
+/// and no agent here decodes one. A response naming one is therefore refused rather
+/// than handed on to fail a digest further along with a less useful message.
+pub(crate) fn content_coding<B>(response: &ureq::http::Response<B>) -> Option<String> {
+    let coding = response
+        .headers()
+        .get(ureq::http::header::CONTENT_ENCODING)?;
+    let coding = String::from_utf8_lossy(coding.as_bytes())
+        .trim()
+        .to_string();
+    (!coding.is_empty() && !coding.eq_ignore_ascii_case("identity")).then_some(coding)
 }
 
 /// A bounded-fetch failure. Callers map the message into their own typed error
@@ -91,6 +116,12 @@ pub fn fetch_bounded(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec
             reject_downgrade(&current, &next)?;
             current = next;
             continue;
+        }
+        if let Some(coding) = content_coding(&resp) {
+            return Err(FetchError(format!(
+                "{current}: the response applies content coding `{coding}`, so its body \
+                 is not the resource"
+            )));
         }
         // 2xx: read the body under the size cap. The body reader is unbounded, so the
         // cap is this `take`, not a limit of the client's.
@@ -235,20 +266,23 @@ mod tests {
     use super::*;
 
     /// Serve one HTTP response (status + optional Location + body) on an ephemeral
-    /// localhost port. Hermetic: no external network.
+    /// localhost port, and answer the request it was sent. Hermetic: no external
+    /// network.
     fn serve_once(
         status_line: &'static str,
         extra_headers: String,
         body: Vec<u8>,
-    ) -> (String, std::thread::JoinHandle<()>) {
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/thing");
         let handle = std::thread::spawn(move || {
+            let mut request = String::new();
             if let Ok((mut stream, _)) = listener.accept() {
                 use std::io::{Read, Write};
                 let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
+                let read = stream.read(&mut buf).unwrap_or(0);
+                request = String::from_utf8_lossy(&buf[..read]).into_owned();
                 let header = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n{extra_headers}\r\n",
                     body.len()
@@ -257,8 +291,49 @@ mod tests {
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
             }
+            request
         });
         (url, handle)
+    }
+
+    /// Whether `request` asks for the resource's own bytes. Header names are
+    /// case-insensitive, and ureq writes them in lower case.
+    fn asks_for_identity(request: &str) -> bool {
+        request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity"))
+    }
+
+    #[test]
+    fn asks_for_the_resources_own_bytes() {
+        let (url, handle) = serve_once("200 OK", String::new(), b"plain".to_vec());
+        fetch_bounded(&url, 1024, Duration::from_secs(5)).unwrap();
+        let request = handle.join().unwrap();
+        assert!(asks_for_identity(&request), "{request}");
+    }
+
+    #[test]
+    fn refuses_a_content_coded_body() {
+        let (url, handle) = serve_once(
+            "200 OK",
+            "Content-Encoding: gzip\r\n".into(),
+            b"\x1f\x8b-not-the-resource".to_vec(),
+        );
+        let err = fetch_bounded(&url, 1024, Duration::from_secs(5)).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.0.contains("content coding `gzip`"), "{}", err.0);
+    }
+
+    #[test]
+    fn an_identity_coding_is_the_resource_itself() {
+        let (url, handle) = serve_once(
+            "200 OK",
+            "Content-Encoding: Identity\r\n".into(),
+            b"plain".to_vec(),
+        );
+        let got = fetch_bounded(&url, 1024, Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, b"plain");
     }
 
     #[test]

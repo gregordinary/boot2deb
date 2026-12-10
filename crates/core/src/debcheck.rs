@@ -102,7 +102,7 @@ pub fn target_elf(arch: Arch) -> ElfIdent {
             wide: true,
             machine: 183,
         },
-        Arch::Armv7 => ElfIdent {
+        Arch::Armv7 | Arch::Armv6 => ElfIdent {
             wide: false,
             machine: 40,
         },

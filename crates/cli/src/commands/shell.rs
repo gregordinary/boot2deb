@@ -85,11 +85,15 @@ pub(crate) fn run(
     let pf = boot2deb_engine::preflight(resolved.arch);
     pf.ensure_can_build()?;
     let host_deb_arch = host_deb_arch(&pf)?;
+    let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
+    let keyring = keyring(root, &resolved.distro, args.keyring, false)?;
     let inputs = RootInputs {
         work_dir: &work_dir,
         host_deb_arch,
         archive: &archive,
-        keyring: keyring(root, &resolved.distro, args.keyring, false)?,
+        host_archive: &host_archive,
+        host_keyring: crate::sandboxes::host_keyring(root, &resolved, &keyring)?,
+        keyring,
         deb_cache: work_dir.join("cache").join("provisioner-debs"),
     };
     let provisioned = roots(&resolved, &inputs);

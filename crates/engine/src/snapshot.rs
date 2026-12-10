@@ -1,5 +1,5 @@
-//! Snapshot activation and capture: the ordered mirror list each pocket of a
-//! bootstrap fetches from, and the timestamp `--save-snapshot` stamps into the lock.
+//! Snapshot activation and capture: the mirrors each pocket of a bootstrap fetches
+//! from, and the timestamp `--save-snapshot` stamps into the lock.
 //!
 //! The solved-manifest content pin already fixes *which bytes* a build installs. The
 //! snapshot is purely an availability backstop for when those exact versions rotate
@@ -16,6 +16,7 @@
 //! I/O and read no clock (the caller passes `SystemTime::now()` into
 //! [`format_timestamp`]), so all of it is unit-testable.
 
+use crate::bootstrap::PocketMirrors;
 use crate::error::EngineError;
 use boot2deb_core::distro::Pocket;
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
@@ -26,8 +27,7 @@ pub fn snapshot_mirror(base: &str, timestamp: &str) -> String {
     format!("{base}/{timestamp}/")
 }
 
-/// The ordered mirror list `pocket` is fetched from, honoring the active snapshot
-/// mode.
+/// The mirrors `pocket` is fetched from, honoring the active snapshot mode.
 ///
 /// The parameters:
 ///
@@ -40,8 +40,10 @@ pub fn snapshot_mirror(base: &str, timestamp: &str) -> String {
 ///
 /// - [`Off`](SnapshotMode::Off) (or no snapshot): the live mirror only — the
 ///   snapshot stays provenance and never touches the build.
-/// - [`Fallback`](SnapshotMode::Fallback): live mirror first, snapshot second, so
-///   apt fills a 404 (a version that rotated off the live mirror) from the snapshot.
+/// - [`Fallback`](SnapshotMode::Fallback): the live mirror, with the snapshot as its
+///   [`snapshot_fallback`](PocketMirrors::snapshot_fallback), so a version that
+///   rotated off the live mirror is fetched from the snapshot. The live mirror's
+///   release is still held to its `Valid-Until`.
 /// - [`Pin`](SnapshotMode::Pin): the snapshot only — a fully deterministic userland.
 ///
 /// A `Fallback`/`Pin` mode with no captured timestamp is
@@ -54,9 +56,14 @@ pub fn pocket_mirrors(
     pocket: &Pocket,
     snapshot: Option<&SnapshotPin>,
     mode: SnapshotMode,
-) -> Result<Vec<String>, EngineError> {
+) -> Result<PocketMirrors, EngineError> {
+    let live = |snapshot_fallback| PocketMirrors {
+        suite: pocket.suite.clone(),
+        mirror: pocket.mirror.clone(),
+        snapshot_fallback,
+    };
     if mode == SnapshotMode::Off {
-        return Ok(vec![pocket.mirror.clone()]);
+        return Ok(live(None));
     }
     let ts = snapshot
         .map(|s| s.timestamp.as_str())
@@ -71,9 +78,12 @@ pub fn pocket_mirrors(
         })?;
     let snap = snapshot_mirror(base, ts);
     Ok(match mode {
-        SnapshotMode::Pin => vec![snap],
-        // Fallback: live first, snapshot backfills 404s.
-        _ => vec![pocket.mirror.clone(), snap],
+        SnapshotMode::Pin => PocketMirrors {
+            suite: pocket.suite.clone(),
+            mirror: snap,
+            snapshot_fallback: None,
+        },
+        _ => live(Some(snap)),
     })
 }
 
@@ -111,9 +121,16 @@ mod tests {
 
     const SNAPSHOT: &str = "https://snapshot.debian.org/archive/debian";
 
+    const LIVE: &str = "http://deb.debian.org/debian";
+    const CAPTURED: &str = "https://snapshot.debian.org/archive/debian/20260628T083000Z/";
+
     #[test]
     fn off_or_absent_uses_live_mirror_only() {
-        let live = vec!["http://deb.debian.org/debian".to_string()];
+        let live = PocketMirrors {
+            suite: "forky".into(),
+            mirror: LIVE.into(),
+            snapshot_fallback: None,
+        };
         let p = pocket(Some(SNAPSHOT));
         // No captured snapshot, mode off: live only.
         assert_eq!(pocket_mirrors(&p, None, SnapshotMode::Off).unwrap(), live);
@@ -130,8 +147,11 @@ mod tests {
         );
     }
 
+    /// The snapshot backs the live mirror up rather than standing beside it as a peer,
+    /// so the provisioner can accept the snapshot's stale release without accepting
+    /// one from the live mirror.
     #[test]
-    fn fallback_is_live_then_snapshot() {
+    fn fallback_backs_the_live_mirror_with_the_snapshot() {
         let captured = pin("20260628T083000Z", SnapshotMode::Fallback);
         let mirrors = pocket_mirrors(
             &pocket(Some(SNAPSHOT)),
@@ -139,13 +159,9 @@ mod tests {
             SnapshotMode::Fallback,
         )
         .unwrap();
-        assert_eq!(
-            mirrors,
-            vec![
-                "http://deb.debian.org/debian".to_string(),
-                "https://snapshot.debian.org/archive/debian/20260628T083000Z/".to_string(),
-            ]
-        );
+        assert_eq!(mirrors.mirror, LIVE);
+        assert_eq!(mirrors.snapshot_fallback.as_deref(), Some(CAPTURED));
+        assert_eq!(mirrors.mirrors(), [LIVE, CAPTURED]);
     }
 
     #[test]
@@ -153,10 +169,9 @@ mod tests {
         let captured = pin("20260628T083000Z", SnapshotMode::Pin);
         let mirrors =
             pocket_mirrors(&pocket(Some(SNAPSHOT)), Some(&captured), SnapshotMode::Pin).unwrap();
-        assert_eq!(
-            mirrors,
-            vec!["https://snapshot.debian.org/archive/debian/20260628T083000Z/".to_string()]
-        );
+        assert_eq!(mirrors.mirror, CAPTURED);
+        assert_eq!(mirrors.snapshot_fallback, None);
+        assert_eq!(mirrors.mirrors(), [CAPTURED]);
     }
 
     #[test]

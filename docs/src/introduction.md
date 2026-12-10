@@ -21,7 +21,7 @@ provisioned Debian root, resolved from the build's own mirror list and sha256-pi
 that root's manifest. What compiled and archived an image is therefore stated by its
 lock, rather than by whichever `gcc` and `dpkg` your distribution happens to ship.
 
-What is left on the host is `git` and unprivileged user namespaces. A build that
+What is left on the host is `git`, unprivileged user namespaces and seccomp. A build that
 compiles also wants an unprivileged overlay, and one that assembles a
 foreign-architecture image wants `qemu-user`. boot2deb does not need to run on a
 Debian-family machine.

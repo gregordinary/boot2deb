@@ -1,14 +1,14 @@
 # distros/debian.toml — the Debian archive: where its suites are served from, how a
 # release is verified, and what a Debian image adds to the shared base set.
 #
-# A recipe never names this file. It names a suite, and resolution finds the one
-# distro layer whose `suites` list contains it.
+# A recipe never names this file. It names a suite, the board names an architecture,
+# and resolution finds the one distro layer whose `suites` and `arches` contain both.
 
 description = "Debian"
 
 # The codenames and symbolic names this layer's archive facts hold for. Resolution
-# refuses a suite that two distro layers list, and one that no layer lists, so a new
-# release is one line here.
+# refuses a suite that two distro layers list for one architecture, and one that no
+# layer lists, so a new release is one line here.
 suites = [
     "bookworm",
     "trixie",
@@ -19,6 +19,10 @@ suites = [
     "testing",
     "unstable",
 ]
+
+# The board architectures Debian's images are built for. Debian's armhf requires
+# ARMv7, so an ARMv6 board resolves its suite elsewhere.
+arches = ["arm64", "armv7", "riscv64"]
 
 # Suites that publish their release pocket and nothing else. Unstable is where fixes
 # land directly, so the archive serves no -updates or -security pocket for it.

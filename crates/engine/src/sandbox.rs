@@ -116,7 +116,7 @@ use crate::error::{cage_message, EngineError};
 use crate::event::{Step, Stream};
 use boot2deb_core::provenance::{
     SandboxLandlockFs, SandboxLandlockNet, SandboxMount, SandboxPosture, SandboxProvenance,
-    SandboxRlimit, SandboxRunAs, SandboxStreams,
+    SandboxRlimit, SandboxRunAs, SandboxStreams, SandboxSyscallRefusal,
 };
 use ferroday_cage::provision::debian::{Debian, DebianBuilder, DebianEvent, Plan, Repository};
 use ferroday_cage::provision::{self, BuildLayer, Provisioned, Stream as DebianStream};
@@ -844,7 +844,7 @@ impl SandboxBase {
             ),
             message: cage_message(&source),
         })?;
-        let moved = crate::manifest::diverged(manifest, &crate::manifest::packages(&plan))?;
+        let moved = crate::manifest::diverged(manifest, &crate::manifest::packages(&plan)?)?;
         if moved.is_empty() {
             return Ok(None);
         }
@@ -1740,8 +1740,9 @@ fn project(inputs: ferroday_cage::ResolvedInputs) -> SandboxProvenance {
     }
 }
 
-/// Project the resolved rooting, identity, run-as identity, network, PID namespace,
-/// hostname, streams, limits and hardening onto the manifest's `[sandbox]`.
+/// Project the resolved rooting, identity, run-as identity, network, network filter,
+/// PID namespace, hostname, streams, limits and hardening onto the manifest's
+/// `[sandbox]`.
 ///
 /// The root and the identity map are recorded as their *kind*. Their fields are a path
 /// the build chose or an id range the host allocated, so recording them would make the
@@ -1810,6 +1811,16 @@ fn project_posture(inputs: &ferroday_cage::ResolvedInputs) -> SandboxPosture {
         landlock_net: Vec::new(),
         landlock_scope: None,
         landlock_abi: None,
+        network_filter: inputs
+            .network_filter
+            .iter()
+            .flat_map(|filter| &filter.refusals)
+            .map(|refusal| SandboxSyscallRefusal {
+                syscall: refusal.syscall.clone(),
+                first_argument: refusal.first_argument,
+                errno: refusal.errno,
+            })
+            .collect(),
     };
     match &inputs.hardening {
         ResolvedHardening::Unavailable => {}
@@ -2014,6 +2025,28 @@ pub(crate) fn forward_bootstrap_event(step: &Step, event: DebianEvent<'_>) {
         } => step.log(format!(
             "unsatisfiable: {required_by} requires {requirement}, and {reason}"
         )),
+        // One line per pair of packages that cannot be installed together, reported
+        // beside the refusals and for the same reason.
+        DebianEvent::Conflict {
+            stated_by,
+            relation,
+            against,
+            ..
+        } => step.log(format!(
+            "conflict: {stated_by} states {relation}, which names {against}"
+        )),
+        // A stanza the resolver left out is a package no resolution can select, so a
+        // count above zero is worth a reader's attention. A live archive reports none.
+        DebianEvent::Index {
+            packages, skipped, ..
+        } => step.log(if skipped == 0 {
+            format!("the merged index offers {packages} packages")
+        } else {
+            format!(
+                "the merged index offers {packages} packages, and leaves out {skipped} \
+                 stanza(s) the resolver cannot act on"
+            )
+        }),
         DebianEvent::CommandOutput { stream, bytes, .. } => {
             let text = String::from_utf8_lossy(bytes);
             let text = text.trim_end_matches(['\n', '\r']);
@@ -2258,12 +2291,15 @@ mod tests {
             })
         };
 
-        // 1. Publish a base, and keep what the bootstrap actually resolved.
+        // 1. Publish a base, and keep what the bootstrap actually resolved. The manifest
+        //    is asked of the instance that stood the base up, since a root reports only
+        //    a base its own run entered.
         let step = Step::start(&sink, "publish");
-        sandbox()
+        let publisher = sandbox();
+        publisher
             .ensure_ready(&step)
             .expect("bootstrap a packaging root");
-        let manifest = sandbox()
+        let manifest = publisher
             .base_manifest()
             .expect("a published base records itself");
         let truth = std::fs::read_to_string(&manifest).unwrap();
@@ -2454,6 +2490,19 @@ mod tests {
         // the no-new-privileges flag.
         assert_eq!(recorded.posture.run_as, None);
         assert!(!recorded.posture.no_new_privileges);
+        // An isolated network is a namespace of its own, so the library's network filter
+        // is installed and recorded: on every host it refuses a vsock socket and an
+        // io_uring, and on x86 socket creation through `socketcall` as well.
+        let refused: Vec<&str> = recorded
+            .posture
+            .network_filter
+            .iter()
+            .map(|refusal| refusal.syscall.as_str())
+            .collect();
+        assert!(
+            refused.contains(&"socket") && refused.contains(&"io_uring_setup"),
+            "the isolated profile records its network filter: {refused:?}"
+        );
     }
 
     /// Every key the sandbox library's resolved record contains for the profile boot2deb
@@ -2469,10 +2518,14 @@ mod tests {
     /// Left out by decision, each for the reason the projection's doc gives: the root's
     /// path, which is the stand-in tree this resolved against, and so a property of the
     /// machine. `env` is a map read whole, so its variable names are values here rather
-    /// than keys.
+    /// than keys. `cgroup` and `present-as` are `null` under this profile, which names
+    /// no cgroup and presents no identity; setting either would bring keys beneath it
+    /// that fail this test.
     #[test]
     fn the_projection_decides_every_resolved_key() {
         const DECIDED: &[&str] = &[
+            // Null: the profile names no cgroup parent or limit.
+            "cgroup",
             "env",
             "hardening",
             "hardening.kind",
@@ -2490,8 +2543,16 @@ mod tests {
             "mounts[].source",
             "mounts[].target",
             "network",
+            "network-filter",
+            "network-filter.refusals",
+            "network-filter.refusals[]",
+            "network-filter.refusals[].errno",
+            "network-filter.refusals[].first-argument",
+            "network-filter.refusals[].syscall",
             "no-new-privileges",
             "pid-namespace",
+            // Null: the profile presents the caller as no other identity.
+            "present-as",
             "rlimits",
             "root",
             "root.kind",

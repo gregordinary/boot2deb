@@ -3,17 +3,17 @@
 //!
 //! The assembly (`assemble_lock`) is pure and unit-tested. The resolution
 //! ([`resolve_lock`]) is the side-effecting shell. It peels refs to commits with
-//! `git ls-remote`, pins and hashes the rkbin blobs at a commit of their upstream
-//! ([`rkbin::resolve`]), and reads the patches-repo HEAD. `boot2deb build` never runs
+//! `git ls-remote`, pins and hashes the firmware blobs at a commit of their upstream
+//! ([`blobrepo::resolve`]), and reads the patches-repo HEAD. `boot2deb build` never runs
 //! this — it reads the committed lock.
 
+use crate::blobrepo;
 use crate::blobs;
 use crate::error::EngineError;
 use crate::git;
-use crate::rkbin;
 use boot2deb_core::lock::{
-    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, KernelPin, KmodPin, Lock, NugetPin,
-    PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
+    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
+    NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
 };
 use boot2deb_core::model::{App, AppBuild, DotnetSdk, KernelSource};
 use boot2deb_core::ResolvedBuild;
@@ -49,9 +49,11 @@ pub struct UpdateOptions<'a> {
     pub kmod_refs: &'a [(String, String)],
     /// The previous lock's rkbin pin, when there is one. Its commit is kept while it
     /// is from the same repository and ref and contains every file the build names
-    /// ([`rkbin::resolve`]). An update that moves another axis then leaves the rkbin
+    /// ([`blobrepo::resolve`]). An update that moves another axis then leaves the rkbin
     /// pin where it was.
     pub previous_blobs: Option<&'a BlobsPin>,
+    /// The previous lock's GPU firmware pin, when there is one, kept by the same rule.
+    pub previous_gpu_firmware: Option<&'a GpuFirmwarePin>,
     /// Checkout of the `patches` repo whose HEAD pins the series. Consulted only when
     /// the resolved kernel names a patch series. A build that applies no patches
     /// leaves this unread and locks no `[patches]` table, so it needs no checkout.
@@ -349,6 +351,12 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         }
         None => (None, None, None),
     };
+    // The GPU firmware, for the boot method whose boot volume holds it.
+    let gpu_firmware = build
+        .boot
+        .rpi_firmware()
+        .map(|boot| pin_gpu_firmware(&boot.gpu_firmware, opts.previous_gpu_firmware))
+        .transpose()?;
     // Pin the media-accel sources only when the build includes them (a
     // `requires_media_accel` feature is selected); a base build peels no such refs
     // and its lock omits both tables entirely.
@@ -477,6 +485,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         userspace,
         ffmpeg,
         blobs,
+        gpu_firmware,
         kmods,
         apps,
     ))
@@ -540,6 +549,7 @@ fn assemble_lock(
     userspace: Vec<UserspacePin>,
     ffmpeg: Option<FfmpegPins>,
     blobs: Option<BlobsPin>,
+    gpu_firmware: Option<GpuFirmwarePin>,
     kmods: Vec<KmodPin>,
     apps: Vec<AppPin>,
 ) -> Lock {
@@ -568,6 +578,7 @@ fn assemble_lock(
             source_date_epoch: opts.source_date_epoch,
         }),
         blobs,
+        gpu_firmware,
         // The resolved extra-deb pins recorded verbatim — the sha256 is already the
         // exact content pin, so there is nothing to resolve. `update`
         // fetches/verifies/stores them; `build` materializes from the store. Empty
@@ -740,6 +751,27 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
         lock.blobs.is_some(),
         build.rkbin_boot().is_some(),
     );
+    // The GPU firmware: the repository, the ref and the file list are config, so a
+    // layer that names another release or another file must re-pin.
+    let rpi = build.boot.rpi_firmware();
+    presence(
+        &mut axes,
+        "gpu firmware",
+        lock.gpu_firmware.is_some(),
+        rpi.is_some(),
+    );
+    if let (Some(pin), Some(boot)) = (&lock.gpu_firmware, rpi) {
+        let up = &boot.gpu_firmware.upstream;
+        diff(&mut axes, "gpu firmware source", &pin.source, &up.git);
+        diff(&mut axes, "gpu firmware ref", &pin.reference, &up.git_ref);
+        let locked: Vec<&str> = pin.files.iter().map(|p| blob_pin_file(p)).collect();
+        diff(
+            &mut axes,
+            "gpu firmware files",
+            &locked.join(", "),
+            &boot.gpu_firmware.files.join(", "),
+        );
+    }
     if let (Some(pins), Some(boot)) = (&lock.blobs, build.rkbin_boot()) {
         // The commit is meaningful only in the repository it was pinned from.
         diff(
@@ -1023,10 +1055,36 @@ fn named_tree_url(name: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// Pin the rkbin blobs a u-boot build consumes: the commit [`rkbin::resolve`] picks
+/// Pin the GPU firmware an `rpi-firmware` image's boot volume holds: the commit
+/// [`blobrepo::resolve`] picks and each file's `"<filename>@sha256:<hex>"`, in the SoC
+/// layer's order. The image stage fetches and verifies exactly these
+/// ([`blobrepo::ensure_files`]).
+fn pin_gpu_firmware(
+    firmware: &boot2deb_core::model::GpuFirmware,
+    previous: Option<&GpuFirmwarePin>,
+) -> Result<GpuFirmwarePin, EngineError> {
+    let up = &firmware.upstream;
+    let names: Vec<&str> = firmware.files.iter().map(String::as_str).collect();
+    let keep = previous
+        .filter(|p| p.source == up.git && p.reference == up.git_ref)
+        .map(|p| p.commit.as_str());
+    let fetched = blobrepo::resolve(up, keep, &names)?;
+    Ok(GpuFirmwarePin {
+        source: up.git.clone(),
+        reference: up.git_ref.clone(),
+        commit: fetched.commit.clone(),
+        files: fetched
+            .files
+            .iter()
+            .map(|(f, bytes)| blobs::pin(f, bytes))
+            .collect(),
+    })
+}
+
+/// Pin the rkbin blobs a u-boot build consumes: the commit [`blobrepo::resolve`] picks
 /// and each named file's `"<filename>@sha256:<hex>"`, hashed from the bytes at that
 /// commit. The u-boot stage fetches and verifies exactly these
-/// ([`rkbin::ensure_files`]).
+/// ([`blobrepo::ensure_files`]).
 fn pin_blobs(
     boot: &boot2deb_core::model::ResolvedRkbinBoot,
     previous: Option<&BlobsPin>,
@@ -1041,14 +1099,14 @@ fn pin_blobs(
     let keep = previous
         .filter(|p| p.source == up.git && p.reference == up.git_ref)
         .map(|p| p.commit.as_str());
-    let fetched = rkbin::resolve(up, keep, &names)?;
+    let fetched = blobrepo::resolve(up, keep, &names)?;
     let pin_of = |name: &str| {
         fetched
             .files
             .iter()
             .find(|(f, _)| f == name)
             .map(|(f, bytes)| blobs::pin(f, bytes))
-            .expect("rkbin::resolve returns every file it was asked for")
+            .expect("blobrepo::resolve returns every file it was asked for")
     };
     Ok(BlobsPin {
         source: up.git.clone(),
@@ -1375,6 +1433,7 @@ mod tests {
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],
             previous_blobs: None,
+            previous_gpu_firmware: None,
             patches_path: repo,
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
@@ -1423,6 +1482,7 @@ mod tests {
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],
             previous_blobs: None,
+            previous_gpu_firmware: None,
             patches_path: Path::new("/definitely/not/a/git/repo"),
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
@@ -1474,6 +1534,7 @@ mod tests {
                 tpl: format!("{}@sha256:{}", boot.rkbin.tpl, "1".repeat(64)),
                 bl32: None,
             }),
+            None,       // gpu_firmware
             Vec::new(), // kmods
             Vec::new(), // apps
         );
@@ -1550,6 +1611,7 @@ mod tests {
             }),
             kmods: vec![],
             apps: vec![],
+            gpu_firmware: None,
             extra_debs: vec![],
             snapshot: None,
         };
@@ -1665,6 +1727,7 @@ mod tests {
             ffmpeg_rockchip_ref: "8.1",
             kmod_refs: &[],
             previous_blobs: None,
+            previous_gpu_firmware: None,
             patches_path: Path::new("/unused"),
             rootfs_manifest: "turing-rk1-forky.pkgs.lock",
             source_date_epoch: 1_790_347_034,
@@ -1719,6 +1782,7 @@ mod tests {
                 tpl: "rk3588_ddr_v1.19.bin@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
                 bl32: None,
             }),
+            None,       // gpu_firmware
             Vec::new(), // kmods
             Vec::new(), // apps
         );
@@ -1934,6 +1998,7 @@ mod tests {
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],
             previous_blobs: None,
+            previous_gpu_firmware: None,
             patches_path: Path::new("/definitely/not/a/checkout"),
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
@@ -2087,6 +2152,7 @@ mod tests {
             }),
             kmods: vec![],
             apps: vec![],
+            gpu_firmware: None,
             extra_debs: image_of(build).extra_debs.clone(),
             snapshot: None,
         }

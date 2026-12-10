@@ -304,8 +304,13 @@ pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
     }
     kmod_local_patches(root, &build)?;
     // Every root a build provisions verifies the archive against the distro's keyring,
-    // a bootloader-only build's cross and packaging roots included.
+    // a bootloader-only build's cross and packaging roots included, and those two
+    // against the host distribution's where it is another.
     root.find_trust_anchor(format!("blobs/keyrings/{}", build.distro.keyring), false)?;
+    root.find_trust_anchor(
+        format!("blobs/keyrings/{}", build.host_distro.keyring),
+        false,
+    )?;
     // The rootfs stage's lookups, which a bootloader-only build never reaches.
     if build.produces_image() {
         overlay_dirs(root, &build, OverlayStage::PreInstall);
@@ -653,12 +658,13 @@ pub(crate) fn verify_trees_cache(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("verify-trees")
 }
 
-/// The commit-addressed cache of fetched rkbin blobs (`<root>/cache/rkbin`), filled by
-/// [`boot2deb_engine::rkbin::ensure_files`]. Keyed on the lock's `[blobs] commit`, so
-/// `clean --verify-trees` sweeps it by the same liveness rule as
-/// [`verify_trees_cache`].
-pub(crate) fn rkbin_cache(root: &ConfigRoot) -> PathBuf {
-    cache_dir(root).join("rkbin")
+/// The commit-addressed cache of fetched firmware blobs (`<root>/cache/blobs`): the
+/// rkbin files and the GPU firmware, filled by
+/// [`boot2deb_engine::blobrepo::ensure_files`]. Keyed on the lock's `[blobs]` or
+/// `[gpu_firmware]` commit, so `clean --verify-trees` sweeps it by the same liveness
+/// rule as [`verify_trees_cache`].
+pub(crate) fn blob_cache(root: &ConfigRoot) -> PathBuf {
+    cache_dir(root).join("blobs")
 }
 
 /// The commit-addressed cache of auto-fetched `patches` checkouts
@@ -780,6 +786,8 @@ pub(crate) fn resolve_patches_source(
 /// locked commit)` — the set `verify-sources` probes and `update` warns on, always
 /// against the *configured* URL (never a `--<pkg>-src` override). The ffmpeg
 /// `rockchip` pin is provenance-only (never fetched at build), so it is omitted.
+/// The rkbin commit is not an axis: rkbin publishes no tags, so `verify-sources`
+/// probes it on its own.
 pub(crate) struct SourceAxis<'a> {
     /// Human name for the report (`kernel`, `u-boot`, `mpp`, …). Owned so a per-name
     /// axis like a kmod (`kmod:aic8800`) can have a formatted label; the fixed axes
@@ -792,6 +800,11 @@ pub(crate) struct SourceAxis<'a> {
     /// The exact pinned commit.
     pub(crate) commit: &'a str,
 }
+
+/// The [`SourceAxis`] name a Raspberry Pi's GPU firmware is surveyed under. `outdated`
+/// tells it apart by this name, since a newer release is taken by naming it in the SoC
+/// layer rather than by an `update` flag.
+pub(crate) const GPU_FIRMWARE_AXIS: &str = "gpu-firmware";
 
 /// Build the [`SourceAxis`] list from a resolved build (for the configured URLs) and
 /// its lock (for the pins). The kernel URL resolution is the only fallible step.
@@ -818,6 +831,16 @@ pub(crate) fn source_axes<'a>(
         axes.push(SourceAxis {
             name: "u-boot".into(),
             url: boot.uboot_source.clone(),
+            reference: &pin.reference,
+            commit: &pin.commit,
+        });
+    }
+    // The GPU firmware a Raspberry Pi boots from, pinned at a release tag of the
+    // repository its SoC layer names.
+    if let (Some(boot), Some(pin)) = (build.boot.rpi_firmware(), &lock.gpu_firmware) {
+        axes.push(SourceAxis {
+            name: GPU_FIRMWARE_AXIS.into(),
+            url: boot.gpu_firmware.upstream.git.clone(),
             reference: &pin.reference,
             commit: &pin.commit,
         });
@@ -1373,6 +1396,36 @@ mod tests {
         let patches = axes.iter().find(|a| a.name == "patches").unwrap();
         assert!(patches.url.contains("patches"));
         assert_eq!(patches.reference, "main");
+    }
+
+    /// A Raspberry Pi's GPU firmware is an axis at the release and commit its lock
+    /// pins, against the repository its SoC layer names. No other boot method has one.
+    #[test]
+    fn the_gpu_firmware_is_a_source_axis_of_an_rpi_firmware_build() {
+        let root = repo_root();
+        let recipe = "raspberrypi-zero-w/forky";
+        let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+        let lock = root.lock(recipe).unwrap();
+        let axes = source_axes(&build, &lock).unwrap();
+        let names: Vec<&str> = axes.iter().map(|a| a.name.as_ref()).collect();
+        assert_eq!(names, ["kernel", GPU_FIRMWARE_AXIS]);
+        let gpu = lock.gpu_firmware.as_ref().unwrap();
+        let axis = &axes[1];
+        assert_eq!(
+            axis.url,
+            build.boot.rpi_firmware().unwrap().gpu_firmware.upstream.git
+        );
+        assert_eq!(axis.url, gpu.source);
+        assert_eq!(axis.reference, gpu.reference);
+        assert_eq!(axis.commit, gpu.commit);
+
+        let rk1 = "turing-rk1/forky";
+        let build = resolve_recipe(&root, rk1, &Overrides::default()).unwrap();
+        let lock = root.lock(rk1).unwrap();
+        assert!(!source_axes(&build, &lock)
+            .unwrap()
+            .iter()
+            .any(|a| a.name == GPU_FIRMWARE_AXIS));
     }
 
     /// A config root whose overlay adds `h96-max-m9-variant`, a device that extends

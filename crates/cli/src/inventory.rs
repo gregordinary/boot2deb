@@ -198,6 +198,7 @@ mod tests {
             finished: "2026-11-21T00:00:00Z".into(),
             layout: None,
             external_rootfs: false,
+            first_boot_password: None,
             inputs: Vec::new(),
             artifacts,
         }

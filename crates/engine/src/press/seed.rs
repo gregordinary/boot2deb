@@ -210,24 +210,28 @@ pub fn partition_image(
 /// Regenerate the seed partition of an already-pressed image file (`boot2deb seed`,
 /// and the personalization half of `press`).
 ///
-/// This finds the [`SEED_PARTLABEL`] entry in the target's GPT, rebuilds the
-/// partition image, and writes it over the old one.
+/// This finds the seed's entry in the target's partition table. That is the
+/// [`SEED_PARTLABEL`] entry of a GPT, or the one FAT12 entry of an MBR, which has no
+/// labels. It rebuilds the partition image and writes it over the old one.
 ///
-/// The volume id is derived from the entry's own PARTUUID, so re-seeding does not
-/// change the volume's identity. `time_secs` is the caller's, since a wall-clock
-/// re-personalization is per-unit data rather than a reproducible artifact.
+/// The volume id is derived from the entry's own PARTUUID
+/// ([`PartUuid::volume_id`](crate::image::PartUuid::volume_id)), as the build derives
+/// it, so re-seeding does not change the volume's identity. `time_secs` is the
+/// caller's, since a wall-clock re-personalization is per-unit data rather than a
+/// reproducible artifact.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageVerifyGpt`] when the target contains no readable GPT or
-/// no seed partition (an image from before the seed existed), and I/O errors
+/// [`EngineError::ImageVerifyTable`] when the target contains no readable partition
+/// table or no seed partition (an image from before the seed existed), and I/O errors
 /// naming the target.
 pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<(), EngineError> {
     let table = crate::press::verify::read_back_table(target)?;
+    let seed_type = format!("{:#04x}", crate::image::table::MBR_SEED_TYPE);
     let entry = table
         .iter()
-        .find(|e| e.name == SEED_PARTLABEL)
-        .ok_or_else(|| EngineError::ImageVerifyGpt {
+        .find(|e| e.name == SEED_PARTLABEL || (e.name.is_empty() && e.part_type == seed_type))
+        .ok_or_else(|| EngineError::ImageVerifyTable {
             target: target.display().to_string(),
             detail: format!(
                 "no `{SEED_PARTLABEL}` partition — this image predates the seed \
@@ -236,7 +240,7 @@ pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<()
         })?;
     let length_bytes = (entry.last_lba - entry.first_lba + 1) * 512;
     if length_bytes != SEED_PARTITION_BYTES {
-        return Err(EngineError::ImageVerifyGpt {
+        return Err(EngineError::ImageVerifyTable {
             target: target.display().to_string(),
             detail: format!(
                 "the `{SEED_PARTLABEL}` partition is {length_bytes} bytes, expected \
@@ -244,13 +248,14 @@ pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<()
             ),
         });
     }
-    // The PARTUUID's leading bytes give a stable volume id without a second
-    // identity source; any four bytes of it would do, and these are as good.
-    let volume_id = u32::from_le_bytes(
-        entry.part_guid.as_bytes()[..4]
-            .try_into()
-            .expect("a UUID has 16 bytes"),
-    );
+    let volume_id = entry
+        .partuuid
+        .parse::<crate::image::PartUuid>()
+        .map_err(|detail| EngineError::ImageVerifyTable {
+            target: target.display().to_string(),
+            detail,
+        })?
+        .volume_id();
     let image = partition_image(
         keys,
         volume_id,
@@ -452,8 +457,8 @@ mod tests {
             disk.write().unwrap();
         }
         let err = rewrite_seed(&bare, &keys, 1_700_000_000).unwrap_err();
-        let EngineError::ImageVerifyGpt { detail, .. } = err else {
-            panic!("expected ImageVerifyGpt, got {err}");
+        let EngineError::ImageVerifyTable { detail, .. } = err else {
+            panic!("expected ImageVerifyTable, got {err}");
         };
         assert!(detail.contains("press a fresh one"), "{detail}");
     }

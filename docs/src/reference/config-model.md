@@ -52,7 +52,7 @@ A build is a single point across the axes a user selects:
 - **`features`** — a *list* of composable add-ins stacked onto the base image. A
   **capability** feature provides a hardware stack (`media-accel-rockchip`, the RK35xx
   HW-transcode userspace). An **application** feature installs an app (`jellyfin`). A
-  capability feature reaches the kernel as well as the rootfs — see
+  capability feature reaches the kernel as well as the rootfs. See
   [A feature can reach the kernel](#a-feature-can-reach-the-kernel).
 
   Features are the axis the RK1 recipes differ by, over one shared device and kernel.
@@ -75,9 +75,18 @@ resolve alongside them, from `base.toml` — see
 ## A suite names its distribution
 
 A recipe names a suite and never a distribution. Resolution finds the one
-`distros/<name>.toml` layer whose `suites` list contains it. `distros/debian.toml` serves
-`forky`, `trixie` and `sid`, and `distros/ubuntu.toml` serves `resolute`. A suite that two
-layers claim is refused, so the lookup has one answer.
+`distros/<name>.toml` layer whose `suites` list contains the suite and whose `arches`
+list contains the board's architecture:
+
+| Layer | Suites | Architectures |
+| --- | --- | --- |
+| `distros/debian.toml` | `forky`, `trixie`, `sid` | `arm64`, `armv7`, `riscv64` |
+| `distros/raspbian.toml` | `forky`, `trixie` | `armv6` |
+| `distros/ubuntu.toml` | `resolute` | `arm64` |
+
+A pair that two layers claim is refused, so the lookup has one answer. Raspbian publishes
+Debian's codenames, so `forky` on an ARMv6 board is Raspbian's forky and on an ARMv7
+board Debian's. Both name the architecture `armhf`, and only Raspbian's runs on ARMv6.
 
 The layer holds everything the distribution decides:
 
@@ -101,6 +110,10 @@ The layer holds everything the distribution decides:
   netplan file that brings up the wired interfaces through systemd-networkd.
 - **The `try` kernel.** `virt_kernels` names, per architecture, the generic kernel a
   QEMU `virt` guest boots. See [Trying an image before flashing](try.md).
+- **The host distribution.** The build compiles the kernel and archives `.deb`s in roots
+  of the build host's own architecture. A layer whose archive publishes only the board's
+  architecture names the distribution those roots come from as `host_distro`, at the
+  same suite. Raspbian's is `debian`. Without the key the distribution is its own.
 
 Where the two archives split a package differently, a SoC or device layer names one
 entry per distribution:
@@ -113,7 +126,10 @@ packages = [
 ```
 
 The lock records the distribution beside the suite, as `[rootfs] distro`. The build
-roots follow it, so an Ubuntu image's kernel compiles in an Ubuntu build root.
+roots follow it, so an Ubuntu image's kernel compiles in an Ubuntu build root. A
+Raspbian image's kernel cross-compiles in a Debian root of the same suite. A snapshot the
+lock captures is of the image's distribution, so that root provisions from Debian's live
+mirror.
 
 ## Kernels are compiled, or installed
 
@@ -187,7 +203,7 @@ file's own name selects it. A field belonging to another method is an *unknown f
 That is a parse error naming the file, not a value quietly passed into a build with
 nowhere to put it.
 
-The two shipped methods:
+The three shipped methods:
 
 - **`rockchip-rkbin`** — boot2deb compiles the bootloader. The layer contains the u-boot
   source and ref, and the raw-gap offsets (`idbloader_offset`, `uboot_itb_offset`). It
@@ -209,7 +225,7 @@ The two shipped methods:
 
   The lock pins a commit of that repository and each file's sha256. The u-boot stage
   fetches only the named files at that commit, without the rest of the repository, into
-  `cache/rkbin/<commit>/`, and refuses one whose hash differs.
+  `cache/blobs/<commit>/`, and refuses one whose hash differs.
 
   `update` keeps the locked commit while it contains every named file. When a layer
   names a file it lacks, `update` moves to the head of `ref`. rkbin deletes a blob's
@@ -239,13 +255,50 @@ The two shipped methods:
   fallback, and a bad upgrade needs external media to recover. See
   [Upgrading the kernel](../kernel-upgrades.md).
 
-Both shapes lay the 1 MiB `b2d-seed` partition first and the rootfs last. Under the
+- **`rpi-firmware`** — boot2deb compiles no bootloader, and the board's firmware is not
+  on the board either. A Raspberry Pi's boot ROM reads the first entry of an **MBR**
+  partition table, a FAT32 volume, and loads the SoC's GPU firmware from it. The firmware
+  reads `config.txt` there, loads the kernel, initramfs and device tree it names, and
+  starts the kernel with `cmdline.txt` as its command line.
+
+  The layer contains the volume's `partition_offset` and `boot_size`, and `config_txt`,
+  the directives written ahead of the ones derived from the installed kernel. The SoC
+  names the firmware files and their repository:
+
+  ```toml
+  [gpu_firmware]
+  files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+
+  [gpu_firmware.upstream]
+  git = "https://github.com/raspberrypi/firmware.git"
+  ref = "1.20260915"
+  dir = "boot"
+  ```
+
+  The lock's `[gpu_firmware]` pins a commit of the release tag and each file's sha256,
+  fetched and verified as the rkbin blobs are. The rootfs holds the files at
+  `/boot/firmware`, where the volume is mounted on the board. A kernel hook in the
+  method's overlay copies each installed kernel's image, initramfs and DTB there under
+  versioned names, and rewrites both text files. It runs at image time and on every
+  kernel upgrade. `config.txt` is written last, so a power cut mid-upgrade leaves the previous
+  kernel booting. The image node formats the volume from that directory.
+
+  The method has no loader to choose and no second medium, so the layout is `combined`.
+
+A GPT image lays the 1 MiB `b2d-seed` partition first and the rootfs last. Under the
 `extlinux` loader the rootfs has the **legacy-BIOS-bootable attribute**, which is what
 points u-boot's `bootflow scan` at it. The scan narrows to the partitions marked
 bootable, and with none marked it looks at partition 1 alone, which is the seed. Under
 the `efi` loader an EFI system partition sits between the two. It holds what the scan
 has to find, so it is the partition marked bootable instead. Depthcharge ignores the
 attribute and selects a kernel slot by type GUID instead.
+
+An `rpi-firmware` image's MBR has three entries, in disk order: the boot volume (type
+`0x0c`), the seed (`0x01`) and the rootfs (`0x83`). None is marked active, because the
+boot ROM reads entry 1 by position. An MBR names no partition, so the board finds its
+seed by the volume label `B2D-SEED`. Each PARTUUID is the disk signature and the entry
+number, such as `PARTUUID=1234abcd-03`. The signature derives from the image identity as
+a GPT's disk GUID does.
 
 Because the requirements are method-scoped, a board is only ever asked for fields its
 own boot method reads. The C201 declares no `uboot_defconfig` and no rkbin blobs, and
@@ -1385,7 +1438,8 @@ has.
 
 **A lock records what the build depends on, and nothing else.** Each table is present
 only when the build actually has that dependency. `[kernel]` appears when a kernel is
-compiled, and `[uboot]` and `[blobs]` when a bootloader is. `[tfa]` appears when
+compiled, and `[uboot]` and `[blobs]` when a bootloader is. `[gpu_firmware]` appears
+when a Raspberry Pi's boot ROM loads its GPU firmware. `[tfa]` appears when
 Trusted Firmware-A is the source of the bootloader's BL31. `[patches]` appears when a
 series is applied, `[[userspace]]`/`[ffmpeg]` when the media-accel stack is, and
 `[[apps]]` when a feature compiles an application.

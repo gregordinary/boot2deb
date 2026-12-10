@@ -122,6 +122,7 @@ fn facts<'a>(
                 landlock_net: Vec::new(),
                 landlock_scope: None,
                 landlock_abi: None,
+                network_filter: Vec::new(),
             },
             env: Default::default(),
             mounts: Vec::new(),

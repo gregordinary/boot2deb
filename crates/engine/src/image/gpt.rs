@@ -19,10 +19,11 @@
 //! the file's length.
 
 use crate::error::EngineError;
-use crate::image::esp::ESP_PARTLABEL;
-use crate::image::geometry::{BootGeometry, Geometry, SECTOR};
+use crate::image::bootvol::ESP_PARTLABEL;
+use crate::image::geometry::{BootGeometry, Geometry, PartRole, SECTOR};
 use crate::image::ImageIdentity;
 use boot2deb_core::chromeos::MAX_KPART_SLOTS;
+use boot2deb_core::model::BootVolume;
 use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
@@ -105,72 +106,80 @@ pub(crate) fn write_table(
     identity: &ImageIdentity,
 ) -> Result<(), EngineError> {
     let disk_guid = identity.disk_guid;
+    let region = &geom.region;
+    let has_volume = region.volume.is_some();
+    // Table order = disk order, whatever the boot method: the geometry's entry list is
+    // in disk order, so an operator reading `lsblk` sees partitions in the order they sit
+    // on the medium, and the first-boot resize grows "the partition `/` is on", not
+    // "partition N".
     let mut parts = Vec::with_capacity(usize::from(MAX_KPART_SLOTS) + 3);
-    // The seed sits below the kernel slots on depthcharge and below the rootfs
-    // on rkbin (see the geometry), so pushing it here keeps the list in on-disk
-    // order for the former; the sort below handles the latter.
-    parts.push(PartitionSpec {
-        index: 0, // re-numbered after the sort
-        name: SEED_PARTLABEL,
-        first_lba: geom.seed_off / SECTOR,
-        length_lba: SEED_PARTITION_BYTES / SECTOR,
-        // Basic data, not Linux-filesystem: the seed is the partition an operator
-        // edits from any laptop, and this is the type GUID that desktop OSes
-        // auto-mount a FAT volume under. The device side finds it by its label.
-        part_type: partition_types::BASIC,
-        flags: 0,
-        guid: identity.seed_partuuid,
-    });
-    if let BootGeometry::Kpart { ref slots } = geom.boot {
-        for (i, slot) in slots.iter().enumerate() {
-            parts.push(PartitionSpec {
-                index: 0,
-                // The conventional ChromeOS names. The firmware selects by type GUID
-                // and attributes, never by name, so this is for whoever reads the
-                // table — but it is the name every ChromeOS tool and guide uses for
-                // these, so it is worth getting right.
-                name: KPART_NAMES[i],
-                first_lba: slot.first_lba,
-                length_lba: slot.length_lba,
-                part_type: partition_types::CHROME_KERNEL,
-                flags: slot.flags,
-                guid: identity.kpart_guids[i],
-            });
-        }
-    }
-    if let Some(esp) = geom.esp {
-        parts.push(PartitionSpec {
-            index: 0,
-            name: ESP_PARTLABEL,
-            first_lba: esp.first_lba(),
-            length_lba: esp.length_lba(),
-            part_type: partition_types::EFI,
-            // The partition u-boot's EFI boot method opens — see the constant.
-            flags: LEGACY_BIOS_BOOTABLE,
-            guid: identity.esp_partuuid,
-        });
-    }
-    parts.push(PartitionSpec {
-        index: 0,
-        name: rootfs_label,
-        first_lba: geom.rootfs_first_lba,
-        length_lba: geom.rootfs_length_lba,
-        part_type: partition_types::LINUX_FS,
-        // The partition a scanning bootloader must look inside, unless an ESP is the
-        // one it opens — see the constant.
-        flags: if geom.esp.is_some() {
-            0
-        } else {
-            LEGACY_BIOS_BOOTABLE
-        },
-        guid: identity.rootfs_partuuid,
-    });
-    // Table order = disk order, whatever the boot method: an operator reading
-    // `lsblk` sees partitions in the order they sit on the medium, and the
-    // first-boot resize grows "the partition `/` is on", not "partition N".
-    parts.sort_by_key(|p| p.first_lba);
-    for (i, p) in parts.iter_mut().enumerate() {
-        p.index = i as u32 + 1;
+    for (i, (role, offset)) in region.entries().into_iter().enumerate() {
+        let index = i as u32 + 1;
+        let spec = match role {
+            PartRole::Seed => PartitionSpec {
+                index,
+                name: SEED_PARTLABEL,
+                first_lba: offset / SECTOR,
+                length_lba: SEED_PARTITION_BYTES / SECTOR,
+                // Basic data, not Linux-filesystem: the seed is the partition an operator
+                // edits from any laptop, and this is the type GUID that desktop OSes
+                // auto-mount a FAT volume under. The device side finds it by its label.
+                part_type: partition_types::BASIC,
+                flags: 0,
+                guid: identity.seed_partuuid,
+            },
+            PartRole::KernelSlot(slot) => {
+                let BootGeometry::Kpart { ref slots } = region.boot else {
+                    unreachable!("the entry list has kernel slots only under depthcharge");
+                };
+                PartitionSpec {
+                    index,
+                    // The conventional ChromeOS names. The firmware selects by type GUID
+                    // and attributes, never by name, so this is for whoever reads the
+                    // table — but it is the name every ChromeOS tool and guide uses for
+                    // these, so it is worth getting right.
+                    name: KPART_NAMES[slot],
+                    first_lba: slots[slot].first_lba,
+                    length_lba: slots[slot].length_lba,
+                    part_type: partition_types::CHROME_KERNEL,
+                    flags: slots[slot].flags,
+                    guid: identity.kpart_guids[slot],
+                }
+            }
+            PartRole::BootVolume => {
+                let volume = region.volume.expect("the entry list has a volume");
+                // The firmware volume is read by a boot ROM that reads an MBR; the
+                // boot method that has one writes an MBR, so a GPT never holds it.
+                if volume.kind != BootVolume::Esp {
+                    return Err(gpt_err(
+                        "add boot volume",
+                        "a Raspberry Pi firmware volume needs an MBR, not a GPT",
+                    ));
+                }
+                PartitionSpec {
+                    index,
+                    name: ESP_PARTLABEL,
+                    first_lba: volume.first_lba(),
+                    length_lba: volume.length_lba(),
+                    part_type: partition_types::EFI,
+                    // The partition u-boot's EFI boot method opens — see the constant.
+                    flags: LEGACY_BIOS_BOOTABLE,
+                    guid: identity.boot_volume_partuuid,
+                }
+            }
+            PartRole::Rootfs => PartitionSpec {
+                index,
+                name: rootfs_label,
+                first_lba: geom.rootfs_first_lba,
+                length_lba: geom.rootfs_length_lba,
+                part_type: partition_types::LINUX_FS,
+                // The partition a scanning bootloader must look inside, unless an ESP is
+                // the one it opens — see the constant.
+                flags: if has_volume { 0 } else { LEGACY_BIOS_BOOTABLE },
+                guid: identity.rootfs_partuuid,
+            },
+        };
+        parts.push(spec);
     }
 
     let cfg = GptConfig::new()
@@ -263,7 +272,7 @@ mod tests {
             rkbin: Rkbin {
                 tpl: "tpl".into(),
                 bl32: None,
-                upstream: boot2deb_core::RkbinUpstream {
+                upstream: boot2deb_core::BlobUpstream {
                     git: "https://example.invalid/rkbin.git".into(),
                     git_ref: "master".into(),
                     dir: "bin".into(),
@@ -313,7 +322,7 @@ mod tests {
             disk_guid: DISK_GUID,
             rootfs_partuuid: ROOTFS_GUID,
             seed_partuuid: SEED_GUID,
-            esp_partuuid: ESP_GUID,
+            boot_volume_partuuid: ESP_GUID,
             kpart_guids: KPART_GUIDS,
         }
     }
@@ -578,7 +587,8 @@ mod tests {
     #[test]
     fn under_the_efi_loader_the_esp_is_the_bootable_partition() {
         let tmp = tempfile::tempdir().unwrap();
-        let geom = Geometry::resolve(&rkbin_boot(), Some(64 << 20), 512 << 20).unwrap();
+        let geom =
+            Geometry::resolve(&rkbin_boot(), Some((BootVolume::Esp, 64 << 20)), 512 << 20).unwrap();
         let img = sized_image(tmp.path(), "efi.img", geom.total_size);
         write_table(&img, &geom, "rootfs", &identity()).unwrap();
 
@@ -614,7 +624,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         for (name, boot, esp) in [
             ("rkbin", rkbin_boot(), None),
-            ("rkbin-efi", rkbin_boot(), Some(64 << 20)),
+            ("rkbin-efi", rkbin_boot(), Some((BootVolume::Esp, 64 << 20))),
             ("depthcharge", depthcharge_boot(), None),
         ] {
             let geom = Geometry::resolve(&boot, esp, 512 << 20).unwrap();

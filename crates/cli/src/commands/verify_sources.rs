@@ -5,12 +5,32 @@
 //! Read-only — `git ls-remote` plus a timeout-bounded ancestry check, no build, no
 //! checkout, no hardware. An orphaned pin exits non-zero so CI can gate on it.
 
-use crate::config::source_axes;
+use crate::config::{source_axes, SourceAxis};
 use crate::render::short;
-use boot2deb_core::model::Overrides;
+use boot2deb_core::lock::Lock;
+use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::sources;
 use serde_json::json;
+
+/// The rkbin commit a Rockchip bootloader's blobs are fetched at, as an axis to probe
+/// against the upstream its SoC layer names. Present only where the boot method
+/// consumes rkbin.
+///
+/// It is probed here and nowhere else, which is why it is not one of the
+/// [`source_axes`]. rkbin publishes no tags, so the pin is always a commit on a branch.
+/// The durability warning `update` prints and the ref comparison `outdated` makes would
+/// only ever report that. Whether the commit is still reachable at all is what this
+/// survey can say about it.
+fn rkbin_axis<'a>(build: &ResolvedBuild, lock: &'a Lock) -> Option<SourceAxis<'a>> {
+    let (boot, pin) = (build.rkbin_boot()?, lock.blobs.as_ref()?);
+    Some(SourceAxis {
+        name: "rkbin".into(),
+        url: boot.rkbin.upstream.git.clone(),
+        reference: &pin.reference,
+        commit: &pin.commit,
+    })
+}
 
 /// Run `verify-sources <recipe>`.
 pub(crate) fn run(
@@ -21,18 +41,7 @@ pub(crate) fn run(
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
     let lock = root.lock(recipe)?;
     let mut axes = source_axes(&build, &lock)?;
-    // The rkbin commit is probed here and nowhere else. It is always a commit on a
-    // branch, since rkbin publishes no tags, so the durability warning `update` prints
-    // and the ref comparison `outdated` makes would only ever report that. Whether the
-    // commit is still reachable at all is what this survey can say about it.
-    if let (Some(boot), Some(pin)) = (build.rkbin_boot(), &lock.blobs) {
-        axes.push(crate::config::SourceAxis {
-            name: "rkbin".into(),
-            url: boot.rkbin.upstream.git.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
+    axes.extend(rkbin_axis(&build, &lock));
     // A recipe can pin nothing from git: a distro kernel comes from the mirror and a
     // board whose firmware is its own builds no bootloader. There is then no upstream
     // to rot, which is a stronger guarantee than "all pins are durable" — so say so
@@ -145,4 +154,40 @@ pub(crate) fn run(
         println!("all source pins are durable tags.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testsupport::repo_root;
+
+    /// The rkbin axis of one shipped recipe: its name, URL, ref and commit.
+    fn rkbin_of(recipe: &str) -> Option<(String, String, String, String)> {
+        let root = repo_root();
+        let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+        let lock = root.lock(recipe).unwrap();
+        rkbin_axis(&build, &lock).map(|a| {
+            (
+                a.name.into_owned(),
+                a.url,
+                a.reference.to_string(),
+                a.commit.to_string(),
+            )
+        })
+    }
+
+    /// A Rockchip board's rkbin commit is probed at the ref and commit its lock pins,
+    /// and a board whose boot method fetches no rkbin contributes no rkbin axis.
+    #[test]
+    fn the_rkbin_axis_is_probed_where_the_boot_method_fetches_it() {
+        let lock = repo_root().lock("turing-rk1/forky").unwrap();
+        let blobs = lock.blobs.as_ref().unwrap();
+        let (name, url, reference, commit) = rkbin_of("turing-rk1/forky").unwrap();
+        assert_eq!(name, "rkbin");
+        assert!(url.contains("rkbin"), "{url}");
+        assert_eq!(reference, blobs.reference);
+        assert_eq!(commit, blobs.commit);
+        assert!(rkbin_of("raspberrypi-zero-w/forky").is_none());
+        assert!(rkbin_of("asus-c201/forky").is_none());
+    }
 }

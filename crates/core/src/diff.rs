@@ -48,6 +48,10 @@ pub struct Side {
     pub sources: Vec<SourcePin>,
     /// The rkbin blobs its boot chain consumes.
     pub blobs: Option<BlobFacts>,
+    /// The GPU firmware a Raspberry Pi's boot ROM loads from its boot volume, one
+    /// `"<file>@sha256:<hex>"` pin per file in the SoC layer's order. The commit they
+    /// are fetched at is the `gpu-firmware` axis of [`sources`](Self::sources).
+    pub gpu_firmware: Option<Vec<String>>,
     /// The pre-built `.deb`s it pulls from outside the suite's archive, each pinned by
     /// sha256. A lock and a provenance manifest both record the full set, so an empty
     /// list from either is evidence that the build pulls none.
@@ -116,6 +120,7 @@ pub struct SourcePin {
     /// - `uboot`.
     /// - `tfa`, when the BL31 is built from Trusted Firmware-A.
     /// - `rkbin`, the commit the boot chain's rkbin blobs are fetched at.
+    /// - `gpu-firmware`, the release a Raspberry Pi's GPU firmware is fetched at.
     /// - `mpp`, `librga`, or `libmali`.
     /// - `ffmpeg-base` or `ffmpeg-rockchip`.
     /// - `kmod:<name>`, for a board's out-of-tree module.
@@ -258,6 +263,14 @@ impl Side {
                 revision: None,
             });
         }
+        if let Some(g) = &lock.gpu_firmware {
+            sources.push(SourcePin {
+                axis: "gpu-firmware".into(),
+                reference: Some(g.reference.clone()),
+                commit: Some(g.commit.clone()),
+                revision: None,
+            });
+        }
         for pin in &lock.userspace {
             sources.push(SourcePin {
                 axis: pin.name.clone(),
@@ -343,6 +356,7 @@ impl Side {
                 tpl: b.tpl.clone(),
                 bl32: b.bl32.clone(),
             }),
+            gpu_firmware: lock.gpu_firmware.as_ref().map(|g| g.files.clone()),
             extra_debs: Some(lock.extra_debs.clone()),
             packages: None,
             kconfig: None,
@@ -382,6 +396,14 @@ impl Side {
                 axis: "rkbin".into(),
                 reference: Some(b.reference.clone()),
                 commit: Some(b.commit.clone()),
+                revision: None,
+            });
+        }
+        if let Some(g) = &prov.gpu_firmware {
+            sources.push(SourcePin {
+                axis: "gpu-firmware".into(),
+                reference: Some(g.reference.clone()),
+                commit: Some(g.commit.clone()),
                 revision: None,
             });
         }
@@ -462,6 +484,7 @@ impl Side {
                 tpl: b.tpl.clone(),
                 bl32: b.bl32.clone(),
             }),
+            gpu_firmware: prov.gpu_firmware.as_ref().map(|g| g.files.clone()),
             extra_debs: Some(prov.extra_debs.clone()),
             packages: None,
             kconfig: None,
@@ -555,6 +578,7 @@ impl Side {
         }
         self.sources.sort_by(|a, b| a.axis.cmp(&b.axis));
         self.blobs = self.blobs.or(other.blobs);
+        self.gpu_firmware = self.gpu_firmware.or(other.gpu_firmware);
         self.extra_debs = self.extra_debs.or(other.extra_debs);
         self.packages = self.packages.or(other.packages);
         self.kconfig = self.kconfig.or(other.kconfig);
@@ -656,6 +680,8 @@ pub struct Report {
     pub sources: Section<Vec<SourceChange>>,
     /// rkbin blob pins.
     pub blobs: Section<Vec<Change>>,
+    /// GPU firmware file pins, matched by file name.
+    pub gpu_firmware: Section<Vec<Change>>,
     /// Pre-built `.deb`s from outside the suite's archive, by where each comes from.
     pub extra_debs: Section<Vec<ExtraDebChange>>,
     /// What built each side.
@@ -675,6 +701,7 @@ impl Report {
             && self.patches.is_quiet()
             && self.sources.is_quiet()
             && self.blobs.is_quiet()
+            && self.gpu_firmware.is_quiet()
             && self.extra_debs.is_quiet()
             && self.builder.is_quiet()
             && self.files.is_quiet()
@@ -926,6 +953,7 @@ pub fn compare(left: &Side, right: &Side) -> Report {
         patches: compare_patches(left, right),
         sources: compare_sources(left, right),
         blobs: compare_blobs(left, right),
+        gpu_firmware: compare_gpu_firmware(left, right),
         extra_debs: compare_extra_debs(left, right),
         builder: compare_builder(left, right),
         files: compare_files(left, right),
@@ -1251,6 +1279,43 @@ fn compare_blobs(left: &Side, right: &Side) -> Section<Vec<Change>> {
     }
 }
 
+/// The GPU firmware each side pins, matched by file name: a file whose hash moved is
+/// one change, and a file only one side names is a change with a `None` for the other.
+/// Listed in the left side's order, then the right side's additions in its order.
+fn compare_gpu_firmware(left: &Side, right: &Side) -> Section<Vec<Change>> {
+    let (Some(l), Some(r)) = (&left.gpu_firmware, &right.gpu_firmware) else {
+        return Section::Unavailable {
+            why: missing(
+                left,
+                right,
+                left.gpu_firmware.is_some(),
+                right.gpu_firmware.is_some(),
+                "GPU firmware pins",
+            ),
+        };
+    };
+    // A pin is `<file>@sha256:<hex>`; one without the separator is all name, so it
+    // still matches itself on the other side.
+    fn file(pin: &str) -> &str {
+        pin.rsplit_once("@sha256:").map_or(pin, |(f, _)| f)
+    }
+    fn find<'a>(pins: &'a [String], name: &str) -> Option<&'a str> {
+        pins.iter().map(String::as_str).find(|p| file(p) == name)
+    }
+    let mut names: Vec<&str> = l.iter().map(|p| file(p)).collect();
+    for name in r.iter().map(|p| file(p)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Section::Compared {
+        changes: names
+            .into_iter()
+            .filter_map(|name| Change::between(find(l, name), find(r, name)))
+            .collect(),
+    }
+}
+
 fn compare_builder(left: &Side, right: &Side) -> Section<BuilderChanges> {
     let (Some(l), Some(r)) = (&left.builder, &right.builder) else {
         return Section::Unavailable {
@@ -1382,6 +1447,7 @@ mod tests {
             kmods: vec![],
             apps: vec![],
             extra_debs: vec![],
+            gpu_firmware: None,
             snapshot: None,
         }
     }
@@ -1728,6 +1794,145 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert!(changes[0].from.as_ref().unwrap().contains("ddr.bin"));
         assert!(changes[0].to.as_ref().unwrap().ends_with(&"3".repeat(64)));
+    }
+
+    /// A lock as a Raspberry Pi's is: GPU firmware in place of u-boot and rkbin blobs.
+    fn rpi_lock(files: &[(&str, char)]) -> Lock {
+        let mut lock = base_lock();
+        lock.uboot = None;
+        lock.blobs = None;
+        lock.gpu_firmware = Some(GpuFirmwarePin {
+            source: "https://example.invalid/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: "7".repeat(40),
+            files: files
+                .iter()
+                .map(|(file, digest)| format!("{file}@sha256:{}", digest.to_string().repeat(64)))
+                .collect(),
+        });
+        lock
+    }
+
+    /// The firmware files are matched by name, so a file whose bytes moved reads as one
+    /// digest change, and a file one side has and the other does not reads as an
+    /// addition or a removal. The release they came from is the `gpu-firmware` axis of
+    /// the sources.
+    #[test]
+    fn gpu_firmware_files_are_compared_by_name() {
+        let left = Side::from_lock(
+            "old",
+            &rpi_lock(&[
+                ("bootcode.bin", '1'),
+                ("start.elf", '2'),
+                ("fixup.dat", '3'),
+            ]),
+        );
+        let mut newer = rpi_lock(&[
+            ("bootcode.bin", '1'),
+            ("start.elf", '4'),
+            ("start_cd.elf", '5'),
+        ]);
+        newer.gpu_firmware.as_mut().unwrap().reference = "1.20261101".into();
+        let right = Side::from_lock("new", &newer);
+        let report = compare(&left, &right);
+
+        let Section::Compared { changes } = &report.gpu_firmware else {
+            panic!("both sides pin GPU firmware");
+        };
+        let file = |side: &Option<String>| {
+            side.as_deref()
+                .map(|p| p.split_once('@').unwrap().0.to_owned())
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| (file(&c.from), file(&c.to)))
+                .collect::<Vec<_>>(),
+            [
+                (Some("start.elf".into()), Some("start.elf".into())),
+                (Some("fixup.dat".into()), None),
+                (None, Some("start_cd.elf".into())),
+            ]
+        );
+        assert!(changes[0].to.as_ref().unwrap().ends_with(&"4".repeat(64)));
+
+        let Section::Compared { changes } = &report.sources else {
+            panic!("both sides pin sources");
+        };
+        let axis = changes.iter().find(|c| c.axis == "gpu-firmware").unwrap();
+        assert_eq!(
+            axis.reference,
+            Some(Change {
+                from: Some("1.20260915".into()),
+                to: Some("1.20261101".into()),
+            })
+        );
+        assert!(!report.is_quiet());
+    }
+
+    /// A side whose boot chain loads no GPU firmware leaves the section unavailable,
+    /// naming that side, rather than reading as every file removed.
+    #[test]
+    fn gpu_firmware_is_unavailable_where_a_side_pins_none() {
+        let rpi = Side::from_lock("rpi.lock", &rpi_lock(&[("start.elf", '2')]));
+        let rk1 = Side::from_lock("rk1.lock", &base_lock());
+        assert_eq!(
+            compare(&rk1, &rpi).gpu_firmware,
+            Section::Unavailable {
+                why: "rk1.lock does not record GPU firmware pins".into()
+            }
+        );
+        assert_eq!(
+            compare(&rk1, &rk1).gpu_firmware,
+            Section::Unavailable {
+                why: "neither side records GPU firmware pins".into()
+            }
+        );
+        assert_eq!(
+            compare(&rpi, &rpi).gpu_firmware,
+            Section::Compared { changes: vec![] }
+        );
+    }
+
+    /// A provenance manifest records the GPU firmware as fully as the lock it was built
+    /// from, so the image and its lock compare equal on it, and a merge keeps the pins.
+    #[test]
+    fn a_provenance_side_states_the_gpu_firmware_its_lock_pins() {
+        let lock = rpi_lock(&[("bootcode.bin", '1'), ("start.elf", '2')]);
+        let pin = lock.gpu_firmware.clone().unwrap();
+        let mut prov = crate::provenance::tests::sample_manifest();
+        prov.blobs = None;
+        prov.gpu_firmware = Some(crate::provenance::GpuFirmwareProvenance {
+            source: pin.source,
+            reference: pin.reference,
+            commit: pin.commit,
+            files: pin.files.clone(),
+        });
+        let image = Side::from_provenance("rpi.provenance.toml", &prov);
+        assert_eq!(image.gpu_firmware.as_deref(), Some(pin.files.as_slice()));
+        let axis = image
+            .sources
+            .iter()
+            .find(|s| s.axis == "gpu-firmware")
+            .expect("the firmware release is a source axis");
+        assert_eq!(axis.reference.as_deref(), Some("1.20260915"));
+
+        let locked = Side::from_lock("rpi.lock", &lock);
+        let report = compare(&locked, &image);
+        assert_eq!(report.gpu_firmware, Section::Compared { changes: vec![] });
+        let Section::Compared { changes } = &report.sources else {
+            panic!("both sides pin sources");
+        };
+        assert!(
+            !changes.iter().any(|c| c.axis == "gpu-firmware"),
+            "{changes:?}"
+        );
+        let merged = Side {
+            label: "rpi".into(),
+            ..Side::default()
+        }
+        .merge(image);
+        assert_eq!(merged.gpu_firmware.as_deref(), Some(pin.files.as_slice()));
     }
 
     /// Merging the two documents for one build gives a side that answers everything

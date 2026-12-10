@@ -83,9 +83,14 @@ pub(crate) fn run(
             .map(|s| s.mode)
             .unwrap_or(boot2deb_core::lock::SnapshotMode::Off),
     )?;
-    // The distribution's vendored archive keyring, held to its fingerprint manifest, as
-    // a build uses it.
-    let keyring = crate::sandboxes::keyring(root, &build.distro, None, false)?;
+    // The cross root's archive and keyring, as a build resolves them: the build's own,
+    // or its host distribution's ([`crate::sandboxes::host_archive`]).
+    let archive = crate::sandboxes::host_archive(&build, &archive)?;
+    let keyring = crate::sandboxes::host_keyring(
+        root,
+        &build,
+        &crate::sandboxes::keyring(root, &build.distro, None, false)?,
+    )?;
     let sink = move |e: Event| print_event_at(verbosity, &e);
 
     // Resolve the kernel tree to configure. An explicit `--kernel-path` is used as-is
@@ -209,7 +214,7 @@ pub(crate) fn run(
             ),
             arch: host_deb_arch.to_string(),
             archive: archive.clone(),
-            components: build.distro.components.clone(),
+            components: build.host_distro.components.clone(),
             keyring,
             cache_dir: Some(work_dir.join("cache").join("provisioner-debs")),
         },

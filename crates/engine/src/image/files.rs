@@ -40,8 +40,8 @@ pub fn manifest_of(ext4: &Path) -> Result<FileManifest, EngineError> {
 /// The reader is held to the partition's extent as well as its start, so it reads what a
 /// kernel mounting the partition reads. A read past the partition's end fails as one past
 /// the end of the image does, rather than taking bytes from whatever follows it. Which
-/// partition is the rootfs is the caller's to establish, by the GUID the image's identity
-/// gives it ([`inspect::DiskTable::by_guid`](super::inspect::DiskTable::by_guid)).
+/// partition is the rootfs is the caller's to establish, by the PARTUUID the image's
+/// identity gives it ([`inspect::DiskTable::by_partuuid`](super::inspect::DiskTable::by_partuuid)).
 ///
 /// # Errors
 ///

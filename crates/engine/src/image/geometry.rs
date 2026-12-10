@@ -1,35 +1,38 @@
 //! Pure disk geometry for the image node. It turns the resolved boot layout and
-//! image size into the exact byte and LBA layout the [GPT](super::gpt) and
-//! [ext4](super::ext4) steps write against. Both inputs are authored strings
-//! ([`boot2deb_core::size`]).
+//! image size into the exact byte and LBA layout the partition table
+//! ([GPT](super::gpt) or [MBR](super::mbr)) and [ext4](super::ext4) steps write against.
+//! Both inputs are authored strings ([`boot2deb_core::size`]).
 //!
 //! Deterministic and side-effect-free, so the layout is unit-tested without
 //! touching a disk. That layout is where the rootfs partition starts, how large the
 //! ext4 filesystem is, and whether the boot payload fits its slot.
 //!
-//! The only external contract is the sector size and the standard GPT reservation.
-//! That reservation is a primary table at the front and a backup table in the last
-//! 33 sectors. The actual usable range is re-validated by the `gpt` crate when the
-//! partition is added.
+//! The only external contract is the sector size and the partition table's own
+//! reservations. A GPT reserves a primary table at the front and a backup table in the
+//! last 33 sectors. An MBR reserves the first sector and nothing at the end. The actual
+//! usable range of a GPT is re-validated by the `gpt` crate when the partition is
+//! added.
 //!
-//! What sits ahead of the partitions is the boot method's business, and the two shapes
-//! are genuinely different. `rockchip-rkbin` writes two payloads into a *raw gap*
-//! outside any partition. `depthcharge` puts one signed payload in a *GPT
-//! partition* of its own.
+//! What sits ahead of the partitions is the boot method's business, and the three
+//! shapes are genuinely different. `rockchip-rkbin` writes two payloads into a *raw
+//! gap* outside any partition. `depthcharge` puts one signed payload in a *GPT
+//! partition* of its own. `rpi-firmware` has nothing outside the partitions: the boot
+//! ROM reads the GPU firmware from the boot volume, the first entry of an MBR.
 //!
-//! [`BootGeometry`] contains that difference. Everything after it is shared: the EFI
-//! system partition where the loader has one ([`EspRegion`]), the rootfs partition,
-//! the filesystem, and the backup table.
+//! [`BootGeometry`] contains that difference. Everything after it is shared: the boot
+//! volume where the image has one ([`VolumeRegion`]), the seed, the rootfs partition and
+//! its filesystem. A GPT's backup table is shared as well. [`PartRole`] numbers the partitions
+//! for both table writers, in disk order.
 
 use crate::error::EngineError;
 use boot2deb_core::chromeos::{kpart_flags, SPARE_KPART_FLAGS};
-use boot2deb_core::model::{Offsets, ResolvedBoot};
+use boot2deb_core::model::{BootVolume, Offsets, PartitionTable, ResolvedBoot};
 use boot2deb_core::press::SEED_PARTITION_BYTES;
 use boot2deb_core::size::{parse_size, Slack as CoreSlack};
 use ferrosys::Slack;
 
-/// Disk logical block (sector) size. RK images use 512-byte sectors, matching the
-/// raw-gap `bs`/`seek` arithmetic and the `gpt` crate's default.
+/// Disk logical block (sector) size. Every image uses 512-byte sectors, matching the
+/// raw-gap `bs`/`seek` arithmetic, the `gpt` crate's default, and the MBR's own unit.
 pub(crate) const SECTOR: u64 = 512;
 
 /// ext4 block size the rootfs filesystem is formatted with. The filesystem is a
@@ -51,6 +54,26 @@ const GPT_FRONT_SECTORS: u64 = 34;
 /// plus the backup header. The last usable LBA is `total_lba - GPT_BACK_SECTORS - 1`.
 const GPT_BACK_SECTORS: u64 = 33;
 
+/// Sectors an MBR reserves at the front: the boot sector, whose last 66 bytes are the
+/// four primary entries and the signature. It reserves nothing at the end.
+const MBR_FRONT_SECTORS: u64 = 1;
+
+/// Sectors `table` reserves at the front of the medium, ahead of any partition.
+fn front_sectors(table: PartitionTable) -> u64 {
+    match table {
+        PartitionTable::Gpt => GPT_FRONT_SECTORS,
+        PartitionTable::Mbr => MBR_FRONT_SECTORS,
+    }
+}
+
+/// Sectors `table` reserves at the end of the medium, behind every partition.
+fn back_sectors(table: PartitionTable) -> u64 {
+    match table {
+        PartitionTable::Gpt => GPT_BACK_SECTORS,
+        PartitionTable::Mbr => 0,
+    }
+}
+
 /// What the boot method puts ahead of the rootfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BootGeometry {
@@ -69,6 +92,10 @@ pub(crate) enum BootGeometry {
         /// upgrade has a slot to write that is not the one it booted from.
         slots: Vec<KpartSlot>,
     },
+    /// `rpi-firmware`: nothing outside the partitions. The boot ROM loads the GPU
+    /// firmware from the boot volume ([`BootRegion::volume`]), which takes the boot
+    /// method's partition offset.
+    Volume,
 }
 
 /// One ChromeOS kernel slot's placement and attribute word.
@@ -84,19 +111,21 @@ pub(crate) struct KpartSlot {
     pub(crate) flags: u64,
 }
 
-/// The EFI system partition's placement: at the boot method's partition offset, ahead
-/// of the rootfs.
+/// The boot volume's placement: at the boot method's partition offset, ahead of the
+/// rootfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EspRegion {
+pub(crate) struct VolumeRegion {
+    /// Which volume it is, which decides its partition type in the table.
+    pub(crate) kind: BootVolume,
     /// Partition start byte offset: the boot method's partition offset, a multiple of
     /// [`SECTOR`] and of [`EXT4_BLOCK`].
     pub(crate) offset: u64,
-    /// Partition length in bytes: the loader's `esp_size`, a whole number of MiB by
-    /// resolution.
+    /// Partition length in bytes: the loader's `esp_size` or the boot method's
+    /// `boot_size`, a whole number of MiB by resolution.
     pub(crate) bytes: u64,
 }
 
-impl EspRegion {
+impl VolumeRegion {
     /// Partition first LBA.
     pub(crate) fn first_lba(&self) -> u64 {
         self.offset / SECTOR
@@ -108,11 +137,29 @@ impl EspRegion {
     }
 }
 
+/// What one partition of an image is for.
+///
+/// Both table writers number their entries from [`BootRegion::entries`], which lists
+/// these in disk order. An operator reading `lsblk` then sees the partitions in the
+/// order they sit on the medium, and every reference to an entry number (GRUB's core
+/// image, an MBR PARTUUID) comes from the same list the table was written from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartRole {
+    /// The 1 MiB per-unit personalization partition.
+    Seed,
+    /// A ChromeOS kernel slot, by its position among the slots.
+    KernelSlot(usize),
+    /// The boot volume: the EFI system partition or the `rpi-firmware` boot volume.
+    BootVolume,
+    /// The rootfs partition.
+    Rootfs,
+}
+
 /// The resolved byte/LBA layout of one image.
 ///
 /// All offsets are byte counts from the start of the medium. `rootfs_first_lba`
-/// / `rootfs_length_lba` are the exact GPT partition bounds — the partition fills
-/// the usable disk after whatever the boot method occupies at the head, and the GPT
+/// / `rootfs_length_lba` are the exact partition bounds — the partition fills
+/// the usable disk after whatever the boot method occupies at the head, and the table's
 /// reservations. `rootfs_bytes` (a multiple of [`EXT4_BLOCK`], and exactly
 /// `rootfs_length_lba * SECTOR`) is the size of the ext4 filesystem placed in that
 /// partition; first boot grows it past the image onto the physical medium.
@@ -120,20 +167,13 @@ impl EspRegion {
 pub(crate) struct Geometry {
     /// Whole-disk size in bytes (the resolved `image_size`).
     pub(crate) total_size: u64,
-    /// What the boot method places ahead of the rootfs.
-    pub(crate) boot: BootGeometry,
-    /// Seed partition start byte offset (see [`BootRegion::seed_off`]). The
-    /// partition is exactly [`SEED_PARTITION_BYTES`] long.
-    pub(crate) seed_off: u64,
-    /// The EFI system partition, under a loader that has one (see
-    /// [`BootRegion::esp`]).
-    pub(crate) esp: Option<EspRegion>,
-    /// Rootfs partition start byte offset.
-    pub(crate) rootfs_off: u64,
-    /// Rootfs partition first LBA (`rootfs_off / SECTOR`).
+    /// The head of the disk: the table, the boot method's region, the seed and the boot
+    /// volume, and where the rootfs begins.
+    pub(crate) region: BootRegion,
+    /// Rootfs partition first LBA (`region.rootfs_off / SECTOR`).
     pub(crate) rootfs_first_lba: u64,
     /// Rootfs partition length in sectors — the partition spans the whole usable
-    /// disk after the boot region and GPT reservations.
+    /// disk after the boot region and the table's reservations.
     pub(crate) rootfs_length_lba: u64,
     /// ext4 filesystem size in bytes: a multiple of [`EXT4_BLOCK`], exactly
     /// `rootfs_length_lba * SECTOR` — the filesystem fills its partition; the
@@ -141,8 +181,8 @@ pub(crate) struct Geometry {
     pub(crate) rootfs_bytes: u64,
 }
 
-/// The head of the disk: what the boot method occupies there, and where the rootfs
-/// partition begins.
+/// The head of the disk: the partition table, what the boot method occupies there, and
+/// where the rootfs partition begins.
 ///
 /// Resolved on its own because it is the half of the layout that does **not** answer to
 /// the image's size. That is what lets a fitted image check its boot payload and plan its
@@ -151,58 +191,66 @@ pub(crate) struct Geometry {
 /// filesystem, so the two halves cannot be resolved in one pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BootRegion {
+    /// The partition table the boot method's firmware reads.
+    pub(crate) table: PartitionTable,
     /// What the boot method places ahead of the rootfs.
     pub(crate) boot: BootGeometry,
     /// Seed partition start byte offset: the 1 MiB per-unit personalization
-    /// partition ([`SEED_PARTITION_BYTES`]), placed in space the boot method
-    /// already leaves free so no authored offset moves. Under `rockchip-rkbin`
-    /// it is the last MiB before the rootfs — carved out of the `u-boot.itb`
-    /// slot's tail, which [`check_payload_fit`](Self::check_payload_fit) then
-    /// bounds at this offset. Under `depthcharge` it sits directly below the
-    /// kernel slots, whose 12 MiB offset leaves the room; the slots' own end
-    /// still abuts the rootfs exactly.
+    /// partition ([`SEED_PARTITION_BYTES`]). Under `rockchip-rkbin` it is the last MiB
+    /// before the partition offset, carved out of the `u-boot.itb` slot's tail, which
+    /// [`check_payload_fit`](Self::check_payload_fit) then bounds at this offset. Under
+    /// `depthcharge` it sits directly below the kernel slots, whose 12 MiB offset
+    /// leaves the room; the slots' own end still abuts the rootfs exactly. In both the
+    /// seed takes space the boot method leaves free, so no authored offset moves. Under
+    /// `rpi-firmware` it follows the boot volume, so the boot volume is the first entry
+    /// of the MBR and the first partition on the medium, and the rootfs follows the seed.
     pub(crate) seed_off: u64,
-    /// The EFI system partition, under the `efi` loader: it starts at the boot method's
-    /// partition offset, and the rootfs starts where it ends.
-    pub(crate) esp: Option<EspRegion>,
+    /// The boot volume, where the image has one: it starts at the boot method's
+    /// partition offset.
+    pub(crate) volume: Option<VolumeRegion>,
     /// Rootfs partition start byte offset — a multiple of both [`SECTOR`] and
     /// [`EXT4_BLOCK`], and at or past the byte the boot region ends at.
     pub(crate) rootfs_off: u64,
 }
 
 impl BootRegion {
-    /// Resolve the head of the disk from the resolved boot configuration and the EFI
-    /// system partition's size (`None` under a loader with no partition), validating
-    /// every invariant that does not answer to the image's size: the offsets parse, they
-    /// are aligned, they increase, they clear the primary GPT, and whatever the boot
-    /// method occupies ends at or before the partitions begin.
+    /// Resolve the head of the disk from the resolved boot configuration and the boot
+    /// volume with its size in bytes (`None` when the image has none), validating every
+    /// invariant that does not answer to the image's size: the offsets parse, they are
+    /// aligned, they increase, they clear the table's front reservation, and whatever the
+    /// boot method occupies ends at or before the partitions begin.
     ///
     /// # Errors
     ///
     /// [`EngineError::ImageGeometry`] on any malformed value, bad ordering, or
-    /// misalignment.
+    /// misalignment, and for an `rpi-firmware` boot given no boot volume.
     pub(crate) fn resolve(
         boot: &ResolvedBoot,
-        esp_bytes: Option<u64>,
+        volume: Option<(BootVolume, u64)>,
     ) -> Result<BootRegion, EngineError> {
+        let table = boot.partition_table();
         let partition_off = parse_size(boot.partition_offset())?;
         let (boot_geom, boot_end) = match boot {
             ResolvedBoot::RockchipRkbin(b) => Self::raw_gap(&b.offsets, partition_off)?,
             ResolvedBoot::Depthcharge(b) => Self::kpart(b)?,
+            // Nothing outside the partitions, so the region ends with the table's own
+            // reservation.
+            ResolvedBoot::RpiFirmware(_) => (BootGeometry::Volume, front_sectors(table) * SECTOR),
         };
 
-        // Partitions and the GPT are sector-addressed.
+        // Partitions and both tables are sector-addressed.
         if !partition_off.is_multiple_of(SECTOR) {
             return Err(geom(format!(
                 "partition offset ({partition_off}) is not a multiple of {SECTOR}"
             )));
         }
         // The rootfs partition additionally aligns to the ext4 block size, and so does the
-        // EFI system partition ahead of it: its size is whole MiB, so the rootfs behind it
-        // keeps the alignment the offset has.
+        // boot volume ahead of it: its size is whole MiB, so the rootfs behind it keeps
+        // the alignment the offset has.
         if !partition_off.is_multiple_of(EXT4_BLOCK) {
             return Err(geom(format!(
-                "partition offset ({partition_off}) is not a multiple of the ext4 block size                  {EXT4_BLOCK}"
+                "partition offset ({partition_off}) is not a multiple of the ext4 block size \
+                 {EXT4_BLOCK}"
             )));
         }
         // Whatever the boot method occupies at the head must end before the partitions do.
@@ -211,33 +259,38 @@ impl BootRegion {
                 "the boot region ends at {boot_end}, past the partition offset ({partition_off})"
             )));
         }
-        let esp = match esp_bytes {
+        let volume = match volume {
             None => None,
-            Some(bytes) if bytes == 0 || !bytes.is_multiple_of(EXT4_BLOCK) => {
+            Some((kind, bytes)) if bytes == 0 || !bytes.is_multiple_of(EXT4_BLOCK) => {
                 return Err(geom(format!(
-                    "the EFI system partition ({bytes} bytes) is not a non-zero multiple of                      {EXT4_BLOCK}"
+                    "the {} ({bytes} bytes) is not a non-zero multiple of {EXT4_BLOCK}",
+                    kind.describe()
                 )));
             }
-            Some(bytes) => Some(EspRegion {
+            Some((kind, bytes)) => Some(VolumeRegion {
+                kind,
                 offset: partition_off,
                 bytes,
             }),
         };
-        let rootfs_off = match esp {
-            None => partition_off,
-            Some(esp) => esp.offset.checked_add(esp.bytes).ok_or_else(|| {
-                geom(format!(
-                    "an EFI system partition of {} bytes at {} overflows the offset arithmetic",
-                    esp.bytes, esp.offset
-                ))
-            })?,
-        };
+        let volume_end = volume
+            .map(|v| {
+                v.offset.checked_add(v.bytes).ok_or_else(|| {
+                    geom(format!(
+                        "a {} of {} bytes at {} overflows the offset arithmetic",
+                        v.kind.describe(),
+                        v.bytes,
+                        v.offset
+                    ))
+                })
+            })
+            .transpose()?;
 
-        // Place the seed partition in the space the boot method leaves free (see
-        // the field's docs). Alignment is inherited: the anchor is sector-aligned
-        // (and, before the partitions, 4 KiB-aligned) and the seed size is a multiple
-        // of both, so subtraction preserves it.
-        let seed_off = match &boot_geom {
+        // Place the seed partition (see the field's docs). Alignment is inherited: every
+        // anchor is sector-aligned (and, at or past the partition offset, 4 KiB-aligned)
+        // and the seed size is a multiple of both, so adding or subtracting it preserves
+        // it.
+        let (seed_off, rootfs_off) = match &boot_geom {
             BootGeometry::RawGap { uboot_itb_off, .. } => {
                 let seed_off =
                     partition_off
@@ -258,7 +311,7 @@ impl BootRegion {
                          ({partition_off}) — move the partition offset up"
                     )));
                 }
-                seed_off
+                (seed_off, volume_end.unwrap_or(partition_off))
             }
             BootGeometry::Kpart { slots } => {
                 let first_slot = slots.first().ok_or_else(|| {
@@ -276,35 +329,76 @@ impl BootRegion {
                             first_slot.offset
                         ))
                     })?;
-                seed_off
+                (seed_off, volume_end.unwrap_or(partition_off))
+            }
+            BootGeometry::Volume => {
+                let seed_off = volume_end.ok_or_else(|| {
+                    geom(
+                        "the rpi-firmware boot method resolved, but the geometry was given no \
+                         boot volume"
+                            .into(),
+                    )
+                })?;
+                let rootfs_off = seed_off.checked_add(SEED_PARTITION_BYTES).ok_or_else(|| {
+                    geom(format!(
+                        "the seed partition at {seed_off} overflows the offset arithmetic"
+                    ))
+                })?;
+                (seed_off, rootfs_off)
             }
         };
 
         Ok(BootRegion {
+            table,
             boot: boot_geom,
             seed_off,
-            esp,
+            volume,
             rootfs_off,
         })
     }
 
-    /// The rootfs partition's GPT entry number. The table lists partitions in disk
-    /// order ([`super::gpt`]), and the seed, any kernel slots and any EFI system
-    /// partition all sit ahead of the rootfs.
-    pub(crate) fn rootfs_index(&self) -> u32 {
-        let slots = match &self.boot {
-            BootGeometry::RawGap { .. } => 0,
-            BootGeometry::Kpart { slots } => slots.len() as u32,
-        };
-        // The seed, the slots, the ESP, and then the rootfs itself.
-        1 + slots + u32::from(self.esp.is_some()) + 1
+    /// Every partition's role and start byte, in disk order: the order both table writers
+    /// number their entries in. Every image has a seed and a rootfs; the kernel slots and
+    /// the boot volume are there where the boot method and loader place them.
+    pub(crate) fn entries(&self) -> Vec<(PartRole, u64)> {
+        let mut entries = vec![(PartRole::Seed, self.seed_off)];
+        if let BootGeometry::Kpart { slots } = &self.boot {
+            entries.extend(
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| (PartRole::KernelSlot(i), slot.offset)),
+            );
+        }
+        if let Some(volume) = self.volume {
+            entries.push((PartRole::BootVolume, volume.offset));
+        }
+        entries.push((PartRole::Rootfs, self.rootfs_off));
+        entries.sort_by_key(|&(_, offset)| offset);
+        entries
     }
 
-    /// Where the image's partitions after the boot method's region begin: the EFI
-    /// system partition's start under a loader that has one, the rootfs's otherwise. A
-    /// bootloader-only medium is exactly this long.
+    /// The table entry number (1-based) of the partition with `role`, or `None` when the
+    /// image has no such partition.
+    pub(crate) fn index_of(&self, role: PartRole) -> Option<u32> {
+        self.entries()
+            .iter()
+            .position(|&(r, _)| r == role)
+            .map(|i| i as u32 + 1)
+    }
+
+    /// The rootfs partition's entry number. GRUB's core image finds the rootfs as this
+    /// partition of the disk it was loaded from, and an MBR names the partition by it.
+    pub(crate) fn rootfs_index(&self) -> u32 {
+        self.index_of(PartRole::Rootfs)
+            .expect("every image has a rootfs partition")
+    }
+
+    /// Where the image's partitions after the boot method's region begin: the boot
+    /// volume's start where the image has one, the rootfs's otherwise. A bootloader-only
+    /// medium is exactly this long.
     pub(crate) fn partition_off(&self) -> u64 {
-        self.esp.map_or(self.rootfs_off, |esp| esp.offset)
+        self.volume.map_or(self.rootfs_off, |v| v.offset)
     }
 
     /// The raw-gap boot region: two payloads written outside any partition, ahead of
@@ -410,7 +504,8 @@ impl BootRegion {
     ///
     /// `payloads` are the boot payloads in the order the method writes them: two for
     /// the raw gap (`idbloader.img`, `u-boot.itb`), one for depthcharge (the signed
-    /// kernel partition image).
+    /// kernel partition image), and none for `rpi-firmware`, whose boot files are on
+    /// the boot volume.
     pub(crate) fn check_payload_fit(&self, payloads: &[(&str, u64)]) -> Result<(), EngineError> {
         // `checked_add` so a pathological payload length near `u64::MAX` cannot wrap
         // the end offset in release and slip past the overrun guard; an
@@ -480,15 +575,24 @@ impl BootRegion {
                     "kernel partition",
                 )?;
             }
+            BootGeometry::Volume => {
+                if !payloads.is_empty() {
+                    return Err(geom(format!(
+                        "the rpi-firmware boot method places no payload outside its boot \
+                         volume, got {}",
+                        payloads.len()
+                    )));
+                }
+            }
         }
         Ok(())
     }
 }
 
 impl Geometry {
-    /// Resolve the whole layout from the resolved boot configuration, the EFI system
-    /// partition's size (see [`BootRegion::resolve`]), and an authored whole-disk size:
-    /// the head of the disk, then the rootfs partition filling what is left of it.
+    /// Resolve the whole layout from the resolved boot configuration, the boot volume
+    /// (see [`BootRegion::resolve`]), and an authored whole-disk size: the head of the
+    /// disk, then the rootfs partition filling what is left of it.
     ///
     /// `total_size` is the already-parsed whole-disk size — the caller has read the
     /// authored `image_size` to learn whether it is fixed at all, so re-parsing the
@@ -497,10 +601,10 @@ impl Geometry {
     /// # Errors
     ///
     /// [`EngineError::ImageGeometry`] on any malformed value, bad ordering,
-    /// misalignment, or an image too small to hold the GPT plus a rootfs partition.
+    /// misalignment, or an image too small to hold the table plus a rootfs partition.
     pub(crate) fn resolve(
         boot: &ResolvedBoot,
-        esp_bytes: Option<u64>,
+        volume: Option<(BootVolume, u64)>,
         total_size: u64,
     ) -> Result<Geometry, EngineError> {
         if !total_size.is_multiple_of(SECTOR) {
@@ -508,15 +612,15 @@ impl Geometry {
                 "image size ({total_size}) is not a multiple of {SECTOR}"
             )));
         }
-        let region = BootRegion::resolve(boot, esp_bytes)?;
+        let region = BootRegion::resolve(boot, volume)?;
         let rootfs_off = region.rootfs_off;
 
         let total_lba = total_size / SECTOR;
         let rootfs_first_lba = rootfs_off / SECTOR;
-        // The backup GPT occupies the final GPT_BACK_SECTORS; the last LBA the
-        // rootfs may use is one before it.
+        // A GPT's backup occupies the final GPT_BACK_SECTORS; the last LBA the rootfs
+        // may use is one before whatever the table reserves at the end.
         let last_usable_lba = total_lba
-            .checked_sub(GPT_BACK_SECTORS + 1)
+            .checked_sub(back_sectors(region.table) + 1)
             .filter(|last| *last >= rootfs_first_lba)
             .ok_or_else(|| {
                 geom(format!(
@@ -525,9 +629,9 @@ impl Geometry {
             })?;
 
         let available_bytes = (last_usable_lba - rootfs_first_lba + 1) * SECTOR;
-        // The GPT partition fills the usable range, floored to a whole ext4 block —
-        // one rootfs partition spanning the disk. The filesystem is formatted to
-        // exactly the partition size (the formatter takes an explicit block count).
+        // The partition fills the usable range, floored to a whole ext4 block — one
+        // rootfs partition spanning the disk. The filesystem is formatted to exactly the
+        // partition size (the formatter takes an explicit block count).
         let partition_bytes = (available_bytes / EXT4_BLOCK) * EXT4_BLOCK;
         // The minimum belongs to this direction only: it catches a *mis-authored* number
         // before any work happens. See [`around_rootfs`](Self::around_rootfs) for why a
@@ -545,9 +649,9 @@ impl Geometry {
     ///
     /// The inverse of [`resolve`](Self::resolve): there the authored size fixes the disk
     /// and the rootfs fills what is left, here the fitted filesystem fixes the partition
-    /// and the disk is sized to contain it plus the backup GPT. `rootfs_bytes` is what the
-    /// format reported, so the partition is exactly the filesystem — there is no slack
-    /// between them to floor away.
+    /// and the disk is sized to contain it plus the table's end reservation.
+    /// `rootfs_bytes` is what the format reported, so the partition is exactly the
+    /// filesystem — there is no slack between them to floor away.
     ///
     /// [`MIN_ROOTFS_BYTES`] deliberately does **not** apply here. That minimum exists to
     /// catch a *mis-authored* number before work happens; a fitted size is a measurement
@@ -562,16 +666,16 @@ impl Geometry {
     /// arithmetic.
     pub(crate) fn around_rootfs(
         boot: &ResolvedBoot,
-        esp_bytes: Option<u64>,
+        volume: Option<(BootVolume, u64)>,
         rootfs_bytes: u64,
     ) -> Result<Geometry, EngineError> {
-        let region = BootRegion::resolve(boot, esp_bytes)?;
-        // The disk is the head, the partition, and the backup GPT behind it — the
-        // smallest medium that contains this filesystem at this offset.
+        let region = BootRegion::resolve(boot, volume)?;
+        // The disk is the head, the partition, and whatever the table reserves behind it
+        // — the smallest medium that contains this filesystem at this offset.
         let total_size = region
             .rootfs_off
             .checked_add(rootfs_bytes)
-            .and_then(|end| end.checked_add(GPT_BACK_SECTORS * SECTOR))
+            .and_then(|end| end.checked_add(back_sectors(region.table) * SECTOR))
             .ok_or_else(|| {
                 geom(format!(
                     "a rootfs of {rootfs_bytes} bytes at offset {} overflows the offset arithmetic",
@@ -588,11 +692,12 @@ impl Geometry {
     /// Each direction reaches this having decided a different half — [`resolve`](Self::resolve)
     /// the disk, [`around_rootfs`](Self::around_rootfs) the filesystem — so neither is in a
     /// position to check the *relationship* between them against the other's arithmetic.
-    /// Here both are in hand, so the GPT consistency the writers rely on is stated once
+    /// Here both are in hand, so the table consistency the writers rely on is stated once
     /// rather than argued twice: the partition is whole ext4 blocks, it is a whole number
-    /// of sectors, and it ends at or before the last LBA the backup table leaves usable.
+    /// of sectors, it ends at or before the last LBA the table leaves usable, and under an
+    /// MBR its start and length fit the entry's 32-bit fields.
     ///
-    /// That last one is the essential check. A filesystem laid past the usable range is
+    /// The end bound is the essential check. A filesystem laid past the usable range is
     /// a partition the GPT writer refuses; a partition laid *larger* than its filesystem is
     /// worse, because the table is written happily and the image only fails when a board
     /// tries to mount it.
@@ -618,7 +723,7 @@ impl Geometry {
         }
         let rootfs_first_lba = rootfs_off / SECTOR;
         let rootfs_length_lba = rootfs_bytes / SECTOR;
-        // The rootfs must end at or before the last usable LBA: the backup table occupies
+        // The rootfs must end at or before the last usable LBA: a GPT's backup occupies
         // the final GPT_BACK_SECTORS, and the last LBA a partition may use is one before
         // it. A fitted disk ends exactly on that bound, so there is no slack here to
         // absorb an off-by-one in either direction's arithmetic.
@@ -626,22 +731,30 @@ impl Geometry {
             .checked_add(rootfs_length_lba)
             .ok_or_else(|| geom("the rootfs partition overflows the LBA arithmetic".into()))?;
         let usable_end_lba = (total_size / SECTOR)
-            .checked_sub(GPT_BACK_SECTORS)
+            .checked_sub(back_sectors(region.table))
             .filter(|usable| end_lba <= *usable)
             .ok_or_else(|| {
                 geom(format!(
                     "the rootfs partition ends at LBA {end_lba}, past what the {total_size}-byte \
-                     image leaves usable before the backup GPT"
+                     image leaves usable before the end of its partition table"
                 ))
             })?;
         debug_assert!(end_lba <= usable_end_lba);
+        // An MBR entry records its start and its length in 32 bits each, which bounds an
+        // MBR disk's partitions to 2 TiB.
+        if region.table == PartitionTable::Mbr
+            && (u32::try_from(rootfs_first_lba).is_err()
+                || u32::try_from(rootfs_length_lba).is_err())
+        {
+            return Err(geom(format!(
+                "the rootfs partition (LBA {rootfs_first_lba}, {rootfs_length_lba} sectors) \
+                 does not fit an MBR entry's 32-bit fields"
+            )));
+        }
 
         Ok(Geometry {
             total_size,
-            boot: region.boot,
-            seed_off: region.seed_off,
-            esp: region.esp,
-            rootfs_off,
+            region,
             rootfs_first_lba,
             rootfs_length_lba,
             rootfs_bytes,
@@ -702,7 +815,8 @@ fn geom(detail: String) -> EngineError {
 mod tests {
     use super::*;
     use boot2deb_core::model::{
-        InitramfsCompress, Kpart, ResolvedDepthchargeBoot, ResolvedRkbinBoot, Rkbin,
+        GpuFirmware, InitramfsCompress, Kpart, ResolvedDepthchargeBoot, ResolvedRkbinBoot,
+        ResolvedRpiBoot, Rkbin,
     };
 
     /// The RK1 raw-gap layout (boot-methods/rockchip-rkbin.toml).
@@ -724,7 +838,7 @@ mod tests {
             rkbin: Rkbin {
                 tpl: "tpl.bin".into(),
                 bl32: None,
-                upstream: boot2deb_core::RkbinUpstream {
+                upstream: boot2deb_core::BlobUpstream {
                     git: "https://example.invalid/rkbin.git".into(),
                     git_ref: "master".into(),
                     dir: "bin".into(),
@@ -767,13 +881,13 @@ mod tests {
         let g = Geometry::resolve_plain(&rk1_boot(), 2 << 30).unwrap();
         assert_eq!(g.total_size, 2 * 1024 * 1024 * 1024);
         assert_eq!(
-            g.boot,
+            g.region.boot,
             BootGeometry::RawGap {
                 idbloader_off: 32 * 1024,
                 uboot_itb_off: 8 * 1024 * 1024,
             }
         );
-        assert_eq!(g.rootfs_off, 16 * 1024 * 1024);
+        assert_eq!(g.region.rootfs_off, 16 * 1024 * 1024);
         assert_eq!(g.rootfs_first_lba, 16 * 1024 * 1024 / SECTOR); // 32768
 
         // The filesystem fills the partition exactly: the usable range after the
@@ -793,7 +907,7 @@ mod tests {
         // 90112.
         let g = Geometry::resolve_plain(&c201_boot(), 4 << 30).unwrap();
         assert_eq!(
-            g.boot,
+            g.region.boot,
             BootGeometry::Kpart {
                 slots: vec![
                     KpartSlot {
@@ -818,7 +932,7 @@ mod tests {
         assert_eq!(g.rootfs_bytes, g.rootfs_length_lba * SECTOR);
         // The slots abut each other, and the rootfs starts exactly where the last one
         // ends: nothing overlaps, and nothing is wasted between them.
-        let BootGeometry::Kpart { ref slots } = g.boot else {
+        let BootGeometry::Kpart { ref slots } = g.region.boot else {
             panic!("expected kernel slots")
         };
         for pair in slots.windows(2) {
@@ -829,7 +943,7 @@ mod tests {
             );
         }
         let last = slots.last().unwrap();
-        assert_eq!(last.offset + last.length_lba * SECTOR, g.rootfs_off);
+        assert_eq!(last.offset + last.length_lba * SECTOR, g.region.rootfs_off);
     }
 
     /// One slot is expressible — it is the shape with no fallback, and the geometry
@@ -839,7 +953,7 @@ mod tests {
     fn a_single_slot_layout_leaves_no_spare() {
         let g = Geometry::resolve_plain(&c201_boot_with("12MiB", "16MiB", 1, "28MiB"), 4 << 30)
             .unwrap();
-        let BootGeometry::Kpart { ref slots } = g.boot else {
+        let BootGeometry::Kpart { ref slots } = g.region.boot else {
             panic!("expected kernel slots")
         };
         assert_eq!(slots.len(), 1);
@@ -852,13 +966,13 @@ mod tests {
     #[test]
     fn the_seed_partition_takes_the_free_mib_each_method_leaves() {
         let g = Geometry::resolve_plain(&rk1_boot(), 2 << 30).unwrap();
-        assert_eq!(g.seed_off, 15 * 1024 * 1024, "rootfs 16 MiB − 1 MiB");
+        assert_eq!(g.region.seed_off, 15 * 1024 * 1024, "rootfs 16 MiB − 1 MiB");
 
         let g = Geometry::resolve_plain(&c201_boot(), 4 << 30).unwrap();
-        assert_eq!(g.seed_off, 11 * 1024 * 1024, "kpart 12 MiB − 1 MiB");
+        assert_eq!(g.region.seed_off, 11 * 1024 * 1024, "kpart 12 MiB − 1 MiB");
         // The slots themselves still abut the rootfs exactly — the seed took
         // nothing from them.
-        assert_eq!(g.rootfs_off, 44 * 1024 * 1024);
+        assert_eq!(g.region.rootfs_off, 44 * 1024 * 1024);
 
         // A u-boot.itb slot the seed would swallow whole is refused: rootfs at
         // 8.5 MiB puts the seed at 7.5 MiB, below the itb at 8 MiB. (8.5 MiB is
@@ -933,8 +1047,8 @@ mod tests {
         // The head of the disk does not answer to the size, so it is what the authored
         // layout says regardless of which direction the geometry was resolved in.
         let fixed = Geometry::resolve_plain(&rk1_boot(), 2 << 30).unwrap();
-        assert_eq!(g.boot, fixed.boot);
-        assert_eq!(g.rootfs_off, fixed.rootfs_off);
+        assert_eq!(g.region.boot, fixed.region.boot);
+        assert_eq!(g.region.rootfs_off, fixed.region.rootfs_off);
         assert_eq!(g.rootfs_first_lba, fixed.rootfs_first_lba);
 
         // The partition is the filesystem exactly — under a fit there is no slack
@@ -945,7 +1059,7 @@ mod tests {
         // And the disk contains the head, the partition, and the backup table.
         assert_eq!(
             g.total_size,
-            g.rootfs_off + rootfs_bytes + GPT_BACK_SECTORS * SECTOR
+            g.region.rootfs_off + rootfs_bytes + GPT_BACK_SECTORS * SECTOR
         );
         let end_lba = g.rootfs_first_lba + g.rootfs_length_lba;
         assert!(end_lba <= g.total_size / SECTOR - GPT_BACK_SECTORS);
@@ -963,7 +1077,7 @@ mod tests {
         assert!(small.rootfs_bytes < MIN_ROOTFS_BYTES);
         assert_eq!(
             small.total_size,
-            small.rootfs_off + small.rootfs_bytes + GPT_BACK_SECTORS * SECTOR
+            small.region.rootfs_off + small.rootfs_bytes + GPT_BACK_SECTORS * SECTOR
         );
     }
 
@@ -983,7 +1097,11 @@ mod tests {
         let boot = c201_boot_with("12MiB", "32MiB", 2, "76MiB");
         let g = Geometry::around_rootfs_plain(&boot, ROOTFS_BYTES).unwrap();
 
-        assert_eq!(g.rootfs_off, 76 * 1024 * 1024, "the rootfs sits at 76 MiB");
+        assert_eq!(
+            g.region.rootfs_off,
+            76 * 1024 * 1024,
+            "the rootfs sits at 76 MiB"
+        );
         assert_eq!(
             g.total_size, IMAGE_BYTES,
             "76 MiB + {ROOTFS_BYTES} + 33 sectors is the disk the gate measured"
@@ -994,7 +1112,7 @@ mod tests {
         assert_eq!(g.rootfs_length_lba * SECTOR, ROOTFS_BYTES);
         // And the slots the pairing resolved to, which is what puts the rootfs at 76 MiB
         // rather than the stock 44.
-        let BootGeometry::Kpart { ref slots } = g.boot else {
+        let BootGeometry::Kpart { ref slots } = g.region.boot else {
             panic!("expected kernel slots")
         };
         assert_eq!(slots.len(), 2);
@@ -1090,13 +1208,13 @@ mod tests {
     }
 
     impl Geometry {
-        /// [`Geometry::resolve`] with no EFI system partition: the extlinux and
-        /// depthcharge layouts.
+        /// [`Geometry::resolve`] with no boot volume: the extlinux and depthcharge
+        /// layouts.
         fn resolve_plain(boot: &ResolvedBoot, total_size: u64) -> Result<Geometry, EngineError> {
             Geometry::resolve(boot, None, total_size)
         }
 
-        /// [`Geometry::around_rootfs`] with no EFI system partition.
+        /// [`Geometry::around_rootfs`] with no boot volume.
         fn around_rootfs_plain(
             boot: &ResolvedBoot,
             rootfs_bytes: u64,
@@ -1112,30 +1230,39 @@ mod tests {
     #[test]
     fn the_esp_takes_the_partition_offset_and_the_rootfs_follows_it() {
         let plain = Geometry::resolve_plain(&rk1_boot(), 2 << 30).unwrap();
-        let g = Geometry::resolve(&rk1_boot(), Some(256 * MIB), 2 << 30).unwrap();
-        let esp = g.esp.expect("an ESP was asked for");
+        let g =
+            Geometry::resolve(&rk1_boot(), Some((BootVolume::Esp, 256 * MIB)), 2 << 30).unwrap();
+        let esp = g.region.volume.expect("an ESP was asked for");
         assert_eq!(esp.offset, 16 * MIB);
         assert_eq!(esp.bytes, 256 * MIB);
         assert_eq!(esp.first_lba(), 16 * MIB / SECTOR);
         assert_eq!(esp.length_lba(), 256 * MIB / SECTOR);
-        assert_eq!(g.rootfs_off, 272 * MIB);
+        assert_eq!(g.region.rootfs_off, 272 * MIB);
         assert_eq!(g.rootfs_first_lba, 272 * MIB / SECTOR);
         assert_eq!(
-            g.seed_off, plain.seed_off,
+            g.region.seed_off, plain.region.seed_off,
             "the seed stays below the offset"
         );
-        assert_eq!(g.boot, plain.boot, "the raw gap does not move");
+        assert_eq!(
+            g.region.boot, plain.region.boot,
+            "the raw gap does not move"
+        );
         // The rootfs fills what the ESP leaves: the plain layout's partition, less it.
         assert_eq!(g.rootfs_bytes, plain.rootfs_bytes - 256 * MIB);
-        assert!(plain.esp.is_none());
+        assert!(plain.region.volume.is_none());
     }
 
     /// A fitted image sizes the disk around the rootfs, with the ESP ahead of it.
     #[test]
     fn a_fitted_disk_holds_the_esp_ahead_of_the_rootfs() {
         let rootfs_bytes = 1024 * MIB;
-        let g = Geometry::around_rootfs(&rk1_boot(), Some(256 * MIB), rootfs_bytes).unwrap();
-        assert_eq!(g.rootfs_off, 272 * MIB);
+        let g = Geometry::around_rootfs(
+            &rk1_boot(),
+            Some((BootVolume::Esp, 256 * MIB)),
+            rootfs_bytes,
+        )
+        .unwrap();
+        assert_eq!(g.region.rootfs_off, 272 * MIB);
         assert_eq!(g.total_size, 272 * MIB + rootfs_bytes + 33 * SECTOR);
         assert_eq!(g.rootfs_bytes, rootfs_bytes);
     }
@@ -1143,8 +1270,104 @@ mod tests {
     /// A partition that would misalign the rootfs behind it is refused, as is an empty one.
     #[test]
     fn an_esp_that_would_misalign_the_rootfs_is_refused() {
-        assert!(BootRegion::resolve(&rk1_boot(), Some(0)).is_err());
-        assert!(BootRegion::resolve(&rk1_boot(), Some(256 * MIB + SECTOR)).is_err());
-        assert!(BootRegion::resolve(&rk1_boot(), Some(256 * MIB)).is_ok());
+        assert!(BootRegion::resolve(&rk1_boot(), Some((BootVolume::Esp, 0))).is_err());
+        assert!(
+            BootRegion::resolve(&rk1_boot(), Some((BootVolume::Esp, 256 * MIB + SECTOR))).is_err()
+        );
+        assert!(BootRegion::resolve(&rk1_boot(), Some((BootVolume::Esp, 256 * MIB))).is_ok());
+    }
+
+    /// The `rpi-firmware` layout (boot-methods/rpi-firmware.toml).
+    fn rpi_boot() -> ResolvedBoot {
+        rpi_boot_at("4MiB")
+    }
+
+    fn rpi_boot_at(offset: &str) -> ResolvedBoot {
+        ResolvedBoot::RpiFirmware(ResolvedRpiBoot {
+            partition_offset: offset.into(),
+            boot_size: "256MiB".into(),
+            config_txt: vec!["enable_uart=1".into()],
+            gpu_firmware: GpuFirmware {
+                files: vec![
+                    "bootcode.bin".into(),
+                    "start.elf".into(),
+                    "fixup.dat".into(),
+                ],
+                upstream: boot2deb_core::BlobUpstream {
+                    git: "https://example.invalid/firmware.git".into(),
+                    git_ref: "1.20260915".into(),
+                    dir: "boot".into(),
+                },
+            },
+        })
+    }
+
+    const FIRMWARE: Option<(BootVolume, u64)> = Some((BootVolume::Firmware, 256 * MIB));
+
+    /// The boot volume takes the partition offset and is the first partition, the seed
+    /// follows it and the rootfs follows the seed; the MBR reserves one sector at the
+    /// front and nothing at the end, so the rootfs runs to the last sector.
+    #[test]
+    fn the_rpi_boot_volume_comes_first_and_the_rootfs_runs_to_the_end() {
+        let g = Geometry::resolve(&rpi_boot(), FIRMWARE, 2 << 30).unwrap();
+        assert_eq!(g.region.table, PartitionTable::Mbr);
+        assert_eq!(g.region.boot, BootGeometry::Volume);
+        let volume = g.region.volume.expect("the boot volume");
+        assert_eq!(volume.kind, BootVolume::Firmware);
+        assert_eq!((volume.offset, volume.bytes), (4 * MIB, 256 * MIB));
+        assert_eq!(g.region.seed_off, 260 * MIB);
+        assert_eq!(g.region.rootfs_off, 261 * MIB);
+        assert_eq!(g.rootfs_first_lba, 261 * MIB / SECTOR);
+        assert_eq!(g.rootfs_bytes, (2 << 30) - 261 * MIB);
+        assert_eq!(
+            g.region.entries(),
+            vec![
+                (PartRole::BootVolume, 4 * MIB),
+                (PartRole::Seed, 260 * MIB),
+                (PartRole::Rootfs, 261 * MIB),
+            ]
+        );
+        assert_eq!(g.region.index_of(PartRole::BootVolume), Some(1));
+        assert_eq!(g.region.index_of(PartRole::Seed), Some(2));
+        assert_eq!(g.region.rootfs_index(), 3);
+        assert_eq!(g.region.index_of(PartRole::KernelSlot(0)), None);
+        assert!(g.region.check_payload_fit(&[]).is_ok());
+        assert!(g.region.check_payload_fit(&[("u-boot.itb", 1)]).is_err());
+
+        // A fitted disk ends with the rootfs: there is no backup table to make room for.
+        let fitted = Geometry::around_rootfs(&rpi_boot(), FIRMWARE, 1024 * MIB).unwrap();
+        assert_eq!(fitted.total_size, 261 * MIB + 1024 * MIB);
+    }
+
+    /// The boot volume is what the firmware boots from, so a layout without one is
+    /// refused, as is a partition offset over the MBR itself and a rootfs an MBR entry
+    /// cannot address.
+    #[test]
+    fn an_rpi_layout_needs_its_volume_and_an_mbr_it_can_address() {
+        assert!(BootRegion::resolve(&rpi_boot(), None).is_err());
+        assert!(BootRegion::resolve(&rpi_boot_at("0"), FIRMWARE).is_err());
+        assert!(BootRegion::resolve(&rpi_boot_at("4KiB"), FIRMWARE).is_ok());
+        assert!(Geometry::resolve(&rpi_boot(), FIRMWARE, 3 << 40).is_err());
+        assert!(Geometry::resolve(&rpi_boot(), FIRMWARE, 1 << 40).is_ok());
+    }
+
+    /// The GPT layouts number their entries in disk order too: the seed below the
+    /// partition offset, then any kernel slots, then the ESP, then the rootfs.
+    #[test]
+    fn gpt_entries_are_numbered_in_disk_order() {
+        let efi = BootRegion::resolve(&rk1_boot(), Some((BootVolume::Esp, 256 * MIB))).unwrap();
+        assert_eq!(efi.table, PartitionTable::Gpt);
+        assert_eq!(efi.index_of(PartRole::Seed), Some(1));
+        assert_eq!(efi.index_of(PartRole::BootVolume), Some(2));
+        assert_eq!(efi.rootfs_index(), 3);
+        let c201 = BootRegion::resolve(&c201_boot(), None).unwrap();
+        assert_eq!(c201.index_of(PartRole::KernelSlot(1)), Some(3));
+        assert_eq!(c201.rootfs_index(), 4);
+        assert_eq!(
+            BootRegion::resolve(&rk1_boot(), None)
+                .unwrap()
+                .rootfs_index(),
+            2
+        );
     }
 }

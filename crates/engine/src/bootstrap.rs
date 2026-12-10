@@ -17,34 +17,59 @@ use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
 use ferroday_cage::provision::debian::{DebianBuilder, Repository};
 use std::path::Path;
 
-/// One pocket of an [`Archive`], with the mirrors it is fetched from in order.
+/// One pocket of an [`Archive`]: the mirror it is fetched from, and the point-in-time
+/// copy that backs that mirror up, as the snapshot mode decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PocketMirrors {
     /// The suite as the archive names the pocket: `forky`, `forky-updates`.
     pub suite: String,
-    /// The pocket's mirror URLs, tried in order. Never empty. A live mirror, a
-    /// point-in-time copy of it, or both, as the snapshot mode decides.
-    pub mirrors: Vec<String>,
+    /// The mirror the pocket is fetched from: the live mirror, or its point-in-time
+    /// copy when the archive is [pinned](Archive::point_in_time) to one.
+    pub mirror: String,
+    /// A point-in-time copy of the archive, tried after [`mirror`](Self::mirror). It
+    /// serves a file the live mirror does not, such as a version that rotated off its
+    /// pool.
+    ///
+    /// Its release alone is accepted past its `Valid-Until`, and is held to the moment
+    /// its URL names. The live mirror's release is still held to its own `Valid-Until`.
+    /// Neither the live mirror nor whatever answers in its place can deliver an expired
+    /// release.
+    pub snapshot_fallback: Option<String>,
+}
+
+impl PocketMirrors {
+    /// Every mirror URL of the pocket, in the order they are tried: the
+    /// [`mirror`](Self::mirror), then the [`snapshot_fallback`](Self::snapshot_fallback).
+    pub fn mirrors(&self) -> Vec<&str> {
+        std::iter::once(self.mirror.as_str())
+            .chain(self.snapshot_fallback.as_deref())
+            .collect()
+    }
 }
 
 /// The archive a build's bootstraps resolve against: every pocket its suite
-/// publishes, release pocket first, each with its mirror list.
+/// publishes, release pocket first, each with its mirrors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Archive {
     /// The pockets, release first. Never empty.
     pub pockets: Vec<PocketMirrors>,
-    /// Whether any mirror is a point-in-time copy, whose release is past its
-    /// `Valid-Until` by design. Every provisioner over this archive then accepts a
-    /// signed but stale release, repository-wide.
+    /// Whether every pocket's [`mirror`](PocketMirrors::mirror) is a point-in-time
+    /// copy (snapshot `pin`), whose release is past its `Valid-Until` by design.
+    ///
+    /// Every provisioner over this archive then accepts a signed but stale release on
+    /// every pocket. ferroday-cage holds each release to the moment its URL names. A
+    /// copy can therefore serve only the release current when it was taken. A live
+    /// archive with a [`snapshot_fallback`](PocketMirrors::snapshot_fallback) is not
+    /// point-in-time.
     pub point_in_time: bool,
 }
 
 impl Archive {
     /// The archive `distro` describes, under snapshot `mode`.
     ///
-    /// `snapshot` is the lock's captured pin, if any. Each pocket's mirror list comes
-    /// from [`snapshot::pocket_mirrors`](crate::snapshot::pocket_mirrors), so every pocket
-    /// is held to the same point in time.
+    /// `snapshot` is the lock's captured pin, if any. Each pocket's mirrors come from
+    /// [`snapshot::pocket_mirrors`](crate::snapshot::pocket_mirrors), so every pocket is
+    /// held to the same point in time.
     pub fn resolve(
         distro: &ResolvedDistro,
         snapshot: Option<&SnapshotPin>,
@@ -53,16 +78,11 @@ impl Archive {
         let pockets = distro
             .pockets
             .iter()
-            .map(|pocket: &Pocket| {
-                Ok(PocketMirrors {
-                    suite: pocket.suite.clone(),
-                    mirrors: crate::snapshot::pocket_mirrors(pocket, snapshot, mode)?,
-                })
-            })
+            .map(|pocket: &Pocket| crate::snapshot::pocket_mirrors(pocket, snapshot, mode))
             .collect::<Result<Vec<_>, EngineError>>()?;
         Ok(Archive {
             pockets,
-            point_in_time: mode != SnapshotMode::Off,
+            point_in_time: mode == SnapshotMode::Pin,
         })
     }
 
@@ -84,7 +104,7 @@ impl Archive {
     pub fn identity(&self) -> Vec<String> {
         self.pockets
             .iter()
-            .map(|p| format!("{} {}", p.suite, p.mirrors.join(" ")))
+            .map(|p| format!("{} {}", p.suite, p.mirrors().join(" ")))
             .collect()
     }
 
@@ -110,42 +130,36 @@ impl Archive {
     ///
     /// The release pocket becomes the primary repository: its mirrors, `components`,
     /// and `keyring`. Each further pocket joins as a [`Repository`] of its own, named
-    /// for its suite and verified against the same keyring. A point-in-time archive
-    /// relaxes the release freshness check on every one of them.
+    /// for its suite and verified against the same keyring.
+    ///
+    /// A [point-in-time](Archive::point_in_time) archive relaxes the release freshness
+    /// check on every one of them. A pocket's
+    /// [`snapshot_fallback`](PocketMirrors::snapshot_fallback) joins as the
+    /// provisioner's snapshot backstop, which relaxes the check for the backstop alone.
     pub(crate) fn configure(
         &self,
         builder: DebianBuilder,
         components: &[String],
         keyring: &Path,
     ) -> Result<DebianBuilder, EngineError> {
-        let (primary, fallbacks) = self
-            .release()
-            .mirrors
-            .split_first()
-            .expect("a pocket's mirror list is never empty");
+        let release = self.release();
         let mut builder = builder
-            .mirror(primary)
+            .mirror(&release.mirror)
             .components(components.iter().cloned())
-            .keyring(keyring);
-        for fallback in fallbacks {
-            builder = builder.mirror_fallback(fallback);
-        }
-        if self.point_in_time {
-            builder = builder.allow_stale_release(true);
+            .keyring(keyring)
+            .allow_stale_release(self.point_in_time);
+        if let Some(snapshot) = &release.snapshot_fallback {
+            builder = builder.snapshot_fallback(snapshot);
         }
         for pocket in &self.pockets[1..] {
-            let (primary, fallbacks) = pocket
-                .mirrors
-                .split_first()
-                .expect("a pocket's mirror list is never empty");
             let mut repo = Repository::builder(&pocket.suite)
-                .mirror(primary)
+                .mirror(&pocket.mirror)
                 .components(components.iter().cloned())
                 .keyring(keyring)
                 .allow_stale_release(self.point_in_time)
                 .name(&pocket.suite);
-            for fallback in fallbacks {
-                repo = repo.mirror_fallback(fallback);
+            if let Some(snapshot) = &pocket.snapshot_fallback {
+                repo = repo.snapshot_fallback(snapshot);
             }
             let repo = repo.build().map_err(|e| EngineError::Bootstrap {
                 context: format!("configure the {} pocket", pocket.suite),
@@ -166,20 +180,25 @@ pub(crate) fn test_archive(suite: &str) -> (Archive, Vec<String>) {
     (archive, distro.components)
 }
 
-/// The shipped config tree's distribution for `suite`, resolved.
+/// The shipped config tree's distribution for `suite` on an arm64 board, resolved.
 #[cfg(test)]
 pub(crate) fn test_distro(suite: &str) -> ResolvedDistro {
     let root = boot2deb_core::ConfigRoot::new(test_root());
-    let (name, layer) = root.distro_for_suite(suite).expect("a shipped suite");
+    let (name, layer) = root
+        .distro_for_suite(suite, boot2deb_core::Arch::Arm64)
+        .expect("a shipped suite");
     layer.resolve(&name, suite)
 }
 
-/// The shipped config tree's archive for `suite`, held to snapshot `timestamp` under
-/// `mode`: what a test comparing a pinned build's roots with a live one's needs.
+/// The shipped config tree's archive for `suite` on an arm64 board, held to snapshot
+/// `timestamp` under `mode`: what a test comparing a pinned build's roots with a live
+/// one's needs.
 #[cfg(test)]
 pub(crate) fn test_snapshot_archive(suite: &str, timestamp: &str, mode: SnapshotMode) -> Archive {
     let root = boot2deb_core::ConfigRoot::new(test_root());
-    let (name, layer) = root.distro_for_suite(suite).expect("a shipped suite");
+    let (name, layer) = root
+        .distro_for_suite(suite, boot2deb_core::Arch::Arm64)
+        .expect("a shipped suite");
     let pin = SnapshotPin {
         timestamp: timestamp.to_string(),
         mode,
@@ -264,13 +283,57 @@ mod tests {
         let a = Archive::resolve(&debian(), Some(&pin), SnapshotMode::Pin).unwrap();
         assert!(a.point_in_time);
         assert_eq!(
-            a.pockets[2].mirrors,
+            a.pockets[2].mirrors(),
             ["https://snapshot.debian.org/archive/debian-security/20260628T083000Z/"]
         );
         assert_eq!(
-            a.pockets[1].mirrors,
+            a.pockets[1].mirrors(),
             ["https://snapshot.debian.org/archive/debian/20260628T083000Z/"]
         );
+    }
+
+    /// A snapshot backstop leaves the archive live: each pocket keeps its own mirror
+    /// first, so only the backstop is excused a stale release. The identity still
+    /// names the backstop, since a root that could draw on it is a different root.
+    #[test]
+    fn a_fallback_archive_stays_live_with_every_pocket_backed_by_its_snapshot() {
+        let pin = SnapshotPin {
+            timestamp: "20260628T083000Z".into(),
+            mode: SnapshotMode::Fallback,
+        };
+        let a = Archive::resolve(&debian(), Some(&pin), SnapshotMode::Fallback).unwrap();
+        assert!(!a.point_in_time);
+        assert_eq!(a.pockets[2].mirror, "http://deb.debian.org/debian-security");
+        assert_eq!(
+            a.pockets[2].snapshot_fallback.as_deref(),
+            Some("https://snapshot.debian.org/archive/debian-security/20260628T083000Z/")
+        );
+        assert_eq!(
+            a.identity()[2],
+            "forky-security http://deb.debian.org/debian-security \
+             https://snapshot.debian.org/archive/debian-security/20260628T083000Z/"
+        );
+    }
+
+    /// Every mode's archive is one the provisioner accepts: a snapshot backstop on
+    /// every pocket, and a stale-release posture on every pocket of a pinned one.
+    #[test]
+    fn every_snapshot_mode_configures_a_provisioner_the_cage_accepts() {
+        use ferroday_cage::provision::debian::Debian;
+        for mode in [SnapshotMode::Off, SnapshotMode::Fallback, SnapshotMode::Pin] {
+            let archive = test_snapshot_archive("forky", "20260628T083000Z", mode);
+            let distro = test_distro("forky");
+            let builder = archive
+                .configure(
+                    Debian::builder(archive.suite()).architecture("arm64"),
+                    &distro.components,
+                    &test_keyring(),
+                )
+                .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            if let Err(e) = builder.build() {
+                panic!("{mode:?}: {}", cage_message(&e));
+            }
+        }
     }
 
     #[test]

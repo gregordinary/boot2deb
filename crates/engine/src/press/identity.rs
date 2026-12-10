@@ -13,22 +13,25 @@
 //!
 //! | File | Who wrote the build's identifiers there | What the press does |
 //! | --- | --- | --- |
-//! | `/etc/fstab` | the rootfs node | swaps the root `PARTUUID=`, and the EFI system partition's under the `efi` loader |
+//! | `/etc/fstab` | the rootfs node | swaps the root `PARTUUID=`, and the boot volume's where the image has one |
 //! | `/boot/extlinux/extlinux.conf` | `mk_extlinux`, from fstab, under the `extlinux` loader | swaps every `root=PARTUUID=` |
 //! | `/boot/grub/grub.cfg` | `update-grub`, under the `efi` loader | swaps every root PARTUUID and every ext4 UUID |
+//! | `/boot/firmware/cmdline.txt` | the `rpi-firmware` kernel hook, from fstab | swaps the `root=PARTUUID=` |
 //! | `/boot/depthcharge/*.img` | `depthchargectl`, from fstab, on a `depthcharge` board | replaces it with the kernel re-signed for the new root |
 //!
-//! The EFI system partition's files name no identifier: GRUB's core image finds the
+//! Under an MBR every PARTUUID is the disk signature and an entry number, so a fresh
+//! signature changes each of them. The press rewrites each where the tree names it.
+//! An EFI system partition's files name no identifier: GRUB's core image finds the
 //! rootfs as a partition number on the disk it was loaded from. The press formats the
-//! partition afresh, under the fresh GUID and serial.
+//! boot volume afresh, under the fresh PARTUUID and serial.
 //!
 //! The press then checks every file under `/etc` and `/boot` for any of the build's
 //! identifiers, and refuses the image when one is left. A file nothing here rewrites is
 //! one the press cannot vouch for.
 
 use crate::error::EngineError;
-use crate::image::ImageIdentity;
-use boot2deb_core::model::{Loader, ResolvedImage};
+use crate::image::{ImageIdentity, PartUuids};
+use boot2deb_core::model::{ImageBuild, Loader, ResolvedBoot};
 use ferrosys::{EntryKind, FileContent, FileRange, SourceEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -89,12 +92,12 @@ const EXTLINUX_CONF: &[u8] = b"/boot/extlinux/extlinux.conf";
 /// The GRUB menu `update-grub` writes under the `efi` loader.
 const GRUB_CFG: &[u8] = b"/boot/grub/grub.cfg";
 
+/// The kernel command line the `rpi-firmware` kernel hook writes onto the boot volume.
+const FIRMWARE_CMDLINE: &[u8] = b"/boot/firmware/cmdline.txt";
+
 /// The tree prefixes [`TreeRekey::check`] reads. Configuration lives in the first, and
 /// the boot payloads and bootloader menu in the second.
 const CHECKED_PREFIXES: [&[u8]; 2] = [b"/etc/", b"/boot/"];
-
-/// The length of a hyphenated UUID, the only spelling the build writes.
-const UUID_TEXT_LEN: usize = 36;
 
 /// How often a rewritten file names the build's root PARTUUID.
 #[derive(Debug, Clone, Copy)]
@@ -114,25 +117,35 @@ enum Occurrences {
 /// because the kernel slot needs it too.
 #[derive(Debug)]
 pub(crate) struct TreeRekey {
-    /// The identifiers the build derived, which the tree names.
-    built: ImageIdentity,
-    /// The identifiers that replace them.
-    fresh: ImageIdentity,
-    /// The image's loader, which decides the menu that names the root and whether
-    /// fstab mounts an EFI system partition. `None` under a boot method whose firmware
-    /// loads the kernel itself.
+    /// The identifiers the build derived, and the PARTUUIDs they give the image's
+    /// partitions, which the tree names.
+    built: (ImageIdentity, PartUuids),
+    /// The identifiers and PARTUUIDs that replace them.
+    fresh: (ImageIdentity, PartUuids),
+    /// The image's loader, which decides the menu that names the root. `None` under a
+    /// boot method whose firmware loads the kernel itself.
     loader: Option<Loader>,
+    /// Whether the image boots through `rpi-firmware`, whose kernel hook writes the root
+    /// PARTUUID into the boot volume's `cmdline.txt`.
+    firmware_cmdline: bool,
     /// The tree path of the signed kernel image, and the re-signed file that replaces it.
     kpart: Option<(Vec<u8>, PathBuf)>,
 }
 
 impl TreeRekey {
-    /// The rewrite from `built` to `fresh` for `image`.
-    pub(crate) fn new(built: ImageIdentity, fresh: ImageIdentity, image: &ResolvedImage) -> Self {
+    /// The rewrite from `built` to `fresh` for `ib`'s image, each identity paired with
+    /// the PARTUUIDs it gives the image's partitions
+    /// ([`part_uuids`](crate::image::part_uuids)).
+    pub(crate) fn new(
+        ib: ImageBuild,
+        built: (ImageIdentity, PartUuids),
+        fresh: (ImageIdentity, PartUuids),
+    ) -> Self {
         TreeRekey {
             built,
             fresh,
-            loader: image.loader.as_ref().map(|l| l.loader()),
+            loader: ib.image.loader.as_ref().map(|l| l.loader()),
+            firmware_cmdline: matches!(ib.build.boot, ResolvedBoot::RpiFirmware(_)),
             kpart: None,
         }
     }
@@ -156,8 +169,9 @@ impl TreeRekey {
     /// missing, is not a regular file, or does not name the build's identifiers the way
     /// the build writes them.
     pub(crate) fn apply(&self, entries: &mut [SourceEntry]) -> Result<Vec<String>, EngineError> {
-        let old = hyphenated(self.built.rootfs_partuuid);
-        let new = hyphenated(self.fresh.rootfs_partuuid);
+        let ((built, built_ids), (fresh, fresh_ids)) = (&self.built, &self.fresh);
+        let old = built_ids.rootfs.to_string();
+        let new = fresh_ids.rootfs.to_string();
         let mut log = Vec::new();
 
         let count = rewrite_text(
@@ -170,6 +184,31 @@ impl TreeRekey {
         log.push(format!(
             "rewrote /etc/fstab: root PARTUUID {old} is now {new} ({count} line)"
         ));
+        if let (Some(volume_old), Some(volume_new)) = (built_ids.boot_volume, fresh_ids.boot_volume)
+        {
+            rewrite_text(
+                entries,
+                FSTAB,
+                &format!("PARTUUID={volume_old}"),
+                &format!("PARTUUID={volume_new}"),
+                Occurrences::Once,
+            )?;
+            log.push(format!(
+                "rewrote /etc/fstab: boot volume PARTUUID {volume_old} is now {volume_new}"
+            ));
+        }
+        if self.firmware_cmdline {
+            rewrite_text(
+                entries,
+                FIRMWARE_CMDLINE,
+                &format!("root=PARTUUID={old}"),
+                &format!("root=PARTUUID={new}"),
+                Occurrences::Once,
+            )?;
+            log.push(format!(
+                "rewrote /boot/firmware/cmdline.txt: the kernel roots on {new}"
+            ));
+        }
         match self.loader {
             Some(Loader::Extlinux) => {
                 let count = rewrite_text(
@@ -184,28 +223,11 @@ impl TreeRekey {
                 ));
             }
             Some(Loader::Efi) => {
-                let (esp_old, esp_new) = (
-                    hyphenated(self.built.esp_partuuid),
-                    hyphenated(self.fresh.esp_partuuid),
-                );
-                rewrite_text(
-                    entries,
-                    FSTAB,
-                    &format!("PARTUUID={esp_old}"),
-                    &format!("PARTUUID={esp_new}"),
-                    Occurrences::Once,
-                )?;
-                log.push(format!(
-                    "rewrote /etc/fstab: EFI system partition PARTUUID {esp_old} is now {esp_new}"
-                ));
                 // update-grub names the root partition on each boot entry's command line
                 // and the root filesystem in the search that finds /boot, so both
                 // identifiers move, every time either appears.
                 let roots = rewrite_text(entries, GRUB_CFG, &old, &new, Occurrences::AtLeastOnce)?;
-                let (fs_old, fs_new) = (
-                    hyphenated(self.built.ext4_uuid),
-                    hyphenated(self.fresh.ext4_uuid),
-                );
+                let (fs_old, fs_new) = (hyphenated(built.ext4_uuid), hyphenated(fresh.ext4_uuid));
                 let searches = rewrite_text(
                     entries,
                     GRUB_CFG,
@@ -243,14 +265,15 @@ impl TreeRekey {
     ///
     /// It runs over the merged tree, additions included, so it also catches a copied file
     /// that names the build's root. It reads every regular file under the two prefixes,
-    /// and matches each identifier in its hyphenated form, in either case.
+    /// and matches each identifier as the build spells it (a hyphenated UUID, or an MBR
+    /// PARTUUID), in either case.
     ///
     /// # Errors
     ///
     /// [`EngineError::IdentityRewrite`] naming each file found and the identifier it names.
     /// [`EngineError::Ext4Format`] when a file's content cannot be read.
     pub(crate) fn check(&self, entries: &[SourceEntry]) -> Result<(), EngineError> {
-        let names = identifier_names(&self.built);
+        let names = identifier_names(&self.built.0, &self.built.1);
         let mut found = Vec::new();
         for entry in entries {
             if !CHECKED_PREFIXES.iter().any(|p| entry.path.starts_with(p)) {
@@ -340,41 +363,50 @@ fn regular_file<'a>(
     Ok(entry)
 }
 
-/// Each of `identity`'s identifiers in lowercase hyphenated form, mapped to its name.
-fn identifier_names(identity: &ImageIdentity) -> HashMap<[u8; UUID_TEXT_LEN], &'static str> {
-    let mut names = HashMap::new();
-    let mut add = |uuid: Uuid, name: &'static str| {
-        let mut key = [0u8; UUID_TEXT_LEN];
-        key.copy_from_slice(hyphenated(uuid).as_bytes());
-        names.insert(key, name);
+/// Every identifier the build wrote, as text, grouped by length: each length maps the
+/// lowercase spellings to what they identify.
+type Identifiers = Vec<(usize, HashMap<Vec<u8>, &'static str>)>;
+
+/// Each of `identity`'s identifiers in lowercase hyphenated form, and each PARTUUID in
+/// `ids` as the kernel spells it, mapped to its name.
+fn identifier_names(identity: &ImageIdentity, ids: &PartUuids) -> Identifiers {
+    let mut by_len: std::collections::BTreeMap<usize, HashMap<Vec<u8>, &'static str>> =
+        std::collections::BTreeMap::new();
+    let mut add = |text: String, name: &'static str| {
+        by_len
+            .entry(text.len())
+            .or_default()
+            .insert(text.into_bytes(), name);
     };
-    add(identity.rootfs_partuuid, "root PARTUUID");
-    add(identity.ext4_uuid, "ext4 UUID");
-    add(identity.disk_guid, "GPT disk GUID");
-    add(identity.seed_partuuid, "seed PARTUUID");
-    add(identity.esp_partuuid, "EFI system partition PARTUUID");
+    add(hyphenated(identity.ext4_uuid), "ext4 UUID");
+    add(hyphenated(identity.disk_guid), "disk GUID");
     for slot in identity.kpart_guids {
-        add(slot, "kernel-slot GUID");
+        add(hyphenated(slot), "kernel-slot GUID");
     }
-    names
+    add(hyphenated(identity.rootfs_partuuid), "root PARTUUID");
+    add(hyphenated(identity.seed_partuuid), "seed PARTUUID");
+    add(
+        hyphenated(identity.boot_volume_partuuid),
+        "boot volume PARTUUID",
+    );
+    for (id, name) in ids.named() {
+        add(id.to_string(), name);
+    }
+    by_len.into_iter().collect()
 }
 
 /// The name of the first identifier in `names` that `bytes` spells out, in either case.
 ///
-/// One pass: a window is compared only where its hyphens sit where a UUID's do.
-fn first_identifier(
-    bytes: &[u8],
-    names: &HashMap<[u8; UUID_TEXT_LEN], &'static str>,
-) -> Option<&'static str> {
-    bytes.windows(UUID_TEXT_LEN).find_map(|window| {
-        if [8, 13, 18, 23].iter().any(|&i| window[i] != b'-') {
-            return None;
-        }
-        let mut lower = [0u8; UUID_TEXT_LEN];
-        for (out, byte) in lower.iter_mut().zip(window) {
-            *out = byte.to_ascii_lowercase();
-        }
-        names.get(&lower).copied()
+/// One pass per length: a window is compared only where its ninth byte is a hyphen, as
+/// it is in both a UUID's spelling and an MBR PARTUUID's.
+fn first_identifier(bytes: &[u8], names: &Identifiers) -> Option<&'static str> {
+    names.iter().find_map(|(len, spellings)| {
+        bytes.windows(*len).find_map(|window| {
+            if window[8] != b'-' {
+                return None;
+            }
+            spellings.get(&window.to_ascii_lowercase()).copied()
+        })
     })
 }
 
@@ -404,8 +436,15 @@ mod tests {
         )
     }
 
-    fn image_of(recipe: &str, loader: Option<Loader>) -> ResolvedImage {
-        resolve_recipe(
+    /// The rewrite from `built` to `fresh` for `recipe`'s image under `loader`, with the
+    /// PARTUUIDs each identity gives its partitions.
+    fn rekey_of(
+        recipe: &str,
+        loader: Option<Loader>,
+        built: ImageIdentity,
+        fresh: ImageIdentity,
+    ) -> TreeRekey {
+        let build = resolve_recipe(
             &repo_root(),
             recipe,
             &Overrides {
@@ -413,9 +452,10 @@ mod tests {
                 ..Overrides::default()
             },
         )
-        .unwrap()
-        .image
-        .expect("an image recipe")
+        .unwrap();
+        let ib = build.as_image().expect("an image recipe");
+        let ids = |identity| crate::image::part_uuids(ib, &identity).unwrap();
+        TreeRekey::new(ib, (built, ids(built)), (fresh, ids(fresh)))
     }
 
     fn file(path: &str, body: &str) -> SourceEntry {
@@ -481,7 +521,7 @@ mod tests {
             ),
             file("/etc/hostname", "turing-rk1\n"),
         ];
-        let rekey = TreeRekey::new(built, fresh, &image_of("turing-rk1/forky", None));
+        let rekey = rekey_of("turing-rk1/forky", None, built, fresh);
         rekey.apply(&mut entries).unwrap();
         assert_eq!(body(&entries, "/etc/fstab"), fstab(fresh.rootfs_partuuid));
         assert_eq!(
@@ -496,7 +536,7 @@ mod tests {
     #[test]
     fn a_file_that_does_not_name_the_builds_root_as_the_build_writes_it_is_refused() {
         let (built, fresh) = identities();
-        let rekey = TreeRekey::new(built, fresh, &image_of("turing-rk1/forky", None));
+        let rekey = rekey_of("turing-rk1/forky", None, built, fresh);
 
         // An fstab already naming another root: this is not the build's tree.
         let mut entries = vec![
@@ -544,7 +584,7 @@ mod tests {
                 &format!("signed for {}", hyphenated(built.rootfs_partuuid)),
             ),
         ];
-        let rekey = TreeRekey::new(built, fresh, &image_of("asus-c201/forky", None)).with_kpart(
+        let rekey = rekey_of("asus-c201/forky", None, built, fresh).with_kpart(
             b"/boot/depthcharge/7.2.9-1-armv7.img".to_vec(),
             resigned.clone(),
         );
@@ -560,7 +600,7 @@ mod tests {
     #[test]
     fn a_file_left_naming_any_build_identifier_fails_the_check() {
         let (built, fresh) = identities();
-        let rekey = TreeRekey::new(built, fresh, &image_of("asus-c201/forky", None));
+        let rekey = rekey_of("asus-c201/forky", None, built, fresh);
         let upper = hyphenated(built.disk_guid).to_ascii_uppercase();
         let entries = vec![
             file("/etc/fstab", &fstab(fresh.rootfs_partuuid)),
@@ -576,7 +616,7 @@ mod tests {
             panic!("the check passed a tree naming the build's disk GUID");
         };
         assert!(
-            detail.contains("/etc/site.conf (the build's GPT disk GUID)"),
+            detail.contains("/etc/site.conf (the build's disk GUID)"),
             "{detail}"
         );
         assert!(!detail.contains("/var/lib"), "{detail}");
@@ -611,7 +651,7 @@ mod tests {
         let mut entries = vec![
             file(
                 "/etc/fstab",
-                &efi_fstab(built.rootfs_partuuid, built.esp_partuuid),
+                &efi_fstab(built.rootfs_partuuid, built.boot_volume_partuuid),
             ),
             file(
                 "/boot/grub/grub.cfg",
@@ -619,15 +659,11 @@ mod tests {
             ),
             file("/boot/efi/EFI/BOOT/BOOTAA64.EFI", "MZ"),
         ];
-        let rekey = TreeRekey::new(
-            built,
-            fresh,
-            &image_of("turing-rk1/forky", Some(Loader::Efi)),
-        );
+        let rekey = rekey_of("turing-rk1/forky", Some(Loader::Efi), built, fresh);
         rekey.apply(&mut entries).unwrap();
         assert_eq!(
             body(&entries, "/etc/fstab"),
-            efi_fstab(fresh.rootfs_partuuid, fresh.esp_partuuid)
+            efi_fstab(fresh.rootfs_partuuid, fresh.boot_volume_partuuid)
         );
         assert_eq!(
             body(&entries, "/boot/grub/grub.cfg"),
@@ -639,14 +675,10 @@ mod tests {
     #[test]
     fn an_efi_tree_without_its_grub_menu_or_esp_line_is_refused() {
         let (built, fresh) = identities();
-        let rekey = TreeRekey::new(
-            built,
-            fresh,
-            &image_of("turing-rk1/forky", Some(Loader::Efi)),
-        );
+        let rekey = rekey_of("turing-rk1/forky", Some(Loader::Efi), built, fresh);
         let mut no_menu = vec![file(
             "/etc/fstab",
-            &efi_fstab(built.rootfs_partuuid, built.esp_partuuid),
+            &efi_fstab(built.rootfs_partuuid, built.boot_volume_partuuid),
         )];
         assert!(rekey.apply(&mut no_menu).is_err());
         let mut no_esp = vec![
@@ -658,10 +690,64 @@ mod tests {
         ];
         assert!(rekey.apply(&mut no_esp).is_err());
         // The check names a leftover ESP PARTUUID like any other identifier.
-        let left = vec![file("/etc/site.conf", &hyphenated(built.esp_partuuid))];
+        let left = vec![file(
+            "/etc/site.conf",
+            &hyphenated(built.boot_volume_partuuid),
+        )];
         let Err(EngineError::IdentityRewrite { detail }) = rekey.check(&left) else {
             panic!("the check passed a tree naming the build's ESP");
         };
-        assert!(detail.contains("EFI system partition PARTUUID"), "{detail}");
+        assert!(detail.contains("boot volume PARTUUID"), "{detail}");
+    }
+
+    /// Under an MBR every PARTUUID is the disk signature and an entry number. A fresh
+    /// identity's signature moves the root and boot volume lines of fstab and the root
+    /// in the boot volume's `cmdline.txt`, and the check names any spelling left behind.
+    #[test]
+    fn an_rpi_firmware_tree_has_its_fstab_and_cmdline_rewritten() {
+        let (built, fresh) = identities();
+        let rekey = rekey_of("raspberrypi-zero-w/forky", None, built, fresh);
+        let (b, f) = (rekey.built.1, rekey.fresh.1);
+        assert_eq!(
+            b.rootfs.to_string(),
+            format!("{:08x}-03", built.mbr_signature())
+        );
+        let fstab = |ids: &PartUuids| {
+            format!(
+                "PARTUUID={}\t/\text4\terrors=remount-ro\t0      1\n\
+                 PARTUUID={}\t/boot/firmware\tvfat\tumask=0077,nofail\t0      2\n",
+                ids.rootfs,
+                ids.boot_volume.unwrap()
+            )
+        };
+        let cmdline =
+            |ids: &PartUuids| format!("root=PARTUUID={} rw rootwait loglevel=4\n", ids.rootfs);
+        let mut entries = vec![
+            file("/etc/fstab", &fstab(&b)),
+            file("/boot/firmware/cmdline.txt", &cmdline(&b)),
+            file(
+                "/boot/firmware/config.txt",
+                "enable_uart=1\nkernel=vmlinuz\n",
+            ),
+        ];
+        rekey.apply(&mut entries).unwrap();
+        assert_eq!(body(&entries, "/etc/fstab"), fstab(&f));
+        assert_eq!(body(&entries, "/boot/firmware/cmdline.txt"), cmdline(&f));
+        rekey.check(&entries).unwrap();
+
+        // A cmdline.txt the hook did not write is refused rather than left rooting on
+        // the build's partition.
+        let mut no_cmdline = vec![file("/etc/fstab", &fstab(&b))];
+        assert!(rekey.apply(&mut no_cmdline).is_err());
+
+        // The check reads an MBR PARTUUID in either case.
+        let left = vec![file(
+            "/boot/firmware/notes.txt",
+            &b.seed.to_string().to_ascii_uppercase(),
+        )];
+        let Err(EngineError::IdentityRewrite { detail }) = rekey.check(&left) else {
+            panic!("the check passed a tree naming the build's seed PARTUUID");
+        };
+        assert!(detail.contains("seed PARTUUID"), "{detail}");
     }
 }

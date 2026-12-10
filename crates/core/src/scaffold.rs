@@ -244,6 +244,9 @@ impl DeviceScaffold {
         match self.boot_method {
             BootMethod::RockchipRkbin => self.write_rkbin_block(&mut s),
             BootMethod::Depthcharge => self.write_depthcharge_block(&mut s),
+            // The firmware and its repository are the SoC's, the boot volume's geometry
+            // the boot method's: a board on this method states nothing of its own.
+            BootMethod::RpiFirmware => {}
         }
         s
     }
@@ -409,6 +412,8 @@ impl DeviceScaffold {
                                firmware silently refuses to boot",
                 });
             }
+            // Nothing board-specific to research: the GPU firmware is the SoC's.
+            BootMethod::RpiFirmware => {}
         }
         notes
     }

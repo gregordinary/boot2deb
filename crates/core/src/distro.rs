@@ -2,10 +2,12 @@
 //! what an image of that distribution adds to the shared base set.
 //!
 //! A `distros/<name>.toml` layer states one distribution's archive facts. A recipe
-//! never names it. The recipe names a suite, and resolution finds the one layer whose
-//! [`suites`](DistroLayer::suites) contains that suite. Debian codenames and Ubuntu
-//! codenames do not collide, and [`ConfigRoot::distro_for_suite`] refuses a suite that
-//! two layers claim, so that property is enforced rather than assumed.
+//! never names it. The recipe names a suite and the board names an architecture.
+//! Resolution finds the one layer whose [`suites`](DistroLayer::suites) contain that
+//! suite and whose [`arches`](DistroLayer::arches) contain that architecture. Debian and
+//! Raspbian both publish a `forky`, for different instruction sets, so the pair is the
+//! key. [`ConfigRoot::distro_for_suite`] refuses a pair that two layers claim, so the
+//! answer is enforced rather than assumed.
 //!
 //! The layer is the one place the build learns where a suite lives:
 //!
@@ -114,6 +116,18 @@ pub struct DistroLayer {
     /// from the same archive as its neighbours, is a fact about one archive at one
     /// time. A new release is therefore one line here, written by someone who checked.
     pub suites: Vec<String>,
+    /// The board architectures this archive's images are built for. Two archives can
+    /// publish the same Debian architecture name for different instruction sets.
+    /// Raspbian's `armhf` runs on ARMv6 and Debian's requires ARMv7, so an
+    /// [`Armv6`](Arch::Armv6) board resolves to Raspbian and an [`Armv7`](Arch::Armv7) one
+    /// to Debian.
+    pub arches: Vec<Arch>,
+    /// The distro layer whose archive provisions the host-architecture roots a build
+    /// compiles and archives in, for an archive that publishes no build host's
+    /// architecture (Raspbian publishes `armhf` alone). It must serve the same suite.
+    /// Absent, the build's own archive provisions every root.
+    #[serde(default)]
+    pub host_distro: Option<String>,
     /// The suites among [`suites`](Self::suites) that publish their release pocket and
     /// nothing else, such as Debian's unstable.
     ///
@@ -255,6 +269,11 @@ impl DistroLayer {
         self.suites.iter().any(|s| s == suite)
     }
 
+    /// Whether this layer's images are built for `arch`.
+    pub fn builds_for(&self, arch: Arch) -> bool {
+        self.arches.contains(&arch)
+    }
+
     /// The pockets `suite` publishes, the release pocket first and then
     /// [`pockets`](Self::pockets) in order. A [`rolling`](Self::rolling) suite
     /// publishes its release pocket alone.
@@ -309,6 +328,8 @@ impl DistroLayer {
     /// on a board whose `apt update` errors:
     ///
     /// - Every suite and pocket name is a bare archive token, and none repeats.
+    /// - At least one architecture is listed, none twice.
+    /// - A host distro is a bare layer name other than this one.
     /// - Every rolling suite is one the layer serves.
     /// - Every URL is `http` or `https`, with no whitespace and no trailing `/`.
     /// - Every component is a bare token, and the free set is a non-empty subset.
@@ -341,6 +362,23 @@ impl DistroLayer {
         for suite in &self.rolling {
             if !self.serves(suite) {
                 return bad("rolling", suite, "is not one of the layer's suites");
+            }
+        }
+        if self.arches.is_empty() {
+            return bad("arches", "[]", "lists no architecture");
+        }
+        for (i, arch) in self.arches.iter().enumerate() {
+            if self.arches[..i].contains(arch) {
+                return bad("arches", arch.as_str(), "is listed twice");
+            }
+        }
+        if let Some(host) = &self.host_distro {
+            if !is_file_stem(host) || host == name {
+                return bad(
+                    "host_distro",
+                    host,
+                    "must name another layer under distros/",
+                );
             }
         }
         check_url(name, "mirror", &self.mirror)?;
@@ -522,6 +560,7 @@ fn check_user_name(name: &str) -> Result<(), &'static str> {
 pub(crate) const TEST_DEBIAN: &str = r#"
 description = "Debian"
 suites = ["bookworm", "trixie", "forky", "sid", "oldstable", "stable", "testing", "unstable"]
+arches = ["arm64", "armv7", "riscv64"]
 rolling = ["sid", "unstable"]
 mirror = "http://deb.debian.org/debian"
 snapshot = "https://snapshot.debian.org/archive/debian"
@@ -547,6 +586,7 @@ snapshot = "https://snapshot.debian.org/archive/debian-security"
 pub(crate) const TEST_UBUNTU: &str = r#"
 description = "Ubuntu"
 suites = ["resolute"]
+arches = ["arm64"]
 mirror = "http://archive.ubuntu.com/ubuntu"
 snapshot = "https://snapshot.ubuntu.com/ubuntu"
 components = ["main", "restricted", "universe", "multiverse"]
@@ -584,6 +624,7 @@ mod tests {
             r#"
             description = "Debian"
             suites = ["trixie", "forky", "sid", "unstable"]
+            arches = ["arm64", "armv7"]
             rolling = ["sid", "unstable"]
             mirror = "http://deb.debian.org/debian"
             snapshot = "https://snapshot.debian.org/archive/debian"
@@ -704,6 +745,39 @@ mod tests {
     #[test]
     fn a_well_formed_layer_validates() {
         debian().validate("debian").unwrap();
+        let mut raspbian = debian();
+        raspbian.arches = vec![Arch::Armv6];
+        raspbian.host_distro = Some("debian".into());
+        raspbian.validate("raspbian").unwrap();
+    }
+
+    /// The architecture list is ISA-level: Debian's `armhf` and Raspbian's share a
+    /// Debian name and are different builds.
+    #[test]
+    fn a_layer_builds_for_the_isas_it_lists() {
+        let d = debian();
+        assert!(d.builds_for(Arch::Armv7));
+        assert!(!d.builds_for(Arch::Armv6));
+        assert_eq!(Arch::Armv6.debian_arch(), Arch::Armv7.debian_arch());
+    }
+
+    /// A layer that names no architecture would serve no board, and one with no
+    /// `arches` key would serve every board by omission: both are refused, the second
+    /// by the parse.
+    #[test]
+    fn the_architecture_list_is_required() {
+        let text = r#"
+            description = "x"
+            suites = ["a"]
+            mirror = "http://a"
+            components = ["main"]
+            keyring = "k.gpg"
+            image_keyring = "/k.gpg"
+            default_user = "u"
+            initramfs_generator = "dracut"
+            time_client = "chrony"
+        "#;
+        assert!(toml::from_str::<DistroLayer>(text).is_err());
     }
 
     #[test]
@@ -718,6 +792,17 @@ mod tests {
         let mut l = debian();
         l.rolling = vec!["experimental".into()];
         assert_eq!(field_of(l), "rolling");
+        let mut l = debian();
+        l.arches.clear();
+        assert_eq!(field_of(l), "arches");
+        let mut l = debian();
+        l.arches.push(Arch::Arm64);
+        assert_eq!(field_of(l), "arches");
+        for host in ["x", "../debian", ""] {
+            let mut l = debian();
+            l.host_distro = Some(host.into());
+            assert_eq!(field_of(l), "host_distro", "{host:?}");
+        }
         let mut l = debian();
         l.mirror = "http://deb.debian.org/debian/".into();
         assert_eq!(field_of(l), "mirror");
@@ -783,6 +868,7 @@ mod tests {
         let text = r#"
             description = "x"
             suites = ["a"]
+            arches = ["arm64"]
             mirror = "http://a"
             components = ["main"]
             keyring = "k.gpg"

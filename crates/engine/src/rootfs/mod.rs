@@ -70,6 +70,13 @@ pub struct RootfsOptions<'a> {
     /// The boot-method-specific configuration written into the pre-install overlay
     /// ([`BootConfig`]), or `None` where the boot method generates none.
     pub boot_config: Option<BootConfig<'a>>,
+    /// The GPU firmware an `rpi-firmware` build's boot volume holds, already verified
+    /// against the lock. It has one file per name the SoC lists
+    /// ([`GpuFirmware::files`](boot2deb_core::model::GpuFirmware::files)), in that order. Each is staged at
+    /// `/boot/firmware/<name>`, the root of the volume the image node formats from the
+    /// tree. Staged with the overlay, the bytes fold into the rootfs cache key. Empty
+    /// under any other boot method.
+    pub gpu_firmware: &'a [PathBuf],
     /// The image's account of itself
     /// ([`SystemIdentity`](boot2deb_core::provenance::SystemIdentity)), written into the
     /// rootfs at `/etc/boot2deb/image.toml`.
@@ -202,18 +209,19 @@ pub struct RootfsOptions<'a> {
 /// ([`crate::image::partitions`]), the same ones the image node then writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Partitions {
-    /// The rootfs partition's PARTUUID, which `/etc/fstab` mounts root by and every
-    /// loader's menu roots on.
-    pub rootfs_partuuid: uuid::Uuid,
+    /// The rootfs partition's PARTUUID, which `/etc/fstab` mounts root by, every
+    /// loader's menu roots on, and the `rpi-firmware` kernel hook writes into
+    /// `cmdline.txt`.
+    pub rootfs_partuuid: crate::image::PartUuid,
     /// The rootfs filesystem's UUID, which update-grub's menu searches for under the
     /// `efi` loader.
     pub rootfs_fs_uuid: uuid::Uuid,
-    /// The rootfs partition's GPT entry number. GRUB's core image finds the rootfs as
-    /// this partition of the disk the firmware loaded it from.
+    /// The rootfs partition's entry number. GRUB's core image finds the rootfs as this
+    /// partition of the disk the firmware loaded it from.
     pub rootfs_index: u32,
-    /// The EFI system partition's PARTUUID, which `/etc/fstab` mounts it by, under the
-    /// `efi` loader. `None` under a loader with no partition.
-    pub esp_partuuid: Option<uuid::Uuid>,
+    /// The boot volume and its PARTUUID, which `/etc/fstab` mounts it by at its mount
+    /// point. `None` when the image has no boot volume.
+    pub boot_volume: Option<(boot2deb_core::model::BootVolume, crate::image::PartUuid)>,
 }
 
 /// The boot-method configuration the rootfs generates, for a method that needs the
@@ -368,6 +376,75 @@ fn normalize_overlay_modes(root: &Path) -> Result<(), EngineError> {
         set_mode(root, if exec { 0o755 } else { 0o644 })?;
     }
     Ok(())
+}
+
+/// Whether the copy into the rootfs carries the extended attribute `name`: it lays every
+/// attribute the rootfs's root can set, which is `user.` attributes, the two POSIX access
+/// control lists, and a file's capabilities.
+fn carried_attribute(name: &[u8]) -> bool {
+    name.starts_with(b"user.")
+        || name == b"system.posix_acl_access"
+        || name == b"system.posix_acl_default"
+        || name == b"security.capability"
+}
+
+/// Remove from a staged overlay tree every extended attribute the copy into the rootfs
+/// would carry, so the build host's attributes cannot reach the rootfs any more than its
+/// umask or its checkout times can ([`normalize_overlay_modes`],
+/// [`normalize_overlay_times`]).
+///
+/// Git records no extended attributes, so none in the tree is authored data. They come
+/// from the host: a default access control list on a directory above the checkout or the
+/// build tree, which every file created beneath it inherits, and the `user.` attributes a
+/// desktop or a download tool stamps. `cp -a` preserves both into the staging tree.
+/// [`provision::CopyIn`](ferroday_cage::provision::CopyIn) then lays each one the
+/// rootfs's root can set into the rootfs, where an access control list also narrows what
+/// the mode grants. The rootfs cache key reads the staged tree's contents and modes, and
+/// would not see them.
+///
+/// Runs before [`normalize_overlay_modes`]: removing an access list leaves the mode's
+/// group bits at the list's mask, which the mode pass then restates. An attribute the copy
+/// does not carry, such as an SELinux label, is left to the host. A symlink is read and
+/// stripped as itself and never followed.
+fn strip_overlay_attributes(root: &Path) -> Result<(), EngineError> {
+    let names = attribute_names(root)?;
+    for name in names.split(|&byte| byte == 0) {
+        if carried_attribute(name) {
+            rustix::fs::lremovexattr(root, name)
+                .map_err(|errno| EngineError::io(root, errno.into()))?;
+        }
+    }
+    let meta = std::fs::symlink_metadata(root).map_err(|s| EngineError::io(root, s))?;
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(root).map_err(|s| EngineError::io(root, s))? {
+            let path = entry.map_err(|s| EngineError::io(root, s))?.path();
+            strip_overlay_attributes(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The NUL-separated names of `path`'s extended attributes, read without following a
+/// symlink. Empty on a filesystem that holds no extended attributes.
+fn attribute_names(path: &Path) -> Result<Vec<u8>, EngineError> {
+    use rustix::io::Errno;
+    loop {
+        let size = match rustix::fs::llistxattr_query(path) {
+            Ok(size) => size,
+            Err(Errno::NOTSUP) => return Ok(Vec::new()),
+            Err(errno) => return Err(EngineError::io(path, errno.into())),
+        };
+        let mut names = vec![0u8; size];
+        match rustix::fs::llistxattr(path, &mut names[..]) {
+            Ok(len) => {
+                names.truncate(len);
+                return Ok(names);
+            }
+            // The list grew between the two calls, so its size is asked again.
+            Err(Errno::RANGE) => continue,
+            Err(errno) => return Err(EngineError::io(path, errno.into())),
+        }
+    }
 }
 
 /// Staged directories whose files the image keeps readable by root alone, which no mode
@@ -578,6 +655,7 @@ fn stage_preinstall_overlay(
         )?;
     }
 
+    strip_overlay_attributes(staging)?;
     normalize_overlay_modes(staging)?;
     restrict_root_only_files(staging)?;
     normalize_overlay_times(staging, source_date_epoch)?;
@@ -593,13 +671,16 @@ fn stage_preinstall_overlay(
 /// *generated* config into it and normalize every mode and modification time
 /// ([`normalize_overlay_modes`], [`normalize_overlay_times`]) so neither the build
 /// host's umask nor its checkout time reaches the image. Later layers and the generated
-/// config win.
+/// config win. An `rpi-firmware` build's GPU firmware is staged with the generated
+/// config ([`RootfsOptions::gpu_firmware`]).
+#[allow(clippy::too_many_arguments)] // the node's staging inputs, each its own concern
 fn stage_overlay(
     staging: &Path,
     overlay_dirs: &[PathBuf],
     ib: ImageBuild,
     partitions: Partitions,
     image_identity: &boot2deb_core::provenance::SystemIdentity,
+    gpu_firmware: &[PathBuf],
     source_date_epoch: u64,
     step: &Step,
 ) -> Result<(), EngineError> {
@@ -651,15 +732,17 @@ fn stage_overlay(
         staging,
         "etc/boot2deb/board.conf",
         &config::board_conf(
-            &build.kernel_dtb,
+            build.arch.installed_dtb(&build.kernel_dtb),
             &build.kernel_cmdline,
             image
                 .loader
                 .as_ref()
                 .and_then(|l| l.efi())
                 .map(|e| e.dtb.as_str()),
+            build.boot.rpi_firmware().map(|r| r.config_txt.as_slice()),
         ),
     )?;
+    stage_gpu_firmware(staging, build, gpu_firmware)?;
     // The image's own account of what it is, beside the board config, for a tool that
     // reads this disk from outside — from other media, without mounting it, on a machine
     // that may not be this board. Everything in it but the depthcharge board profile is a
@@ -717,6 +800,7 @@ fn stage_overlay(
     // The sudoers drop-in is written by the customize-hook directly into the chroot,
     // not staged here: at mode 0440 it would be unreadable to the hook's mapped uid
     // when it copies the overlay in.
+    strip_overlay_attributes(staging)?;
     normalize_overlay_modes(staging)?;
     restrict_root_only_files(staging)?;
     normalize_overlay_times(staging, source_date_epoch)?;
@@ -727,18 +811,55 @@ fn stage_overlay(
     Ok(())
 }
 
+/// Stage `files`, the GPU firmware ([`RootfsOptions::gpu_firmware`]), at the root of the
+/// boot volume's tree, each at mode `0644`.
+///
+/// The files must be exactly the ones the build names, by name and in order: an
+/// `rpi-firmware` image without one does not boot, and any other image has no volume
+/// to hold them.
+fn stage_gpu_firmware(
+    staging: &Path,
+    build: &boot2deb_core::ResolvedBuild,
+    files: &[PathBuf],
+) -> Result<(), EngineError> {
+    let named: &[String] = build
+        .boot
+        .rpi_firmware()
+        .map_or(&[], |rpi| rpi.gpu_firmware.files.as_slice());
+    let supplied: Vec<&str> = files
+        .iter()
+        .map(|path| path.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+        .collect();
+    if supplied != named {
+        return Err(EngineError::GpuFirmwareSet {
+            named: named.to_vec(),
+            supplied: files.to_vec(),
+        });
+    }
+    let volume = boot2deb_core::model::FIRMWARE_MOUNT_POINT.trim_start_matches('/');
+    for (path, name) in files.iter().zip(named) {
+        let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
+        write_staged(staging, &format!("{volume}/{name}"), &bytes)?;
+    }
+    Ok(())
+}
+
 /// Write `content` to `staging/<rel>` at mode `0644`, replacing a file or symlink a
 /// layer placed there ([`place_staged`] states how the path is resolved). The explicit
 /// mode keeps generated `/etc` config reproducible regardless of the build host's
 /// umask (a `002` umask would otherwise leave it group-writable); the parent
 /// directories it creates are covered by the staging tree's closing
 /// [`normalize_overlay_modes`] pass, which the umask reaches the same way.
-fn write_staged(staging: &Path, rel: &str, content: &str) -> Result<(), EngineError> {
+fn write_staged(
+    staging: &Path,
+    rel: &str,
+    content: &(impl AsRef<[u8]> + ?Sized),
+) -> Result<(), EngineError> {
     place_staged(
         staging,
         rel,
         StagedEntry::File {
-            content,
+            content: content.as_ref(),
             mode: 0o644,
         },
     )
@@ -752,7 +873,7 @@ fn write_staged_exec(staging: &Path, rel: &str, content: &str) -> Result<(), Eng
         staging,
         rel,
         StagedEntry::File {
-            content,
+            content: content.as_bytes(),
             mode: 0o755,
         },
     )
@@ -773,7 +894,7 @@ enum StagedEntry<'a> {
     /// A regular file containing `content`, at `mode`.
     File {
         /// The file's bytes.
-        content: &'a str,
+        content: &'a [u8],
         /// The file's permission bits, applied whatever the umask.
         mode: u32,
     },
@@ -894,7 +1015,7 @@ fn place_staged(staging: &Path, rel: &str, entry: StagedEntry) -> Result<(), Eng
                 .map_err(|errno| failed(&prefix, errno))?;
             rustix::fs::fchmod(&fd, mode).map_err(|errno| failed(&prefix, errno))?;
             std::fs::File::from(fd)
-                .write_all(content.as_bytes())
+                .write_all(content)
                 .map_err(|s| EngineError::io(&staging.join(&prefix), s))
         }
         StagedEntry::Symlink { target } => {
@@ -1174,6 +1295,11 @@ mod config {
     ///    boots to the network, where the failed mount, the selftest and the next
     ///    kernel install each report it, rather than stopping in emergency mode.
     ///
+    ///  - `rpi-firmware`: the second entry mounts the boot volume at
+    ///    [`FIRMWARE_MOUNT_POINT`](boot2deb_core::model::FIRMWARE_MOUNT_POINT) with the
+    ///    same options, for the same reasons. The kernel hook writes there, and reads
+    ///    the `root=` it puts in `cmdline.txt` back out of this file.
+    ///
     ///  - `depthcharge`: the boot itself depends on this file —
     ///    `depthchargectl` reads it to derive the `root=` it bakes into the kernel's
     ///    *signature*, at image build and again on every on-device kernel upgrade. A
@@ -1184,12 +1310,16 @@ mod config {
         // One root entry everywhere, because every image roots by PARTUUID. Only the
         // note differs: it tells an editor what else has to be regenerated, and each
         // boot keeps that value in a different place.
-        let source = format!("PARTUUID={}", partitions.rootfs_partuuid.hyphenated());
+        let source = format!("PARTUUID={}", partitions.rootfs_partuuid);
         let loader = ib.image.loader.as_ref().map(|l| l.loader());
         let note = match (&ib.build.boot, loader) {
             (ResolvedBoot::Depthcharge(_), _) => {
                 "# depthchargectl derives the signed kernel's root= from this line; after\n\
                  # editing it, re-sign with `depthchargectl write --allow-current`"
+            }
+            (ResolvedBoot::RpiFirmware(_), _) => {
+                "# the rpi-firmware kernel hook writes /boot/firmware/cmdline.txt's root= from\n\
+                 # this line; run `update-initramfs -u` after editing it"
             }
             (_, Some(Loader::Efi)) => {
                 "# update-grub writes the root= of /boot/grub/grub.cfg from the mounted root;\n\
@@ -1197,13 +1327,12 @@ mod config {
             }
             _ => "# regenerate extlinux.conf via /boot/mk_extlinux after editing the root entry",
         };
-        let esp: String = partitions
-            .esp_partuuid
-            .map(|esp| {
+        let volume: String = partitions
+            .boot_volume
+            .map(|(kind, id)| {
                 format!(
-                    "PARTUUID={}\t{}\tvfat\tumask=0077,nofail\t0      2\n",
-                    esp.hyphenated(),
-                    boot2deb_core::model::ESP_MOUNT_POINT
+                    "PARTUUID={id}\t{}\tvfat\tumask=0077,nofail\t0      2\n",
+                    kind.mount_point()
                 )
             })
             .unwrap_or_default();
@@ -1222,7 +1351,7 @@ mod config {
             "{note}\n\
              # <device>\t<mount>\t<type>\t<options>\t\t<dump> <pass>\n\
              {source}\t/\text4\terrors=remount-ro\t0      1\n\
-             {esp}\
+             {volume}\
              {data}"
         )
     }
@@ -1718,22 +1847,39 @@ mod config {
     /// scripts source, so those stay board-agnostic instead of hardcoding one board's
     /// dtb: the `/etc/kernel/postinst.d` + `postrm.d` hooks and `/boot/mk_extlinux`
     /// under `extlinux`, the DTB hook and `/etc/default/grub.d/boot2deb.cfg` under
-    /// `efi`. Derived from the device's resolved `kernel_dtb`: `DTB_PATH` (relative to
-    /// the DT output dir) locates the dtb inside the installed `linux-image` package,
-    /// names its copy under the EFI system partition's `dtb/`, and `DTB_NAME` (its
-    /// basename) names the copy placed in `/boot`. Under the `efi` loader `ESP_DTB_PATH`
+    /// `efi`, and the kernel hook under `rpi-firmware`.
+    ///
+    /// `installed_dtb` is the device's `kernel_dtb` where the kernel installs it
+    /// ([`Arch::installed_dtb`](boot2deb_core::model::Arch::installed_dtb)), and
+    /// `DTB_PATH` contains it. The hooks read the DTB at
+    /// `/usr/lib/linux-image-<release>/$DTB_PATH`. `DTB_NAME`, its file name, names the
+    /// copy a hook places in `/boot` or on the boot volume. Under the `efi` loader
+    /// `ESP_DTB_PATH`
     /// names the copy on the EFI system partition, under its `dtb/`: the name the
     /// board's u-boot loads by ([`ResolvedEfi::dtb`](boot2deb_core::model::ResolvedEfi::dtb)).
     ///
-    /// `KERNEL_CMDLINE` contains the arguments either loader boots the kernel with
+    /// Under the `rpi-firmware` boot method `FIRMWARE_CONFIG` contains the authored
+    /// `config.txt` directives ([`ResolvedRpiBoot::config_txt`]), space-separated, which
+    /// the boot method's kernel hook writes ahead of the lines it derives from the
+    /// installed kernel. The assignment is present, possibly empty, exactly under that
+    /// boot method, so the hook can tell a board it serves from a misconfigured one.
+    ///
+    /// `KERNEL_CMDLINE` contains the arguments the boot files start the kernel with
     /// after `root=`: `rootwait`, then the base console gate
     /// ([`CONSOLE_LOGLEVEL_ARG`]), then any extra arguments the board asked for
     /// ([`ResolvedImage::kernel_cmdline`]). It replaces `mk_extlinux`'s own
     /// `rootwait` default, so the assignment contains `rootwait` itself. The board's
-    /// arguments come last so a board can override the gate. Resolution guarantees the
-    /// value is safe to embed in this double-quoted, shell-sourced assignment.
-    pub fn board_conf(kernel_dtb: &str, kernel_cmdline: &str, esp_dtb: Option<&str>) -> String {
-        let name = kernel_dtb.rsplit('/').next().unwrap_or(kernel_dtb);
+    /// arguments come last so a board can override the gate. Resolution guarantees
+    /// every value is safe to embed in this double-quoted, shell-sourced assignment.
+    ///
+    /// [`ResolvedRpiBoot::config_txt`]: boot2deb_core::model::ResolvedRpiBoot::config_txt
+    pub fn board_conf(
+        installed_dtb: &str,
+        kernel_cmdline: &str,
+        esp_dtb: Option<&str>,
+        firmware_config: Option<&[String]>,
+    ) -> String {
+        let name = installed_dtb.rsplit('/').next().unwrap_or(installed_dtb);
         let mut args = format!("rootwait {CONSOLE_LOGLEVEL_ARG}");
         if !kernel_cmdline.is_empty() {
             args.push(' ');
@@ -1742,12 +1888,17 @@ mod config {
         let esp = esp_dtb
             .map(|dtb| format!("ESP_DTB_PATH=\"{dtb}\"\n"))
             .unwrap_or_default();
+        let firmware = firmware_config
+            .map(|lines| format!("FIRMWARE_CONFIG=\"{}\"\n", lines.join(" ")))
+            .unwrap_or_default();
         format!(
             "# Generated by boot2deb -- board boot parameters. Do not edit.\n\
-             # Sourced by the loader's kernel hooks and its configuration.\n\
-             DTB_PATH=\"{kernel_dtb}\"\n\
+             # Sourced by the kernel hooks that place the boot files, and by their \
+             configuration.\n\
+             DTB_PATH=\"{installed_dtb}\"\n\
              DTB_NAME=\"{name}\"\n\
              {esp}\
+             {firmware}\
              KERNEL_CMDLINE=\"{args}\"\n"
         )
     }
@@ -1755,6 +1906,8 @@ mod config {
 
 #[cfg(test)]
 mod tests {
+    use crate::image::PartUuid;
+    use boot2deb_core::model::BootVolume;
     use boot2deb_core::model::ResolvedBuild;
 
     /// The image half of a fixture build. Every fixture here resolves a shipped image
@@ -1814,6 +1967,7 @@ mod tests {
             blobs: None,
             kmods: vec![],
             apps: vec![],
+            gpu_firmware: None,
             extra_debs: vec![],
             snapshot: None,
         }
@@ -1878,6 +2032,107 @@ mod tests {
             std::fs::read_link(&link).unwrap(),
             Path::new("/usr/share/zoneinfo/UTC")
         );
+    }
+
+    /// A staged overlay holds no extended attribute the copy into the rootfs would carry,
+    /// whatever the build host stamped on the checkout, and the pass reaches nothing
+    /// outside the tree.
+    ///
+    /// Skipped where the filesystem under the test's temporary directory takes no
+    /// `user.` attributes or access control lists, as a host-tool test skips without
+    /// its tool.
+    #[test]
+    fn a_staged_overlay_keeps_no_attribute_the_copy_would_carry() {
+        use rustix::fs::{lgetxattr, lsetxattr, XattrFlags};
+
+        /// A POSIX access control list in the kernel's attribute encoding: a version
+        /// word, then `(tag, permissions, id)` entries in tag order.
+        fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+            let mut bytes = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(perm.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        }
+        const NO_ID: u32 = u32::MAX;
+        let uid = rustix::process::getuid().as_raw();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("overlay");
+        std::fs::create_dir_all(root.join("etc/default")).unwrap();
+        let tagged = root.join("etc/hostname");
+        std::fs::write(&tagged, "board\n").unwrap();
+        let listed = root.join("etc/default/locale");
+        std::fs::write(&listed, "LANG=C.UTF-8\n").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "host file\n").unwrap();
+        let link = root.join("etc/outside");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let stamped = [
+            lsetxattr(
+                &tagged,
+                "user.xdg.origin.url",
+                b"https://example.org",
+                XattrFlags::empty(),
+            ),
+            lsetxattr(
+                &outside,
+                "user.comment",
+                b"the host's own",
+                XattrFlags::empty(),
+            ),
+            // An inheritable list on a directory, as a default ACL above a checkout gives
+            // every directory created beneath it.
+            lsetxattr(
+                root.join("etc/default"),
+                "system.posix_acl_default",
+                &acl(&[(0x01, 7, NO_ID), (0x04, 5, NO_ID), (0x20, 5, NO_ID)]),
+                XattrFlags::empty(),
+            ),
+            // A named user and a mask: the list that narrows what the mode grants.
+            lsetxattr(
+                &listed,
+                "system.posix_acl_access",
+                &acl(&[
+                    (0x01, 6, NO_ID),
+                    (0x02, 4, uid),
+                    (0x04, 4, NO_ID),
+                    (0x10, 4, NO_ID),
+                    (0x20, 4, NO_ID),
+                ]),
+                XattrFlags::empty(),
+            ),
+        ];
+        if let Some(Err(errno)) = stamped.iter().find(|result| result.is_err()) {
+            eprintln!("skipped: the test filesystem refuses an attribute: {errno}");
+            return;
+        }
+
+        strip_overlay_attributes(&root).unwrap();
+
+        let names = |path: &Path| attribute_names(path).unwrap();
+        for path in [
+            &root,
+            &root.join("etc"),
+            &root.join("etc/default"),
+            &tagged,
+            &listed,
+        ] {
+            assert!(
+                names(path)
+                    .split(|&byte| byte == 0)
+                    .all(|name| !carried_attribute(name)),
+                "{} keeps an attribute the copy would carry",
+                path.display()
+            );
+        }
+        // The link was stripped as itself; its target, outside the tree, was not reached.
+        let mut kept = [0u8; 64];
+        let len = lgetxattr(&outside, "user.comment", &mut kept[..]).unwrap();
+        assert_eq!(&kept[..len], b"the host's own");
     }
 
     /// A staged overlay's modification times are the lock's, not the checkout's.
@@ -2037,11 +2292,11 @@ mod tests {
 
     #[test]
     fn board_conf_derives_dtb_path_and_name() {
-        let c = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "", None);
+        let c = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "", None, None);
         assert!(c.contains("DTB_PATH=\"rockchip/rk3576-h96-max-m9.dtb\""));
         assert!(c.contains("DTB_NAME=\"rk3576-h96-max-m9.dtb\""));
         // A bare filename (no dir) uses itself as the name.
-        assert!(config::board_conf("board.dtb", "", None).contains("DTB_NAME=\"board.dtb\""));
+        assert!(config::board_conf("board.dtb", "", None, None).contains("DTB_NAME=\"board.dtb\""));
     }
 
     #[test]
@@ -2050,6 +2305,7 @@ mod tests {
             "rockchip/rk3576-h96-max-m9.dtb",
             "",
             Some("rockchip/rk3576-generic.dtb"),
+            None,
         );
         assert!(
             efi.contains("ESP_DTB_PATH=\"rockchip/rk3576-generic.dtb\"\n"),
@@ -2059,7 +2315,7 @@ mod tests {
             efi.contains("DTB_PATH=\"rockchip/rk3576-h96-max-m9.dtb\"\n"),
             "{efi}"
         );
-        let plain = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "", None);
+        let plain = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "", None, None);
         assert!(!plain.contains("ESP_DTB_PATH"), "{plain}");
     }
 
@@ -2067,7 +2323,7 @@ mod tests {
     fn board_conf_gates_the_console_on_every_board_and_lets_one_override_it() {
         // Every board gets the assignment, because every board gets the console gate.
         // It re-states `mk_extlinux`'s `rootwait` default, which it replaces.
-        let plain = config::board_conf("rockchip/rk3588-turing-rk1.dtb", "", None);
+        let plain = config::board_conf("rockchip/rk3588-turing-rk1.dtb", "", None, None);
         assert!(plain.contains("KERNEL_CMDLINE=\"rootwait loglevel=4\"\n"));
 
         // A board's own arguments are appended *after* the gate, so a board that wants
@@ -2076,10 +2332,11 @@ mod tests {
             "rockchip/rk3576-h96-max-m9.dtb",
             "video=HDMI-A-1:d cpuidle.off=1",
             None,
+            None,
         );
         assert!(extra
             .contains("KERNEL_CMDLINE=\"rootwait loglevel=4 video=HDMI-A-1:d cpuidle.off=1\"\n"));
-        let louder = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "loglevel=7", None);
+        let louder = config::board_conf("rockchip/rk3576-h96-max-m9.dtb", "loglevel=7", None, None);
         assert!(louder.contains("KERNEL_CMDLINE=\"rootwait loglevel=4 loglevel=7\"\n"));
     }
 
@@ -2091,10 +2348,10 @@ mod tests {
 
     /// The partitions a raw-gap or depthcharge image names: root alone.
     const PARTITIONS: Partitions = Partitions {
-        rootfs_partuuid: PARTUUID,
+        rootfs_partuuid: PartUuid::Gpt(PARTUUID),
         rootfs_fs_uuid: uuid::Uuid::from_bytes([0xe4; 16]),
         rootfs_index: 2,
-        esp_partuuid: None,
+        boot_volume: None,
     };
 
     #[test]
@@ -2134,7 +2391,7 @@ mod tests {
             pair_of(&b),
             &Partitions {
                 rootfs_index: 3,
-                esp_partuuid: Some(ESP_PARTUUID),
+                boot_volume: Some((BootVolume::Esp, PartUuid::Gpt(ESP_PARTUUID))),
                 ..PARTITIONS
             },
         );
@@ -2149,6 +2406,161 @@ mod tests {
         );
         assert!(f.contains("update-grub"), "{f}");
         assert!(!f.contains("mk_extlinux"), "{f}");
+    }
+
+    #[test]
+    fn an_rpi_firmware_boot_mounts_the_boot_volume_by_its_mbr_partuuid() {
+        // The kernel hook writes the firmware's files to /boot/firmware and reads
+        // cmdline.txt's root= back out of here, so both lines name the MBR PARTUUIDs the
+        // image node gives the entries: the disk signature and the entry number.
+        let b = resolve_recipe(
+            &repo_root(),
+            "raspberrypi-zero-w/forky",
+            &Overrides::default(),
+        )
+        .unwrap();
+        let at = |entry| PartUuid::Mbr {
+            signature: 0x0b2d_0001,
+            entry,
+        };
+        let f = config::fstab(
+            pair_of(&b),
+            &Partitions {
+                rootfs_partuuid: at(3),
+                rootfs_index: 3,
+                boot_volume: Some((BootVolume::Firmware, at(1))),
+                ..PARTITIONS
+            },
+        );
+        let lines: Vec<&str> = f.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(
+            lines[0].starts_with("PARTUUID=0b2d0001-03\t/\text4\t"),
+            "{f}"
+        );
+        assert_eq!(
+            lines[1],
+            "PARTUUID=0b2d0001-01\t/boot/firmware\tvfat\tumask=0077,nofail\t0      2"
+        );
+        assert!(f.contains("cmdline.txt"), "{f}");
+    }
+
+    #[test]
+    fn board_conf_names_the_firmware_config_under_rpi_firmware_alone() {
+        let lines = ["enable_uart=1".to_string(), "upstream_kernel=1".to_string()];
+        let rpi = config::board_conf("bcm2835-rpi-zero-w.dtb", "", None, Some(&lines));
+        assert!(
+            rpi.contains("FIRMWARE_CONFIG=\"enable_uart=1 upstream_kernel=1\"\n"),
+            "{rpi}"
+        );
+        // Present even when nothing is authored, which is how the hook knows its board.
+        let bare = config::board_conf("bcm2835-rpi-zero-w.dtb", "", None, Some(&[]));
+        assert!(bare.contains("FIRMWARE_CONFIG=\"\"\n"), "{bare}");
+        let plain = config::board_conf("rockchip/rk3588-turing-rk1.dtb", "", None, None);
+        assert!(!plain.contains("FIRMWARE_CONFIG"), "{plain}");
+    }
+
+    /// `board.conf` names the DTB where the board's kernel package installs it: flat
+    /// for 32-bit Arm, under its vendor directory for arm64.
+    #[test]
+    fn board_conf_locates_the_dtb_where_the_kernel_package_installs_it() {
+        let sink = |_e: crate::event::Event| {};
+        let step = Step::start(&sink, "test");
+        let board_conf = |build: &ResolvedBuild| {
+            let tmp = tempfile::tempdir().unwrap();
+            stage_overlay(
+                tmp.path(),
+                &[],
+                pair_of(build),
+                PARTITIONS,
+                &ident(build),
+                &[],
+                1_790_347_034,
+                &step,
+            )
+            .unwrap();
+            std::fs::read_to_string(tmp.path().join("etc/boot2deb/board.conf")).unwrap()
+        };
+        let c201 = board_conf(&c201());
+        assert!(
+            c201.contains("DTB_PATH=\"rk3288-veyron-speedy.dtb\"\n"),
+            "{c201}"
+        );
+        assert!(
+            c201.contains("DTB_NAME=\"rk3288-veyron-speedy.dtb\"\n"),
+            "{c201}"
+        );
+        let rk1 = board_conf(&rk1());
+        assert!(
+            rk1.contains("DTB_PATH=\"rockchip/rk3588-turing-rk1.dtb\"\n"),
+            "{rk1}"
+        );
+        assert!(
+            rk1.contains("DTB_NAME=\"rk3588-turing-rk1.dtb\"\n"),
+            "{rk1}"
+        );
+    }
+
+    /// The GPU firmware lands at the boot volume's root under its mount point, at the
+    /// staged tree's file mode, and only as the exact set the SoC names.
+    #[test]
+    fn the_gpu_firmware_is_staged_onto_the_boot_volume_as_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let rpi = resolve_recipe(
+            &repo_root(),
+            "raspberrypi-zero-w/forky",
+            &Overrides::default(),
+        )
+        .unwrap();
+        let named = rpi.boot.rpi_firmware().unwrap().gpu_firmware.files.clone();
+        let blobs = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = named
+            .iter()
+            .map(|name| {
+                let path = blobs.path().join(name);
+                std::fs::write(&path, format!("{name} bytes")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                path
+            })
+            .collect();
+        let sink = |_e: crate::event::Event| {};
+        let step = Step::start(&sink, "test");
+        let stage = |build: &ResolvedBuild, files: &[PathBuf]| {
+            let tmp = tempfile::tempdir().unwrap();
+            stage_overlay(
+                tmp.path(),
+                &[],
+                pair_of(build),
+                PARTITIONS,
+                &ident(build),
+                files,
+                1_790_347_034,
+                &step,
+            )
+            .map(|()| tmp)
+        };
+        let staged = stage(&rpi, &files).unwrap();
+        for name in &named {
+            let path = staged.path().join("boot/firmware").join(name);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{name} bytes")
+            );
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o644, "{name}");
+        }
+        // One short, out of order, or handed to a board with no boot volume is refused.
+        let mut reordered = files.clone();
+        reordered.swap(0, 1);
+        for wrong in [&files[1..], &reordered[..]] {
+            assert!(matches!(
+                stage(&rpi, wrong),
+                Err(EngineError::GpuFirmwareSet { .. })
+            ));
+        }
+        assert!(matches!(
+            stage(&c201(), &files),
+            Err(EngineError::GpuFirmwareSet { .. })
+        ));
     }
 
     #[test]
@@ -2284,14 +2696,16 @@ mod tests {
             .exists());
     }
 
-    /// The shipped distro layer serving `suite`, resolved, and the image components a
-    /// build of it resolves against.
+    /// The shipped distro layer serving `suite` to an arm64 board, resolved, and the
+    /// image components a build of it resolves against.
     fn shipped_distro(
         suite: &str,
         libre: bool,
     ) -> (boot2deb_core::distro::ResolvedDistro, Vec<String>) {
         let root = repo_root();
-        let (name, layer) = root.distro_for_suite(suite).unwrap();
+        let (name, layer) = root
+            .distro_for_suite(suite, boot2deb_core::Arch::Arm64)
+            .unwrap();
         let components = layer.image_components(libre).unwrap().to_vec();
         (layer.resolve(&name, suite), components)
     }
@@ -2486,6 +2900,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &identity,
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2524,6 +2939,7 @@ mod tests {
             pair_of(&rk),
             PARTITIONS,
             &ident(&rk),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2608,6 +3024,7 @@ mod tests {
             pair_of(&rk),
             PARTITIONS,
             &ident(&rk),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2642,6 +3059,7 @@ mod tests {
             pair_of(&c2),
             PARTITIONS,
             &ident(&c2),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2764,6 +3182,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &ident(&build),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2781,6 +3200,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &ident(&build),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2836,6 +3256,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &ident(&build),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -2876,6 +3297,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &ident(&build),
+            &[],
             1_790_347_034,
             &step,
         )
@@ -3013,6 +3435,7 @@ mod tests {
                 pair_of(&build),
                 PARTITIONS,
                 &ident(&build),
+                &[],
                 1_790_347_034,
                 &step,
             )
@@ -3051,6 +3474,7 @@ mod tests {
             pair_of(&build),
             PARTITIONS,
             &ident(&build),
+            &[],
             1_790_347_034,
             &step,
         )

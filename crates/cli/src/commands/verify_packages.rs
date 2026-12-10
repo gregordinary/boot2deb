@@ -109,6 +109,11 @@ pub(crate) fn run(
         .iter()
         .flat_map(|c| &c.refusals)
         .partition(|refusal| satisfiable_by(&refusal.requirement, &supplied_locally));
+    // Two archive packages that clash. Neither is missing, so nothing this build supplies
+    // itself can answer one, and every conflict fails the recipe.
+    let conflicts: Vec<_> = closure.iter().flat_map(|c| &c.conflicts).collect();
+    let closes =
+        report.is_complete() && closure.is_some() && unexplained.is_empty() && conflicts.is_empty();
 
     if json_out {
         println!(
@@ -119,7 +124,7 @@ pub(crate) fn run(
                 "suite": &image.suite,
                 "architecture": build.arch.debian_arch(),
                 "pockets": archive.pockets.iter().map(|p| json!({
-                    "suite": p.suite, "mirrors": p.mirrors,
+                    "suite": p.suite, "mirrors": p.mirrors(),
                 })).collect::<Vec<_>>(),
                 "present": report.present,
                 "provided": report.provided.iter().map(|(name, providers)| json!({
@@ -147,12 +152,13 @@ pub(crate) fn run(
                         "requirement": r.requirement,
                         "required_by": r.required_by,
                     })).collect::<Vec<_>>(),
+                    "conflicts": conflicts.iter().map(|c| json!({
+                        "stated_by": c.stated_by,
+                        "relation": c.relation,
+                        "against": c.against,
+                    })).collect::<Vec<_>>(),
                 })),
-                "result": if report.is_complete() && closure.is_some() && unexplained.is_empty() {
-                    "pass"
-                } else {
-                    "fail"
-                },
+                "result": if closes { "pass" } else { "fail" },
             }))?
         );
     } else {
@@ -187,8 +193,14 @@ pub(crate) fn run(
                 refusal.required_by, refusal.requirement, refusal.reason,
             );
         }
+        for conflict in &conflicts {
+            println!(
+                "CONFLICT : {} states {}, which names {}",
+                conflict.stated_by, conflict.relation, conflict.against,
+            );
+        }
         println!();
-        if report.is_complete() && closure.is_some() && unexplained.is_empty() {
+        if closes {
             print!(
                 "OK: every package {recipe} names is available ({} from the archives, {} of them \
                  with alternative providers, {} built by this build)",
@@ -216,6 +228,15 @@ pub(crate) fn run(
                 build.arch,
                 image.suite,
                 unexplained.len(),
+            );
+        } else if !conflicts.is_empty() {
+            println!(
+                "every name {recipe} lists is in {} {}, but {} pair(s) of the packages it would \
+                 install cannot be installed together. Drop one package of each pair, or the \
+                 package that pulls it in.",
+                build.arch,
+                image.suite,
+                conflicts.len(),
             );
         } else {
             println!(
@@ -247,7 +268,21 @@ pub(crate) fn run(
         )
         .into());
     }
-    if unexplained.is_empty() {
+    if unexplained.is_empty() && !conflicts.is_empty() {
+        return Err(format!(
+            "{} pair(s) of {recipe}'s package set conflict in {} {}: {}",
+            conflicts.len(),
+            build.arch,
+            image.suite,
+            conflicts
+                .iter()
+                .map(|c| format!("{} and {}", c.stated_by, c.against))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+        .into());
+    }
+    if unexplained.is_empty() && conflicts.is_empty() {
         return Ok(());
     }
     Err(format!(

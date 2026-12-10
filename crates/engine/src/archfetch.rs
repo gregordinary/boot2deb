@@ -26,13 +26,18 @@
 //! - The plain half goes to [`HttpFetch`] as a batch of its own.
 //! - The `https://` half is served here through a bounded pool of its own.
 //!
-//! The two halves run at once.
+//! The two halves run at once, and both are held to the same clocks. A connection has
+//! the connect bound, each read or write two minutes, and the whole fetch an hour. Both
+//! halves ask for the resource's own bytes, `Accept-Encoding: identity`. A body a server
+//! compressed on the way out anyway is refused, since a digest names the resource
+//! rather than a coding of it.
 
-use crate::netfetch::{agent_config, MAX_REDIRECTS};
+use crate::netfetch::{agent_config, content_coding, CONNECT_TIMEOUT, MAX_REDIRECTS};
 use ferroday_cage::provision::{Fetch, FetchError, FetchJob, FetchRequest, HttpFetch};
 use std::io::Write;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 
 /// How many `https://` bodies of one batch are in flight at once.
 ///
@@ -40,6 +45,32 @@ use std::thread;
 /// vendor repository serving a single build should see a handful of connections, not one
 /// per package the plan happens to draw from it.
 const TLS_AT_ONCE: usize = 4;
+
+/// How long one read or write of an archive fetch may wait on the server. A server that
+/// stops sending partway through a body fails the fetch at this bound rather than
+/// holding the build.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long one archive fetch may take end to end, redirects and body included. The
+/// per-read bound alone does not end a server that trickles a byte just inside it, and
+/// an hour is far above any index or package a mirror serves.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The rustls agent the `https://` half fetches through, held to `io` for each read and
+/// write and to `request` for the whole fetch.
+///
+/// Redirects are followed by the agent rather than by hand, and bounded for the reason
+/// `netfetch` bounds them: a mirror that redirects in a loop must fail rather than hang a
+/// build.
+fn tls_agent(io: Duration, request: Duration) -> ureq::Agent {
+    agent_config()
+        .max_redirects(MAX_REDIRECTS)
+        .timeout_per_read(Some(io))
+        .timeout_per_write(Some(io))
+        .timeout_global(Some(request))
+        .build()
+        .into()
+}
 
 /// The provisioner transport: rustls for `https://`, the library's client for the rest.
 ///
@@ -56,11 +87,10 @@ impl ArchiveFetch {
     /// A transport ready to serve any scheme the provisioner will ask for.
     pub fn new() -> ArchiveFetch {
         ArchiveFetch {
-            plain: HttpFetch::new(),
-            // Redirects are followed by the agent rather than by hand, and bounded for
-            // the reason `netfetch` bounds them: a mirror that redirects in a loop must
-            // fail rather than hang a build.
-            tls: agent_config().max_redirects(MAX_REDIRECTS).build().into(),
+            plain: HttpFetch::new()
+                .timeouts(CONNECT_TIMEOUT, IO_TIMEOUT)
+                .request_timeout(Some(REQUEST_TIMEOUT)),
+            tls: tls_agent(IO_TIMEOUT, REQUEST_TIMEOUT),
         }
     }
 }
@@ -95,6 +125,22 @@ fn fetch_tls(
     let url = request.url();
     match agent.get(url).call() {
         Ok(response) => {
+            // Refused as a transport failure rather than a status, as the library's own
+            // client refuses one: the provisioner then tries the next mirror, which may
+            // serve the resource itself.
+            if let Some(coding) = content_coding(&response) {
+                return Err(FetchError::io(
+                    "reading the body",
+                    url,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "the response applies content coding `{coding}`, so its body \
+                             is not the resource"
+                        ),
+                    ),
+                ));
+            }
             // Streamed, so no body limit of the client's applies: a package weighs
             // whatever it weighs, and the provisioner bounds the sink it is written to.
             let mut body = response.into_body().into_reader();
@@ -388,5 +434,89 @@ mod tests {
         assert!(outcomes.iter().all(Result::is_ok));
         assert_eq!(bodies[0], b"body 0");
         assert_eq!(bodies[2], b"body 2");
+    }
+
+    /// A content-coded body is refused before any of it reaches the sink, and the
+    /// request that drew it asked for the resource's own bytes.
+    #[test]
+    fn a_content_coded_body_is_refused_rather_than_written() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/dists/forky/Release",
+            listener.local_addr().unwrap()
+        );
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let read = connection.read(&mut request).unwrap_or(0);
+            connection
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\
+                      Connection: close\r\n\r\nabcd",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+
+        let agent = tls_agent(IO_TIMEOUT, REQUEST_TIMEOUT);
+        let mut body = Vec::new();
+        let outcome = fetch_tls(&agent, &FetchRequest::new(&url), &mut body);
+        let request = server.join().unwrap();
+
+        assert!(matches!(outcome, Err(FetchError::Io { .. })), "{outcome:?}");
+        assert!(body.is_empty(), "nothing of a coded body reaches the sink");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity")),
+            "{request}"
+        );
+    }
+
+    /// A server that stops sending partway through a body fails the fetch at the read
+    /// bound rather than holding the build. The agent is the one the `https://` half
+    /// fetches through, at a bound short enough for a test, and loopback serves it plain
+    /// HTTP, which it fetches as readily as TLS.
+    #[test]
+    fn a_server_that_stops_sending_fails_the_fetch_at_the_read_bound() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pool/stalled.deb", listener.local_addr().unwrap());
+        let (done, finished) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = connection.read(&mut request);
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                .unwrap();
+            // The connection stays open and silent until the fetch has given up on it.
+            let _ = finished.recv();
+        });
+
+        let agent = tls_agent(Duration::from_millis(300), Duration::from_secs(60));
+        let mut body = Vec::new();
+        let started = Instant::now();
+        let outcome = fetch_tls(&agent, &FetchRequest::new(&url), &mut body);
+        let waited = started.elapsed();
+        done.send(()).unwrap();
+        server.join().unwrap();
+
+        assert!(
+            outcome.is_err(),
+            "a body that stops arriving must fail the fetch"
+        );
+        assert_eq!(body, b"partial", "the stall is inside the body");
+        assert!(
+            waited < Duration::from_secs(30),
+            "the fetch failed after {waited:?}, not at the read bound"
+        );
     }
 }

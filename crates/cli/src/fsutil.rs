@@ -1,6 +1,6 @@
-//! Filesystem helpers shared by the command handlers: path absolutization and
-//! lexical normalization, the guarded scaffold write, and directory-size accounting
-//! for `clean`.
+//! Filesystem helpers shared by the command handlers. They cover path absolutization and
+//! lexical normalization, the guarded scaffold write, and the removal of a stale file.
+//! They also size directories for `clean`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -81,6 +81,21 @@ pub(crate) fn write_scaffold_file(
     Ok(())
 }
 
+/// Remove the file at `path` if there is one, saying whether there was. A symlink is
+/// removed itself, never followed.
+///
+/// # Errors
+///
+/// An I/O error naming `path` when the entry exists and cannot be removed, a directory
+/// included: the callers remove a stale file, and a directory there is not one.
+pub(crate) fn remove_if_present(path: &Path) -> Result<bool, String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot remove {} ({e})", path.display())),
+    }
+}
+
 /// Total size in bytes of a directory tree, following no symlinks (counts the link,
 /// not its target). Best-effort: an unreadable entry contributes nothing rather
 /// than failing the whole size estimate.
@@ -102,6 +117,20 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_if_present_reports_what_it_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("old.credentials.toml");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(remove_if_present(&file), Ok(true));
+        assert!(!file.exists());
+        assert_eq!(remove_if_present(&file), Ok(false));
+        // A directory is not a stale file.
+        assert!(remove_if_present(tmp.path())
+            .unwrap_err()
+            .contains("cannot remove"));
+    }
 
     #[test]
     fn write_scaffold_file_refuses_to_clobber_without_force() {

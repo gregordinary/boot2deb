@@ -40,9 +40,9 @@
 //! from the UUID, so an operator's `tune2fs -U` (rescue, cloning hygiene) never has to
 //! rewrite every metadata checksum.
 //!
-//! The per-image first-boot password is spliced into `/etc/shadow` here — the one
-//! per-build-unique step. The cacheable rootfs tarball leaves the default account
-//! locked. The splice rewrites the entry's bytes in the parsed entry list, before the
+//! The first-boot password is spliced into `/etc/shadow` here, the one step that differs
+//! per image when the password is generated. The cacheable rootfs tarball leaves the
+//! default account locked. The splice rewrites the entry's bytes in the parsed entry list, before the
 //! filesystem is written. The entry's ownership and mtime are left untouched (DET).
 //!
 //! The finished image is verified two ways. It is always re-read with the crate's own
@@ -161,9 +161,10 @@ pub(crate) fn read_tree(
 /// before the filesystem is written.
 ///
 /// The superblock's format times are deterministic: they take the newest source mtime,
-/// which the rootfs export has already clamped to the lock's `SOURCE_DATE_EPOCH`. The
-/// per-image first-boot password is still unique per build, so the image as a whole is
-/// not byte-for-byte reproducible.
+/// which the rootfs export has already clamped to the lock's `SOURCE_DATE_EPOCH`. A
+/// generated first-boot password is unique per build, so such an image as a whole is
+/// not byte-for-byte reproducible. A supplied hash leaves the splice a function of the
+/// config.
 ///
 /// Returns what the format realized and what it was checked with — see
 /// [`RootfsFilesystem`].
@@ -194,10 +195,10 @@ pub(crate) fn build_rootfs_ext4(
         ),
     });
 
-    // 1. Splice the unique per-image first-boot password into /etc/shadow: the one
-    //    per-build-unique step, done on the parsed entry rather than a staged file.
+    // 1. Splice the first-boot password into /etc/shadow, on the parsed entry rather
+    //    than a staged file.
     splice_first_boot_password(&mut entries, first_boot)?;
-    step.log("spliced the unique per-image first-boot password into /etc/shadow");
+    step.log("spliced the first-boot password into /etc/shadow");
 
     // 2. Format straight into `dest`. `format_to` streams only the blocks it uses into
     //    the (sparse) file and extends it to the full size, so the whole image never
@@ -308,14 +309,17 @@ pub(crate) struct RootfsFilesystem {
     pub verified_with: Vec<String>,
 }
 
-/// The per-image first-boot credential spliced into the rootfs before it is formatted.
-/// The default account is created locked in the cacheable rootfs tarball; this rewrites
-/// its `/etc/shadow` line with a fresh hash and forces a change at first login.
+/// The first-boot credential spliced into the rootfs before it is formatted. The default
+/// account is created locked in the cacheable rootfs tarball; this rewrites its
+/// `/etc/shadow` line with the image's hash, expired or standing.
 pub(crate) struct FirstBoot<'a> {
     /// The default account whose locked shadow line receives the hash.
     pub user: &'a str,
-    /// A `sha512crypt` (`$6$`) hash from [`crate::secret::crypt_password`].
+    /// The crypt hash from [`crate::secret::first_boot_secret`]: one the build drew, or
+    /// the operator's supplied hash as given.
     pub password_hash: &'a str,
+    /// Whether the image ships the password expired, forcing a change at first login.
+    pub expire: bool,
 }
 
 /// The options a format is a function of: identity (UUID, deterministic times, hash
@@ -455,10 +459,11 @@ fn derive_hash_seed(uuid: Uuid) -> [u8; 16] {
 }
 
 /// Rewrite `first_boot.user`'s locked `/etc/shadow` line in the parsed entry list with
-/// the per-image hash, before the filesystem is written.
+/// the image's hash, before the filesystem is written.
 ///
-/// The unique per-image password is non-reproducible, so the cacheable rootfs tarball
-/// leaves the account locked (`{user}:!:…`) and the splice happens here. Only the shadow
+/// The password is image config, not a rootfs input, and a generated one is drawn per
+/// image, so the cacheable rootfs tarball leaves the account locked (`{user}:!:…`) and
+/// the splice happens here. Only the shadow
 /// entry's content bytes change; its mode, ownership, and (epoch-clamped) mtime are the
 /// entry's own metadata and are untouched, so the splice reintroduces no build-time
 /// state (DET).
@@ -486,12 +491,16 @@ fn splice_first_boot_password(
     let current = std::str::from_utf8(&bytes).map_err(|_| EngineError::Ext4Format {
         detail: "/etc/shadow in the rootfs tar is not valid UTF-8".into(),
     })?;
-    let spliced =
-        crate::rootcache::splice_shadow(current, first_boot.user, first_boot.password_hash)
-            .ok_or_else(|| EngineError::ArtifactMissing {
-                what: format!("{} account in /etc/shadow", first_boot.user),
-                location: "rootfs tar".into(),
-            })?;
+    let spliced = crate::rootcache::splice_shadow(
+        current,
+        first_boot.user,
+        first_boot.password_hash,
+        first_boot.expire,
+    )
+    .ok_or_else(|| EngineError::ArtifactMissing {
+        what: format!("{} account in /etc/shadow", first_boot.user),
+        location: "rootfs tar".into(),
+    })?;
     // The one entry whose bytes this build computes rather than reads: owned, not a
     // range, so it replaces the archive's own /etc/shadow when the file is placed.
     shadow.kind = EntryKind::File(FileContent::Owned(spliced.into_bytes()));
@@ -829,6 +838,7 @@ mod tests {
         let first_boot = FirstBoot {
             user: "debian",
             password_hash: "$6$saltsalt$0123456789abcdef",
+            expire: true,
         };
         let entries = read_tree(&tar, None, &step)?;
         let fs = build_rootfs_ext4(&img, size, entries, "rootfs", uuid, first_boot, &step)?;
@@ -1092,6 +1102,7 @@ mod tests {
         let first_boot = FirstBoot {
             user: "debian",
             password_hash: "$6$saltsalt$hashhashhash",
+            expire: true,
         };
         splice_first_boot_password(&mut entries, first_boot).unwrap();
 
@@ -1123,6 +1134,7 @@ mod tests {
         let first_boot = FirstBoot {
             user: "debian",
             password_hash: "$6$x$y",
+            expire: true,
         };
         let err = splice_first_boot_password(&mut entries, first_boot).unwrap_err();
         assert!(
@@ -1141,6 +1153,7 @@ mod tests {
         let first_boot = FirstBoot {
             user: "debian",
             password_hash: "$6$x$y",
+            expire: true,
         };
         let err = splice_first_boot_password(&mut entries, first_boot).unwrap_err();
         assert!(

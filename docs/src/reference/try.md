@@ -10,7 +10,8 @@ flash:
 - The journald that SIGILLs on its first message.
 - The first-boot hook that shipped without its executable bit, and bricks the
   *second* boot.
-- The account whose generated password does not actually log in.
+- The account whose first-boot password does not actually log in, or does not
+  expire when it is meant to.
 
 ```sh
 # Boot the built image twice under QEMU and assert the userland works.
@@ -31,10 +32,14 @@ try turing-rk1/forky: PASS
 One run is two boots of the same disk, and each boot must pass all of:
 
 1. systemd reaches the `running` state — no unit in `systemctl --failed`.
-2. The image's account logs in on the serial console with the generated
-   first-boot password from the image's credentials file. The first login walks the
-   forced password change the image ships with. That the whole conversation
-   works *is* the account assertion, not a side effect of it.
+2. The image's account logs in on the serial console with its first-boot
+   password. A generated one comes from the image's credentials file, and a
+   [supplied](../access.md#supplying-your-own-password) one from the file named by
+   `--password-file`. The first login walks the forced password change an expired
+   password requires. That change must happen exactly when the image is configured
+   to expire the password (`first_boot_password_expire`). A login that skips it, or
+   demands it of a standing password, fails. That the whole conversation works *is* the
+   account assertion, not a side effect of it.
 3. `first-boot` ran to completion and wrote its stamp — and, on the second
    boot, **did not run again**. The second boot is the whole reason `try`
    exists as more than a smoke test: a brick-on-second-boot image passes every

@@ -91,7 +91,7 @@ const OUTPUT_STAGE_VERSION: u32 = 8;
 #[derive(Debug, Clone, Copy)]
 pub enum BlobSource<'a> {
     /// Fetch the pinned files from the rkbin repository at the locked commit into this
-    /// durable, commit-addressed cache ([`rkbin::ensure_files`](crate::rkbin::ensure_files)).
+    /// durable, commit-addressed cache ([`blobrepo::ensure_files`](crate::blobrepo::ensure_files)).
     Fetch(&'a Path),
     /// Read them from this local directory (`--blobs-dir`), for an offline build or a
     /// blob under test. The files are named as the lock names them.
@@ -301,9 +301,14 @@ pub fn build_uboot(
     // dir the build consumes, so `make` reads exactly what was hashed. The BL31 is
     // the rkbin blob, verified the same way, or the TF-A stage's `bl31.elf`.
     let blobs_dir = match opts.blobs {
-        BlobSource::Fetch(cache) => {
-            crate::rkbin::ensure_files(blob_pins, &boot.rkbin.upstream, cache, &step)?
-        }
+        BlobSource::Fetch(cache) => crate::blobrepo::ensure_files(
+            "rkbin",
+            &blob_pins.commit,
+            &blob_pins.file_pins(),
+            &boot.rkbin.upstream,
+            cache,
+            &step,
+        )?,
         BlobSource::Dir(dir) => dir.to_path_buf(),
     };
     let blob_stage = opts.work_dir.join("blobs");
@@ -1370,6 +1375,7 @@ mod tests {
             }),
             kmods: vec![],
             apps: vec![],
+            gpu_firmware: None,
             extra_debs: vec![],
             snapshot: None,
         }

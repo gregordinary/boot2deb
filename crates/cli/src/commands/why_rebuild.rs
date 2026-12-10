@@ -130,11 +130,17 @@ fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
             .map(|s| s.mode)
             .unwrap_or(SnapshotMode::Off),
     )?;
+    // The host-arch roots' archive, as a build resolves it.
+    let host_archive = crate::sandboxes::host_archive(build, &archive)?;
     Ok(BuildEnv {
         // The cross root's identity — what compiles the kernel, u-boot and modules.
         toolchain_id: host_deb_arch
             .map(|arch| {
-                boot2deb_engine::build::cross_identity(arch, build.arch.debian_arch(), &archive)
+                boot2deb_engine::build::cross_identity(
+                    arch,
+                    build.arch.debian_arch(),
+                    &host_archive,
+                )
             })
             .unwrap_or_default(),
         // The target-arch sandbox's identity. Empty where the build resolves no suite
@@ -144,7 +150,7 @@ fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
         }),
         // The packaging root's identity.
         packaging_id: host_deb_arch
-            .map(|arch| boot2deb_engine::build::packaging_identity(arch, &archive))
+            .map(|arch| boot2deb_engine::build::packaging_identity(arch, &host_archive))
             .unwrap_or_default(),
         cross_compile,
         // Not folded into any signature (a build whose output depends on its job

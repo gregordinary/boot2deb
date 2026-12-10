@@ -48,9 +48,16 @@ pub const ANY_SUITE: &str = "*";
 
 /// Instruction-set architecture of a target.
 ///
-/// Serialized in kebab-case (`arm64`, `armv7`, `riscv64`), which is also the
+/// Serialized in kebab-case (`arm64`, `armv7`, `armv6`, `riscv64`), which is also the
 /// stem of the file under `arches/`. New architectures are added as variants so
 /// the compiler flags every match that must handle them.
+///
+/// The variant names the ISA a target's binaries must run on, not the archive that
+/// serves them. Two variants can share a Debian architecture name: [`Armv6`](Arch::Armv6)
+/// and [`Armv7`](Arch::Armv7) are both `armhf`, at different baselines. A distro layer
+/// states which of them its archive serves
+/// ([`DistroLayer::arches`](crate::distro::DistroLayer::arches)), and that is what keeps an
+/// ARMv6 board off an archive built for ARMv7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Arch {
@@ -58,6 +65,10 @@ pub enum Arch {
     Arm64,
     /// 32-bit Arm v7 — e.g. RK3288.
     Armv7,
+    /// 32-bit Arm v6 with VFPv2, hard-float, such as the BCM2835's ARM1176JZF-S. Raspbian's
+    /// `armhf` is built at this baseline. Debian's `armhf` requires ARMv7 and does not run
+    /// here.
+    Armv6,
     /// 64-bit RISC-V — e.g. Milk-V Mars.
     Riscv64,
 }
@@ -67,12 +78,14 @@ impl Arch {
     /// deb `Architecture:` fields expect.
     ///
     /// This differs from [`as_str`](Arch::as_str) for 32-bit Arm. Its Debian
-    /// architecture is `armhf` (hard-float), not the `armv7` ISA spelling used for the
-    /// config file stem and kbuild `ARCH`.
+    /// architecture is `armhf` (hard-float), not the `armv7` or `armv6` ISA spelling used
+    /// for the config file stem. Both 32-bit variants map to `armhf`, because the name
+    /// says the ABI and the archive's baseline says the ISA. A distro layer therefore
+    /// lists the variants it serves rather than the Debian names.
     pub fn debian_arch(&self) -> &'static str {
         match self {
             Arch::Arm64 => "arm64",
-            Arch::Armv7 => "armhf",
+            Arch::Armv7 | Arch::Armv6 => "armhf",
             Arch::Riscv64 => "riscv64",
         }
     }
@@ -89,8 +102,23 @@ impl Arch {
     pub fn qemu_arch(&self) -> &'static str {
         match self {
             Arch::Arm64 => "aarch64",
-            Arch::Armv7 => "arm",
+            Arch::Armv7 | Arch::Armv6 => "arm",
             Arch::Riscv64 => "riscv64",
+        }
+    }
+
+    /// Where the kernel installs the DTB it builds at `kernel_dtb`, a path under the DT
+    /// output directory such as `broadcom/bcm2835-rpi-zero-w.dtb`. The result is
+    /// relative to the install directory, which a kernel's Debian package makes
+    /// `/usr/lib/linux-image-<release>/`.
+    ///
+    /// 32-bit Arm selects `ARCH_WANT_FLAT_DTB_INSTALL` unconditionally, so its DTBs
+    /// install flat under their file names. Every other architecture keeps the vendor
+    /// directory. The layout is the kernel architecture's, so no board states it.
+    pub fn installed_dtb<'a>(&self, kernel_dtb: &'a str) -> &'a str {
+        match self {
+            Arch::Armv7 | Arch::Armv6 => kernel_dtb.rsplit('/').next().unwrap_or(kernel_dtb),
+            Arch::Arm64 | Arch::Riscv64 => kernel_dtb,
         }
     }
 
@@ -107,7 +135,9 @@ impl Arch {
                 grub_file: "grubaa64.efi",
                 grub_package: "grub-efi-arm64",
             },
-            Arch::Armv7 => EfiArch {
+            // The UEFI specification names one removable file for 32-bit Arm, whatever
+            // the ISA version, and GRUB one platform.
+            Arch::Armv7 | Arch::Armv6 => EfiArch {
                 removable_file: "BOOTARM.EFI",
                 grub_platform: "arm-efi",
                 grub_file: "grubarm.efi",
@@ -156,6 +186,9 @@ pub enum Soc {
     Rk3566,
     /// Rockchip RK3288 (armv7).
     Rk3288,
+    /// Broadcom BCM2835 (armv6): the original Raspberry Pi and the Pi Zero family's
+    /// ARM1176JZF-S with a VideoCore IV GPU.
+    Bcm2835,
 }
 
 /// How a board boots: what the boot payload is, where it is written, and what the
@@ -176,6 +209,11 @@ pub enum BootMethod {
     /// partition, selected by GPT attribute bits. The firmware is the board's own
     /// (coreboot in SPI flash), so nothing bootloader-shaped is built or written.
     Depthcharge,
+    /// Raspberry Pi VideoCore firmware: the SoC's boot ROM loads the GPU firmware from a
+    /// FAT partition. That firmware loads the kernel, the initramfs and the device tree
+    /// its `config.txt` names. The medium has an MBR, since the boot ROM reads no
+    /// GPT. Nothing is compiled: the firmware is fetched at a pinned commit.
+    RpiFirmware,
 }
 
 /// Image packaging topology.
@@ -243,6 +281,139 @@ impl SudoPolicy {
             SudoPolicy::Nopasswd => "NOPASSWD: ALL",
             SudoPolicy::Password => "ALL",
         }
+    }
+}
+
+/// Where an image's first-boot password comes from: the `first_boot_password` key.
+///
+/// A selector rather than "a hash present means supplied". A recipe can then return to
+/// [`Generated`](Self::Generated) beneath an overlay that supplies a hash.
+/// [`Supplied`](Self::Supplied) with no hash anywhere is an error that names the missing
+/// key, never a quiet fallback to a generated password.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasswordSourceKind {
+    /// The build draws a password of its own for every image it assembles, and writes it
+    /// to the image's private credential document ([`crate::credential`]). The default.
+    #[default]
+    Generated,
+    /// The config names the password's crypt hash (`first_boot_password_hash`), and the
+    /// build splices it in as given. The build never sees the plaintext and writes no
+    /// credential document, so an image built by another account (a service account, CI)
+    /// has nothing to hand over.
+    Supplied,
+}
+
+/// An image's resolved first-boot password: where it comes from, and whether the image
+/// ships it expired.
+///
+/// Resolution guarantees the source is complete. A generated length is within
+/// [`MIN_PASSWORD_LENGTH`]`..=`[`MAX_PASSWORD_LENGTH`], and a supplied hash passed
+/// [`CryptHash::parse`](crate::crypthash::CryptHash::parse).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FirstBootPassword {
+    /// Where the password comes from.
+    pub source: PasswordSource,
+    /// Whether the image ships the password expired (`lstchg` 0 in `/etc/shadow`), so the
+    /// first login must set a new one. Unset, the password stands until the account
+    /// changes it, and password aging is off for the account.
+    ///
+    /// The one setting for both sources. It says whether the shipped password is a
+    /// first-login password or a standing one, which does not depend on who chose it.
+    pub expire: bool,
+}
+
+/// Where a resolved first-boot password comes from, with what that source needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PasswordSource {
+    /// A password drawn per assembled image.
+    Generated {
+        /// Its length in characters.
+        length: u8,
+    },
+    /// The operator's own, named by its hash. Serialized as the hash's scheme and
+    /// fingerprint only ([`CryptHash`](crate::crypthash::CryptHash)).
+    Supplied {
+        /// The hash spliced into `/etc/shadow`.
+        hash: crate::crypthash::CryptHash,
+    },
+}
+
+impl PasswordSource {
+    /// Which source this is, without what it contains.
+    pub fn kind(&self) -> PasswordSourceKind {
+        match self {
+            PasswordSource::Generated { .. } => PasswordSourceKind::Generated,
+            PasswordSource::Supplied { .. } => PasswordSourceKind::Supplied,
+        }
+    }
+}
+
+impl FirstBootPassword {
+    /// What a record states about this password without holding it.
+    pub fn record(&self) -> PasswordRecord {
+        PasswordRecord {
+            source: self.source.kind(),
+            expires: self.expire,
+            hash_fingerprint: match &self.source {
+                PasswordSource::Generated { .. } => None,
+                PasswordSource::Supplied { hash } => Some(hash.fingerprint()),
+            },
+        }
+    }
+}
+
+/// An image's first-boot password as a record states it: where it came from, whether it
+/// expires, and for a supplied hash, the hash's
+/// [fingerprint](crate::crypthash::CryptHash::fingerprint). Never the password or the
+/// hash.
+///
+/// The image stage's inventory entry contains it. That is how `try` and `press` tell that
+/// the image does not have the password the recipe resolves to now. The provenance
+/// manifest's `[credentials]` holds the same three facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRecord {
+    /// Where the password came from.
+    pub source: PasswordSourceKind,
+    /// Whether the image ships it expired.
+    pub expires: bool,
+    /// The supplied hash's fingerprint. Absent for a generated password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_fingerprint: Option<String>,
+}
+
+impl PasswordRecord {
+    /// The record in a phrase: `supplied (sha256:1a2b...), expires at first login`.
+    pub fn describe(&self) -> String {
+        let source = match &self.hash_fingerprint {
+            Some(fp) => format!("{} ({fp})", self.source),
+            None => self.source.to_string(),
+        };
+        format!("{source}, {}", expiry_phrase(self.expires))
+    }
+
+    /// Why an image whose password this record describes is not the image `now`
+    /// describes, or `None` when they agree. The message names both sides, so a stale
+    /// image reads as such rather than as a login that fails for no stated reason.
+    pub fn mismatch(&self, now: &PasswordRecord) -> Option<String> {
+        (self != now).then(|| {
+            format!(
+                "the image's first-boot password is {}, and the recipe now resolves {}",
+                self.describe(),
+                now.describe()
+            )
+        })
+    }
+}
+
+/// How a first-boot password's expiry reads in a status line.
+pub fn expiry_phrase(expires: bool) -> &'static str {
+    if expires {
+        "expires at first login"
+    } else {
+        "does not expire"
     }
 }
 
@@ -345,12 +516,16 @@ macro_rules! kebab_enum {
     };
 }
 
-kebab_enum!(Arch { Arm64 => "arm64", Armv7 => "armv7", Riscv64 => "riscv64" });
-kebab_enum!(Soc { Rk3588 => "rk3588", Rk3576 => "rk3576", Rk3566 => "rk3566", Rk3288 => "rk3288" });
-kebab_enum!(BootMethod { RockchipRkbin => "rockchip-rkbin", Depthcharge => "depthcharge" });
+kebab_enum!(Arch { Arm64 => "arm64", Armv7 => "armv7", Armv6 => "armv6", Riscv64 => "riscv64" });
+kebab_enum!(Soc {
+    Rk3588 => "rk3588", Rk3576 => "rk3576", Rk3566 => "rk3566", Rk3288 => "rk3288",
+    Bcm2835 => "bcm2835" });
+kebab_enum!(BootMethod {
+    RockchipRkbin => "rockchip-rkbin", Depthcharge => "depthcharge", RpiFirmware => "rpi-firmware" });
 kebab_enum!(Layout { Combined => "combined", Split => "split" });
 kebab_enum!(Loader { Extlinux => "extlinux", Efi => "efi" });
 kebab_enum!(SudoPolicy { Nopasswd => "nopasswd", Password => "password" });
+kebab_enum!(PasswordSourceKind { Generated => "generated", Supplied => "supplied" });
 kebab_enum!(KernelFlavor {
     Mainline => "mainline", Vendor => "vendor", DistroPackage => "distro-package" });
 kebab_enum!(Bl31Provider { Rkbin => "rkbin", Tfa => "tfa" });
@@ -705,6 +880,12 @@ pub struct SocLayer {
     /// [`supported_bl31`](DeviceLayer::supported_bl31).
     #[serde(default)]
     pub tfa: Option<TfaSource>,
+    /// The GPU firmware a Raspberry Pi SoC's boot ROM loads (`[gpu_firmware]`): the
+    /// files and the repository they are fetched from. Which files a SoC needs is a fact
+    /// of its boot ROM (a BCM2835 reads `bootcode.bin`, a BCM2711 does not), hence here.
+    /// Required by the `rpi-firmware` boot method and read by no other.
+    #[serde(default)]
+    pub gpu_firmware: Option<GpuFirmwareLayer>,
     /// The modules every board on this SoC needs in its initramfs. Reaching a root
     /// filesystem is usually the same problem on every board in a family. The boards
     /// share the PMIC, the MMC controller and the USB controllers. A board adds its own
@@ -815,6 +996,9 @@ pub enum BootMethodLayer {
     RockchipRkbin(RockchipRkbinLayer),
     /// ChromeOS depthcharge: a vboot-signed FIT in a ChromeOS kernel partition.
     Depthcharge(DepthchargeLayer),
+    /// Raspberry Pi GPU firmware reading kernel, initramfs and DTB from a FAT boot
+    /// volume.
+    RpiFirmware(RpiFirmwareLayer),
 }
 
 impl BootMethodLayer {
@@ -823,6 +1007,7 @@ impl BootMethodLayer {
         match self {
             BootMethodLayer::RockchipRkbin(_) => BootMethod::RockchipRkbin,
             BootMethodLayer::Depthcharge(_) => BootMethod::Depthcharge,
+            BootMethodLayer::RpiFirmware(_) => BootMethod::RpiFirmware,
         }
     }
 
@@ -831,16 +1016,18 @@ impl BootMethodLayer {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.description,
             BootMethodLayer::Depthcharge(l) => &l.description,
+            BootMethodLayer::RpiFirmware(l) => &l.description,
         }
     }
 
     /// Rootfs packages this boot method's wiring needs (`depthcharge-tools` for
-    /// the ChromeOS method. None for `rockchip-rkbin`, whose boot wiring is
-    /// overlay files rather than packages).
+    /// the ChromeOS method. None for `rockchip-rkbin` or `rpi-firmware`, whose boot
+    /// wiring is overlay files rather than packages).
     pub fn packages(&self) -> &[PackageEntry] {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.packages,
             BootMethodLayer::Depthcharge(l) => &l.packages,
+            BootMethodLayer::RpiFirmware(l) => &l.packages,
         }
     }
 
@@ -850,6 +1037,7 @@ impl BootMethodLayer {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.groups,
             BootMethodLayer::Depthcharge(l) => &l.groups,
+            BootMethodLayer::RpiFirmware(l) => &l.groups,
         }
     }
 
@@ -859,6 +1047,7 @@ impl BootMethodLayer {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.exclude,
             BootMethodLayer::Depthcharge(l) => &l.exclude,
+            BootMethodLayer::RpiFirmware(l) => &l.exclude,
         }
     }
 
@@ -867,17 +1056,20 @@ impl BootMethodLayer {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.extra_debs,
             BootMethodLayer::Depthcharge(l) => &l.extra_debs,
+            BootMethodLayer::RpiFirmware(l) => &l.extra_debs,
         }
     }
 
     /// Runtime checks this boot method's install must pass on the booted image
     /// (`[[expect]]`). The boot artifacts live here because their layout is the
-    /// method's: extlinux + an on-`/boot` kernel for `rockchip-rkbin`, a signed
-    /// kernel partition (and so no such files) for `depthcharge`.
+    /// method's. It is extlinux and an on-`/boot` kernel for `rockchip-rkbin`, and a
+    /// signed kernel partition (so no such files) for `depthcharge`. For `rpi-firmware`
+    /// it is the firmware's boot volume.
     pub fn expect(&self) -> &[crate::expect::Expectation] {
         match self {
             BootMethodLayer::RockchipRkbin(l) => &l.expect,
             BootMethodLayer::Depthcharge(l) => &l.expect,
+            BootMethodLayer::RpiFirmware(l) => &l.expect,
         }
     }
 }
@@ -1142,6 +1334,58 @@ pub struct DepthchargeLayer {
     /// Runtime checks this method's boot install must pass (`[[expect]]`) — the
     /// signed kernel partition's on-image half (the `depthchargectl` hook state),
     /// not `/boot` files this method never writes.
+    #[serde(default)]
+    pub expect: Vec<crate::expect::Expectation>,
+}
+
+/// The `rpi-firmware` boot method: a Raspberry Pi's boot ROM and GPU firmware start the
+/// kernel from a FAT boot volume.
+///
+/// The boot ROM reads the first partition of an MBR partition table and loads the SoC's
+/// GPU firmware from it ([`GpuFirmwareLayer`]). The firmware reads `config.txt` there.
+/// That names the kernel, the initramfs and the DTB, all on the same volume, and
+/// `cmdline.txt` contains the kernel's arguments. Nothing here is compiled: the
+/// firmware is fetched at a pinned commit. A kernel hook in the rootfs writes the
+/// kernel's files and both text files. It runs at image time and on every kernel upgrade
+/// on the running board.
+///
+/// The firmware reads no GPT, so an image on this method has an MBR partition table
+/// ([`PartitionTable::Mbr`]). Its entries are the boot volume, then the seed partition,
+/// then the rootfs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpiFirmwareLayer {
+    /// Human-readable description.
+    pub description: String,
+    /// Where the boot volume starts (authored string, e.g. `4MiB`). The region ahead of
+    /// it holds only the partition table. Resolution requires a whole number of MiB.
+    pub partition_offset: String,
+    /// Size of the FAT32 boot volume (e.g. `256MiB`). It holds the GPU firmware and
+    /// every installed kernel's image, initramfs and DTB, so it bounds how many kernels
+    /// the board can keep. Resolution requires a whole number of MiB, and the image node
+    /// requires it to hold a conformant FAT32 volume.
+    pub boot_size: String,
+    /// Lines the kernel hook writes into `config.txt` ahead of the ones it derives
+    /// (`kernel=`, `initramfs`, `device_tree=`), e.g. `enable_uart=1`. Each is one
+    /// `key=value` directive. Resolution refuses a line that sets one of the keys the
+    /// hook derives, and any character that cannot sit in a double-quoted shell
+    /// assignment.
+    #[serde(default)]
+    pub config_txt: Vec<String>,
+    /// Boot-method-specific rootfs packages added to the base set.
+    #[serde(default)]
+    pub packages: Vec<PackageEntry>,
+    /// Supplementary groups this boot method adds to the default account.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Packages this boot method drops from the merged rootfs set.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Pre-built `.deb`s this boot method pulls from outside the Debian mirror.
+    #[serde(default)]
+    pub extra_debs: Vec<ExtraDeb>,
+    /// Runtime checks this method's boot install must pass (`[[expect]]`): the files
+    /// on the boot volume the firmware reads.
     #[serde(default)]
     pub expect: Vec<crate::expect::Expectation>,
 }
@@ -1698,11 +1942,13 @@ pub struct RkbinLayer {
     /// device that takes its blobs from elsewhere replaces it whole. Resolution
     /// requires one layer to declare it.
     #[serde(default)]
-    pub upstream: Option<RkbinUpstream>,
+    pub upstream: Option<BlobUpstream>,
 }
 
-/// The git repository rkbin blobs are fetched from: its URL, the ref `update` pins a
-/// commit from, and the directory of the files.
+/// A git repository prebuilt firmware blobs are fetched from: its URL, the ref
+/// `update` pins a commit from, and the directory of the files. The rkbin blobs a
+/// Rockchip u-boot consumes come from one (`[rkbin.upstream]`), and so does a
+/// Raspberry Pi's GPU firmware (`[gpu_firmware.upstream]`).
 ///
 /// ```toml
 /// [rkbin.upstream]
@@ -1711,27 +1957,66 @@ pub struct RkbinLayer {
 /// dir = "bin/rk35"
 /// ```
 ///
-/// The build fetches every blob from here. The lock's
-/// [`BlobsPin`](crate::lock::BlobsPin) pins a commit of this repository and each
-/// named file's sha256, and the u-boot stage fetches exactly those files at that
-/// commit. `outdated` lists the directory at `ref` for a newer file spelled like each
-/// pinned one. A firmware release upstream is then as visible as a kernel tag.
+/// The build fetches every blob from here. The lock pins a commit of this repository
+/// and each named file's sha256 ([`BlobsPin`](crate::lock::BlobsPin),
+/// [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin)), and the build fetches exactly
+/// those files at that commit. `outdated` lists the directory at `ref` for a newer file
+/// spelled like each pinned rkbin one. A firmware release upstream is then as visible as
+/// a kernel tag.
 ///
 /// Resolution guarantees a non-empty `git` and `ref`, neither option-like. It also
 /// guarantees a `dir` relative to the repository root that never steps through `.` or
 /// `..`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RkbinUpstream {
+pub struct BlobUpstream {
     /// The repository's clone URL.
     pub git: String,
-    /// The branch `update` resolves to a commit when the locked one lacks a named file
-    /// (TOML key `ref`). rkbin publishes on `master` and has no tags.
+    /// The branch or tag `update` resolves to a commit when the locked one lacks a named
+    /// file (TOML key `ref`). rkbin publishes on `master` and has no tags, while
+    /// Raspberry Pi tags each firmware release.
     #[serde(rename = "ref")]
     pub git_ref: String,
     /// The directory that holds the blobs, relative to the repository root
-    /// (`bin/rk35`).
+    /// (`bin/rk35`, `boot`).
     pub dir: String,
+}
+
+/// A Raspberry Pi SoC's GPU firmware as its layer authors it (`[gpu_firmware]`).
+///
+/// ```toml
+/// [gpu_firmware]
+/// files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+///
+/// [gpu_firmware.upstream]
+/// git = "https://github.com/raspberrypi/firmware.git"
+/// ref = "1.20260915"
+/// dir = "boot"
+/// ```
+///
+/// Every file sits at the root of the boot volume, where the boot ROM and the firmware
+/// look for them. The lock's [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin) pins a
+/// commit of the repository and each file's sha256.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuFirmwareLayer {
+    /// The files the boot volume holds, by name under
+    /// [`upstream.dir`](BlobUpstream::dir). Resolution requires a non-empty list of bare
+    /// file names, none repeated.
+    pub files: Vec<String>,
+    /// The repository the files are fetched from.
+    pub upstream: BlobUpstream,
+}
+
+/// The resolved GPU firmware of an `rpi-firmware` build: the files, in the order the
+/// layer named them, and the repository they come from. Resolution guarantees every name
+/// is a bare file name and the upstream is usable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GpuFirmware {
+    /// The files the boot volume holds at its root.
+    pub files: Vec<String>,
+    /// The repository `update` pins a commit of and the build fetches the files from.
+    pub upstream: BlobUpstream,
 }
 
 /// The resolved rkbin blob set a Rockchip u-boot build consumes under either BL31.
@@ -1752,7 +2037,7 @@ pub struct Rkbin {
     /// The repository the blobs are fetched from. `update` pins a commit of it, the
     /// u-boot stage fetches the named files at that commit, and `outdated` lists it
     /// for newer files.
-    pub upstream: RkbinUpstream,
+    pub upstream: BlobUpstream,
 }
 
 /// A Trusted Firmware-A source (`[tfa]` at the SoC layer): the repository, the ref
@@ -2215,7 +2500,14 @@ pub struct BaseLayer {
     /// it. Defaults to [`SudoPolicy::Password`].
     #[serde(default)]
     pub sudo: SudoPolicy,
-    /// Length of the unique first-boot password generated per built image.
+    /// Where the first-boot password comes from. Defaults to
+    /// [`PasswordSourceKind::Generated`]. boot2deb's own config tree never sets
+    /// [`Supplied`](PasswordSourceKind::Supplied). An operator sets it in a private
+    /// overlay, beside the hash.
+    #[serde(default)]
+    pub first_boot_password: PasswordSourceKind,
+    /// Length of the unique first-boot password generated per built image. Read only
+    /// when the password is generated.
     ///
     /// Bounded to [`MIN_PASSWORD_LENGTH`]`..=`[`MAX_PASSWORD_LENGTH`] at resolution,
     /// and [`DEFAULT_PASSWORD_LENGTH`] when unset. Shortening it is the one configuration
@@ -2223,6 +2515,20 @@ pub struct BaseLayer {
     /// range is enforced rather than advised.
     #[serde(default = "default_password_length")]
     pub first_boot_password_length: u8,
+    /// The crypt hash of the operator's own first-boot password, read only when
+    /// [`first_boot_password`](Self::first_boot_password) is
+    /// [`Supplied`](PasswordSourceKind::Supplied), and then checked by
+    /// [`CryptHash::parse`](crate::crypthash::CryptHash::parse).
+    ///
+    /// A hash, never the password. It belongs in a private overlay rather than a public
+    /// config tree. A human-chosen password's hash is the one thing in such an image
+    /// worth attacking offline, and a published tree hands it out without the image.
+    #[serde(default)]
+    pub first_boot_password_hash: Option<String>,
+    /// Whether images ship the first-boot password expired, so the first login must set a
+    /// new one. Defaults to `true`. Applies to a generated and a supplied password alike.
+    #[serde(default = "default_password_expire")]
+    pub first_boot_password_expire: bool,
     /// SSH public keys authorized for the default account, one `authorized_keys` line
     /// each, validated by [`check_authorized_key`](crate::authkeys::check_authorized_key).
     ///
@@ -2288,6 +2594,13 @@ fn default_timezone() -> String {
 /// The generated first-boot password length a config root falls back to.
 fn default_password_length() -> u8 {
     DEFAULT_PASSWORD_LENGTH
+}
+
+/// Whether a config root that says nothing ships the first-boot password expired: it
+/// does, so the first login replaces a password that someone other than the board's
+/// user may have read.
+fn default_password_expire() -> bool {
+    true
 }
 
 /// The XKB model `keyboard-configuration` assumes for a generic keyboard, and the
@@ -2965,10 +3278,23 @@ pub struct Recipe {
     /// Sudo-policy override. `None` → base `sudo`.
     #[serde(default)]
     pub sudo: Option<SudoPolicy>,
+    /// First-boot password source override. `None` keeps the base `first_boot_password`.
+    #[serde(default)]
+    pub first_boot_password: Option<PasswordSourceKind>,
     /// First-boot password length override. `None` → base
-    /// `first_boot_password_length`.
+    /// `first_boot_password_length`. Refused on a point whose password is supplied, where
+    /// no length is drawn.
     #[serde(default)]
     pub first_boot_password_length: Option<u8>,
+    /// Supplied password hash override. `None` keeps the base `first_boot_password_hash`. A
+    /// recipe that names one belongs in a private overlay, for the reason the base key's
+    /// documentation gives.
+    #[serde(default)]
+    pub first_boot_password_hash: Option<String>,
+    /// First-boot password expiry override. `None` keeps the base
+    /// `first_boot_password_expire`.
+    #[serde(default)]
+    pub first_boot_password_expire: Option<bool>,
     /// Authorized-key override. `None` → base `ssh_authorized_keys`. `Some`
     /// **replaces** the base list rather than adding to it, so a recipe can withhold a key
     /// the base authorizes as well as add one. That is the same contract as
@@ -3071,8 +3397,19 @@ pub struct Overrides {
     pub keymap: Option<Keymap>,
     /// Override what `sudo` asks of the default account.
     pub sudo: Option<SudoPolicy>,
-    /// Override the generated first-boot password length.
+    /// Override where the first-boot password comes from. Set from a recipe rather than a
+    /// flag, like the hash it selects.
+    pub first_boot_password: Option<PasswordSourceKind>,
+    /// Override the generated first-boot password length. Refused when the password
+    /// resolves to [`Supplied`](PasswordSourceKind::Supplied), since nothing is generated.
     pub first_boot_password_length: Option<u8>,
+    /// Override the supplied first-boot password hash. Set from a recipe rather than a
+    /// flag. Other users can read a command line in `ps`, and a per-invocation value
+    /// cannot say that every build of a point uses it.
+    pub first_boot_password_hash: Option<String>,
+    /// Override whether the first-boot password ships expired. Set from a recipe rather
+    /// than a flag, since it describes the image a point produces.
+    pub first_boot_password_expire: Option<bool>,
     /// Override the authorized SSH keys (`Some` replaces the base list). Set from a recipe
     /// rather than a flag. A key is written down so that every build of a point contains it,
     /// which a per-invocation override cannot express.
@@ -3251,19 +3588,77 @@ pub enum ResolvedBoot {
     RockchipRkbin(Box<ResolvedRkbinBoot>),
     /// Place a `depthchargectl`-signed kernel FIT in a ChromeOS kernel partition.
     Depthcharge(ResolvedDepthchargeBoot),
+    /// Lay a FAT boot volume holding the GPU firmware ahead of the rootfs.
+    RpiFirmware(ResolvedRpiBoot),
 }
 
 impl ResolvedBoot {
     /// Where the image's partitions begin, after whatever the boot method places at the
     /// head of the medium. The image node reads this without caring which method
-    /// resolved it, and lays the EFI system partition (where the loader has one) and
-    /// then the rootfs from here.
+    /// resolved it, and lays the boot volume (the EFI system partition, where the loader
+    /// has one, or the firmware's boot volume) and then the rootfs from here.
     pub fn partition_offset(&self) -> &str {
         match self {
             ResolvedBoot::RockchipRkbin(b) => &b.offsets.partitions,
             ResolvedBoot::Depthcharge(b) => &b.rootfs_offset,
+            ResolvedBoot::RpiFirmware(b) => &b.partition_offset,
         }
     }
+
+    /// The partition table the image is written with: what the board's first-stage
+    /// firmware reads.
+    pub fn partition_table(&self) -> PartitionTable {
+        match self {
+            ResolvedBoot::RockchipRkbin(_) | ResolvedBoot::Depthcharge(_) => PartitionTable::Gpt,
+            ResolvedBoot::RpiFirmware(_) => PartitionTable::Mbr,
+        }
+    }
+
+    /// The resolved `rpi-firmware` half, when the build boots that way.
+    pub fn rpi_firmware(&self) -> Option<&ResolvedRpiBoot> {
+        match self {
+            ResolvedBoot::RpiFirmware(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// The partition table an image is written with, decided by the boot method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartitionTable {
+    /// A GUID partition table, with its backup at the end of the medium. Every u-boot
+    /// and depthcharge board reads one.
+    Gpt,
+    /// An MBR (DOS) partition table of primary entries, which is all a Raspberry Pi's
+    /// boot ROM reads. Its partitions are named by a 32-bit disk signature and an entry
+    /// number (`PARTUUID=<signature>-<nn>`) rather than a GUID.
+    Mbr,
+}
+
+impl std::fmt::Display for PartitionTable {
+    /// The table's usual abbreviation, `GPT` or `MBR`, as a message names it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PartitionTable::Gpt => "GPT",
+            PartitionTable::Mbr => "MBR",
+        })
+    }
+}
+
+/// The resolved `rpi-firmware` boot configuration. Resolution guarantees both sizes
+/// parse as whole numbers of MiB, the `config_txt` lines are safe to write, and the SoC
+/// names its GPU firmware.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedRpiBoot {
+    /// Where the boot volume starts (from the boot method).
+    pub partition_offset: String,
+    /// Size of the FAT32 boot volume (from the boot method).
+    pub boot_size: String,
+    /// The authored `config.txt` lines (from the boot method), in order.
+    pub config_txt: Vec<String>,
+    /// The SoC's GPU firmware: the files the boot volume holds and their repository.
+    pub gpu_firmware: GpuFirmware,
 }
 
 /// The resolved `rockchip-rkbin` boot configuration.
@@ -3434,14 +3829,21 @@ pub struct ResolvedBuild {
     /// so this names an input to them and is folded into the u-boot and kmod output
     /// signatures.
     pub packaging_suite: String,
-    /// The distribution serving [`packaging_suite`](Self::packaging_suite): its
-    /// pockets, components and archive keyring.
+    /// The distribution serving [`packaging_suite`](Self::packaging_suite) for this
+    /// board's architecture: its pockets, components and archive keyring.
     ///
     /// Resolved from the one [distro layer](crate::distro::DistroLayer) that lists the
-    /// suite. Every root the build provisions draws from it, the cross and packaging
-    /// roots included. The compiler and the archiver behind an image's `.deb`s therefore
-    /// come from the same archive as the image's userland.
+    /// suite and the architecture. The image and the target-architecture build root draw
+    /// from it.
     pub distro: crate::distro::ResolvedDistro,
+    /// The distribution the host-architecture roots are provisioned from: the cross
+    /// root the kernel, u-boot and modules compile in, and the packaging root that
+    /// archives `.deb`s. It is [`distro`](Self::distro) itself unless that layer names a
+    /// [`host_distro`](crate::distro::DistroLayer::host_distro), as an archive that
+    /// publishes no build host's architecture does. Either way it serves
+    /// [`packaging_suite`](Self::packaging_suite), so the compiler and the archiver come
+    /// from the same release as the image's userland.
+    pub host_distro: crate::distro::ResolvedDistro,
     /// Image layout.
     pub layout: Layout,
     /// The boot-method-specific configuration, tagged by method: what the
@@ -3642,10 +4044,12 @@ pub struct ResolvedImage {
     /// What `sudo` asks of the default account, materialized as its
     /// `/etc/sudoers.d/<user>` drop-in.
     pub sudo: SudoPolicy,
-    /// Length of the unique first-boot password the image node generates for this
-    /// build. Resolution guarantees it is within
-    /// [`MIN_PASSWORD_LENGTH`]`..=`[`MAX_PASSWORD_LENGTH`].
-    pub first_boot_password_length: u8,
+    /// The first-boot password the image node splices into the default account. That is
+    /// a password it generates per assembled image or the operator's supplied hash, and
+    /// whether it ships expired. Resolution guarantees the source is complete
+    /// ([`FirstBootPassword`]). A generated source's inherited hash is dropped here, so
+    /// nothing downstream can write it anywhere.
+    pub first_boot_password: FirstBootPassword,
     /// SSH public keys written to the default account's `~/.ssh/authorized_keys`, in
     /// the order the config named them. Empty when no config root authorizes anyone.
     /// Resolution guarantees each entry is a single well-formed `authorized_keys` line
@@ -3804,6 +4208,43 @@ pub struct ResolvedEfi {
 /// installer and `grub-install` use the same path.
 pub const ESP_MOUNT_POINT: &str = "/boot/efi";
 
+/// Where the `rpi-firmware` boot volume is mounted on the running board. The kernel hook
+/// writes the kernel, initramfs, DTB, `config.txt` and `cmdline.txt` the GPU firmware
+/// reads there. Debian's own Raspberry Pi images use the same path.
+pub const FIRMWARE_MOUNT_POINT: &str = "/boot/firmware";
+
+/// The FAT volume a board's firmware reads at power-on. The image lays it at the boot
+/// method's partition offset, ahead of the rootfs, and formats it from the tree's
+/// subtree under its [mount point](Self::mount_point).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootVolume {
+    /// The EFI system partition, under the `efi` loader. u-boot's UEFI boot starts the
+    /// loader at its removable-media path.
+    Esp,
+    /// The `rpi-firmware` boot volume. The boot ROM loads the GPU firmware from it, and
+    /// the firmware loads the kernel, initramfs and DTB `config.txt` names.
+    Firmware,
+}
+
+impl BootVolume {
+    /// Where the volume is mounted on the running board: [`ESP_MOUNT_POINT`] or
+    /// [`FIRMWARE_MOUNT_POINT`].
+    pub fn mount_point(self) -> &'static str {
+        match self {
+            BootVolume::Esp => ESP_MOUNT_POINT,
+            BootVolume::Firmware => FIRMWARE_MOUNT_POINT,
+        }
+    }
+
+    /// How a message names the volume: `EFI system partition` or `boot volume`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            BootVolume::Esp => "EFI system partition",
+            BootVolume::Firmware => "boot volume",
+        }
+    }
+}
+
 /// A build point and its image half, borrowed together — the argument every stage on
 /// the image path takes.
 ///
@@ -3825,6 +4266,25 @@ pub struct ImageBuild<'a> {
     /// The half only an image has: kernel, suite, rootfs, localization, account,
     /// out-of-tree modules, media-accel sources, expectations.
     pub image: &'a ResolvedImage,
+}
+
+impl<'a> ImageBuild<'a> {
+    /// The image's boot volume and its authored size, or `None` when the firmware boots
+    /// from neither (a raw gap with the `extlinux` loader, or a depthcharge kernel slot).
+    ///
+    /// The `efi` loader and the `rpi-firmware` boot method are never both resolved, since
+    /// only `rockchip-rkbin` lists loaders, so at most one volume applies. Resolution
+    /// guarantees the size is a non-zero whole number of MiB.
+    pub fn boot_volume(&self) -> Option<(BootVolume, &'a str)> {
+        if let Some(rpi) = self.build.boot.rpi_firmware() {
+            return Some((BootVolume::Firmware, rpi.boot_size.as_str()));
+        }
+        self.image
+            .loader
+            .as_ref()
+            .and_then(|l| l.efi())
+            .map(|efi| (BootVolume::Esp, efi.esp_size.as_str()))
+    }
 }
 
 /// One stated limitation, and how widely it holds.
@@ -3970,6 +4430,21 @@ mod tests {
         // The others match their ISA name.
         assert_eq!(Arch::Arm64.debian_arch(), "arm64");
         assert_eq!(Arch::Riscv64.debian_arch(), "riscv64");
+    }
+
+    #[test]
+    fn a_32_bit_arm_kernel_installs_its_dtbs_flat() {
+        let dtb = "broadcom/bcm2835-rpi-zero-w.dtb";
+        assert_eq!(Arch::Armv6.installed_dtb(dtb), "bcm2835-rpi-zero-w.dtb");
+        assert_eq!(
+            Arch::Armv7.installed_dtb("rockchip/rk3288-veyron-speedy.dtb"),
+            "rk3288-veyron-speedy.dtb"
+        );
+        assert_eq!(
+            Arch::Arm64.installed_dtb("rockchip/rk3588-turing-rk1.dtb"),
+            "rockchip/rk3588-turing-rk1.dtb"
+        );
+        assert_eq!(Arch::Riscv64.installed_dtb("board.dtb"), "board.dtb");
     }
 
     #[test]

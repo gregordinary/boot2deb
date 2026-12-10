@@ -24,7 +24,9 @@ once.
   the common case and fully supported, cross-building under `qemu-user`. Debian
   and Ubuntu are the primary targets, and Fedora and Arch work too (`doctor` knows
   their package names). macOS can run the read-only commands but cannot build.
-- **A recent stable Rust toolchain**, installed via [rustup](https://rustup.rs).
+- **Rust 1.95 or newer**, installed via [rustup](https://rustup.rs). It builds the
+  `boot2deb` binary, and nothing needs it after that. A distribution's packaged `rustc`
+  can be older than 1.95, and Cargo then refuses the build.
 - **A host C compiler and linker.** Cargo links the `boot2deb` binary with one, and the
   proc-macro build scripts need it too. On Debian and Ubuntu:
 
@@ -69,7 +71,7 @@ boot2deb doctor turing-rk1/forky
 ```
 
 Run it bare — `boot2deb doctor` — and it checks the requirements every board shares
-(user namespaces and the vendored apt trust anchors) without needing a recipe chosen yet.
+(user namespaces, seccomp and the vendored apt trust anchors) without needing a recipe chosen yet.
 
 It reports your host arch, the two cross answers, and one line per requirement:
 
@@ -81,6 +83,7 @@ execution : emulated — needs qemu-user binfmt for arm64 maintainer scripts and
 
   ok      git                          /usr/bin/git
   ok      unprivileged user namespaces unshare --map-root-user --map-auto works
+  ok      seccomp filter               a launch's network filter installs
   MISSING qemu-aarch64-static          run target binaries under binfmt — sudo apt install qemu-user-static
   ...
 
@@ -105,7 +108,7 @@ contain:
 
 | Group | What it covers | When |
 | --- | --- | --- |
-| Provisioned roots | unprivileged user namespaces with a subuid/subgid range — every root is bootstrapped and entered in-process, so this is the whole requirement | always |
+| Provisioned roots | unprivileged user namespaces with a subuid/subgid range, and a kernel that lets a process install a seccomp filter. Every root is bootstrapped and entered in-process, so these two are the whole requirement. Each launch into a root installs a seccomp network filter, which a container runtime's default profile can refuse | always |
 | Sources | `git`, which clones your pinned trees and applies the patch series before there is a root for them to enter | only if the recipe compiles something |
 | Build roots | an unprivileged overlay whose upper layer sits on the work dir's filesystem, which is how each compile root layers a stage's build dependencies | only if the recipe compiles something |
 | Image assembly | `tar` and `cp`. No filesystem tooling: the rootfs ext4 is formatted and then scanned back in pure Rust. `e2fsck` is an optional independent cross-check when present, and the image's provenance records whether it ran | only if the recipe assembles an image |

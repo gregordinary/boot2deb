@@ -135,8 +135,9 @@ pub(crate) enum Command {
         #[command(flatten)]
         overrides: OverrideArgs,
     },
-    /// Resolve upstream refs, pin the rkbin blobs, and write the recipe's `.lock`.
-    /// The sole path that consults upstream. `build` reads only the lock.
+    /// Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU
+    /// firmware), and write the recipe's `.lock`. The sole path that consults upstream.
+    /// `build` reads only the lock.
     Update {
         /// Recipe to resolve (e.g. turing-rk1/forky).
         recipe: String,
@@ -247,11 +248,11 @@ pub(crate) enum Command {
     },
     /// Compare two build points on the packages, the kernel pin and its requested
     /// config, and the patch series and the patch files behind them. It also compares
-    /// every other source pin, the rkbin blobs, and what built each side. Two images
-    /// compare file by file. Each side is a recipe name, a
-    /// `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one
-    /// side can answer is reported unavailable rather than as a change. Offline —
-    /// reads documents the build already wrote.
+    /// every other source pin, the rkbin blobs, the GPU firmware, and what built each
+    /// side. Two images compare file by file. Each side is a recipe name, a `.lock`,
+    /// or a `.provenance.toml`. Mixing is allowed, and a section only one side can
+    /// answer is reported unavailable rather than as a change. Offline — reads
+    /// documents the build already wrote.
     Diff {
         /// The left side: a recipe (e.g. turing-rk1/forky), or a path to a `.lock`
         /// or `.provenance.toml`.
@@ -268,11 +269,11 @@ pub(crate) enum Command {
     },
     /// Export an image's bill of materials as SPDX 2.3 or CycloneDX 1.6 JSON, from the
     /// provenance manifest and solved package manifest a build published. Lists every
-    /// installed package with its version and sha256, every pinned source tree the image
-    /// was compiled from, every rkbin blob, and every externally-fetched `.deb`.
-    /// Licenses are declared NOASSERTION — boot2deb records none, and inventing them
-    /// would produce a field that looks authoritative and is not. Offline, and builds
-    /// nothing.
+    /// installed package with its version and sha256, and every pinned source tree the
+    /// image was compiled from. It also lists every firmware blob (rkbin or GPU
+    /// firmware) and every externally-fetched `.deb`. Licenses are declared NOASSERTION
+    /// — boot2deb records none, and inventing them would produce a field that looks
+    /// authoritative and is not. Offline, and builds nothing.
     Sbom {
         /// Recipe whose published image to describe (e.g. turing-rk1/forky), or a path
         /// to a `.provenance.toml` shipped with an image.
@@ -407,13 +408,12 @@ pub(crate) enum Command {
         args: SeedArgs,
     },
     /// Boot the built image under QEMU before it is flashed, and assert the
-    /// userland works. It checks that systemd reaches multi-user with no failed unit
-    /// and that the generated password logs in. It checks that first-boot completes,
-    /// and that the on-image selftest passes in userland mode. A second boot of the
-    /// same disk must
-    /// still do all of that, which is the check no single-boot smoke test covers.
-    /// Boots the suite's generic kernel as a fixture. The shipped kernel and the board
-    /// are not under test.
+    /// userland works. It checks that systemd reaches multi-user with no failed unit,
+    /// that the first-boot password logs in, and that first-boot completes. The first
+    /// login must force a change exactly when the image is configured to expire it. The
+    /// on-image selftest must pass in userland mode, and a second boot of the same disk
+    /// must still do all of that. Boots the suite's generic kernel as a fixture. The
+    /// shipped kernel and the board are not under test.
     Try {
         /// Recipe whose built image to boot (e.g. turing-rk1/forky). Run
         /// `boot2deb build` first.
@@ -858,8 +858,8 @@ pub(crate) struct CleanArgs {
     #[arg(long, conflicts_with = "all_caches")]
     pub(crate) artifacts: bool,
     /// Prune the auto-fetched source checkouts (`<root>/cache/verify-trees`, the
-    /// `patches` checkouts beside them, and the fetched rkbin blobs in
-    /// `<root>/cache/rkbin`) down to what is still pinned. A checkout is
+    /// `patches` checkouts beside them, and the fetched rkbin and GPU firmware blobs in
+    /// `<root>/cache/blobs`) down to what is still pinned. A checkout is
     /// commit-addressed, so one whose commit no `recipes/*/*.lock` names can only be
     /// re-fetched, never reconstructed from, and is dead. Root-scoped. Pinned
     /// checkouts stay, and `--all-caches` is what takes those too. Pass the same
@@ -1049,6 +1049,13 @@ pub(crate) struct TryArgs {
     /// the vendored `debian-archive-keyring.gpg`).
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
+    /// File whose first line is the plaintext of a supplied first-boot password
+    /// (`first_boot_password = "supplied"`), which `try` logs in with. Required for a
+    /// supplied password, since the build never saw it. Refused for a generated one,
+    /// whose credential document beside the image is its only source. A file rather than
+    /// a value, so the password never appears in a command line other users can read.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) password_file: Option<PathBuf>,
 }
 
 /// `new-device`'s flags: one per scaffolded axis (each prompted when omitted on a
@@ -1427,7 +1434,8 @@ pub(crate) struct OverrideArgs {
     /// `first_boot_password_length`. Shorter is friendlier to transcribe at a console,
     /// and weaker in exactly one way: an attack on the password hash inside a shared
     /// image. If the goal is to stop typing it, authorize an SSH key
-    /// (`ssh_authorized_keys`) rather than shortening this.
+    /// (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose
+    /// password is supplied (`first_boot_password = "supplied"`), which draws none.
     #[arg(long = "password-length")]
     pub(crate) password_length: Option<u8>,
 }
@@ -1457,7 +1465,13 @@ impl From<OverrideArgs> for Overrides {
             ntp_servers: (!a.ntp_servers.is_empty()).then_some(a.ntp_servers),
             keymap: a.keymap.as_deref().map(Keymap::from_layout),
             sudo: a.sudo,
+            // Config-only: the source, the hash it selects and the expiry describe the
+            // image a point produces. The hash has a second reason. Other users can read
+            // a command line in `ps`.
+            first_boot_password: None,
             first_boot_password_length: a.password_length,
+            first_boot_password_hash: None,
+            first_boot_password_expire: None,
             // Authorized keys are config-only. A key is written down so that *every*
             // build of a point includes it, which a per-invocation flag cannot express —
             // and a flag on `resolve` would name a point `build` could not reach.

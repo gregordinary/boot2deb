@@ -1928,6 +1928,7 @@ mod tests {
             }),
             kmods: vec![],
             apps: vec![],
+            gpu_firmware: None,
             extra_debs: vec![],
             snapshot: None,
         }

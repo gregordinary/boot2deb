@@ -14,9 +14,15 @@
 //! Either way the seed keys are written last, into the finished file, and a rootfs file
 //! manifest is written beside it as `<output stem>.rootfs.uapi16`. A streamed press copies
 //! the build's, since its rootfs is the build's to the byte. A re-assembly formats a new
-//! rootfs and writes its own, with a first-boot password of its own in
-//! `<output stem>.credentials.toml`, readable by its owner only. The seed partition sits
-//! outside the rootfs, so the keys leave either listing true.
+//! rootfs and writes its own. The seed partition sits outside the rootfs, so the keys
+//! leave either listing true.
+//!
+//! The first-boot password follows the path. A streamed image has the build's, so the
+//! build's recorded password must still be the one the recipe resolves to. A re-assembly
+//! splices the recipe's. That is a generated password of its own, written to
+//! `<output stem>.credentials.toml` readable by its owner only, or the supplied hash. An
+//! output with no password document of its own has that name removed when it publishes.
+//! A document from an earlier press then never sits beside an image it does not open.
 //!
 //! **What a press reads is the build's record, not the directory.** Every input comes
 //! through the point's artifact inventory ([`boot2deb_core::inventory`]). The entry of the
@@ -51,9 +57,9 @@
 
 use crate::args::{PressArgs, SeedKeyArgs};
 use crate::fsutil::absolutize;
-use crate::render::{print_event_at, Verbosity};
+use crate::render::{emit_credential, print_event_at, Verbosity};
 use boot2deb_core::inventory::{role, Inventory, InventoryFile, Stage, StageEntry};
-use boot2deb_core::model::{Layout, Overrides};
+use boot2deb_core::model::{Layout, Overrides, PasswordRecord, PasswordSourceKind};
 use boot2deb_core::press::{roles, ArtifactRole};
 use boot2deb_core::{resolve_recipe, ConfigRoot, ResolvedBuild};
 use boot2deb_engine::event::{Event, Step};
@@ -122,6 +128,11 @@ pub(crate) fn run(
         recipe,
         layout: resolved.layout,
         image_build: resolved.produces_image(),
+        user: resolved.image.as_ref().map(|i| i.user.clone()),
+        password: resolved
+            .image
+            .as_ref()
+            .map(|i| i.first_boot_password.record()),
         hash: !args.dry_run,
     };
     let (additions, embedded) = collect_additions(
@@ -154,15 +165,28 @@ pub(crate) fn run(
         }
     }
 
+    let generated = sources
+        .password
+        .as_ref()
+        .is_some_and(|p| p.source == PasswordSourceKind::Generated);
     let plan: Vec<Planned> = bind_outputs(&roles, output, &args)?
         .into_iter()
-        .map(|(role, out)| Planned::new(role, absolutize(out), &additions, &identity))
+        .map(|(role, out)| Planned::new(role, absolutize(out), &additions, &identity, generated))
         .collect();
+    // A streamed image is the build's to the byte, password included, so it is pressed
+    // only while the build's password is the recipe's. A re-assembly splices the
+    // recipe's own and needs no such check.
+    if plan
+        .iter()
+        .any(|p| !p.reassemble && p.role.contains_rootfs())
+    {
+        sources.check_password()?;
+    }
     let protected = protected_inputs(&sources, &stem, &args, embedded.as_deref())?;
     preflight(&plan, &protected, args.overwrite)?;
 
     if args.dry_run {
-        return dry_run(&plan, &sources, &keys, &additions, &identity);
+        return dry_run(&plan, &sources, &keys, &additions, &identity, &resolved);
     }
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
@@ -183,6 +207,11 @@ pub(crate) fn run(
         } else {
             stream(p, &sources, &args, &mut staged, &sink)?;
         }
+        // A credential document this output does not write is one no password of its
+        // image is in, so the name is cleared when the output publishes.
+        if let (Some(credential), false) = (&p.credential, p.writes_credential) {
+            staged.retire(credential);
+        }
         // Personalization is applied to the finished file, whichever path made it —
         // and only to the artifact that contains the seed.
         if p.role.contains_rootfs() {
@@ -200,9 +229,15 @@ pub(crate) fn run(
     }
     // Every output is produced, verified and personalized: only now does any of it
     // take its name.
-    let published = staged.commit()?;
+    let committed = staged.commit()?;
     let step = Step::start(&sink, "press");
-    for path in published {
+    for path in committed.removed {
+        step.log(format!(
+            "removed {}: an earlier password document, for no image this press wrote",
+            path.display()
+        ));
+    }
+    for path in committed.published {
         step.log(format!("published {}", path.display()));
     }
     step.finish();
@@ -226,6 +261,11 @@ struct Sources<'a> {
     /// Whether the build produces an image; a u-boot deliverable's one artifact is the
     /// u-boot stage's boot image.
     image_build: bool,
+    /// The image's default account. `None` for a u-boot deliverable, which has none.
+    user: Option<String>,
+    /// The first-boot password the recipe resolves to now, as a record. `None` for a
+    /// u-boot deliverable.
+    password: Option<PasswordRecord>,
     /// Whether to hash each input against its record (a press), or only check its size
     /// (a dry run, which reads nothing it does not have to).
     hash: bool,
@@ -253,6 +293,33 @@ impl Sources<'_> {
                  the build's --layout, or rebuild",
                 built.map_or_else(|| "with no recorded layout".to_string(), |l| l.to_string()),
                 self.layout
+            )
+            .into()),
+        }
+    }
+
+    /// Hold the image stage's recorded first-boot password to the one the recipe resolves
+    /// to now. The password is config, not a pin, so an image built before the hash or
+    /// the expiry changed is still current under the same lock.
+    fn check_password(&self) -> Result<()> {
+        let now = self
+            .password
+            .as_ref()
+            .ok_or("a u-boot deliverable has no first-boot password")?;
+        match &self.images()?.first_boot_password {
+            Some(built) => match built.mismatch(now) {
+                Some(why) => Err(format!(
+                    "{why} — a streamed press copies the build's image as it is; rebuild: \
+                     boot2deb build {}",
+                    self.recipe
+                )
+                .into()),
+                None => Ok(()),
+            },
+            None => Err(format!(
+                "the build recorded no first-boot password for its image — rebuild: \
+                 boot2deb build {}",
+                self.recipe
             )
             .into()),
         }
@@ -313,18 +380,25 @@ struct Planned {
     /// Its rootfs file manifest, `<out stem>.rootfs.uapi16`, where the role contains a
     /// rootfs.
     listing: Option<PathBuf>,
-    /// Its private credential document, `<out stem>.credentials.toml`, where it is
-    /// re-assembled with a password of its own.
+    /// Its credential document's name, `<out stem>.credentials.toml`, where the role
+    /// contains a rootfs. Part of the output's set whether or not it is written, so an
+    /// existing file there needs `--overwrite` like the image does.
     credential: Option<PathBuf>,
+    /// Whether the output writes that document: it is re-assembled with a generated
+    /// password of its own. Otherwise a file by that name is removed when the output
+    /// publishes, since it would describe a password this image does not have.
+    writes_credential: bool,
 }
 
 impl Planned {
-    /// The plan for `role` written to `out`.
+    /// The plan for `role` written to `out`. `generated` is whether the recipe's
+    /// first-boot password is one the build draws.
     fn new(
         role: ArtifactRole,
         out: PathBuf,
         additions: &TreeAdditions,
         identity: &PressIdentity,
+        generated: bool,
     ) -> Self {
         let reassemble = reassembles(role, additions, identity);
         Self {
@@ -332,7 +406,10 @@ impl Planned {
             listing: role
                 .contains_rootfs()
                 .then(|| out.with_extension("rootfs.uapi16")),
-            credential: reassemble.then(|| out.with_extension("credentials.toml")),
+            credential: role
+                .contains_rootfs()
+                .then(|| out.with_extension("credentials.toml")),
+            writes_credential: reassemble && generated,
             reassemble,
             out,
         }
@@ -442,18 +519,23 @@ fn stream(
             dest.display()
         ));
     }
-    if p.role.contains_rootfs() {
-        // The stream is the build's image to the byte, password included, and the
-        // build's credential document is the only place that password is.
-        step.log(format!(
-            "first-boot pw: the build's, in {}",
-            sources
-                .out_dir
-                .join(boot2deb_core::credential::credential_name(sources.stem))
-                .display()
-        ));
-    }
     step.finish();
+    if let (true, Some(user), Some(password)) =
+        (p.role.contains_rootfs(), &sources.user, &sources.password)
+    {
+        // The stream is the build's image to the byte, password included. A generated
+        // one is in the build's credential document and nowhere else.
+        let document = sources
+            .out_dir
+            .join(boot2deb_core::credential::credential_name(sources.stem));
+        emit_credential(
+            sink,
+            "press",
+            user,
+            password,
+            (password.source == PasswordSourceKind::Generated).then_some(document.as_path()),
+        );
+    }
     Ok(())
 }
 
@@ -502,6 +584,9 @@ fn reassemble(
         (ArtifactRole::Combined, boot2deb_core::model::ResolvedBoot::Depthcharge(_), None) => {
             Some(BootPayload::Depthcharge)
         }
+        (ArtifactRole::Combined, boot2deb_core::model::ResolvedBoot::RpiFirmware(_), None) => {
+            Some(BootPayload::RpiFirmware)
+        }
         _ => None,
     };
 
@@ -529,13 +614,15 @@ fn reassemble(
         sink,
     )?;
     let step = Step::start(sink, "press");
-    let root = identity.pressed().rootfs_partuuid.hyphenated().to_string();
+    let root = boot2deb_engine::image::part_uuids(image, &identity.pressed())?
+        .rootfs
+        .to_string();
     if !args.no_verify {
         // The rootfs was already scan-verified inside the assembly; what is left
         // to hold is the disk around it, whose table must read back whole and root
         // on the PARTUUID this press gave it.
         let table = verify::read_back_table(&out)?;
-        if !table.iter().any(|entry| entry.part_guid == root) {
+        if !table.iter().any(|entry| entry.partuuid == root) {
             return Err(format!(
                 "the pressed image's partition table contains no partition with the root \
                  PARTUUID {root} it was pressed with"
@@ -543,37 +630,43 @@ fn reassemble(
             .into());
         }
         step.log(format!(
-            "verified: the pressed image contains a readable GPT ({} entries) rooting on {root}",
+            "verified: the pressed image contains a readable partition table ({}, {} entries) \
+             rooting on {root}",
+            image.build.boot.partition_table(),
             table.len()
         ));
     }
     if let PressIdentity::Fresh { built, .. } = identity {
         step.log(format!(
             "identity: drawn for this medium, root PARTUUID {root} (the build's is {})",
-            built.rootfs_partuuid.hyphenated()
+            boot2deb_engine::image::part_uuids(image, &built)?.rootfs
         ));
     }
-    // The pressed file's own credential exists nowhere else, so it goes to its own
-    // private file, and the log names the file rather than the secret.
-    let credential = p.credential.as_ref().expect("a re-assembled output");
-    let tmp = staged.reserve(credential)?;
-    boot2deb_engine::secret::write_private(
-        &tmp,
-        boot2deb_core::credential::FirstBootCredential::new(
-            &file_name(&p.out),
-            &image.image.user,
-            &pressed.password,
-        )
-        .to_toml()
-        .as_bytes(),
-    )?;
-    step.log(format!(
-        "first-boot pw: {} (user {}, readable by you only; the password is expired — \
-         change it at first login)",
-        credential.display(),
-        image.image.user
-    ));
     step.finish();
+    // A generated password is the pressed file's own and exists nowhere else, so it goes
+    // to its own private file, and the event names the file rather than the secret. A
+    // supplied hash is the recipe's, spliced as the build splices it.
+    let password = image.image.first_boot_password.record();
+    let written = match &pressed.password {
+        Some(plain) => {
+            let credential = p.credential.as_ref().expect("a re-assembled output");
+            let tmp = staged.reserve(credential)?;
+            boot2deb_engine::secret::write_private(
+                &tmp,
+                boot2deb_core::credential::FirstBootCredential::new(
+                    &file_name(&p.out),
+                    &image.image.user,
+                    plain,
+                    password.expires,
+                )
+                .to_toml()
+                .as_bytes(),
+            )?;
+            Some(credential.as_path())
+        }
+        None => None,
+    };
+    emit_credential(sink, "press", &image.image.user, &password, written);
     Ok(())
 }
 
@@ -816,6 +909,18 @@ fn describe_kind(meta: &std::fs::Metadata) -> &'static str {
 struct Staged {
     /// `(temporary, destination)`, in the order reserved.
     pending: Vec<(PathBuf, PathBuf)>,
+    /// Destinations this press clears rather than writes: a credential document beside
+    /// an output that has none of its own.
+    retired: Vec<PathBuf>,
+}
+
+/// What [`Staged::commit`] did.
+#[derive(Default)]
+struct Committed {
+    /// The files that took their names, in the order they did.
+    published: Vec<PathBuf>,
+    /// The retired names that held a file, now removed.
+    removed: Vec<PathBuf>,
 }
 
 impl Staged {
@@ -836,6 +941,11 @@ impl Staged {
         Ok(tmp)
     }
 
+    /// Clear `dest` when the press publishes, rather than write it.
+    fn retire(&mut self, dest: &Path) {
+        self.retired.push(dest.to_path_buf());
+    }
+
     /// The temporary reserved for `dest`.
     fn temp(&self, dest: &Path) -> &Path {
         self.pending
@@ -845,25 +955,44 @@ impl Staged {
             .expect("a destination is reserved before it is personalized")
     }
 
-    /// Rename every temporary to its destination: the files written beside an image
-    /// first, then the images, so an image never takes its name ahead of its listing.
-    fn commit(mut self) -> Result<Vec<PathBuf>> {
+    /// Rename every temporary to its destination and clear the retired names: the files
+    /// written beside an image first, then the retired names, then the images. An image
+    /// never takes its name ahead of its listing, or while a stale password document
+    /// still stands beside it.
+    fn commit(mut self) -> Result<Committed> {
         let pending = std::mem::take(&mut self.pending);
         let (images, beside): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, d)| {
             !d.to_string_lossy().ends_with(".rootfs.uapi16")
                 && !d.to_string_lossy().ends_with(".credentials.toml")
         });
-        let mut published = Vec::new();
-        let mut left: Vec<(PathBuf, PathBuf)> = beside.into_iter().chain(images).collect();
-        while !left.is_empty() {
-            let (tmp, dest) = left.remove(0);
+        let mut committed = Committed::default();
+        // The images stay pending until their turn, so a failure before it leaves
+        // their temporaries for `Drop` to remove.
+        self.pending = images;
+        self.publish(beside, &mut committed)?;
+        for dest in std::mem::take(&mut self.retired) {
+            if crate::fsutil::remove_if_present(&dest)? {
+                committed.removed.push(dest);
+            }
+        }
+        let images = std::mem::take(&mut self.pending);
+        self.publish(images, &mut committed)?;
+        Ok(committed)
+    }
+
+    /// Rename each `(temporary, destination)` in order. On a failure the ones not yet
+    /// renamed go back to pending, so `Drop` removes their temporaries.
+    fn publish(&mut self, files: Vec<(PathBuf, PathBuf)>, committed: &mut Committed) -> Result<()> {
+        let mut left = files.into_iter();
+        while let Some((tmp, dest)) = left.next() {
             if let Err(e) = std::fs::rename(&tmp, &dest) {
-                self.pending = std::iter::once((tmp, dest.clone())).chain(left).collect();
+                self.pending
+                    .extend(std::iter::once((tmp, dest.clone())).chain(left));
                 return Err(format!("cannot publish {} ({e})", dest.display()).into());
             }
-            published.push(dest);
+            committed.published.push(dest);
         }
-        Ok(published)
+        Ok(())
     }
 }
 
@@ -924,6 +1053,7 @@ fn dry_run(
     keys: &Option<SeedKeys>,
     additions: &TreeAdditions,
     identity: &PressIdentity,
+    resolved: &ResolvedBuild,
 ) -> Result<()> {
     for p in plan {
         if p.reassemble {
@@ -938,11 +1068,13 @@ fn dry_run(
             for line in additions.describe() {
                 println!("  {line}");
             }
-            if let PressIdentity::Fresh { built, .. } = identity {
+            if let (PressIdentity::Fresh { built, .. }, Some(image)) =
+                (identity, resolved.as_image())
+            {
                 println!(
                     "  identity: fresh, drawn when the image is written (the build's root \
                      PARTUUID is {})",
-                    built.rootfs_partuuid.hyphenated()
+                    boot2deb_engine::image::part_uuids(image, built)?.rootfs
                 );
             }
         } else {
@@ -957,8 +1089,21 @@ fn dry_run(
                 println!("  needs a medium of at least {} bytes", disk.bytes);
             }
         }
-        for dest in p.destinations().skip(1) {
-            println!("  beside it: {}", dest.display());
+        if let Some(listing) = &p.listing {
+            println!("  beside it: {}", listing.display());
+        }
+        if let Some(credential) = &p.credential {
+            if p.writes_credential {
+                println!(
+                    "  beside it: {} (its own first-boot password)",
+                    credential.display()
+                );
+            } else if credential.symlink_metadata().is_ok() {
+                println!(
+                    "  removes {}: no password of this image is in it",
+                    credential.display()
+                );
+            }
         }
         if p.role.contains_rootfs() {
             println!(
@@ -1126,6 +1271,7 @@ mod tests {
                 .contains_rootfs()
                 .then(|| out.with_extension("rootfs.uapi16")),
             credential: None,
+            writes_credential: false,
         }
     }
 
@@ -1296,13 +1442,19 @@ mod tests {
             .reserve(&dest.with_extension("rootfs.uapi16"))
             .unwrap();
         std::fs::write(&l, b"list").unwrap();
-        let published = staged.commit().unwrap();
+        // A credential document left by an earlier press, beside an image that has none.
+        let stale = dest.with_extension("credentials.toml");
+        std::fs::write(&stale, b"old").unwrap();
+        staged.retire(&stale);
+        let committed = staged.commit().unwrap();
         assert_eq!(
-            published.last().unwrap(),
+            committed.published.last().unwrap(),
             &dest,
             "the image is published last"
         );
         assert_eq!(std::fs::read(&dest).unwrap(), b"whole");
+        assert_eq!(committed.removed, std::slice::from_ref(&stale));
+        assert!(!stale.exists());
     }
 
     /// An output re-assembles when the press adds to its rootfs or draws a fresh identity,
@@ -1329,23 +1481,36 @@ mod tests {
         added.copy(&site, "/etc/site.conf").unwrap();
         assert!(reassembles(ArtifactRole::Combined, &added, &kept));
         assert!(!reassembles(ArtifactRole::Boot, &added, &kept));
-        // A re-assembled output writes a credential beside it; a streamed one does not.
-        let card = Planned::new(
-            ArtifactRole::Combined,
-            tmp.path().join("c.img"),
+        // Every output with a rootfs has the credential name in its set. Only a
+        // re-assembly under a generated password writes it; any other output clears it.
+        let named = Some(tmp.path().join("c.credentials.toml"));
+        let card = |additions, generated| {
+            Planned::new(
+                ArtifactRole::Combined,
+                tmp.path().join("c.img"),
+                additions,
+                &kept,
+                generated,
+            )
+        };
+        for (additions, generated, writes) in [
+            (&added, true, true),
+            (&added, false, false),
+            (&empty, true, false),
+            (&empty, false, false),
+        ] {
+            let p = card(additions, generated);
+            assert_eq!(p.credential, named);
+            assert_eq!(p.writes_credential, writes, "generated {generated}");
+            assert!(p.destinations().any(|d| Some(d) == named.as_deref()));
+        }
+        let boot = Planned::new(
+            ArtifactRole::Boot,
+            tmp.path().join("b.img"),
             &added,
             &kept,
+            true,
         );
-        assert_eq!(
-            card.credential.as_deref(),
-            Some(tmp.path().join("c.credentials.toml").as_path())
-        );
-        let streamed = Planned::new(
-            ArtifactRole::Combined,
-            tmp.path().join("c.img"),
-            &empty,
-            &kept,
-        );
-        assert!(streamed.credential.is_none());
+        assert!(boot.credential.is_none() && !boot.writes_credential);
     }
 }

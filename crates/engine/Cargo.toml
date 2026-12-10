@@ -20,16 +20,17 @@ toml_edit = "0.25"
 thiserror.workspace = true
 sha2.workspace = true
 # RSASSA-PKCS1-v1_5 signing and verification for the vboot kernel partition a press
-# re-signs under a fresh identity (image::vboot). Pure Rust, RustCrypto. Its 0.9 line
-# takes hashes of the older `digest` generation, so vboot states the SHA-256
-# `DigestInfo` header itself rather than deriving it from `sha2`.
-rsa = "0.9.10"
+# re-signs under a fresh identity (image::vboot). Pure Rust, RustCrypto, with
+# constant-time arithmetic. PKCS#1 v1.5 signatures are behind the `pkcs1v15` feature;
+# the defaults add the PKCS#1 DER decoding a `.vbprivk` file holds its key in, and
+# blinding from the system RNG for the private-key operation.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 # Reads the vendored apt keyrings the trust-anchor audit holds to their fingerprint
 # manifests (keyring.rs): their certificates, each primary key's fingerprint, and
 # whether a key is one the bootstrap's signature verifier can use. The same OpenPGP
 # implementation ferroday-cage verifies archive signatures with, so the audit and the
 # verifier read a keyring alike. Safe Rust with no dependencies of its own.
-irongall = "0.1.1"
+irongall = "0.2.1"
 # Pure-Rust image assembly: GPT tables, ext4 formatting, and .xz compression — no
 # C deps. lzma-rust2's `optimization` feature (its only `unsafe`) is left off.
 gpt = "4"
@@ -74,14 +75,14 @@ ruzstd = "0.9"
 # every family it has, APFS and its decoders among them. With this set ferrosys
 # compiles only its own MIT OR Apache-2.0 code, and only the families boot2deb writes
 # and reads.
-ferrosys = { version = "0.7", default-features = false, features = ["ext", "tar", "fat", "dir"] }
+ferrosys = { version = "0.9", default-features = false, features = ["ext", "tar", "fat", "dir"] }
 # Pure-Rust build sandbox (see the engine's sandbox module): enters the
 # target-arch rootfs and runs each package-build command in fresh namespaces
 # with the caller mapped to root, replacing the external `bwrap` binary. The
 # `debian` feature adds the in-process archive provisioner that bootstraps the
 # target suite/arch rootfs (pure Rust: tar extraction + OpenPGP release
 # verification, no external binary, no C dep).
-ferroday-cage = { version = "0.5.1", features = ["debian", "subid"] }
+ferroday-cage = { version = "0.6", features = ["debian", "subid"] }
 # Randomly-named, fail-if-exists staging dirs for the build's intermediate trees,
 # so a local user cannot pre-create and own one.
 tempfile.workspace = true
@@ -96,18 +97,20 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # of the exact pinned commit into the cache. reqwest's rustls takes its cryptography
 # from aws-lc-rs, which builds C with `cc`, and verifies against the host's
 # certificate store.
-gix = { version = "0.90", default-features = false, features = [
+gix = { version = "0.91", default-features = false, features = [
     "sha1",
     "blocking-network-client",
     "blocking-http-transport-reqwest-rust-tls",
     "worktree-mutation",
 ] }
 # Safe syscall wrappers for the engine's direct host calls: the `verify-sources` probe's
-# process-group kill, the build's umask, the overlay's symlink-preserving timestamps,
-# and the `shell` session's standard streams and their starting window size. The
-# session's relay itself is ferroday-cage's. Already in the tree under ferroday-cage
-# and ferrosys with these features on.
-rustix = { version = "1.1", features = ["fs", "process", "termios", "stdio"] }
+# process-group kill, the build's umask, the overlay's symlink-preserving timestamps and
+# extended-attribute strip, and the `shell` session's standard streams and their
+# starting window size. The session's relay itself is ferroday-cage's. Already in the
+# tree under ferroday-cage and ferrosys with these features on. 1.1.6 is the floor: the
+# strip sizes an attribute list with `llistxattr_query`, which starts there, and the
+# list calls before it are unsound on a zero-length buffer (RUSTSEC-2026-0486).
+rustix = { version = "1.1.6", features = ["fs", "process", "termios", "stdio"] }
 # Pure-Rust `sha512crypt` for the image's first-boot `/etc/shadow` entry (see the
 # engine's secret module), replacing a shell-out to the host `openssl passwd -6`.
 # Same RustCrypto family as sha2/sha1, and portable: LibreSSL's `openssl passwd`
@@ -122,7 +125,7 @@ serde_json.workspace = true
 # The same ferroday-cage with its `serde` feature, for tests only: the sandbox record's
 # completeness test reads every key the library's resolved inputs contain through the
 # library's own serialization of them.
-ferroday-cage = { version = "0.5.1", features = ["serde"] }
+ferroday-cage = { version = "0.6", features = ["serde"] }
 
 [lints]
 workspace = true

@@ -29,7 +29,7 @@
 use crate::error::EngineError;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
@@ -48,28 +48,19 @@ const PARAMS_BYTES: usize = 4096;
 /// Montgomery constants, because the firmware's verifier fixes the exponent at F4.
 const PUBLIC_EXPONENT: u32 = 65_537;
 
+/// The smallest modulus a vboot algorithm uses, in bits.
+const MIN_MODULUS_BITS: usize = 1024;
+
 /// The largest modulus a vboot algorithm uses, in bits.
 const MAX_MODULUS_BITS: usize = 8192;
 
-/// The DER `DigestInfo` header a PKCS#1 v1.5 signature over a SHA-256 digest contains
-/// before the digest (RFC 8017 §9.2, note 1): the SHA-256 algorithm identifier, then an
-/// octet string of 32 bytes.
-const SHA256_DIGEST_INFO: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-    0x00, 0x04, 0x20,
-];
-
 /// RSASSA-PKCS1-v1_5 padding for a SHA-256 digest, every vboot signature's.
 ///
-/// Stated with its `DigestInfo` header rather than derived from the hash type, because
-/// `rsa`'s derivation takes a hash of an older `digest` generation than the `sha2`
-/// this crate hashes with. The partitions `futility` packed, which the tests hold this
-/// module to byte for byte, are what pin the header.
+/// The `DigestInfo` header it places before the digest is derived from the hash type.
+/// The partitions `futility` packed, which the tests hold this module to byte for byte,
+/// pin that header.
 fn pkcs1v15_sha256() -> Pkcs1v15Sign {
-    Pkcs1v15Sign {
-        hash_len: Some(32),
-        prefix: Box::new(SHA256_DIGEST_INFO),
-    }
+    Pkcs1v15Sign::new::<Sha256>()
 }
 
 /// The vboot structure version this module reads, for both the keyblock and the
@@ -138,7 +129,7 @@ pub(crate) struct KernelPartition {
     /// The vboot algorithm the keyblock's data key declares.
     algorithm: u64,
     /// The keyblock's data key, which verifies both signatures.
-    data_key: RsaPublicKey,
+    data_key: PublicKey,
     /// The body: the kernel blob, the command line, the parameters, the stub.
     body: Range<usize>,
     /// The command-line area inside the body.
@@ -310,7 +301,7 @@ impl KernelPartition {
                 key.algorithm, self.algorithm
             )));
         }
-        if key.key.n() != self.data_key.n() {
+        if key.key.n_bytes() != self.data_key.n_bytes() {
             return Err(resign_err(
                 "the image's signing key is not the key the kernel was signed with",
             ));
@@ -376,7 +367,7 @@ pub(crate) struct SigningKey {
     /// The vboot algorithm id the file declares.
     algorithm: u64,
     /// The RSA key itself.
-    key: RsaPrivateKey,
+    key: PrivateKey,
 }
 
 impl SigningKey {
@@ -389,7 +380,7 @@ impl SigningKey {
     /// does not decode.
     pub(crate) fn from_vbprivk(bytes: &[u8]) -> Result<Self, EngineError> {
         let algorithm = u64_at(bytes, 0)?;
-        let key = RsaPrivateKey::from_pkcs1_der(&bytes[8..]).map_err(|e| {
+        let key = PrivateKey::from_pkcs1_der(&bytes[8..]).map_err(|e| {
             resign_err(format!(
                 "the signing key does not decode as an RSA key: {e}"
             ))
@@ -410,7 +401,7 @@ impl SigningKey {
 /// The key data is a word count, the Montgomery constant `-1/n[0] mod 2^32`, the modulus
 /// as that many little-endian 32-bit words, then `R^2 mod n` in the same form. Only the
 /// modulus is needed here, because the exponent is fixed.
-fn packed_public_key(data: &[u8], bits: usize) -> Result<RsaPublicKey, EngineError> {
+fn packed_public_key(data: &[u8], bits: usize) -> Result<PublicKey, EngineError> {
     let words = usize::try_from(u32_at(data, 0)?).unwrap_or(usize::MAX);
     if words.checked_mul(32) != Some(bits) {
         return Err(resign_err(format!(
@@ -419,10 +410,11 @@ fn packed_public_key(data: &[u8], bits: usize) -> Result<RsaPublicKey, EngineErr
         )));
     }
     let modulus = within(data, span(8, words * 4)?, "the data key's modulus")?;
-    RsaPublicKey::new_with_max_size(
-        BigUint::from_bytes_le(modulus),
-        BigUint::from(PUBLIC_EXPONENT),
-        MAX_MODULUS_BITS,
+    // A public key's modulus is public, so the variable-time decoding is the right one.
+    PublicKey::new_with_size_limits(
+        BoxedUint::from_le_slice_vartime(modulus),
+        BoxedUint::from(PUBLIC_EXPONENT),
+        MIN_MODULUS_BITS..=MAX_MODULUS_BITS,
     )
     .map_err(|e| resign_err(format!("its data key is not a usable RSA key: {e}")))
 }

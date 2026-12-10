@@ -30,29 +30,60 @@ use crate::blobs::sha256_hex;
 use crate::error::EngineError;
 use boot2deb_core::manifest::{render, Moved, Package};
 use ferroday_cage::provision::debian::Plan;
+use ferroday_cage::provision::digest::Algorithm;
 use std::path::Path;
+
+/// How many offenders [`EngineError::ManifestIncomplete`] names.
+const INCOMPLETE_SAMPLE: usize = 5;
 
 /// Project a resolved plan onto manifest packages, in the plan's own order.
 ///
 /// The plan *is* the installed set, resolved through the same path the provisioner
-/// installs, and it contains each `.deb`'s archive-recorded sha256. A manifest
-/// therefore needs neither a dpkg-status parse nor an in-bootstrap hash hook.
-pub fn packages(plan: &Plan) -> Vec<Package> {
-    plan.packages
+/// installs. It contains the digest each `.deb` is installed against: the SHA-256 the
+/// archive records for it, or a SHA-512 where the archive records that alone. A
+/// manifest therefore needs neither a dpkg-status parse nor an in-bootstrap hash hook.
+///
+/// # Errors
+///
+/// [`EngineError::ManifestIncomplete`] when the archive records no SHA-256 for some
+/// package. A manifest line states a SHA-256, so such a package cannot be pinned by
+/// it. Debian's and Ubuntu's released suites record one for every package.
+pub fn packages(plan: &Plan) -> Result<Vec<Package>, EngineError> {
+    let mut unpinned = Vec::new();
+    let packages = plan
+        .packages
         .iter()
-        .map(|p| Package {
-            name: p.name.clone(),
-            version: p.version.clone(),
-            architecture: p.architecture.clone(),
-            sha256: p.sha256.clone(),
+        .filter_map(|p| {
+            if p.digest.algorithm() != Algorithm::Sha256 {
+                unpinned.push(format!("{} {} {}", p.name, p.version, p.architecture));
+                return None;
+            }
+            Some(Package {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                architecture: p.architecture.clone(),
+                sha256: p.digest.hex().to_string(),
+            })
         })
-        .collect()
+        .collect();
+    if unpinned.is_empty() {
+        Ok(packages)
+    } else {
+        Err(EngineError::ManifestIncomplete {
+            count: unpinned.len(),
+            sample: unpinned
+                .into_iter()
+                .take(INCOMPLETE_SAMPLE)
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+    }
 }
 
 /// Write `plan` as a manifest at `out`, creating the parent directory, and return
 /// the number of packages written.
 pub fn write(header: &str, plan: &Plan, out: &Path) -> Result<usize, EngineError> {
-    let packages = packages(plan);
+    let packages = packages(plan)?;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|s| EngineError::io(parent, s))?;
     }
@@ -110,6 +141,61 @@ pub fn diverged(recorded: &Path, solved: &[Package]) -> Result<Vec<Moved>, Engin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plan document of one archive and the given package stanzas, each a
+    /// `(name, digest field)` pair such as `("bash", "SHA256: …")`.
+    fn plan_of(packages: &[(&str, String)]) -> Plan {
+        let mut document = format!(
+            "Format: ferroday-cage-plan 2\n\
+             Suite: forky\n\
+             Architecture: arm64\n\
+             \n\
+             Archive: 0\n\
+             Mirror: https://deb.debian.org/debian\n\
+             Suite: forky\n\
+             Components: main\n\
+             Release-SHA256: {}\n\
+             Signed-By:\n\
+             Signing-Key:\n",
+            "0".repeat(64)
+        );
+        for (name, digest) in packages {
+            document.push_str(&format!(
+                "\nPackage: {name}\n\
+                 Version: 1\n\
+                 Architecture: arm64\n\
+                 {digest}\n\
+                 Filename: pool/main/{name}_1_arm64.deb\n\
+                 Archive: 0\n"
+            ));
+        }
+        Plan::parse_document(&document).expect("the document is well-formed")
+    }
+
+    #[test]
+    fn a_package_is_pinned_by_the_sha256_its_archive_records() {
+        let sha256 = "ab".repeat(32);
+        let plan = plan_of(&[("bash", format!("SHA256: {sha256}"))]);
+        let packages = packages(&plan).unwrap();
+        assert_eq!(packages, [pkg("bash", "1", &sha256)]);
+    }
+
+    /// A manifest line states a SHA-256, so a package its archive records only a
+    /// SHA-512 for is named as unpinned rather than written under the wrong algorithm.
+    #[test]
+    fn a_package_its_archive_records_no_sha256_for_is_refused_by_name() {
+        let plan = plan_of(&[
+            ("bash", format!("SHA256: {}", "ab".repeat(32))),
+            ("dash", format!("SHA512: {}", "cd".repeat(64))),
+        ]);
+        match packages(&plan) {
+            Err(EngineError::ManifestIncomplete { count, sample }) => {
+                assert_eq!(count, 1);
+                assert_eq!(sample, "dash 1 arm64");
+            }
+            other => panic!("expected ManifestIncomplete, got {other:?}"),
+        }
+    }
 
     #[test]
     fn digest_hashes_file_bytes() {

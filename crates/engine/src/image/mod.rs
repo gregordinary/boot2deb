@@ -6,9 +6,11 @@
 //!
 //! - The ext4 filesystem is formatted in-process by the pure-Rust `ferrosys` formatter,
 //!   straight from the rootfs tar (the `ext4` submodule). Under the `efi` loader the
-//!   tree's `/boot/efi/` subtree is formatted into a FAT32 EFI system partition instead
-//!   (the `esp` submodule).
-//! - The partition table is written in Rust (`gpt`).
+//!   tree's `/boot/efi/` subtree is formatted into a FAT32 EFI system partition instead.
+//!   Under `rpi-firmware` its `/boot/firmware/` subtree becomes the GPU firmware's boot
+//!   volume (the `bootvol` submodule).
+//! - The partition table is written in Rust: a GPT (`gpt`), or the MBR a Raspberry Pi
+//!   boot ROM reads (`mbr`).
 //! - The boot payload is placed by seek+write.
 //! - The result is compressed with pure-Rust encoders, `.xz` via `lzma-rust2` and `.gz`
 //!   via `flate2` ([`ImageCompression`]).
@@ -21,6 +23,8 @@
 //! outside any partition. Under `depthcharge` it is one vboot-signed kernel FIT that
 //! `depthchargectl` built *inside the rootfs*. This node reads that back out of the
 //! tarball and places it in a ChromeOS kernel partition (the `depthcharge` submodule).
+//! Under `rpi-firmware` there is no payload outside the partitions: the GPU firmware
+//! and everything it loads are files on the boot volume.
 //!
 //! Two layouts, selected by the resolved [`Layout`]:
 //!
@@ -31,17 +35,20 @@
 //!   Only `rockchip-rkbin` has a bootloader to split off, and resolution rejects the
 //!   combination for any method that does not.
 
+mod bootvol;
 mod depthcharge;
-mod esp;
 mod ext4;
 pub mod files;
 mod geometry;
 mod gpt;
 pub(crate) mod gptread;
 pub mod inspect;
+mod mbr;
+pub(crate) mod table;
 pub(crate) mod vboot;
 
 pub use ext4::ROOTFS_FS_KIND;
+pub use table::{PartUuid, PartUuids};
 
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
@@ -54,7 +61,7 @@ use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::FilesystemProvenance;
 use boot2deb_core::size::{parse_image_size, ImageSize};
 use boot2deb_core::{ImageBuild, ResolvedBuild};
-use geometry::{BootGeometry, EspRegion, Geometry};
+use geometry::{BootGeometry, Geometry, VolumeRegion};
 use lzma_rust2::{XzOptions, XzWriterMt};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -171,6 +178,9 @@ pub enum BootPayload<'a> {
     /// rootfs*, so the image node reads it out of the rootfs tarball (see the
     /// `depthcharge` submodule for why that is the right place for it to be built).
     Depthcharge,
+    /// `rpi-firmware`: nothing outside the partitions. The GPU firmware, and the kernel
+    /// it loads, are files the rootfs tree holds under the boot volume's mount point.
+    RpiFirmware,
 }
 
 /// Filesystem inputs for the image node.
@@ -240,15 +250,15 @@ pub struct ImageIdentity {
     pub disk_guid: Uuid,
     /// The rootfs partition's GUID — its **PARTUUID**.
     pub rootfs_partuuid: Uuid,
-    /// The seed partition's GUID. Its leading four bytes double as the seed
-    /// FAT's volume serial, so the volume needs no identity source of its own.
-    /// A `--seed-only` rewrite (which reads the GUID back off the GPT)
-    /// reproduces the same serial.
+    /// The seed partition's GUID under a GPT. The seed FAT's volume serial comes off
+    /// the partition's PARTUUID ([`PartUuid::volume_id`]), so the volume needs no
+    /// identity source of its own. A rewrite that reads the table back reproduces the
+    /// same serial.
     pub seed_partuuid: Uuid,
-    /// The EFI system partition's GUID, its **PARTUUID**, which the rootfs's
-    /// `/etc/fstab` mounts it by. Its leading four bytes double as the FAT volume's
-    /// serial, as the seed's do. Unused under a loader with no partition.
-    pub esp_partuuid: Uuid,
+    /// The boot volume's GUID under a GPT, its **PARTUUID**, which the rootfs's
+    /// `/etc/fstab` mounts it by. Its FAT serial comes off the PARTUUID, as the seed's
+    /// does. Unused under an image with no boot volume.
+    pub boot_volume_partuuid: Uuid,
     /// The ChromeOS kernel slots' partition GUIDs, in on-disk order. Unused under a
     /// boot method that writes no kernel partition.
     ///
@@ -274,7 +284,7 @@ impl ImageIdentity {
             disk_guid: derive_uuid(seed, device, "gpt-disk"),
             rootfs_partuuid: derive_uuid(seed, device, "gpt-partition"),
             seed_partuuid: derive_uuid(seed, device, "gpt-seed-partition"),
-            esp_partuuid: derive_uuid(seed, device, "gpt-esp-partition"),
+            boot_volume_partuuid: derive_uuid(seed, device, "gpt-boot-volume-partition"),
             // A distinct domain per slot, so the slots never collide with each other
             // (see the field's own note on why that matters), while each stays a pure
             // function of the seed.
@@ -300,30 +310,22 @@ impl ImageIdentity {
         Ok(Self::derive(&seed, device))
     }
 
-    /// The seed FAT's volume serial: the [`seed_partuuid`](Self::seed_partuuid)'s
-    /// leading four bytes, read the way `flash --seed-only` re-derives it from
-    /// the GPT it finds on the medium.
+    /// The MBR disk signature, under an image whose boot method writes an MBR: the
+    /// [`disk_guid`](Self::disk_guid)'s first four bytes that are not all zero. Every
+    /// partition's PARTUUID begins with it ([`PartUuid::Mbr`]), so a fresh identity
+    /// gives every partition a fresh PARTUUID.
+    ///
+    /// Never zero: a disk whose signature is zero has no PARTUUIDs a kernel can tell
+    /// from another unsigned disk's.
     #[must_use]
-    pub fn seed_volume_id(&self) -> u32 {
-        volume_id(self.seed_partuuid)
+    pub fn mbr_signature(&self) -> u32 {
+        let (words, _) = self.disk_guid.as_bytes().as_chunks::<4>();
+        words
+            .iter()
+            .map(|&word| u32::from_le_bytes(word))
+            .find(|&signature| signature != 0)
+            .unwrap_or(1)
     }
-
-    /// The EFI system partition FAT's volume serial: the
-    /// [`esp_partuuid`](Self::esp_partuuid)'s leading four bytes. The volume therefore
-    /// needs no identity source of its own, and a fresh identity gives it a fresh serial.
-    #[must_use]
-    pub fn esp_volume_id(&self) -> u32 {
-        volume_id(self.esp_partuuid)
-    }
-}
-
-/// A FAT volume serial taken from a partition GUID's leading four bytes.
-fn volume_id(guid: Uuid) -> u32 {
-    u32::from_le_bytes(
-        guid.as_bytes()[..4]
-            .try_into()
-            .expect("a UUID has 16 bytes"),
-    )
 }
 
 /// The image artifact(s) produced, per the resolved [`Layout`].
@@ -377,12 +379,13 @@ pub struct ImageArtifacts {
     /// again. They are the containers the run's `--compress` did not ask for, and the
     /// images of the other layout. Left in place, each would read as current.
     pub retired: Vec<PathBuf>,
-    /// The per-image first-boot password spliced into the image's account
-    /// ([`ResolvedImage::user`](boot2deb_core::ResolvedImage::user)). It is unique per
-    /// build, and expired so it must be changed at first login. The caller writes it to
-    /// the image's private credential document ([`boot2deb_core::credential`]) and to
-    /// nothing else.
-    pub password: String,
+    /// The first-boot password this run drew and spliced into the image's account
+    /// ([`ResolvedImage::user`](boot2deb_core::ResolvedImage::user)), unique per build.
+    /// The caller writes it to the image's private credential document
+    /// ([`boot2deb_core::credential`]) and to nothing else. `None` when the config
+    /// supplies the password's hash: the build never sees that plaintext, and the image
+    /// has no credential document.
+    pub password: Option<String>,
     /// The checks the rootfs filesystem passed before it shipped, in the order they
     /// ran. Reported rather than re-probed by the caller. One of them is present only
     /// where the build host has `e2fsprogs`, so the record has to come from the
@@ -397,7 +400,8 @@ pub struct ImageArtifacts {
     pub rootfs_filesystem: FilesystemProvenance,
     /// The rootfs file manifest, `<stem>.rootfs.uapi16`: every file the formatted rootfs
     /// holds, read back from the filesystem after the scan passed it ([`files`]). It
-    /// contains the spliced `/etc/shadow`, so it is as unique to this image as the image.
+    /// contains the spliced `/etc/shadow`, so under a generated password it is as unique
+    /// to this image as the image.
     pub files_manifest: PathBuf,
     /// The whole-disk size this build laid out, in bytes.
     ///
@@ -409,7 +413,7 @@ pub struct ImageArtifacts {
 }
 
 /// What the rootfs names of the partitions this node will write for `ib` under
-/// `identity`: their identifiers, and the rootfs partition's GPT entry number.
+/// `identity`: their identifiers, and the rootfs partition's entry number.
 ///
 /// The rootfs node takes these as inputs ([`crate::rootfs::RootfsOptions::partitions`])
 /// because files in the tree name the partitions before they exist. They come from the
@@ -422,13 +426,28 @@ pub fn partitions(
     ib: ImageBuild,
     identity: &ImageIdentity,
 ) -> Result<crate::rootfs::Partitions, EngineError> {
-    let region = geometry::BootRegion::resolve(&ib.build.boot, esp::esp_bytes(ib.image)?)?;
+    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    let ids = table::part_uuids(&region, identity);
     Ok(crate::rootfs::Partitions {
-        rootfs_partuuid: identity.rootfs_partuuid,
+        rootfs_partuuid: ids.rootfs,
         rootfs_fs_uuid: identity.ext4_uuid,
         rootfs_index: region.rootfs_index(),
-        esp_partuuid: region.esp.map(|_| identity.esp_partuuid),
+        boot_volume: region
+            .volume
+            .zip(ids.boot_volume)
+            .map(|(v, id)| (v.kind, id)),
     })
+}
+
+/// The PARTUUIDs this node gives the partitions of `ib`'s image under `identity`. They
+/// are GUIDs under a GPT, and the disk signature with each entry's number under an MBR.
+///
+/// # Errors
+///
+/// [`EngineError::ImageGeometry`] when the boot region does not resolve.
+pub fn part_uuids(ib: ImageBuild, identity: &ImageIdentity) -> Result<PartUuids, EngineError> {
+    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    Ok(table::part_uuids(&region, identity))
 }
 
 /// Validate the resolved build's image geometry (offsets, size, GPT/rootfs fit)
@@ -444,21 +463,21 @@ pub fn partitions(
 /// A u-boot deliverable has neither a size nor a rootfs, so only the boot region is
 /// resolved. That is the whole of the disk it writes.
 ///
-/// Under the `efi` loader the EFI system partition's size is checked here too. It has
-/// to plan as a conformant FAT32 volume, which only the formatter can say.
+/// The boot volume's size is checked here too, where the image has one. It has to plan
+/// as a conformant FAT32 volume, which only the formatter can say.
 pub fn validate_geometry(build: &ResolvedBuild) -> Result<(), EngineError> {
-    let Some(image) = build.image.as_ref() else {
+    let Some(ib) = build.as_image() else {
         return geometry::BootRegion::resolve(&build.boot, None).map(|_| ());
     };
-    let esp_bytes = esp::esp_bytes(image)?;
-    if let Some(bytes) = esp_bytes {
-        esp::check_size(bytes)?;
+    let volume = bootvol::volume(ib)?;
+    if let Some((kind, bytes)) = volume {
+        bootvol::check_size(kind, bytes)?;
     }
-    match parse_image_size(&image.image_size)? {
-        ImageSize::Fixed(total) => Geometry::resolve(&build.boot, esp_bytes, total).map(|_| ()),
+    match parse_image_size(&ib.image.image_size)? {
+        ImageSize::Fixed(total) => Geometry::resolve(&build.boot, volume, total).map(|_| ()),
         ImageSize::Fit(slack) => {
-            geometry::fit_slack(&image.image_size, slack)?;
-            geometry::BootRegion::resolve(&build.boot, esp_bytes).map(|_| ())
+            geometry::fit_slack(&ib.image.image_size, slack)?;
+            geometry::BootRegion::resolve(&build.boot, volume).map(|_| ())
         }
     }
 }
@@ -508,10 +527,11 @@ pub fn build_image(
     // rest of the layout answers to the filesystem rather than the other way round: the
     // format decides how large the rootfs is, and the disk is then sized to contain it. The
     // boot region is the half that is the same either way, and it is the half the payload
-    // check below asks about. The EFI system partition is in it: its size is the loader's,
-    // not the filesystem's.
-    let esp_bytes = esp::esp_bytes(image)?;
-    let region = geometry::BootRegion::resolve(&build.boot, esp_bytes)?;
+    // check below asks about. The boot volume is in it: its size is the loader's or the
+    // boot method's, not the filesystem's.
+    let volume = bootvol::volume(ib)?;
+    let region = geometry::BootRegion::resolve(&build.boot, volume)?;
+    let ids = table::part_uuids(&region, &opts.identity);
     std::fs::create_dir_all(opts.out_dir).map_err(|s| EngineError::io(opts.out_dir, s))?;
     std::fs::create_dir_all(opts.work_dir).map_err(|s| EngineError::io(opts.work_dir, s))?;
 
@@ -530,7 +550,7 @@ pub fn build_image(
             ));
             Some(kpart)
         }
-        BootPayload::RockchipRkbin { .. } => None,
+        BootPayload::RockchipRkbin { .. } | BootPayload::RpiFirmware => None,
     };
 
     // The payload must fit the space it was given — checked before the expensive
@@ -539,18 +559,16 @@ pub fn build_image(
     let payloads = boot_payloads(&opts.boot, kpart.as_deref())?;
     region.check_payload_fit(&payloads)?;
 
-    // The per-image first-boot password: generated here so the shared,
-    // cacheable rootfs tarball stays password-free (the account is locked in it)
-    // and each built image gets its own credential — spliced into the staged
-    // `/etc/shadow` before formatting, not surgically into the tar. Its length is the
-    // resolved config's, already bounded there.
-    let password = crate::secret::generate_password(image.first_boot_password_length as usize)?;
-    let password_hash = crate::secret::crypt_password(&password)?;
+    // The first-boot password: settled here so the shared, cacheable rootfs tarball
+    // stays password-free (the account is locked in it) and each built image gets its
+    // own generated credential, or the operator's supplied hash. It is spliced into the
+    // staged `/etc/shadow` before formatting, not surgically into the tar.
+    let secret = crate::secret::first_boot_secret(&image.first_boot_password)?;
 
-    // The tree both filesystems are formatted from. Under the efi loader the ESP's
+    // The tree both filesystems are formatted from. Where the image has a boot volume its
     // subtree comes off it first, so the rootfs keeps only the empty mount point.
     let mut tree = ext4::read_tree(opts.rootfs_tar, None, &step)?;
-    let esp_tree = split_esp(ib, &mut tree, &region, &step)?;
+    let volume_tree = split_volume(ib, &mut tree, &region, &step)?;
 
     // The ext4 rootfs partition is identical across layouts — build it once. An authored
     // size lays out the disk first and formats into the partition it leaves; a fitted one
@@ -560,7 +578,7 @@ pub fn build_image(
     let ext4 = opts.work_dir.join("rootfs.ext4");
     let (geom, rootfs_size) = match size {
         ImageSize::Fixed(total) => {
-            let geom = Geometry::resolve(&build.boot, esp_bytes, total)?;
+            let geom = Geometry::resolve(&build.boot, volume, total)?;
             let rootfs_size = ext4::RootfsSize::Exact(geom.rootfs_bytes);
             (Some(geom), rootfs_size)
         }
@@ -577,14 +595,15 @@ pub fn build_image(
         opts.identity.ext4_uuid,
         ext4::FirstBoot {
             user: &image.user,
-            password_hash: &password_hash,
+            password_hash: &secret.hash,
+            expire: image.first_boot_password.expire,
         },
         &step,
     )?;
-    let esp_image = format_esp(
-        esp_tree,
-        &opts.work_dir.join("esp.fat"),
-        &opts.identity,
+    let volume_image = format_volume(
+        volume_tree,
+        &opts.work_dir.join("boot-volume.fat"),
+        &ids,
         rootfs_fs.time_secs,
         &step,
     )?;
@@ -595,7 +614,7 @@ pub fn build_image(
     let geom = match geom {
         Some(geom) => geom,
         None => {
-            let geom = Geometry::around_rootfs(&build.boot, esp_bytes, rootfs_fs.size_bytes)?;
+            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs_fs.size_bytes)?;
             step.log(format!(
                 "sized the image to its contents: {} bytes on disk",
                 geom.total_size
@@ -611,9 +630,9 @@ pub fn build_image(
     // function of the lock.
     let seed_image = crate::press::seed::partition_image(
         &crate::press::seed::SeedKeys::default(),
-        opts.identity.seed_volume_id(),
+        ids.seed.volume_id(),
         rootfs_fs.time_secs,
-        u32::try_from(geom.seed_off / geometry::SECTOR).unwrap_or(0),
+        u32::try_from(geom.region.seed_off / geometry::SECTOR).unwrap_or(0),
     )?;
 
     let output = match build.layout {
@@ -625,7 +644,7 @@ pub fn build_image(
                 &DiskContents {
                     ext4: &ext4,
                     seed_image: &seed_image,
-                    esp: esp_image.as_deref(),
+                    volume: volume_image.as_deref(),
                     kpart: kpart.as_deref(),
                 },
                 Some(&opts.boot),
@@ -665,7 +684,7 @@ pub fn build_image(
                 &DiskContents {
                     ext4: &ext4,
                     seed_image: &seed_image,
-                    esp: esp_image.as_deref(),
+                    volume: volume_image.as_deref(),
                     kpart: None,
                 },
                 None,
@@ -750,7 +769,7 @@ pub fn build_image(
         raw_removed,
         disks,
         retired,
-        password,
+        password: secret.password,
         rootfs_verified_with: rootfs_fs.verified_with,
         rootfs_filesystem: rootfs_fs.provenance,
         files_manifest,
@@ -873,8 +892,9 @@ pub struct PressedImage {
     /// re-assembly runs the same per-image credential step a build does. The caller
     /// writes it to the pressed image's private credential document
     /// ([`boot2deb_core::credential`]). The recipe's provenance manifest still
-    /// describes the build's artifact, not this derivative.
-    pub password: String,
+    /// describes the build's artifact, not this derivative. `None` when the config
+    /// supplies the password's hash, which the press splices as the build does.
+    pub password: Option<String>,
     /// The whole-disk size this press laid out, in bytes. Under a fitted
     /// `image_size` it grows with the additions.
     pub image_bytes: u64,
@@ -927,14 +947,15 @@ pub fn press_image(
         }
     };
     let size = parse_image_size(&image.image_size)?;
-    let esp_bytes = esp::esp_bytes(image)?;
-    let region = geometry::BootRegion::resolve(&build.boot, esp_bytes)?;
+    let volume = bootvol::volume(ib)?;
+    let region = geometry::BootRegion::resolve(&build.boot, volume)?;
     std::fs::create_dir_all(opts.work_dir).map_err(|s| EngineError::io(opts.work_dir, s))?;
     if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|s| EngineError::io(parent, s))?;
     }
 
     let identity = opts.identity.pressed();
+    let ids = table::part_uuids(&region, &identity);
     // The boot payload, exactly as the image node resolves it: a combined press
     // places it, and under depthcharge that means taking the signed kernel out
     // of the rootfs tarball and holding it to this identity's root PARTUUID. The
@@ -955,7 +976,7 @@ pub fn press_image(
             depthcharge::verify_kpart(&kpart, identity.rootfs_partuuid)?;
             Some(kpart)
         }
-        (true, Some(BootPayload::RockchipRkbin { .. })) => None,
+        (true, Some(BootPayload::RockchipRkbin { .. } | BootPayload::RpiFirmware)) => None,
         (true, None) => {
             return Err(EngineError::StageNotApplicable {
                 stage: "press (re-assembly)",
@@ -976,7 +997,11 @@ pub fn press_image(
     let rekey = match opts.identity {
         PressIdentity::Built(_) => None,
         PressIdentity::Fresh { built, fresh } => {
-            let rekey = TreeRekey::new(built, fresh, image);
+            let rekey = TreeRekey::new(
+                ib,
+                (built, table::part_uuids(&region, &built)),
+                (fresh, ids),
+            );
             Some(match &kpart {
                 Some(kpart) => rekey.with_kpart(depthcharge::tree_path(kpart), kpart.clone()),
                 None => rekey,
@@ -984,15 +1009,15 @@ pub fn press_image(
         }
     };
 
-    // A fresh per-unit credential: the kept rootfs tar has the account locked
-    // (the build's password was spliced into the build's image, not the tar),
-    // so a pressed image gets its own, surfaced by the caller.
-    let password = crate::secret::generate_password(image.first_boot_password_length as usize)?;
-    let password_hash = crate::secret::crypt_password(&password)?;
+    // A per-unit credential: the kept rootfs tar has the account locked (the build's
+    // password was spliced into the build's image, not the tar), so a pressed image
+    // gets its own generated password, surfaced by the caller, or the supplied hash the
+    // recipe resolves to now.
+    let secret = crate::secret::first_boot_secret(&image.first_boot_password)?;
 
     // The pressed tree, rekeyed and with the additions merged, before anything is split
-    // off it: an addition under the ESP's mount point lands on the partition, and the
-    // rekey's check has seen every file the firmware will read.
+    // off it: an addition under the boot volume's mount point lands on the partition, and
+    // the rekey's check has seen every file the firmware will read.
     let mut tree = ext4::read_tree(
         opts.rootfs_tar,
         Some(ext4::PressTree {
@@ -1001,12 +1026,12 @@ pub fn press_image(
         }),
         &step,
     )?;
-    let esp_tree = split_esp(ib, &mut tree, &region, &step)?;
+    let volume_tree = split_volume(ib, &mut tree, &region, &step)?;
 
     let ext4 = opts.work_dir.join("press-rootfs.ext4");
     let (geom, rootfs_size) = match size {
         ImageSize::Fixed(total) => {
-            let geom = Geometry::resolve(&build.boot, esp_bytes, total)?;
+            let geom = Geometry::resolve(&build.boot, volume, total)?;
             let rootfs_size = ext4::RootfsSize::Exact(geom.rootfs_bytes);
             (Some(geom), rootfs_size)
         }
@@ -1023,18 +1048,19 @@ pub fn press_image(
         identity.ext4_uuid,
         ext4::FirstBoot {
             user: &image.user,
-            password_hash: &password_hash,
+            password_hash: &secret.hash,
+            expire: image.first_boot_password.expire,
         },
         &step,
     )?;
-    let esp_path = opts.work_dir.join("press-esp.fat");
-    let esp_image = format_esp(esp_tree, &esp_path, &identity, rootfs_fs.time_secs, &step)?;
+    let volume_path = opts.work_dir.join("press-boot-volume.fat");
+    let volume_image = format_volume(volume_tree, &volume_path, &ids, rootfs_fs.time_secs, &step)?;
     let files_manifest = opts.files_manifest.to_path_buf();
     files::write_manifest(&ext4, &files_manifest, &step)?;
     let geom = match geom {
         Some(geom) => geom,
         None => {
-            let geom = Geometry::around_rootfs(&build.boot, esp_bytes, rootfs_fs.size_bytes)?;
+            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs_fs.size_bytes)?;
             step.log(format!(
                 "sized the pressed image to its contents: {} bytes on disk",
                 geom.total_size
@@ -1047,9 +1073,9 @@ pub fn press_image(
     // caller personalizes it afterwards where keys were named.
     let seed_image = crate::press::seed::partition_image(
         &crate::press::seed::SeedKeys::default(),
-        identity.seed_volume_id(),
+        ids.seed.volume_id(),
         rootfs_fs.time_secs,
-        u32::try_from(geom.seed_off / geometry::SECTOR).unwrap_or(0),
+        u32::try_from(geom.region.seed_off / geometry::SECTOR).unwrap_or(0),
     )?;
     assemble_disk(
         opts.output,
@@ -1057,7 +1083,7 @@ pub fn press_image(
         &DiskContents {
             ext4: &ext4,
             seed_image: &seed_image,
-            esp: esp_image.as_deref(),
+            volume: volume_image.as_deref(),
             kpart: kpart.as_deref(),
         },
         opts.boot.as_ref().filter(|_| with_boot),
@@ -1068,8 +1094,8 @@ pub fn press_image(
     // The scratch filesystems are press-local; a build's are kept for stage reuse, but a
     // press leaves nothing behind except its output.
     std::fs::remove_file(&ext4).map_err(|s| EngineError::io(&ext4, s))?;
-    if esp_image.is_some() {
-        std::fs::remove_file(&esp_path).map_err(|s| EngineError::io(&esp_path, s))?;
+    if volume_image.is_some() {
+        std::fs::remove_file(&volume_path).map_err(|s| EngineError::io(&volume_path, s))?;
     }
     step.log(format!(
         "pressed {} ({} bytes)",
@@ -1078,7 +1104,7 @@ pub fn press_image(
     ));
     step.finish();
     Ok(PressedImage {
-        password,
+        password: secret.password,
         image_bytes: geom.total_size,
         files_manifest,
     })
@@ -1108,46 +1134,48 @@ fn boot_payloads<'a>(
             stage: "image",
             why: "the signed kernel partition was not extracted from the rootfs",
         }),
+        (BootPayload::RpiFirmware, _) => Ok(Vec::new()),
     }
 }
 
-/// Split the EFI system partition's subtree off `tree` under the `efi` loader, with the
-/// partition the geometry placed it in. `None` under a loader with no partition.
-fn split_esp(
+/// Split the boot volume's subtree off `tree`, with the partition the geometry placed it
+/// in. `None` when the image has no boot volume.
+fn split_volume(
     ib: ImageBuild,
     tree: &mut Vec<ferrosys::SourceEntry>,
     region: &geometry::BootRegion,
     step: &Step,
-) -> Result<Option<(Vec<ferrosys::SourceEntry>, EspRegion)>, EngineError> {
-    let Some(efi) = ib.image.loader.as_ref().and_then(|l| l.efi()) else {
+) -> Result<Option<(Vec<ferrosys::SourceEntry>, VolumeRegion)>, EngineError> {
+    let Some(partition) = region.volume else {
         return Ok(None);
     };
-    let partition = region.esp.ok_or_else(|| EngineError::ImageGeometry {
-        detail: "the efi loader resolved, but the geometry placed no EFI system partition".into(),
-    })?;
-    let esp_tree = esp::split_tree(tree, efi, step)?;
-    Ok(Some((esp_tree, partition)))
+    let volume_tree = bootvol::split_tree(tree, ib, partition.kind, step)?;
+    Ok(Some((volume_tree, partition)))
 }
 
-/// Format the ESP tree [`split_esp`] returned into `dest`, returning the file the disk
-/// assembly splices, or `None` under a loader with no partition. The serial is the
-/// identity's and the label time the rootfs's own, so the volume is a function of the
-/// lock as the rootfs is.
-fn format_esp(
-    split: Option<(Vec<ferrosys::SourceEntry>, EspRegion)>,
+/// Format the boot volume's tree [`split_volume`] returned into `dest`, returning the
+/// file the disk assembly splices, or `None` when the image has no boot volume. The
+/// serial comes off the partition's PARTUUID in `ids` and the label time is the rootfs's
+/// own, so the volume is a function of the lock as the rootfs is.
+fn format_volume(
+    split: Option<(Vec<ferrosys::SourceEntry>, VolumeRegion)>,
     dest: &Path,
-    identity: &ImageIdentity,
+    ids: &PartUuids,
     time_secs: i64,
     step: &Step,
 ) -> Result<Option<PathBuf>, EngineError> {
     let Some((tree, partition)) = split else {
         return Ok(None);
     };
-    esp::format(
+    let id = ids.boot_volume.ok_or_else(|| EngineError::ImageGeometry {
+        detail: "the geometry placed a boot volume the image's PARTUUIDs do not name".into(),
+    })?;
+    bootvol::format(
         dest,
         tree,
+        partition.kind,
         partition.bytes,
-        identity.esp_volume_id(),
+        id.volume_id(),
         time_secs,
         partition.first_lba(),
         step,
@@ -1163,16 +1191,16 @@ struct DiskContents<'a> {
     ext4: &'a Path,
     /// The seed partition's whole content, spliced at the seed offset.
     seed_image: &'a [u8],
-    /// The EFI system partition's FAT image, under the `efi` loader, spliced at the
-    /// partition offset.
-    esp: Option<&'a Path>,
+    /// The boot volume's FAT image, where the image has one, spliced at the partition
+    /// offset.
+    volume: Option<&'a Path>,
     /// The signed kernel partition, under `depthcharge` with a boot payload.
     kpart: Option<&'a Path>,
 }
 
-/// Write a whole-disk image: a full-size file, the GPT table, the rootfs ext4
-/// filesystem and seed partition spliced at their offsets, and — when `boot` is
-/// given — the boot method's payload. Shared by combined (with the boot
+/// Write a whole-disk image: a full-size file, the partition table, the rootfs ext4
+/// filesystem, the seed partition and any boot volume spliced at their offsets, and —
+/// when `boot` is given — the boot method's payload. Shared by combined (with the boot
 /// payload), the split rootfs image (without), and a press re-assembly (either).
 fn assemble_disk(
     image: &Path,
@@ -1185,23 +1213,23 @@ fn assemble_disk(
 ) -> Result<(), EngineError> {
     let kpart = contents.kpart;
     create_sized_image(image, geom.total_size)?;
-    gpt::write_table(image, geom, rootfs_label, identity)?;
-    splice_bytes(image, geom.seed_off, contents.seed_image)?;
-    match (geom.esp, contents.esp) {
-        (Some(partition), Some(esp)) => splice_file(image, partition.offset, esp)?,
+    table::write(image, geom, rootfs_label, identity)?;
+    splice_bytes(image, geom.region.seed_off, contents.seed_image)?;
+    match (geom.region.volume, contents.volume) {
+        (Some(partition), Some(volume)) => splice_file(image, partition.offset, volume)?,
         (None, None) => {}
-        // Both come from the same resolved loader, so they cannot disagree — but a table
-        // with a partition and nothing in it is a board that finds no loader.
+        // Both come from the same resolved boot, so they cannot disagree — but a table
+        // with a partition and nothing in it is a board that finds nothing to boot.
         _ => {
             return Err(EngineError::StageNotApplicable {
                 stage: "image",
-                why: "the EFI system partition's table entry and its filesystem disagree",
+                why: "the boot volume's table entry and its filesystem disagree",
             })
         }
     }
-    splice_file(image, geom.rootfs_off, contents.ext4)?;
+    splice_file(image, geom.region.rootfs_off, contents.ext4)?;
     if let Some(boot) = boot {
-        match (&geom.boot, boot) {
+        match (&geom.region.boot, boot) {
             (
                 BootGeometry::RawGap {
                     idbloader_off,
@@ -1233,6 +1261,8 @@ fn assemble_disk(
                 })?;
                 splice_file(image, payload.offset, kpart)?;
             }
+            // Everything the firmware reads is on the boot volume, already spliced.
+            (BootGeometry::Volume, BootPayload::RpiFirmware) => {}
             // The geometry and the payload both come from the same resolved boot
             // method, so they cannot disagree — but they are separate values, and a
             // mismatch would write a bootloader into a kernel partition.
@@ -1245,11 +1275,11 @@ fn assemble_disk(
         }
     }
     step.log(format!(
-        "laid GPT + {}rootfs partition{} into {}",
-        if geom.esp.is_some() {
-            "EFI system partition + "
-        } else {
-            ""
+        "laid {} + {}rootfs partition{} into {}",
+        geom.region.table,
+        match geom.region.volume {
+            Some(v) => format!("{} + ", v.kind.describe()),
+            None => String::new(),
         },
         if boot.is_some() {
             " + boot payload"
@@ -1851,7 +1881,7 @@ mod tests {
             &sink,
         )
         .unwrap();
-        assert!(!pressed.password.is_empty());
+        assert!(pressed.password.as_deref().is_some_and(|p| !p.is_empty()));
         assert_eq!(
             std::fs::metadata(&pressed_path).unwrap().len(),
             pressed.image_bytes
@@ -1868,7 +1898,7 @@ mod tests {
             let raw = inspect::RawImage::open(path, tmp.path()).unwrap();
             let part = inspect::read_table(&raw)
                 .unwrap()
-                .by_guid(&raw, identity.rootfs_partuuid)
+                .by_partuuid(&raw, &PartUuid::Gpt(identity.rootfs_partuuid))
                 .unwrap();
             let file = std::fs::File::open(path).unwrap();
             let mut reader =
@@ -1985,6 +2015,70 @@ mod tests {
         );
     }
 
+    /// A supplied hash is spliced as given, with aging off when the config says the
+    /// password stands, and nothing is drawn: two images of one point hold the same
+    /// `/etc/shadow`, and no plaintext comes back for a credential document.
+    #[test]
+    fn a_supplied_hash_is_spliced_as_given_and_is_the_same_in_every_image() {
+        use boot2deb_core::crypthash::CryptHash;
+        use boot2deb_core::model::{FirstBootPassword, PasswordSource};
+        const HASH: &str =
+            "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
+
+        if !require_host_tools(&["tar"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs_tar = tmp.path().join("rootfs.tar");
+        make_rootfs_tar(tmp.path(), &rootfs_tar);
+        let idb = tmp.path().join("idbloader.img");
+        let itb = tmp.path().join("u-boot.itb");
+        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
+        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
+        let mut build = small_rk1_build("fit+20%");
+        build.image.as_mut().unwrap().first_boot_password = FirstBootPassword {
+            source: PasswordSource::Supplied {
+                hash: CryptHash::parse(HASH).unwrap(),
+            },
+            expire: false,
+        };
+        let sink = |_: crate::event::Event| {};
+
+        let mut shadows = Vec::new();
+        for run in ["first", "second"] {
+            let arts = build_image(
+                pair_of(&build),
+                &ImageOptions {
+                    rootfs_tar: &rootfs_tar,
+                    boot: BootPayload::RockchipRkbin {
+                        idbloader: &idb,
+                        uboot_itb: &itb,
+                    },
+                    out_dir: &tmp.path().join(run),
+                    stem: "turing-rk1-forky",
+                    work_dir: &tmp.path().join(format!("work-{run}")),
+                    rootfs_label: "rootfs",
+                    identity: ImageIdentity::derive("test-seed", "turing-rk1"),
+                    compress: &[],
+                    keep_raw: false,
+                    jobs: None,
+                },
+                &sink,
+            )
+            .unwrap();
+            assert!(arts.password.is_none(), "a supplied build drew a password");
+            let ImageOutput::Combined { image } = &arts.output else {
+                panic!("expected combined, got {:?}", arts.output)
+            };
+            shadows.push(read_back_rootfs(image, b"/etc/shadow").1);
+        }
+        assert_eq!(shadows[0], shadows[1]);
+        let shadow = String::from_utf8(shadows.remove(0)).unwrap();
+        let line = format!("debian:{HASH}::0:99999:7:::");
+        assert!(shadow.lines().any(|l| l == line), "{shadow}");
+        assert!(shadow.contains("root:*:19000:0:99999:7:::"), "{shadow}");
+    }
+
     #[test]
     fn a_fresh_identity_is_drawn_per_call_and_keeps_its_slots_distinct() {
         let a = ImageIdentity::fresh("asus-c201").unwrap();
@@ -2085,7 +2179,7 @@ mod tests {
                 .iter()
                 .find(|e| e.name == name)
                 .unwrap()
-                .part_guid
+                .partuuid
                 .clone()
         };
         assert_eq!(guid("rootfs"), root(&fresh));
@@ -2449,14 +2543,16 @@ mod tests {
 
         let table = crate::press::verify::read_back_table(image).unwrap();
         let names: Vec<&str> = table.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["b2d-seed", esp::ESP_PARTLABEL, "rootfs"]);
+        assert_eq!(names, ["b2d-seed", bootvol::ESP_PARTLABEL, "rootfs"]);
         let esp_entry = &table[1];
         assert_eq!(esp_entry.first_lba, 16 * 1024 * 1024 / 512);
         assert_eq!(esp_entry.flags, 1 << 2, "the ESP is the bootable partition");
-        assert_eq!(
-            esp_entry.part_guid,
-            opts.identity.esp_partuuid.hyphenated().to_string()
-        );
+        let esp_id = part_uuids(pair_of(&build), &opts.identity)
+            .unwrap()
+            .boot_volume
+            .expect("the efi loader gives the ESP a PARTUUID");
+        assert_eq!(esp_id, PartUuid::Gpt(opts.identity.boot_volume_partuuid));
+        assert_eq!(esp_entry.partuuid, esp_id.to_string());
         assert_eq!(table[2].first_lba, 144 * 1024 * 1024 / 512);
         assert_eq!(table[2].flags, 0);
 
@@ -2492,24 +2588,48 @@ mod tests {
         // The gate's read-back agrees, and names what a volume lacks.
         let raw = inspect::RawImage::open(image, tmp.path()).unwrap();
         let read = inspect::read_table(&raw).unwrap();
+        assert_eq!(read.kind, boot2deb_core::model::PartitionTable::Gpt);
         assert_eq!(
             read.backup,
-            Ok(()),
+            Some(Ok(())),
             "the backup table agrees with the primary"
         );
-        let part = read.by_guid(&raw, opts.identity.esp_partuuid).unwrap();
-        let report = inspect::esp(
+        let part = read.by_partuuid(&raw, &esp_id).unwrap();
+        let report = inspect::boot_volume(
             &raw,
             &part,
-            &["/EFI/BOOT/BOOTAA64.EFI".into(), "/dtb/absent.dtb".into()],
+            pair_of(&build),
+            boot2deb_core::model::BootVolume::Esp,
         )
         .unwrap();
         assert!(
-            report.efi_type && report.bootable && report.fat32,
+            report.typed && report.bootable && report.fat32,
             "{report:?}"
         );
         assert_eq!(report.findings, None);
-        assert_eq!(report.missing, ["/dtb/absent.dtb"]);
+        assert_eq!(
+            report.required,
+            [
+                "/EFI/BOOT/BOOTAA64.EFI",
+                "/dtb/rockchip/rk3588-turing-rk1.dtb"
+            ]
+        );
+        assert!(report.missing.is_empty(), "{report:?}");
+        // A build that names a DTB the volume does not hold is told which.
+        let Some(boot2deb_core::model::ResolvedLoader::Efi(efi)) =
+            build.image.as_mut().unwrap().loader.as_mut()
+        else {
+            panic!("the efi loader was selected");
+        };
+        efi.dtb = "rockchip/absent.dtb".into();
+        let report = inspect::boot_volume(
+            &raw,
+            &part,
+            pair_of(&build),
+            boot2deb_core::model::BootVolume::Esp,
+        )
+        .unwrap();
+        assert_eq!(report.missing, ["/dtb/rockchip/absent.dtb"]);
     }
 
     /// A run removes the image node's earlier outputs it did not write again (another

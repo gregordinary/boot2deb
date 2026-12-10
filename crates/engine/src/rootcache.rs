@@ -16,9 +16,10 @@
 //! The build's own accel `.deb`s (from the local repo) are *not* archive
 //! packages, so their bytes are folded in directly ([`RootfsStore`] callers pass
 //! their sha256s), as is the assembled overlay tree. What is deliberately **not**
-//! folded is the per-image first-boot password. It is unique per build by design, so
-//! it is applied *after* restore (the rootfs node splices it into `/etc/shadow`,
-//! [`splice_shadow`]), keeping the cached tree reusable.
+//! folded is the first-boot password. It is image config rather than rootfs content,
+//! and a generated one is unique per image by design. It is applied *after* restore,
+//! when the image stage splices it into `/etc/shadow` ([`splice_shadow`]), which keeps
+//! the cached tree reusable.
 //!
 //! **The tree is not only its packages.** Three further inputs shape it without moving
 //! any package version, so all three are folded.
@@ -71,7 +72,7 @@ use std::path::{Path, PathBuf};
 /// bootstrapped tree's dpkg state, apt configuration, and configure ordering, so a
 /// dependency bump that changes the emitted tree for unchanged inputs is a bump here
 /// too.
-const ROOTFS_STAGE_VERSION: u32 = 15;
+const ROOTFS_STAGE_VERSION: u32 = 16;
 
 /// Everything that determines the produced rootfs tree *except* the per-image
 /// password (applied on restore) — the inputs [`cache_key`] hashes.
@@ -236,15 +237,18 @@ pub fn file_fingerprints(files: &[PathBuf]) -> Result<Vec<String>, EngineError> 
     Ok(out)
 }
 
-/// Replace `user`'s line in an `/etc/shadow` text with a fresh crypt `hash`, forcing
-/// a change at first login (last-change field `0`, the [`passwd
-/// -e`](crate::rootfs) equivalent). Returns `None` if `user` has no line — the
-/// caller treats that as a hard error, never a silent no-op. Pure.
+/// Replace `user`'s line in an `/etc/shadow` text with the crypt `hash`. Returns `None`
+/// if `user` has no line — the caller treats that as a hard error, never a silent no-op.
+/// Pure.
 ///
-/// The rewritten line is `user:hash:0:0:99999:7:::` — hash, last-change 0 (expired),
-/// min 0, max 99999, warn 7, the standard remaining defaults. Only the matching
-/// line changes, and every other account is preserved verbatim.
-pub fn splice_shadow(shadow: &str, user: &str, hash: &str) -> Option<String> {
+/// The rewritten line is `user:hash:<lastchg>:0:99999:7:::` — min 0, max 99999, warn 7,
+/// the standard remaining defaults. `lastchg` is `0` when `expire` is set, which forces
+/// a change at first login (the `passwd -e` equivalent). It is empty otherwise, which
+/// turns password aging off for the account, so the password stands until the account
+/// changes it. Neither form holds a date, so the line is a function of its inputs alone.
+/// Only the matching line changes, and every other account is preserved verbatim.
+pub fn splice_shadow(shadow: &str, user: &str, hash: &str, expire: bool) -> Option<String> {
+    let lastchg = if expire { "0" } else { "" };
     let prefix = format!("{user}:");
     let mut found = false;
     let mut out = String::with_capacity(shadow.len() + hash.len());
@@ -255,7 +259,7 @@ pub fn splice_shadow(shadow: &str, user: &str, hash: &str) -> Option<String> {
         };
         if content.starts_with(&prefix) {
             found = true;
-            out.push_str(&format!("{user}:{hash}:0:0:99999:7:::{nl}"));
+            out.push_str(&format!("{user}:{hash}:{lastchg}:0:99999:7:::{nl}"));
         } else {
             out.push_str(line);
         }
@@ -678,7 +682,7 @@ mod tests {
         let debs = vec!["def".to_string()];
         assert_eq!(
             cache_key(&inputs(&solved, &overlay, &debs)).as_str(),
-            "f6712bae0830d86fd6b3d5e8e47e9a7a3a30daa1be06f2da41a882b8bfe18347"
+            "32cdeeab779035766338080dcbcc5c6da692c34b7d8077bf248d10940adaa02d"
         );
     }
 
@@ -730,7 +734,7 @@ mod tests {
     fn splice_shadow_replaces_only_the_user_line_and_forces_change() {
         let shadow =
             "root:*:20000:0:99999:7:::\ndebian:!:20000:0:99999:7:::\ndaemon:*:20000::::::\n";
-        let out = splice_shadow(shadow, "debian", "$6$salt$hash").unwrap();
+        let out = splice_shadow(shadow, "debian", "$6$salt$hash", true).unwrap();
         // The debian line contains the hash and last-change 0 (force change at login).
         assert!(out.contains("debian:$6$salt$hash:0:0:99999:7:::\n"));
         // root and daemon are untouched.
@@ -739,7 +743,16 @@ mod tests {
         // The old locked debian entry is gone.
         assert!(!out.contains("debian:!:"));
         // A missing user is a hard None, never a silent no-op.
-        assert!(splice_shadow(shadow, "nobody-here", "$6$x").is_none());
+        assert!(splice_shadow(shadow, "nobody-here", "$6$x", true).is_none());
+
+        // Without expiry the last-change field is empty: aging off, no forced change, and
+        // no date for the line to depend on.
+        let standing = splice_shadow(shadow, "debian", "$y$j9T$s$h", false).unwrap();
+        assert!(
+            standing.contains("debian:$y$j9T$s$h::0:99999:7:::\n"),
+            "{standing}"
+        );
+        assert!(standing.contains("root:*:20000:0:99999:7:::\n"));
     }
 
     #[test]
