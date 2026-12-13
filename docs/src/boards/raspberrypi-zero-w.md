@@ -122,8 +122,10 @@ model, so this image is checked on the board alone.
 ## Status
 
 A boot2deb-built image boots this board. The GPU firmware starts the mainline kernel
-from the boot volume, and the image comes up to a login prompt on the screen. First
-boot grows the rootfs to fill the card, and `nmtui` joins a Wi-Fi network. The recipe
-is `validated` in the [support matrix](../reference/support-matrix.md).
+from the boot volume. The image comes up to a login prompt on the HDMI screen and on
+the serial console. First boot grows the rootfs to fill the card. `nmtui` joins a
+Wi-Fi network, Bluetooth comes up, and a USB keyboard and mouse work. The recipe is
+`validated` in the [support matrix](../reference/support-matrix.md).
 
-The Bluetooth controller and the serial console are unconfirmed on the board.
+A kernel upgrade on the board is unconfirmed: the hook rewriting the boot volume for a
+newer kernel has run only in the image build.
