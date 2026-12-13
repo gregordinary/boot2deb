@@ -30,7 +30,7 @@ Raspbian publishes only `armhf` and the host compiles natively.
 
 | Recipe | Deliverable | Status |
 | --- | --- | --- |
-| `raspberrypi-zero-w/forky` | Whole-disk image (Raspbian forky) | experimental: built, not booted |
+| `raspberrypi-zero-w/forky` | Whole-disk image (Raspbian forky) | validated |
 
 The image adds NetworkManager to the base set, with `nmtui` for joining a network at
 the console, and BlueZ. The Wi-Fi and Bluetooth firmware are Raspbian's
@@ -121,8 +121,9 @@ model, so this image is checked on the board alone.
 
 ## Status
 
-The image builds, and nobody has booted it on the hardware. It is `experimental` in
-the [support matrix](../reference/support-matrix.md). A first boot on the board shows
-three things. The GPU firmware has to start the mainline kernel from the boot volume.
-The serial console and the Wi-Fi have to come up, and the rootfs has to grow to fill the
-card. If you have this board, a boot report is the one thing that would move it.
+A boot2deb-built image boots this board. The GPU firmware starts the mainline kernel
+from the boot volume, and the image comes up to a login prompt on the screen. First
+boot grows the rootfs to fill the card, and `nmtui` joins a Wi-Fi network. The recipe
+is `validated` in the [support matrix](../reference/support-matrix.md).
+
+The Bluetooth controller and the serial console are unconfirmed on the board.

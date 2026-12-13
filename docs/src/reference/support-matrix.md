@@ -45,7 +45,7 @@ at the end of a build of that recipe.
 | `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `rk3588-uboot-fixes` `main` (`322e09ea8ec2`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-12-09 |
 | `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `rk3588-uboot-fixes` `main` (`322e09ea8ec2`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-12-09 |
 | `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline-7.3` `v7.3.8` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-12-09 |
-| `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline-7.3` `v7.3.8` | none | none | none | none | `experimental` | 2026-12-07 |
+| `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline-7.3` `v7.3.8` | none | none | none | none | `validated` | 2026-12-13 (`f9490e91456c`) |
 | `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline-7.3` `v7.3.8` | `rk3576-fixes` `main` (`322e09ea8ec2`) | `rk3576-loader` `main` (`322e09ea8ec2`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-09 |
 | `rk3576-generic/loader` | rk3576-generic | — | (u-boot only) | none | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
 | `rk3576-generic/util` | rk3576-generic | — | (u-boot only) | none | `rk3576-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |

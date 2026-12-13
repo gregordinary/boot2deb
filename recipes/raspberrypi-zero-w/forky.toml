@@ -10,7 +10,7 @@ features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# `experimental` until an image from this pin boots on the board: nothing has.
 [support]
-status = "experimental"
-date   = "2026-12-07"
+status = "validated"
+date   = "2026-12-13"
+commit = "f9490e91456c74cbc671ff2e4cba1188e9fdab66"
