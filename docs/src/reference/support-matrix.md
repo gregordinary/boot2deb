@@ -38,15 +38,15 @@ at the end of a build of that recipe.
 | `asus-c201/trixie` | asus-c201 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/forky` | asus-chromebit-cs10 | forky | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/trixie` | asus-chromebit-cs10 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
-| `h96-max-m9/forky` | h96-max-m9 | forky | `rk3576-mainline-7.3` `v7.3.8` | `rk3576-fixes`, `rk3576-npu` `main` (`322e09ea8ec2`) | `rk3576-display` `main` (`322e09ea8ec2`) | rkbin `rk3576_bl31_v1.25.elf` | `aic8800` `main` (`09e8436256e4`) | `expected` | 2026-12-09 |
-| `h96-max-m9/media-accel` | h96-max-m9 | forky | `rk3576-mainline-7.3` `v7.3.8` | `rk3576-fixes`, `rk3576-npu`, `rk3576-rga`, `rk3576-media` `main` (`322e09ea8ec2`) | `rk3576-display` `main` (`322e09ea8ec2`) | rkbin `rk3576_bl31_v1.25.elf` | `aic8800` `main` (`09e8436256e4`) | `expected` | 2026-12-09 |
+| `h96-max-m9/forky` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu` `main` (`d0fffc21067c`) | `rk3576-display` `main` (`d0fffc21067c`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-21 |
+| `h96-max-m9/media-accel` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu`, `rk3576-rga`, `rk3576-media` `main` (`d0fffc21067c`) | `rk3576-display` `main` (`d0fffc21067c`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-21 |
 | `h96-max-m9/util` | h96-max-m9 | — | (u-boot only) | none | `h96-max-m9-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-22 |
 | `nanopi-r6c/forky` | nanopi-r6c | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `rk3588-uboot-fixes` `main` (`322e09ea8ec2`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-12-09 |
 | `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `rk3588-uboot-fixes` `main` (`322e09ea8ec2`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-12-09 |
 | `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `rk3588-uboot-fixes` `main` (`322e09ea8ec2`) | TF-A `v2.16-rc0` (`9347b8bbd8d5`) | none | `experimental` | 2026-12-09 |
 | `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline-7.3` `v7.3.8` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-12-09 |
 | `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline-7.3` `v7.3.8` | none | none | none | none | `validated` | 2026-12-13 (`f9490e91456c`) |
-| `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline-7.3` `v7.3.8` | `rk3576-fixes` `main` (`322e09ea8ec2`) | `rk3576-loader` `main` (`322e09ea8ec2`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-09 |
+| `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes` `main` (`d0fffc21067c`) | `rk3576-loader` `main` (`d0fffc21067c`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-21 |
 | `rk3576-generic/loader` | rk3576-generic | — | (u-boot only) | none | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
 | `rk3576-generic/util` | rk3576-generic | — | (u-boot only) | none | `rk3576-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
 | `turing-rk1/forky` | turing-rk1 | forky | `rk3588-mainline-7.3` `v7.3.8` | `rk3588-accel` `main` (`322e09ea8ec2`) | `turing-rk1-recovery` `main` (`322e09ea8ec2`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-09 |
@@ -92,7 +92,7 @@ that cannot be checked from the running system.
 
 ### `h96-max-m9`
 
-- *(SoC)* HDMI tops out at 4K30 and cannot reach 4K60. The dw-hdmi-qp bridge has no SCDC/scrambling support and rejects every mode above 340 MHz TMDS, even where the display advertises 4K60. This is upstream behavior, not a device-tree limitation.
+- *(SoC)* HDMI 4K50 and 4K60 are offered but unmeasured on this SoC. The dw-hdmi-qp bridge scrambles above 340 MHz TMDS, so a display's 594 MHz modes enter the mode list, but upstream tested that path on RK3588 boards only. The kernel has no YUV420 HDMI output, so a display that takes 4K60 only as YUV420 gets no 4K60 mode.
 - *(SoC)* There is no mainline hardware video encoder for this SoC. Decode is driven (VDPU383, H.264 and HEVC, 1080p and 4K). Encode is not driven at all.
 - *(SoC)* Hardware H.264 decode has a silicon erratum here, and the kernel this builder ships works around it. Whether the decoder comes up correct is decided when its power domain powers up. Unwarmed, roughly one power-up in three comes up bad: 634 of 2000 measured power-ups, 95% CI 30-34%. Resolution makes no difference, at 92 of 300 against 84 of 300 interleaved.
 - *(SoC)* The bad-power-up draw is independent every time, so no boot is luckier than another. A power-up that decoded correctly says nothing about the next one. Every H.264 decode made on a bad power-up is corrupt, and retrying does not help until the block powers down and up again.
@@ -127,7 +127,7 @@ that cannot be checked from the running system.
 
 ### `rk3576-evb1-v10`
 
-- *(SoC)* HDMI tops out at 4K30 and cannot reach 4K60. The dw-hdmi-qp bridge has no SCDC/scrambling support and rejects every mode above 340 MHz TMDS, even where the display advertises 4K60. This is upstream behavior, not a device-tree limitation.
+- *(SoC)* HDMI 4K50 and 4K60 are offered but unmeasured on this SoC. The dw-hdmi-qp bridge scrambles above 340 MHz TMDS, so a display's 594 MHz modes enter the mode list, but upstream tested that path on RK3588 boards only. The kernel has no YUV420 HDMI output, so a display that takes 4K60 only as YUV420 gets no 4K60 mode.
 - *(SoC)* There is no mainline hardware video encoder for this SoC. Decode is driven (VDPU383, H.264 and HEVC, 1080p and 4K). Encode is not driven at all.
 - *(SoC)* Hardware H.264 decode has a silicon erratum here, and the kernel this builder ships works around it. Whether the decoder comes up correct is decided when its power domain powers up. Unwarmed, roughly one power-up in three comes up bad: 634 of 2000 measured power-ups, 95% CI 30-34%. Resolution makes no difference, at 92 of 300 against 84 of 300 interleaved.
 - *(SoC)* The bad-power-up draw is independent every time, so no boot is luckier than another. A power-up that decoded correctly says nothing about the next one. Every H.264 decode made on a bad power-up is corrupt, and retrying does not help until the block powers down and up again.
@@ -138,7 +138,7 @@ that cannot be checked from the running system.
 
 ### `rk3576-generic`
 
-- *(SoC)* HDMI tops out at 4K30 and cannot reach 4K60. The dw-hdmi-qp bridge has no SCDC/scrambling support and rejects every mode above 340 MHz TMDS, even where the display advertises 4K60. This is upstream behavior, not a device-tree limitation.
+- *(SoC)* HDMI 4K50 and 4K60 are offered but unmeasured on this SoC. The dw-hdmi-qp bridge scrambles above 340 MHz TMDS, so a display's 594 MHz modes enter the mode list, but upstream tested that path on RK3588 boards only. The kernel has no YUV420 HDMI output, so a display that takes 4K60 only as YUV420 gets no 4K60 mode.
 - *(SoC)* There is no mainline hardware video encoder for this SoC. Decode is driven (VDPU383, H.264 and HEVC, 1080p and 4K). Encode is not driven at all.
 - *(SoC)* Hardware H.264 decode has a silicon erratum here, and the kernel this builder ships works around it. Whether the decoder comes up correct is decided when its power domain powers up. Unwarmed, roughly one power-up in three comes up bad: 634 of 2000 measured power-ups, 95% CI 30-34%. Resolution makes no difference, at 92 of 300 against 84 of 300 interleaved.
 - *(SoC)* The bad-power-up draw is independent every time, so no boot is luckier than another. A power-up that decoded correctly says nothing about the next one. Every H.264 decode made on a bad power-up is corrupt, and retrying does not help until the block powers down and up again.

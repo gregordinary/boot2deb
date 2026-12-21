@@ -845,7 +845,7 @@ boot2deb verify-patches turing-rk1/forky
 boot2deb verify-patches rk3576-generic/loader
 
 # ...and a recipe with both reports each at its own version:
-#   kernel series applies (4 patches) against rk3576-mainline-7.3 @ v7.3
+#   kernel series applies (14 patches) against rk3576-mainline-7.4 @ v7.4
 #   uboot  series applies (6 patches) against u-boot @ v2026.04
 boot2deb verify-patches rk3576-evb1-v10/forky
 

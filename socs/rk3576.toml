@@ -43,7 +43,7 @@ groups = ["audio"]
 # the end of a build; the board layer adds what is true of one board rather than the
 # part.
 caveats = [
-  "HDMI tops out at 4K30 and cannot reach 4K60. The dw-hdmi-qp bridge has no SCDC/scrambling support and rejects every mode above 340 MHz TMDS, even where the display advertises 4K60. This is upstream behavior, not a device-tree limitation.",
+  "HDMI 4K50 and 4K60 are offered but unmeasured on this SoC. The dw-hdmi-qp bridge scrambles above 340 MHz TMDS, so a display's 594 MHz modes enter the mode list, but upstream tested that path on RK3588 boards only. The kernel has no YUV420 HDMI output, so a display that takes 4K60 only as YUV420 gets no 4K60 mode.",
   "There is no mainline hardware video encoder for this SoC. Decode is driven (VDPU383, H.264 and HEVC, 1080p and 4K). Encode is not driven at all.",
   "Hardware H.264 decode has a silicon erratum here, and the kernel this builder ships works around it. Whether the decoder comes up correct is decided when its power domain powers up. Unwarmed, roughly one power-up in three comes up bad: 634 of 2000 measured power-ups, 95% CI 30-34%. Resolution makes no difference, at 92 of 300 against 84 of 300 interleaved.",
   "The bad-power-up draw is independent every time, so no boot is luckier than another. A power-up that decoded correctly says nothing about the next one. Every H.264 decode made on a bad power-up is corrupt, and retrying does not help until the block powers down and up again.",
@@ -82,12 +82,12 @@ dir = "bin/rk35"
 # Trusted Firmware-A, the BL31 a board selects with `bl31 = "tfa"` in place of the rkbin
 # blob above. The `tfa` node builds `make PLAT=rk3576 bl31` in the cross root, and u-boot
 # packs the resulting bl31.elf. `ref` is the default constraint; the exact commit is
-# pinned in the lock. A board lists `tfa` in `supported_bl31` once it is validated on it.
-# `submodules` names what the BL31 build reads of the tree's submodules: libfdt, from
+# pinned in the lock. A board offers `tfa` by listing it in `supported_bl31`, and a
+# recipe's `[support]` claim states whether the board has booted it. `submodules` names what the BL31 build reads of the tree's submodules: libfdt, from
 # contrib/dtc. Each is fetched at the commit the pinned TF-A tree records for it.
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref        = "v2.16-rc0"
+ref        = "v2.16.0"
 plat       = "rk3576"
 submodules = ["contrib/dtc"]
 

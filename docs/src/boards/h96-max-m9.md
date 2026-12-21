@@ -3,7 +3,7 @@
 The H96 MAX M9 (and the M9S, the same board) is an Android TV box built on the
 Rockchip **RK3576**. It has an octa-core CPU (4x Cortex-A72 + 4x Cortex-A53) with a
 Mali-G52 MC3, LPDDR4X memory, eMMC 5.1 storage, Gigabit ethernet and HDMI. boot2deb turns
-it into a mainline Debian box: kernel `v7.3.8`, u-boot `v2026.10`, no vendor BSP.
+it into a mainline Debian box: kernel `v7.4`, u-boot `v2026.10`, no vendor BSP.
 
 It is a cheap and widely available RK3576 board, which makes it a practical target, and
 an awkward one. There is no SD slot (the pads are depopulated), no reset button, and no
@@ -11,17 +11,17 @@ exposed serial header until you open it. Most of the work of supporting it is th
 having a bootloader that can recover the board without a cable. That is what the
 [RK3576 u-boot images](../reference/rk3576-uboot-images.md) exist for.
 
-Every shipped recipe packs Rockchip's prebuilt BL31 from rkbin. The board also lists
-Trusted Firmware-A as a BL31 provider, so `bl31 = "tfa"` in a recipe builds the same
-bootloader around an upstream BL31 instead. The DDR init stays rkbin's either way. See
+The two image recipes pack Trusted Firmware-A, built from source, as the BL31. The
+`util` recovery tool packs Rockchip's prebuilt BL31 from rkbin, which is the board's
+default. The DDR init is rkbin's either way. See
 [The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
 
 ## Recipes
 
 | Recipe | Deliverable | Status |
 | --- | --- | --- |
-| `h96-max-m9/forky` | Whole-disk Debian image (forky) | expected — the board has booted this configuration, but not at this pin |
-| `h96-max-m9/media-accel` | The same image plus HW video decode and the RGA 2D accelerator | expected — every path is exercised on the board, but not at this pin |
+| `h96-max-m9/forky` | Whole-disk Debian image (forky) | experimental — the board has booted this configuration on rkbin's BL31, not on TF-A |
+| `h96-max-m9/media-accel` | The same image plus HW video decode and the RGA 2D accelerator | experimental — every path is exercised on the board on rkbin's BL31, not on TF-A |
 | `h96-max-m9/util` | u-boot only — the recovery tool, with this board's ethernet | builds, and its ethernet is validated |
 
 The base image supports the NPU — see [The NPU](#the-npu) below.
@@ -124,7 +124,7 @@ Validated on the reference unit (8 GB / 128 GB) running a boot2deb image:
 | Boot to HDMI login, eMMC | works |
 | Ethernet (GMAC0) | works |
 | eMMC (HS400-ES) | works |
-| HDMI video | works — up to 340 MHz TMDS, so 1080p60, 1440p60 and 4K30 |
+| HDMI video | works — 1080p60, 1440p60 and 4K30 measured. 4K50 and 4K60 offered, unmeasured (see below) |
 | HDMI hotplug + EDID | works — unplug/replug re-reads EDID, desktop included |
 | GPU (Mali-G52 / panfrost) + Mesa GL | works — GL 3.1 / GLES 3.1, full desktop composites on it |
 | Wi-Fi, 2.4 + 5 GHz | works (AIC8800D80) |
@@ -178,14 +178,13 @@ Things the board needs that are worth knowing about:
   The black ports are `drd1`, and they cannot provide SuperSpeed. They sit behind an
   internal `1a86:8091` 4-port **USB 2.0** hub that also connects the bundled remote's
   receiver. `drd1`'s own SuperSpeed lane reaches no connector.
-- **4K60 is not reachable on any `dw-hdmi-qp` board**, this one included, and you see it
-  in the mode list rather than as a failure. On a 4K60 display the connector offers
-  3840x2160 at 30, 29.97, 25, 24 and 23.98 Hz with 30 preferred. It also offers
-  2560x1440 at 60 and 1920x1080 at 60. There is no 4K60 entry at all, because the driver
-  rejects the mode before userspace sees it. The bridge rejects every mode above 340 MHz
-  TMDS, because it has no SCDC/scrambling support. 4K30 (297 MHz) is the maximum even
-  when the display advertises 4K60. This is upstream behavior, not a board or
-  device-tree limitation.
+- **4K50 and 4K60 are in the mode list, and unmeasured on this board.** The `dw-hdmi-qp`
+  bridge scrambles above 340 MHz TMDS, so a display that advertises 3840x2160 at 50 or
+  60 Hz (594 MHz) gets those modes. Upstream tested that path on RK3588 boards, which
+  share the bridge and the HDMI PHY driver with this SoC. On this board the highest rate
+  measured is 4K30 (297 MHz). A 4K60 mode that blanks, or a display that drops the link,
+  is the result to report. The kernel has no YUV420 HDMI output, so a display that takes
+  4K60 only as YUV420 gets no 4K60 mode.
 - **The 3.5 mm analog jack needed both a device-tree and a kernel fix.** Its DAC sits on
   SAI1's `sdo2`, and reaching it takes `rockchip,sai-tx-route = <0 1 0>`. In
   `SAI_PATH_SEL`, TX field *x* selects which stream drives **SDO port x**, so the third

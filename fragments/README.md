@@ -13,6 +13,7 @@ dependency-resolve).
 | Fragment | Kind | Holds |
 |----------|------|-------|
 | `base/debian-arm64` | generated | The Debian-generic modular arm64 kernel policy — the bulk delta from `defconfig` to the target RK1 config (filesystems, netfilter, media, USB, sound, …). Not rockchip engineering; not hand-edited. |
+| `base/debian-arm64-7.4` | generated | The same Debian-generic arm64 policy, taken against the 7.4 `defconfig`. A 7.4 kernel definition merges it in place of `base/debian-arm64`, which is the 7.3 baseline. |
 | `soc/rk3588` | curated | RK3588 platform drivers: clk / pinctrl / phy / pcie / thermal / saradc / crypto / nvmem / regulator / sound-soc / display. Shared by every RK3588 board. |
 | `accel/full` | curated | RK3588 media + compute accel: VDPU decode, VEPU encode, RGA multicore (OOT), rocket NPU, Hantro, ISP, VSI IOMMU. These symbols exist only after the `rk3588-accel` patch series is applied. |
 | `device/turing-rk1` | curated | Board-only kconfig. Empty for the RK1 — its board delta is in the device tree, not kconfig. |

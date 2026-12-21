@@ -57,8 +57,8 @@ dir = "bin/rk35"
 # Trusted Firmware-A, the BL31 a board selects with `bl31 = "tfa"` in place of the rkbin
 # blob above. The `tfa` node builds `make PLAT=rk3588 bl31` in the cross root, and u-boot
 # packs the resulting bl31.elf. `ref` is the default constraint; the exact commit is
-# pinned in the lock. A board lists `tfa` in `supported_bl31` once it is validated on it.
-# `submodules` names what the BL31 build reads of the tree's submodules: libfdt, from
+# pinned in the lock. A board offers `tfa` by listing it in `supported_bl31`, and a
+# recipe's `[support]` claim states whether the board has booted it. `submodules` names what the BL31 build reads of the tree's submodules: libfdt, from
 # contrib/dtc. Each is fetched at the commit the pinned TF-A tree records for it.
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"

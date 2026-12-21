@@ -98,7 +98,6 @@ const LOOKUP_PROBE_REPORT: &str = "lookup-probe.log";
 /// [`BASE_CONFIGURE_FLAGS`]: see [`NONFREE_DEPS`].
 const FFMPEG_DEPS: &[&str] = &[
     "nasm",
-    "yasm",
     "libdrm-dev",
     "libudev-dev",
     "libass-dev",

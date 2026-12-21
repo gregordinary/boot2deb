@@ -4988,7 +4988,7 @@ mod tests {
         assert_eq!(
             k.config_fragments,
             vec![
-                "base/debian-arm64".to_string(),
+                "base/debian-arm64-7.4".to_string(),
                 "soc/rk3576".to_string(),
                 "device/h96-max-m9".to_string(),
                 "accel/rk3576-npu".to_string(),

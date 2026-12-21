@@ -86,8 +86,8 @@ packages                = [
     "libgbm1",
 ]
 
-supported_kernels       = ["rk3576-mainline-7.3"]
-default_kernel          = "rk3576-mainline-7.3"
+supported_kernels       = ["rk3576-mainline-7.4"]
+default_kernel          = "rk3576-mainline-7.4"
 # The u-boot variant is its own axis. This board uses the SoC-generic display
 # u-boot for its shipped image (rk3576-display), and a board-specific util tool
 # that adds this board's ethernet (h96-max-m9-util, a u-boot-only recipe). The
@@ -95,7 +95,8 @@ default_kernel          = "rk3576-mainline-7.3"
 supported_uboot_series = ["rk3576-display", "h96-max-m9-util"]
 default_uboot_series    = "rk3576-display"
 # The BL31 is its own axis: rkbin's prebuilt one, or Trusted Firmware-A built from the
-# SoC layer's [tfa] source. rkbin is the default this board is validated on.
+# SoC layer's [tfa] source. The board defaults to rkbin, the BL31 it is validated on
+# and the one its `util` recovery tool keeps; the image recipes select tfa.
 supported_bl31          = ["rkbin", "tfa"]
 default_bl31            = "rkbin"
 

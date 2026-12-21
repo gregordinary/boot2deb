@@ -2,31 +2,36 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3576-mainline-7.3"
+id = "rk3576-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "dbd6fbc4996c2e0bf8ed880512aa1cb67a8b8617c425f1038af8df4afe56d48d"
+config_sha256 = "ec8189a0c29bc28ea6241a7d2b2724605554c4433384ad2fb7f31346f8ede31d"
 
 [patches]
 series = ["rk3576-fixes", "rk3576-npu", "rk3576-rga", "rk3576-media"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 2
-config_sha256 = "c52f547ef4978e2cdd7e5b5c62d573f2818828619abde4bef71c49dff18bd737"
+revision = 1
+config_sha256 = "081a417f35ebb60792b83ef7240509b9ae3462d4397e8c20ede1e56cefe492e0"
 
 [uboot_patches]
 series = ["rk3576-display"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
+
+[tfa]
+source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+ref = "v2.16.0"
+commit = "87cc230066271910096e025cf07376dba6c361d8"
 
 [[userspace]]
 name = "librga"
@@ -43,17 +48,16 @@ commit = "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
 name = "aic8800"
 source = "https://github.com/radxa-pkg/aic8800.git"
 ref = "main"
-commit = "09e8436256e4797706a4b87d30f54ec0ace2a8dd"
+commit = "d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "media-accel.pkgs.lock"
-source_date_epoch = 1796869395
+source_date_epoch = 1797834662
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"
 ref = "master"
 commit = "3e288fe814e059dd06833495f845cab04ac20a5c"
-atf = "rk3576_bl31_v1.25.elf@sha256:a709eb309746a46c192405fe95b725a668c20ee05b134478838a69e723bfafb2"
 tpl = "rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13.bin@sha256:f697151bdd09d31bf7a1e49d63796a6a200e81bf8f9a766c2e95c840e88fc0ce"

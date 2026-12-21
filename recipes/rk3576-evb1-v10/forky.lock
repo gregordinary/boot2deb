@@ -2,37 +2,37 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3576-mainline-7.3"
+id = "rk3576-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "38eeced4dcadfc7fa3e681b5b89f10d946511350d617e1c80b7fe2d0c718db3b"
+config_sha256 = "09f6c6f3e164e50ee2c7fc4da2bb54b144ed5e8caa2a903b13d9152061dc283e"
 
 [patches]
 series = ["rk3576-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 2
+revision = 3
 config_sha256 = "16873345d89c9b09f122d7902059f737dad8423c8170c7f29c8031e2001bcd08"
 
 [uboot_patches]
 series = ["rk3576-loader"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-source_date_epoch = 1796869332
+source_date_epoch = 1797834744
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

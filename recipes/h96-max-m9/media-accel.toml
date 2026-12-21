@@ -1,5 +1,5 @@
 # recipes/h96-max-m9/media-accel.toml -- the H96 MAX M9 with hardware video
-# decode and the RGA 2D accelerator, on mainline 7.3 / Debian forky. Constraints
+# decode and the RGA 2D accelerator, on mainline 7.4 / Debian forky. Constraints
 # only; the exact resolution is written to the sibling .lock by
 # `boot2deb update h96-max-m9/media-accel`.
 #
@@ -12,30 +12,32 @@
 # because the rkrga ffmpeg filters require MPP and this GPU has no Vulkan driver. See
 # features/media-accel-v4l2.toml for the full capability statement.
 device     = "h96-max-m9"
-kernel     = "rk3576-mainline-7.3"
+kernel     = "rk3576-mainline-7.4"
 uboot_series = "rk3576-display"
 suite      = "forky"
 features   = ["media-accel-v4l2"]
 layout     = "combined"
+bl31       = "tfa"         # omit -> device default_bl31 (rkbin)
 image_size = "3G"
 
 # The kernel's GPU fix and the u-boot chain are hardware-validated on this board,
 # and Panfrost + Mesa render first-party at 4K.
 #
-# What the move from the 7.2 generation changes on this SoC's paths. The pin is v7.3.8.
-# `h96-max-m9/forky` describes the board-wide part: the IOMMU and rocket fixes the NPU
-# series no longer includes, the regenerated power-domain patches, the aic8800 7.3 guard,
-# the HDMI PHY and `dw_hdmi_qp` changes that make the display the first thing to check
-# on a new image, and the renamed HDMI sound card.
+# What the move from the 7.3 generation changes on this SoC's paths. The pin is v7.4.
+# `h96-max-m9/forky` describes the board-wide part: HDMI 2.0 and the audio-callback
+# fixes that make the display the first thing to check on a new image, the power-domain
+# driver's GPU supply and the VOP settle, the rocket fixes the NPU series no longer
+# includes, the RK806 power-off order, and the aic8800 7.4 guard.
 #
-# On this recipe's own paths: the RGA it builds is the multicore vendor driver, and the
-# kernel's in-tree V4L2 RGA3 support is RK3588 silicon only, so this board's RGA2 cores
-# and the `rk3576-rga` series that wires them are untouched by it; all three of that
-# series' patches apply unchanged. `rkvdec` computes its CTB counts with
-# `DIV_ROUND_UP()`, which gives the same values, on the decode path this recipe exists
-# to exercise, and hantro releases its media entities on its error and remove paths.
-# The IOMMU's stale-fault acknowledgement before a stall was already in the images this
-# recipe built, through the NPU series. Mainline still has no Rockchip video *encoder*.
+# On this recipe's own paths: rkvdec takes three of Daniel Golle's posted HEVC fixes
+# (086, 112, 087), which apply a request's controls before the run reads them, complete
+# a request refused for missing RPS controls, and rebuild the short-term RPS table
+# whenever any set changes. FFmpeg's 0016 sends each explicit short-term set with
+# use_delta_flag set, as HEVC infers it, so an empty set is no longer an all-zero
+# element the driver reads as no sets. Both change only what happens to a stream whose
+# SPS carries RPS sets, and an HEVC conformance run is the check they add. The RGA this
+# recipe builds is the multicore vendor driver, whose three `rk3576-rga` patches apply
+# and build unchanged on 7.4. Mainline still has no Rockchip video *encoder*.
 #
 # What the claim rests on. An image built from this recipe boots on the board and every
 # path the recipe exists to provide is exercised there: `boot2deb-selftest` passes all
@@ -49,21 +51,22 @@ image_size = "3G"
 # `mesa-vulkan-drivers`, which this recipe does not. On this GPU it provided only the
 # software `lvp` device, and none of the paths above used it.
 #
-# The claim is `expected` rather than `validated` because the lock has moved since that
-# image: it booted kernel v7.2.3 with patches `daa40ed` on u-boot v2026.07, BL31 v1.24
-# and DDR init v1.12, and the pins here are v7.3.8 with patches `322e09e` on u-boot
-# v2026.10, BL31 v1.25 and DDR init v1.13, the bootloader `h96-max-m9/forky`
-# describes. Of the NPU patches that image included, the kernel supplies eight itself
-# -- four rocket fixes from 7.2.4, the two Rockchip IOMMU fixes from 7.3 and 0014 and
-# 0018 from 7.3.8 -- four more are rebased onto its error paths, and the rest are
-# written against 7.3.8's `rocket_vm`.
-# The NPU series at this pin follows its upstream v14 posting, which pulses the NPU
-# domain's bus reset before the power-on settle rather than after it, and the board's
-# device tree hands the NPU rail to that domain as its supply. In the media path one
-# thing moved: the HEVC tile-count bound that image took from the series now comes from
-# the kernel, which leaves the decode of a conforming stream as it was. None of the
-# exercised paths above has a reason to change; the claim returns to `validated` when an
-# image at these pins boots the board.
+# The lock has moved since that image. It booted kernel v7.2.3 with patches `daa40ed`
+# on u-boot v2026.07, rkbin's BL31 v1.24 and DDR init v1.12; the pins here are v7.4 on
+# u-boot v2026.10, Trusted Firmware-A v2.16.0 as BL31 and DDR init v1.13, the
+# bootloader `h96-max-m9/forky` describes. Of the NPU patches that
+# image included, the kernel now supplies the rocket fixes from 7.2.4, the two Rockchip
+# IOMMU fixes from 7.3, 0014 and 0018 from 7.3.8, and the interrupt-lock, reset-wait,
+# suspend-after-reset and scheduler-list fixes from 7.4. The power-domain patches are
+# upstream's, from the pmdomain tree's queue for 7.5, and the rest are rebased onto
+# 7.4's rocket driver. The NPU series follows its upstream v14 posting, which pulses
+# the NPU domain's bus reset before the power-on settle rather than after it, and the
+# board's device tree hands the NPU rail to that domain as its supply. In the media
+# path, the HEVC tile-count bound that image took from the series comes from the kernel,
+# which leaves the decode of a conforming stream as it was. None of the exercised paths
+# above has a reason to change. The claim is `experimental` because this board has not
+# run TF-A; it returns to `validated` when an image at these pins boots the board and
+# those paths pass.
 [support]
-status = "expected"
-date   = "2026-12-09"
+status = "experimental"
+date   = "2026-12-21"

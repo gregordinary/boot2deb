@@ -50,9 +50,10 @@ dir = "bin/rk35"
 # blob above. The `tfa` node builds `make PLAT=rk3568 bl31` in the cross root, and u-boot
 # packs the resulting bl31.elf. The platform serves the CPU and GPU clocks Linux asks
 # for over SCMI, which TF-A added for this platform in v2.14. `ref` is the default
-# constraint; the exact commit is pinned in the lock. A board lists `tfa` in
-# `supported_bl31` once it is validated on it. `submodules` names what the BL31 build
-# reads of the tree's submodules: libfdt, from contrib/dtc.
+# constraint; the exact commit is pinned in the lock. A board offers `tfa` by listing
+# it in `supported_bl31`, and a recipe's `[support]` claim states whether the board has
+# booted it. `submodules` names what the BL31 build reads of the tree's submodules:
+# libfdt, from contrib/dtc.
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
 ref        = "v2.16-rc0"

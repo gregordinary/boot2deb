@@ -1,12 +1,13 @@
 # recipes/h96-max-m9/forky.toml — the buildable point for the H96 MAX M9 on
-# mainline 7.3 / Debian forky. Constraints only; the exact resolution is written
+# mainline 7.4 / Debian forky. Constraints only; the exact resolution is written
 # to the sibling .lock by `boot2deb update h96-max-m9/forky`.
 device     = "h96-max-m9"
-kernel     = "rk3576-mainline-7.3"
+kernel     = "rk3576-mainline-7.4"
 uboot_series = "rk3576-display"
 suite      = "forky"
 features   = []                # base image; add media-accel-v4l2 for the decode/RGA stack
 layout     = "combined"
+bl31       = "tfa"         # omit -> device default_bl31 (rkbin)
 image_size = "2G"
 
 # The device's NPU series and DT enable are in the base board, so this image is the
@@ -30,73 +31,60 @@ image_size = "2G"
 # board description: 5 Gbps, ~154 MB/s over 92 GB of continuous reads, no link error.
 # A device that enumerates at 480 Mb/s there is a seating problem — see the board page.
 #
-# The pin is v7.3.8. Through 7.3.3 its point releases touch no Rockchip path, and the
-# fixes that reach this board are 7.3.2's to the remote-control core, which the GPIO IR
-# receiver registers with: races in device registration and removal, and a
-# use-after-free in raw-event handling. 7.3.4 adds locking around the keymap the
-# receiver loads. 7.3.4 to 7.3.8 reach further on this board:
+# The pin is v7.4. What the move from the 7.3 generation changes on this SoC's paths:
 #
-# - The rocket driver takes three fixes, two of which the NPU series included as 0014
-#   and 0018. The IOVA allocator lives in `rocket_vm`, the refcounted address space a
-#   file, its buffers and its jobs share; a failed CREATE_BO puts its reference; and each
-#   core is numbered by its devicetree position. The rest of the series is written
-#   against `rocket_vm`.
-# - The HDMI sound card is named `RK3576 HDMI`, the name the device's sound-card check
-#   looks for. The `dw_hdmi_qp` glue cancels its hotplug work on suspend and no longer
-#   reads invalid driver data in its PM callbacks, and the HDMI PHY reapplies its
-#   configuration after a module reload.
-# - Panfrost, which drives the Mali-G52, takes a reset lock that closes its races
-#   between a GPU reset and the performance counters, and balances its runtime-PM count
-#   at probe and remove.
-# - `rockchip_sai`, behind the analog and HDMI outputs, reports a failed runtime resume
-#   when it sets a format.
-# - The USB-DP PHY takes a run of fixes, most of them to DisplayPort mode switching,
-#   which this board does not use.
-# - The PMIC's power-off handler runs in the final phase of power-off, where interrupts
-#   are off. This board's RK806 is on I2C, whose Rockchip driver polls in that phase.
-# - ath11k's AHB driver selects QRTR and QRTR_SMD, so the base fragment leaves both to
-#   it and the kernel builds them as modules. Nothing on this board loads them.
+# - HDMI reaches HDMI 2.0. The `dw_hdmi_qp` bridge scrambles above 340 MHz TMDS, so a
+#   display's 4K50 and 4K60 modes enter the mode list, where 7.3 rejected every mode
+#   above 340 MHz. Upstream tested that path on RK3588 boards only, so the mode list,
+#   4K30 and then 4K60 are the first things to check on a new image. The same series
+#   reworks hotplug detection, which the replug check on the board page covers.
+#   rk3576/114 and 115 stop the HDMI audio callbacks touching the controller while its
+#   PHY is off, which panics the kernel when a display is disabled with an HDMI stream
+#   open.
+# - The power-domain driver manages the GPU domain's supply itself, through the
+#   `domain-supply` the board DTS already sets on `pd_gpu`, so the series no longer
+#   includes rk3576/100. It also switches a regulator domain's subdomains off at probe
+#   and rolls back a power-on that fails to leave idle. npu/0002 (the NPU domain's
+#   supply) and npu/0036 (a settle delay) come from the pmdomain tree's queue for 7.5.
+#   0036 settles VOP for 15 us as well as the NPU domains, so the display domain powers
+#   up with a delay it did not have before.
+# - The rocket driver takes twelve fixes past 7.3.8, and the NPU series is rewritten
+#   against them. Four are changes the series made (npu/0019, 0027 and 0034, and 0028
+#   apart from its PC_DONE clear), so it no longer includes them. 0006 builds on the
+#   driver's named core clocks, and a submit has each task's register-command address
+#   and count validated.
+# - `rk3576.dtsi` gives the GPIO controllers their aliases, so rk3576/111 goes too.
+# - rkvdec takes three of Daniel Golle's posted HEVC fixes. A request's controls are
+#   applied before the run reads them (086), a request the VDPU383 refuses for missing
+#   RPS controls completes instead of leaving its caller waiting (112), and the
+#   short-term RPS table is rebuilt whenever any set changes (087).
+# - The RK806's power-off handler runs ahead of EFI's (rk3576/113), so `poweroff` cuts
+#   power on a board booted through the `efi` loader. The extlinux boot never registers
+#   EFI's handler. The handler runs in the final phase of power-off, where interrupts
+#   are off, and this board's RK806 is on I2C, whose Rockchip driver polls there.
+# - The USB-DP PHY takes fixes to its LFPS detection threshold and SSC deviation, and
+#   keeps its clocks running across a re-init.
+# - The aic8800 module takes radxa's 7.4 guard, for the key-type argument cfg80211's key
+#   ops now take. The module downloads its firmware from module init, in process
+#   context, so the kernel-thread filesystem isolation 7.3 brought does not reach it.
 #
-# What the move from the 7.2 generation changes on this SoC's paths:
+# The kernel configuration is the 7.4 base fragment. 7.4 removes seven symbols Debian's
+# baseline set, none of them used by this board; the staging RTL8723BS driver gives
+# way to rtw88's; and the PCA963x LED driver stays off, so the multicolor LED class does
+# too. The rest of the diff is symbols 7.4 adds. The two on this SoC's paths are
+# selected by drivers rather than chosen: the Rockchip GMAC driver selects its XPCS
+# driver, and the USB-DP PHY the DRM aux bridge it routes DisplayPort through.
 #
-# The patch series gets shorter. 7.3 includes the Rockchip IOMMU's all-clocks and
-# stale-fault fixes, which the NPU series included as 0004 and 0005, so it no longer
-# does; images from this recipe already ran both. rk3576/100 and npu/0002 are
-# regenerated because `pm-domains.c` gains a `DOMAIN_M_R` macro with a regulator argument for
-# the RK3568 NPU beside the one they extend. The RK3576 GPU domain is still unflagged
-# upstream, so 100 still does its work.
-#
-# The aic8800 module follows radxa's `main`, whose 7.3 guard handles cfg80211 assigning
-# the remain-on-channel and probe cookies itself and `cfg80211_probe_status()`'s new
-# `link_id`; `kmods/aic8800.toml` takes it. The firmware path stays split into a
-# compiled-in root and a per-chip subdirectory, so the driver still requests its
-# firmware from `aic8800_fw/SDIO/aic8800D80`. The commits after that guard add
-# USB-only patches and radxa's 7.4 build fix, and `repo_patches` names none of them.
-#
-# The display path is where 7.3 moves most on this board. The Samsung HDMI PHY drops the
-# TMDS-rate workarounds it kept for the old clock interface and programs a link rate or
-# color depth that changed while its clock stayed prepared, and the `dw_hdmi_qp` glue
-# hands the bridge the output formats it supports, so the common HDMI code now picks
-# among them. The mode list, the color format and 4K output are the first things to
-# check on a new image. The power-domain driver no longer treats a clock that is not
-# ready yet as the end of a domain's clock list: a deferred clock now defers the device
-# instead of leaving it without clock management. `rkvdec` computes its CTB counts with
-# `DIV_ROUND_UP()`, `rockchip_sai` propagates a deferred interrupt lookup, and
-# `rk3576.dtsi` gains an eDP node, which this board does not enable. The board's
-# read-cache (rk3576/104), SAI routing (rk3576/103) and warm-up (rk3576/108, 109)
-# patches apply unchanged.
-#
-# Mainline still has no Rockchip video *encoder*, so nothing changes there. The kernel
-# configuration differs from 7.2.9's in the 47 symbols 7.3 brings, none of them on a
-# Rockchip, media, NPU or GPU path, and in three that let the firmware loader read
-# `.zst` and `.xz` files (`FW_LOADER_COMPRESS`), as Debian's own arm64 kernel does.
-# Debian's firmware packages ship uncompressed files, which load as before.
-#
-# The bootloader is u-boot v2026.10 with rkbin's BL31 v1.25 and DDR init v1.13. BL31
-# v1.25 loads at the same addresses as v1.24 and enters at the same point; Rockchip
-# lists support for SIP_ACCESS_CPU_REG and new system-sleep debug output as its
-# changes, none of them to CPU idle or the reboot modes, so `cpuidle.off=1` stays. The
-# DDR blob keeps v1.12's parameters (UART0 at 1500000, LPDDR4X at 2112 MHz) and fixes
+# The bootloader is u-boot v2026.10 with Trusted Firmware-A v2.16.0 as BL31, built
+# from the SoC layer's [tfa] source, and rkbin's DDR init v1.13. TF-A serves the SCMI
+# clocks the kernel scales, both CPU clusters and the GPU, at the SMC function and shared
+# memory the device tree names, and brings its own DDR self-refresh code for system
+# suspend. rkbin pairs this DDR line with its BL31 v1.20 or later for the suspend entry
+# of the `ultra` blob variant, which this board does not use. A reboot into maskrom
+# survives the reset under TF-A; `reboot loader` and `reboot ums` boot normally, as they
+# do under rkbin's BL31. `cpuidle.off=1` stays until CPU idle is measured under TF-A. A
+# board that does not come up recovers through maskrom and the `h96-max-m9/util` tool,
+# which keeps rkbin's BL31. The DDR blob keeps v1.12's parameters (UART0 at 1500000, LPDDR4X at 2112 MHz) and fixes
 # how the high-temperature refresh derate reads MR4; its other fixes are for LPDDR5.
 # u-boot v2026.10 sizes the DRAM banks earlier in start-up, and the kernel's memory node
 # is built from that result, so `bdinfo` and `/proc/iomem` are the first thing to
@@ -105,7 +93,7 @@ image_size = "2G"
 # driver, places its Kconfig and Makefile entries in upstream's sorted order, and its
 # driver source is the same.
 #
-# `expected` until an image from this pin boots.
+# `experimental` until an image from this pin boots: this board has not run TF-A.
 [support]
-status = "expected"
-date   = "2026-12-09"
+status = "experimental"
+date   = "2026-12-21"
