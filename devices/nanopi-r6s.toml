@@ -30,8 +30,8 @@ default_uboot_series    = "rk3588-uboot-fixes"
 # The HDMI audio interface, the one board delta the shared RK3588 kconfig lacks.
 device_config_fragments = ["device/nanopi-r6s"]
 
-supported_kernels       = ["rk3588-mainline-7.3"]
-default_kernel          = "rk3588-mainline-7.3"
+supported_kernels       = ["rk3588-mainline-7.4"]
+default_kernel          = "rk3588-mainline-7.4"
 
 # The BL31 is its own axis: rkbin's prebuilt one, or Trusted Firmware-A built from the
 # SoC layer's [tfa] source. The board defaults to rkbin, the BL31 the SoC's DDR init is

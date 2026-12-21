@@ -48,10 +48,10 @@ bl31 = "rkbin"
 ...
 
 [kernel]
-id = "rk3588-mainline-7.3"
+id = "rk3588-mainline-7.4"
 flavor = "mainline"
-reference = "v7.3"
-commit = "c03c1a14507dfaf8b856c2608f9ac216021fc222"
+reference = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 patch_series = ["rk3588-accel"]
 ```
 

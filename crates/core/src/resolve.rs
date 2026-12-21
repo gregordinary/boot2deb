@@ -4873,7 +4873,7 @@ mod tests {
             .rootfs_packages
             .contains(&"ffmpeg-rk".to_string()));
         assert_eq!(image_of(&b).rootfs_exclude, vec!["isc-dhcp-client"]);
-        assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.3");
+        assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.4");
         assert_eq!(b.kernel_dtb, "rockchip/rk3588-turing-rk1.dtb");
         // kernel fragments precede device fragments in apply order; the generated
         // Debian baseline is first, then the curated rockchip slices.
@@ -4884,7 +4884,7 @@ mod tests {
         assert_eq!(
             kernel.config_fragments,
             vec![
-                "base/debian-arm64",
+                "base/debian-arm64-7.4",
                 "soc/rk3588",
                 "accel/full",
                 "device/turing-rk1"
@@ -4940,7 +4940,7 @@ mod tests {
             .compiled()
             .expect("the RK1 compiles its kernel");
         assert!(kernel.config_fragments.contains(&"accel/full".to_string()));
-        assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.3");
+        assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.4");
     }
 
     #[test]

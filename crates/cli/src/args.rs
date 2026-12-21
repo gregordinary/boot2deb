@@ -1085,7 +1085,7 @@ pub(crate) struct NewDeviceArgs {
     /// Boot method (e.g. rockchip-rkbin). Prompted/defaulted if omitted.
     #[arg(long)]
     pub(crate) boot_method: Option<String>,
-    /// Kernel definition id (e.g. rk3588-mainline-7.3). Must support the chosen
+    /// Kernel definition id (e.g. rk3588-mainline-7.4). Must support the chosen
     /// SoC. Prompted/defaulted if omitted.
     #[arg(long)]
     pub(crate) kernel: Option<String>,
@@ -1130,7 +1130,7 @@ pub(crate) struct UpdateArgs {
     /// has no `[support]` claim, since the claim belongs to the recipe.
     #[arg(long = "feature")]
     pub(crate) features: Vec<String>,
-    /// Kernel ref to pin, resolved to a commit (e.g. v7.3). Optional once a lock
+    /// Kernel ref to pin, resolved to a commit (e.g. v7.4). Optional once a lock
     /// exists. Omitting it re-pins the *previous lock's* kernel ref, so a routine
     /// re-pin (e.g. after importing a patch) needs no kernel tag the user did not
     /// touch. Required only for the first update, which has no prior ref to inherit.

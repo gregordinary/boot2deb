@@ -1,19 +1,19 @@
 # recipes/asus-c201/mainline-forky.toml — the C201 on a boot2deb-compiled kernel.
 #
 # Same board and suite as asus-c201/forky, but the kernel is compiled from
-# mainline 7.3.y instead of installed from Debian: kconfig comes from the
+# mainline 7.4.y instead of installed from Debian: kconfig comes from the
 # fragments (Debian-parity baseline + rk3288 slice) and the `rk3288-fixes`
 # patch series is applied on top. This is the customization seam — pick this recipe
 # to change the kernel; pick asus-c201/forky to track Debian's.
 device     = "asus-c201"
-kernel     = "rk3288-mainline-7.3"
+kernel     = "rk3288-mainline-7.4"
 suite      = "forky"
 features   = []                # a base image, same surface as asus-c201/forky
 layout     = "combined"
 image_size = "2G"
 
 # The last pin that booted was v7.1.3, so this one has not been on the board. The pin is
-# v7.3.8, two generations on, and the `rk3288-fixes` series applies to all of it
+# v7.4, three generations on, and the `rk3288-fixes` series applies to all of it
 # unchanged. What those generations move on the paths this board reaches:
 #
 # `analogix_dp` — the eDP the panel hangs off — changes in both. 7.2 fixes a shift
@@ -52,8 +52,29 @@ image_size = "2G"
 # PMIC off completes: upstream reports Veyron boards that halt on `poweroff` without
 # powering down, and this is their fix.
 #
+# 7.4 finishes that power-off path. The RK808's write goes through the Rockchip I2C
+# driver's polled transfer, which no longer waits for an interrupt handler on another
+# CPU before it starts: at power-off the other CPUs are stopped, and the wait warned
+# from inside the PMIC's handler. The rest of 7.4 on this board's paths:
+#
+# - `analogix_dp` takes the bridge the panel registers rather than creating its own,
+#   checks `samsung,lane-count`, and reads an optional data-lanes mapping, which the
+#   Veyron device trees do not set.
+# - The max98090 codec takes its clock at I2C probe, so a sound-card rebind no longer
+#   leaks a clock reference, and the machine driver reports a started link as one.
+# - brcmfmac pads an SDIO write to four bytes, drops a glom superframe whose header
+#   fails to parse, and skips cancelling a bus reset it never set up.
+# - panfrost handles its clocks in one place across init, suspend and resume.
+#
+# The kernel configuration changes with 7.4's Kconfig. The coreboot firmware drivers
+# move to their 7.4 names with the same settings: the coreboot table and framebuffer
+# built in, the memory console and VPD as modules. The panel framework builds as a
+# module with DRM, as the panel drivers already do. 7.4 removes five symbols Debian's
+# baseline set, none of them used by this board, and the staging RTL8723BS driver gives
+# way to rtw88's.
+#
 # So the delta reads as favorable, but the claim is `expected` until an image from this
 # pin boots.
 [support]
 status = "expected"
-date   = "2026-12-09"
+date   = "2026-12-21"

@@ -32,7 +32,7 @@ dt_dir      = "rockchip"                 # arch/arm/boot/dts/<dt_dir> — same l
 #
 # None of it reaches a libre build: `nonfree_firmware_packages` and the
 # `overlay-nonfree/` tree are exactly what a GNU Linux-libre kernel drops, which on
-# this SoC costs the internal radio outright — see `kernels/rk3288-libre-7.3.toml`.
+# this SoC costs the internal radio outright — see `kernels/rk3288-libre-7.4.toml`.
 # What is left works: an AR9271 USB adapter, whose firmware is Free and packaged
 # below, is the supported way onto a network there.
 #

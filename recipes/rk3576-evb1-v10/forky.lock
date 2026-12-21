@@ -6,33 +6,33 @@ id = "rk3576-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "09f6c6f3e164e50ee2c7fc4da2bb54b144ed5e8caa2a903b13d9152061dc283e"
+revision = 2
+config_sha256 = "c35a53c064e51edf8df620ddc83c1d98d2fdaa9c0687b85df392d3c249fbe1f5"
 
 [patches]
 series = ["rk3576-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 3
+revision = 4
 config_sha256 = "16873345d89c9b09f122d7902059f737dad8423c8170c7f29c8031e2001bcd08"
 
 [uboot_patches]
 series = ["rk3576-loader"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-source_date_epoch = 1797834744
+source_date_epoch = 1797879000
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

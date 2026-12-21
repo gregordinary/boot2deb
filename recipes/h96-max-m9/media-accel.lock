@@ -6,27 +6,27 @@ id = "rk3576-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "ec8189a0c29bc28ea6241a7d2b2724605554c4433384ad2fb7f31346f8ede31d"
+revision = 2
+config_sha256 = "b881708ce2b4d1be7b1615f1d38741428cf5e64cee7e5c2608379319eb9b96c0"
 
 [patches]
 series = ["rk3576-fixes", "rk3576-npu", "rk3576-rga", "rk3576-media"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 1
+revision = 2
 config_sha256 = "081a417f35ebb60792b83ef7240509b9ae3462d4397e8c20ede1e56cefe492e0"
 
 [uboot_patches]
 series = ["rk3576-display"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "d0fffc21067c1d22b6ad69717be6d638beee0702"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [tfa]
 source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
@@ -36,7 +36,7 @@ commit = "87cc230066271910096e025cf07376dba6c361d8"
 [[userspace]]
 name = "librga"
 source = "https://github.com/tsukumijima/librga-rockchip.git"
-ref = "master"
+ref = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
 commit = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
 
 [ffmpeg.base]
@@ -54,7 +54,7 @@ commit = "d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9"
 distro = "debian"
 suite = "forky"
 manifest = "media-accel.pkgs.lock"
-source_date_epoch = 1797834662
+source_date_epoch = 1797879200
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

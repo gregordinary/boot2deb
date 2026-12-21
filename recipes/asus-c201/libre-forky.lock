@@ -2,21 +2,21 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3288-libre-7.3"
+id = "rk3288-libre-7.4"
 source = "git://linux-libre.fsfla.org/releases.git"
-ref = "sources/v7.3.8-gnu"
-commit = "24fbf7408c3e9e7824e8a0ca66790edf4a43f130"
+ref = "sources/v7.4-gnu"
+commit = "e3a952346cdf82ca6bf0765f69f8eba643879bef"
 revision = 1
-config_sha256 = "428efdcfb3a6838668d71cfaddd7980187b077958f34403e982f43e63aa01f6f"
+config_sha256 = "0aeb188015668077d6a2df34e294228460e0297c80a0c4c4caf525ff8b789043"
 
 [patches]
 series = ["rk3288-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "bb33e24d126a7dac127219e26a7e7b1859575068"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "libre-forky.pkgs.lock"
-source_date_epoch = 1796865120
+source_date_epoch = 1797878913

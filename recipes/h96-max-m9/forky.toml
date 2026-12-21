@@ -69,10 +69,11 @@ image_size = "2G"
 #   context, so the kernel-thread filesystem isolation 7.3 brought does not reach it.
 #
 # The kernel configuration is the 7.4 base fragment. 7.4 removes seven symbols Debian's
-# baseline set, none of them used by this board; the staging RTL8723BS driver gives
-# way to rtw88's; and the PCA963x LED driver stays off, so the multicolor LED class does
-# too. The rest of the diff is symbols 7.4 adds. The two on this SoC's paths are
-# selected by drivers rather than chosen: the Rockchip GMAC driver selects its XPCS
+# baseline set, none of them used by this board; the staging RTL8723BS driver gives way
+# to rtw88's; the PCA963x LED driver stays off, so the multicolor LED class does too;
+# and the coreboot firmware drivers, which 7.4's defconfig turns on, stay off under
+# their 7.4 names. The rest of the diff is symbols 7.4 adds. The two on this SoC's paths
+# are selected by drivers rather than chosen: the Rockchip GMAC driver selects its XPCS
 # driver, and the USB-DP PHY the DRM aux bridge it routes DisplayPort through.
 #
 # The bootloader is u-boot v2026.10 with Trusted Firmware-A v2.16.0 as BL31, built

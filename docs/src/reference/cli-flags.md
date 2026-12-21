@@ -100,7 +100,7 @@ Scaffold a new `devices/<name>.toml` (and, by default, a matching recipe) from t
 | `--description` | `<DESCRIPTION>` | Board description. Prompted if omitted on a terminal |
 | `--soc` | `<SOC>` | SoC (e.g. rk3588). Must already have a `socs/<soc>.toml`. Prompted if omitted on a terminal, and required otherwise |
 | `--boot-method` | `<BOOT_METHOD>` | Boot method (e.g. rockchip-rkbin). Prompted/defaulted if omitted |
-| `--kernel` | `<KERNEL>` | Kernel definition id (e.g. rk3588-mainline-7.3). Must support the chosen SoC. Prompted/defaulted if omitted |
+| `--kernel` | `<KERNEL>` | Kernel definition id (e.g. rk3588-mainline-7.4). Must support the chosen SoC. Prompted/defaulted if omitted |
 | `--suite` | `<SUITE>` | Default Debian suite. Prompted/defaulted (forky) if omitted |
 | `--layout` | `<LAYOUT>` | Default image layout (combined \| split). Prompted/defaulted if omitted |
 | `--hostname` | `<HOSTNAME>` | Default image hostname. Defaults to the device name |
@@ -181,7 +181,7 @@ Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU 
 | flag | value | what it does |
 | --- | --- | --- |
 | `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). Replaces the recipe's own feature list and pins the result as a *variant* of the recipe. The lock, its solved package manifest, and the build directory are all named `<recipe>+<feature>...`. The recipe's own lock is left alone, and two selections never collide. Order is significant, because kernel fragments and patch series compose in selection order. A variant has no `[support]` claim, since the claim belongs to the recipe |
-| `--kernel-ref` | `<KERNEL_REF>` | Kernel ref to pin, resolved to a commit (e.g. v7.3). Optional once a lock exists. Omitting it re-pins the *previous lock's* kernel ref, so a routine re-pin (e.g. after importing a patch) needs no kernel tag the user did not touch. Required only for the first update, which has no prior ref to inherit. Auto-resolving a kernel `track` to its latest tag is a later refinement |
+| `--kernel-ref` | `<KERNEL_REF>` | Kernel ref to pin, resolved to a commit (e.g. v7.4). Optional once a lock exists. Omitting it re-pins the *previous lock's* kernel ref, so a routine re-pin (e.g. after importing a patch) needs no kernel tag the user did not touch. Required only for the first update, which has no prior ref to inherit. Auto-resolving a kernel `track` to its latest tag is a later refinement |
 | `--uboot-ref` | `<UBOOT_REF>` | u-boot ref to pin. Defaults to the boot-method's `uboot_ref`, re-read on every update, so bumping that one constraint moves every board on the method. The exception is a lock already pinned to a bare commit sha, which is kept as the deliberate hand-pin only this flag can have created |
 | `--tfa-ref` | `<TFA_REF>` | Trusted Firmware-A ref to pin, for a recipe whose BL31 provider is `tfa`. Defaults to the SoC's `[tfa].ref`, re-read on every update. A feature-release tag does not move, so the pin moves only when the constraint or this flag does. A lock pinned to a bare commit sha is kept instead |
 | `--userspace-ref` | `<NAME=REF>`, repeatable | Media-accel userspace ref to pin, as `NAME=REF`, repeatable. Defaults to that tree's own `[[userspace]]` ref, re-read on every update. A lock pinned to a bare commit sha is kept instead. The SoC declares which trees it has, so each override names one (`--userspace-ref mpp=v1.5.0`) |

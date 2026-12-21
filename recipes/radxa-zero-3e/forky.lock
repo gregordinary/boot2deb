@@ -2,12 +2,12 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3566-mainline-7.3"
+id = "rk3566-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "3cd9d32847921fc72d6416a16c54a957d7067ac81b5ccd76ede7d1e55b493b0d"
+config_sha256 = "5fc4b9b022ed6f64b0049b0e6d564eb4636aa57021cde1501c0e5de1fc0c42a7"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
@@ -20,7 +20,7 @@ config_sha256 = "c90a35869a2efd3b5b1637169a9d6e4559e51ca49348f336488d81f01212e64
 distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-source_date_epoch = 1796869525
+source_date_epoch = 1797878904
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

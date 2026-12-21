@@ -1,11 +1,11 @@
-# kernels/bcm2835-mainline-7.3.toml — mainline Linux 7.3.y for the BCM2835.
+# kernels/bcm2835-mainline-7.4.toml — mainline Linux 7.4.y for the BCM2835.
 #
 # bcm2835_defconfig is the in-tree ARMv6 Raspberry Pi base; base/debian-rpi brings
 # Debian's modular policy for the same SoC and soc/bcm2835 names the drivers a board
 # on it needs. Every driver the Pi Zero W uses is mainline, so no patch series applies.
 flavor           = "mainline"
-source           = "linux-stable"          # 7.3.y releases live in linux-stable
-track            = "7.3.y"                 # the lock pins the exact tag (update --kernel-ref)
+source           = "linux-stable"          # 7.4.y releases live in linux-stable
+track            = "7.4.y"                 # the lock pins the exact tag (update --kernel-ref)
 base_defconfig   = "bcm2835_defconfig"     # in-tree ARMv6 Raspberry Pi base; fragments merge onto it
 config_fragments = ["base/debian-rpi", "soc/bcm2835"]
 patch_series     = []

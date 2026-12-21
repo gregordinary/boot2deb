@@ -2,31 +2,31 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3588-mainline-7.3"
+id = "rk3588-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "caff15225ba53e7652b91ef4bbb3f6344e2a0ccfa84a0b3c911b702568b17ff9"
+config_sha256 = "4b4a57b3df0550215f8ebf03be3e5dc82f14e8a2ce8cab074615db47da6195d8"
 
 [patches]
 series = ["rk3588-accel"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 4
+revision = 5
 config_sha256 = "bddf7cdcc1d7913e33b0efad6fff7e597ba6e754d49ea1ee2d0f55074d094207"
 
 [uboot_patches]
 series = ["rk3588-uboot-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "322e09ea8ec2bebde0a37add534abb090e0abf3d"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [tfa]
 source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
@@ -37,7 +37,7 @@ commit = "9347b8bbd8d56da5cfbf7d9f1af3ca4f6d6e3920"
 distro = "debian"
 suite = "forky"
 manifest = "efi-forky.pkgs.lock"
-source_date_epoch = 1796869443
+source_date_epoch = 1797878863
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

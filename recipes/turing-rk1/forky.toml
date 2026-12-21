@@ -1,6 +1,6 @@
 # recipes/turing-rk1/forky.toml — the Turing RK1 base image on Debian forky.
 # The board's supported suite. A base image: a full Debian userland plus the
-# accel-capable kernel. The rk3588-mainline-7.3 kernel bakes in the rk3588-accel
+# accel-capable kernel. The rk3588-mainline-7.4 kernel bakes in the rk3588-accel
 # patch series and the accel/full kconfig, so the VEPU/VDPU/RGA and NPU drivers
 # are present in the kernel — the hardware blocks are there, just dark. What a base
 # image omits is the Rockchip media *userspace* (MPP + RGA + ffmpeg-rk); add it
@@ -13,23 +13,66 @@
 # without it an NVMe u-boot enumerates perfectly well has no path to a host.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.3"       # omit -> device default_kernel
+kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "forky"                     # omit -> device default_suite
 features   = []                          # base: accel kernel, no media userspace
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# The pin is v7.3.8. Through 7.3.3 its point releases change no Rockchip path: their
-# fixes are in io_uring, signal delivery and coredumps, the keys subsystem, tracing,
-# Bluetooth L2CAP, XFS, HID, the SMB server and client, KVM and two Xen backends, and the
-# one on this image's paths closes a race in panthor's group registration, which the
-# base image does not reach, since it installs no Mesa. 7.3.4 to 7.3.8 reach further:
+# The pin is v7.4. What the move from 7.3.8 changes on the paths this image runs:
+#
+# - The rocket driver takes twelve fixes past 7.3.8. Four are changes the series made
+#   (089, 090, 091 and 097), so it no longer includes them: the core clocks are
+#   requested by name, the completion writes are taken under job_lock, a reset waits
+#   for a running interrupt handler, and a core suspends after one. The others validate
+#   each task's register-command address and count at submit, publish read fences for
+#   a job's input buffers, check allocations, keep the scheduler entities in the file's
+#   private data, and stop the interrupt handler taking an IOMMU group reference on
+#   every completion. 083, 085, 086 and 088 are written against that driver: 085 reports
+#   the errors the submit validation returns, 086's batched submit meets its alignment
+#   check, which the hardware's task chaining needs anyway, and 088 drops the job's
+#   runtime PM reference after the IOMMU detach, since that reference keeps the power
+#   domain up while the group is detached.
+# - rkvdec and hantro move onto devm_kzalloc_obj() and onto PM ops behind pm_ptr(),
+#   which 044 is written against. hantro enables its clocks from runtime PM and releases
+#   its runtime PM reference when a ->run() fails, so 075 has no device_run() hunk.
+# - The series takes two of Daniel Golle's posted rkvdec HEVC fixes: a request's
+#   controls are applied before the run reads them (086), and the short-term RPS table
+#   is rebuilt whenever any set changes (087).
+# - The power-domain driver switches off the subdomains of a regulator domain at probe.
+#   This board's NPU domain is one, with `vdd_npu_s0` as its supply, so an NPU subdomain
+#   the bootloader left on is switched off with it rather than left powered behind a
+#   parent the kernel reads as off. It also rolls back a power-on that fails to leave
+#   idle.
+# - The PCIe controller driver clears the stale link-down interrupt before it unmasks
+#   it. Left pending, that interrupt sends a root port it has just reset into an endless
+#   recovery loop. It reaches the M.2 slot and the second PCIe port.
+# - The USB-DP PHYs behind the USB3 ports take fixes to their LFPS detection threshold
+#   and SSC deviation, and keep their clocks running across a re-init.
+# - panthor takes fixes to its huge-page mapping checks and to its sync-object cleanup,
+#   which this image does not reach, since it installs no Mesa.
+#
+# The kernel configuration is the 7.4 base fragment. 7.4 removes seven symbols Debian's
+# baseline set, none of them used by this board, and the staging RTL8723BS driver gives
+# way to rtw88's. The coreboot firmware drivers stay off under their 7.4 names. arm64
+# randomizes the mmap base over 28 bits rather than 18, the kernel checks its own page
+# tables for writable and executable mappings once at boot (`CHECK_WX`), and the
+# preemption model can be chosen on the command line (`PREEMPT_DYNAMIC`), with full
+# preemption the default as before. The rest of the diff is symbols 7.4 adds. The two on
+# this SoC's paths are selected by drivers rather than chosen: the Rockchip GMAC driver
+# selects its XPCS driver, and the USB-DP PHY the DRM aux bridge it routes DisplayPort
+# through.
+#
+# What 7.3's point releases to 7.3.8 change. Through 7.3.3 they change no Rockchip path:
+# their fixes are in io_uring, signal delivery and coredumps, the keys subsystem,
+# tracing, Bluetooth L2CAP, XFS, HID, the SMB server and client, KVM and two Xen
+# backends, and the one on this image's paths closes a race in panthor's group
+# registration. 7.3.4 to 7.3.8 reach further:
 #
 # - The rocket driver takes three fixes, two of which the series included as 084 and
 #   095. The IOVA allocator lives in `rocket_vm`, the refcounted address space a file,
 #   its buffers and its jobs share; a failed CREATE_BO puts its reference; and each core
-#   is numbered by its devicetree position. The NPU patches are written against
-#   `rocket_vm`.
+#   is numbered by its devicetree position.
 # - 7.3.4 removes rkvdec's gen_pool_destroy() of the SRAM pool it borrows, which 044 is
 #   written against. It also fixes allocation leaks in the AV1 decoder's init, disables
 #   hantro's runtime PM before its teardown, and guards hantro's MPEG-2 controls against
@@ -107,4 +150,4 @@ image_size = "2G"
 # patch series and the SPL clock fix in the u-boot series are what have moved since.
 [support]
 status = "expected"
-date   = "2026-12-09"
+date   = "2026-12-21"

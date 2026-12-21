@@ -8,7 +8,7 @@
 # recipe of its own that composes this feature plus the app.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.3"       # omit -> device default_kernel
+kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "forky"                     # omit -> device default_suite
 # HW transcode userspace (MPP + RGA + ffmpeg-rk), and the GPU driver its filter
 # path needs. `vulkan` is here rather than left a la carte because this recipe's
@@ -23,20 +23,26 @@ layout     = "combined"                  # omit -> device default_layout
 # included, so half the volume is still free before the first-boot grow.
 image_size = "2G"
 
-# Derived from turing-rk1/forky along the userspace axis, and re-assessed over the 7.3
-# generation: see that recipe for what the bump moves. One of its items applies to this
-# recipe's own path rather than the base's: the IOMMU's stale-fault acknowledgement
-# before a stall reaches the decoders and the RGA cores this image's filter path drives.
-# The RGA the `/dev/rga` consumers here talk to is still the multicore vendor driver --
-# the kernel's in-tree V4L2 RGA3 driver is left unbuilt, because it exposes one core per
-# video node, does scale and color conversion only, and has no 10-bit YUV, so NV15 out
-# of a 10-bit HEVC decode has no path through it and `librga`, `scale_rkrga` and
-# `vpp_rkrga` cannot speak to it at all. `rkvdec`'s `DIV_ROUND_UP()` CTB counts are the
-# same values. The `vulkan` feature is a userspace package set over panthor, whose 7.3
-# changes are bounds checks, a job-cleanup fix and a model check for Immortalis parts.
-# Its point releases to v7.3.8 fix a race in group registration, the address-space
-# disable, cache invalidation, NO_MMAP buffers and the request locking on the reset
-# path. None of them is specific to this board's G610.
+# Derived from turing-rk1/forky along the userspace axis, and re-assessed over 7.4: see
+# that recipe for what the bump moves. Some of it reaches this recipe's own path rather
+# than the base's. 7.4's videobuf2 drops the DMA-buf reference a failed prepare leaked,
+# attaches a deduplicated DMA-buf by its largest plane, finishes prepared buffers on
+# VIDIOC_REMOVE_BUFS and publishes a buffer under mmap_lock, which every V4L2 decoder
+# this image drives goes through, and 086 and 087 reach HEVC decode. From 7.3, the
+# IOMMU's stale-fault acknowledgement before a stall reaches the decoders and the RGA
+# cores this image's filter path drives. The RGA the `/dev/rga` consumers here talk to
+# is still the multicore vendor driver -- the kernel's in-tree V4L2 RGA3 driver is left
+# unbuilt, because it exposes one core per video node, does scale and color conversion
+# only, and has no 10-bit YUV, so NV15 out of a 10-bit HEVC decode has no path through
+# it and `librga`, `scale_rkrga` and `vpp_rkrga` cannot speak to it at all. `rkvdec`'s
+# `DIV_ROUND_UP()` CTB counts are the same values. The `vulkan` feature is a userspace
+# package set over panthor. 7.4 fixes its huge-page mapping checks, a NULL dereference
+# in sync-object cleanup and the order of the cache flush after an unmap, and checks a
+# group's queue count against the firmware's slots. 7.3 brought bounds checks, a
+# job-cleanup fix and a model check for Immortalis parts, and its point releases to
+# v7.3.8 fix a race in group registration, the address-space disable, cache
+# invalidation, NO_MMAP buffers and the request locking on the reset path. None of them
+# is specific to this board's G610.
 #
 # An image from this recipe was booted and measured on the board on 2026-08-30, on the
 # v7.2 kernel with the `076-080` media series: VP9 decodes bit-exact against libvpx at
@@ -61,4 +67,4 @@ image_size = "2G"
 # are what have moved since.
 [support]
 status = "expected"
-date   = "2026-12-09"
+date   = "2026-12-21"

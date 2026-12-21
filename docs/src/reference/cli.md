@@ -810,9 +810,9 @@ ordering is the point. The cheap check tells you a series makes no claim about y
 kernel, and the expensive one tells you whether it would have worked anyway.
 
 ```
-note: kernel v7.4-rc5 is outside series 'rk3588-accel' (declared >=7.3.8, <7.4) — a build
+note: kernel v7.5-rc5 is outside series 'rk3588-accel' (declared >=7.4, <7.5) — a build
       will refuse it. Measure it first, which needs no re-pin:
-  boot2deb verify-patches turing-rk1/forky --kernel v7.4-rc5 --kernel-path <checkout> --keep-going
+  boot2deb verify-patches turing-rk1/forky --kernel v7.5-rc5 --kernel-path <checkout> --keep-going
 then widen applies_to_kernel in the series if it comes back clean, or retire the
 patches it names.
 ```
@@ -870,8 +870,8 @@ Because the lock pins no commit for a kernel it does not name, a candidate needs
 `--kernel-path` pointing at a checkout already at that version. Three rules shift on this
 path:
 
-- **The declared envelope does not gate the run.** A series is asked about 7.4 exactly
-  while its `applies_to_kernel` still says `<7.4`. Refusing an out-of-envelope
+- **The declared envelope does not gate the run.** A series is asked about 7.5 exactly
+  while its `applies_to_kernel` still says `<7.5`. Refusing an out-of-envelope
   candidate would answer the question by assuming it. The only way past would be to
   widen the claim first, which is the very thing being tested.
 
@@ -883,8 +883,8 @@ path:
   really would be applied to a kernel it makes no claim about. Per-entry
   `kernels` ranges still narrow the series, so a patch already marked obsolete at the
   candidate drops out rather than counting as a failure.
-- **A release candidate is answerable.** By semver's rule `7.4.0-rc3` satisfies neither
-  `<7.4` nor `>=7.4`, so a release-only range rejects every RC.
+- **A release candidate is answerable.** By semver's rule `7.5.0-rc3` satisfies neither
+  `<7.5` nor `>=7.5`, so a release-only range rejects every RC.
 
   That strictness is right for a build, since a series' envelope is a claim about
   *released* kernels. It is wrong here, where an RC is exactly the tree you want to

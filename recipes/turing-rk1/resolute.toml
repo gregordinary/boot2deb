@@ -13,7 +13,7 @@
 # contains the GPU's CSF firmware, since panthor is built in and probes from it.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.3"       # omit -> device default_kernel
+kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "resolute"
 features   = []                          # base: accel kernel, no media userspace
 layout     = "combined"                  # omit -> device default_layout
@@ -23,4 +23,4 @@ image_size = "2G"
 # this recipe has booted the board yet.
 [support]
 status = "expected"
-date   = "2026-12-09"
+date   = "2026-12-21"

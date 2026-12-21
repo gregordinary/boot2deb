@@ -342,8 +342,8 @@ supported_boot_methods  = ["rockchip-rkbin"]
 uboot_defconfig         = "my-board-rk3588_defconfig"    # research: must exist in u-boot
 kernel_dtb              = "rockchip/rk3588-my-board.dtb" # research: must exist in the kernel
 device_config_fragments = []                             # no board-specific kconfig deltas
-supported_kernels       = ["rk3588-mainline-7.3"]
-default_kernel          = "rk3588-mainline-7.3"
+supported_kernels       = ["rk3588-mainline-7.4"]
+default_kernel          = "rk3588-mainline-7.4"
 default_suite           = "forky"
 default_layout          = "combined"
 hostname                = "my-board"                     # defaults to the slug, which is already one
@@ -366,7 +366,7 @@ names no `supported_bl31` uses rkbin's. See
 
 ```toml
 device   = "my-board"
-kernel   = "rk3588-mainline-7.3"
+kernel   = "rk3588-mainline-7.4"
 suite    = "forky"
 features = ["media-accel-rockchip"]   # or [] for a plain image
 layout   = "combined"

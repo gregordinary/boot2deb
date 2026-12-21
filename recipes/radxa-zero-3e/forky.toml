@@ -1,5 +1,5 @@
 # recipes/radxa-zero-3e/forky.toml — the Radxa ZERO 3E base image on Debian forky.
-# A minimal image: Debian's standard userland, no feature, and the rk3566-mainline-7.3
+# A minimal image: Debian's standard userland, no feature, and the rk3566-mainline-7.4
 # kernel, which applies no patch series. Hantro, the RGA2 and panfrost are in the
 # kernel.
 #
@@ -7,19 +7,24 @@
 # init and BL31.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "radxa-zero-3e"
-kernel     = "rk3566-mainline-7.3"       # omit -> device default_kernel
+kernel     = "rk3566-mainline-7.4"       # omit -> device default_kernel
 suite      = "forky"                     # omit -> device default_suite
 features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# The pin is v7.3.8. On this board's paths its point releases after 7.3.5 name the HDMI
-# sound card `RK3566 HDMI`, give panfrost a reset lock that closes its races between a
-# GPU reset and the performance counters, balance panfrost's runtime-PM count at probe
-# and remove, and run the RK817 PMIC's power-off handler in the final phase of power-off,
-# where the Rockchip I2C driver polls.
+# The pin is v7.4. The RK817 PMIC's power-off handler runs in the final phase of
+# power-off, where the Rockchip I2C driver polls, and in 7.4 that polled transfer no
+# longer waits for an interrupt handler on another CPU before it starts: at power-off
+# the other CPUs are stopped, and the wait warned from inside the PMIC's handler. On
+# this board's other paths, hantro enables its clocks from runtime PM and releases its
+# runtime PM reference when a ->run() fails, videobuf2 drops the DMA-buf reference a
+# failed prepare leaked, panfrost handles its clocks in one place across init, suspend
+# and resume and takes a reset lock that closes its races between a GPU reset and the
+# performance counters, and the HDMI sound card is named `RK3566 HDMI`. The kernel
+# configuration changes as turing-rk1/forky's does, on the same base fragment.
 #
 # `experimental` until an image from this pin boots on the board: nothing has.
 [support]
 status = "experimental"
-date   = "2026-12-09"
+date   = "2026-12-21"

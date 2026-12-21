@@ -3,7 +3,7 @@
 The Raspberry Pi Zero W is the original Pi Zero with a radio. It has a Broadcom
 **BCM2835** with one ARM1176JZF-S core at 1 GHz and a VideoCore IV GPU, and 512 MB of
 memory. boot2deb turns it into a Debian box with a mainline kernel. The image has
-Raspbian's forky userland, kernel `v7.3.8` with no patch series, and Raspberry Pi's GPU
+Raspbian's forky userland, kernel `v7.4` with no patch series, and Raspberry Pi's GPU
 firmware release `1.20260915`.
 
 | | |
@@ -30,7 +30,7 @@ Raspbian publishes only `armhf` and the host compiles natively.
 
 | Recipe | Deliverable | Status |
 | --- | --- | --- |
-| `raspberrypi-zero-w/forky` | Whole-disk image (Raspbian forky) | validated |
+| `raspberrypi-zero-w/forky` | Whole-disk image (Raspbian forky) | expected |
 
 The image adds NetworkManager to the base set, with `nmtui` for joining a network at
 the console, and BlueZ. The Wi-Fi and Bluetooth firmware are Raspbian's
@@ -121,11 +121,14 @@ model, so this image is checked on the board alone.
 
 ## Status
 
-A boot2deb-built image boots this board. The GPU firmware starts the mainline kernel
-from the boot volume. The image comes up to a login prompt on the HDMI screen and on
-the serial console. First boot grows the rootfs to fill the card. `nmtui` joins a
-Wi-Fi network, Bluetooth comes up, and a USB keyboard and mouse work. The recipe is
-`validated` in the [support matrix](../reference/support-matrix.md).
+A boot2deb-built image boots this board. The image from this recipe at kernel `v7.3.8`
+runs as follows. The GPU firmware starts the mainline kernel from the boot volume. The
+image comes up to a login prompt on the HDMI screen and on the serial console. First
+boot grows the rootfs to fill the card. `nmtui` joins a Wi-Fi network, Bluetooth comes
+up, and a USB keyboard and mouse work.
+
+The recipe pins `v7.4`, and it is `expected` in the
+[support matrix](../reference/support-matrix.md) until an image from that pin boots.
 
 A kernel upgrade on the board is unconfirmed: the hook rewriting the boot volume for a
 newer kernel has run only in the image build.

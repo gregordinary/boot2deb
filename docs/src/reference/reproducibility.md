@@ -64,7 +64,7 @@ commit then lives under an immutable ref, and stays fetchable across future reba
 
 #### The kernel's revision and configuration
 
-A compiled kernel's release is `<version>-<revision>-<arch>`, as in `7.3.8-1-arm64`,
+A compiled kernel's release is `<version>-<revision>-<arch>`, as in `7.4.0-1-arm64`,
 and its packages are versioned `<version>-<revision>`. The lock's `[kernel]` table
 records the revision. Beside it is a digest of the kernel's configuration inputs from
 the config tree. Those are the base defconfig, each config fragment's contents in merge
@@ -72,9 +72,9 @@ order, and the board's device-tree sources.
 
 ```toml
 [kernel]
-id = "rk3588-mainline-7.3"
-source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-ref = "v7.3.8"
+id = "rk3588-mainline-7.4"
+source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
+ref = "v7.4"
 commit = "..."
 revision = 1
 config_sha256 = "0ffa7b074bad79b3ef93260cac4db2b5b95d12d1f3635643b10497a2bb442a6e"

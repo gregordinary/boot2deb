@@ -3,9 +3,9 @@
 A board that compiles its own kernel is pinned to an exact tag, and that tag goes stale.
 This tutorial moves the Turing RK1 forward, in the two shapes that job takes:
 
-- **Within the track** — `v7.3.8` to a later `7.3.y` point release. The patch series
+- **Within the track** — `v7.4` to a later `7.4.y` point release. The patch series
   already claims the version, so this is a re-pin and a rebuild.
-- **Across a version boundary** — 7.3 to 7.4. The series makes no claim about 7.4 yet, so
+- **Across a version boundary** — 7.4 to 7.5. The series makes no claim about 7.5 yet, so
   the first move is *measuring* whether it would survive, without changing a pin.
 
 The second shape is the interesting one, and the order it runs in is the point: find out,
@@ -31,13 +31,13 @@ new definition is also one line there.
 
 ## Shape 1: within the track
 
-`kernels/rk3588-mainline-7.3.toml` tracks `7.3.y`, and `series/rk3588-accel.toml` declares
-`applies_to_kernel = ">=7.3.8, <7.4"`. A later 7.3 point release is inside both, so if the
+`kernels/rk3588-mainline-7.4.toml` tracks `7.4.y`, and `series/rk3588-accel.toml` declares
+`applies_to_kernel = ">=7.4, <7.5"`. A later 7.4 point release is inside both, so if the
 series holds, nothing in the config or the series changes — only the pin.
 
 ```sh
 # 1. Re-pin. This is the only command that consults upstream.
-boot2deb update turing-rk1/forky --kernel-ref v7.3.9
+boot2deb update turing-rk1/forky --kernel-ref v7.4.1
 
 # 2. Does the series still apply to the new tree? (--kernel-src makes the fetch
 #    near-instant if you have a checkout; omit it and the tree is auto-fetched.)
@@ -60,7 +60,7 @@ so:
 ```
   warning: recipe 'turing-rk1/forky' claims support = "validated" as of 2026-07-16, but
   this update moved its pins:
-    kernel v7.3.8 (5c9866169944) -> v7.3.9 (…)
+    kernel v7.4 (87b69755cfd3) -> v7.4.1 (…)
   that claim now describes a combination nothing has booted — re-validate on hardware and
   update the date, or set status = "expected" until you do
   note: this re-pin changes the generated support matrix — regenerate it:
@@ -86,7 +86,7 @@ the evidence the claim is re-earned or retired on. See
 [Comparing two build points](../reference/cli.md#comparing-two-build-points).
 
 If you would rather not touch the lock until you know the answer, step 2 can come first.
-`verify-patches turing-rk1/forky --kernel v7.3.9 --kernel-path ../linux` measures a
+`verify-patches turing-rk1/forky --kernel v7.4.1 --kernel-path ../linux` measures a
 version the lock does not name and leaves the lock alone. That is the [candidate
 path](#step-2-measure-and-change-nothing) below, and it works inside the envelope as well
 as outside it.
@@ -104,30 +104,30 @@ checkout you point at:
 
 ```sh
 git -C ../linux fetch --tags origin
-git -C ../linux checkout v7.4
+git -C ../linux checkout v7.5
 ```
 
-A release candidate is a legitimate answer here — measuring `v7.4-rc5` before 7.4 exists is
+A release candidate is a legitimate answer here — measuring `v7.5-rc5` before 7.5 exists is
 exactly what this path is for.
 
 ### Step 2: measure, and change nothing
 
 ```sh
 boot2deb verify-patches turing-rk1/forky \
-    --kernel v7.4 --kernel-path ../linux --keep-going
+    --kernel v7.5 --kernel-path ../linux --keep-going
 ```
 
 `--kernel` verifies against a kernel the lock does not pin and **leaves the lock alone**.
 Three rules differ from the locked path, and each of them exists so the question can be
 asked at all:
 
-- **The declared envelope does not gate the run.** The series still says `<7.4` — refusing
+- **The declared envelope does not gate the run.** The series still says `<7.5` — refusing
   the candidate on that basis would answer the question by assuming it. The run reports
   that the kernel is outside the envelope and measures it anyway, and what `git am` does is
   the answer. A clean result is the *evidence for* widening the envelope, not a claim that
-  it already covers 7.4.
-- **A release candidate is matched as its base release**, because by semver `7.4.0-rc3`
-  satisfies neither `<7.4` nor `>=7.4` and a release-only range would reject every RC. The
+  it already covers 7.5.
+- **A release candidate is matched as its base release**, because by semver `7.5.0-rc3`
+  satisfies neither `<7.5` nor `>=7.5` and a release-only range would reject every RC. The
   build path stays release-strict, and this path does not.
 - **`--keep-going` reports every failure in one pass.** One boundary usually spawns
   adjacent ones, because a reworked patch shifts the context every later patch applies
@@ -213,7 +213,7 @@ Re-run step 2 after each round. When it comes back clean, and only then, widen t
 envelope:
 
 ```toml
-applies_to_kernel = ">=7.3, <7.5"
+applies_to_kernel = ">=7.4, <7.6"
 ```
 
 That edit is what turns a measurement into a claim, which is why it comes last. Commit it in
@@ -221,52 +221,54 @@ the `patches` repo — and push it, because a pin naming an unpushed commit reso
 your checkout and nowhere else:
 
 ```sh
-git -C ../patches add -A && git -C ../patches commit -m "rk3588-accel: extend to 7.4"
+git -C ../patches add -A && git -C ../patches commit -m "rk3588-accel: extend to 7.5"
 git -C ../patches push
 ```
 
 ### Step 4: write the kernel definition
 
-A kernel definition contains everything version-coupled, so 7.4 is a new file rather than an
-edit — `kernels/rk3588-mainline-7.4.toml`:
+A kernel definition contains everything version-coupled, so 7.5 is a new file rather than an
+edit — `kernels/rk3588-mainline-7.5.toml`:
 
 ```toml
 flavor           = "mainline"
 source           = "linux-stable"
-track            = "7.4.y"
+track            = "7.5.y"
 base_defconfig   = "defconfig"
-config_fragments = ["base/debian-arm64", "soc/rk3588", "accel/full"]
+config_fragments = ["base/debian-arm64-7.5", "soc/rk3588", "accel/full"]
 patch_series     = ["rk3588-accel"]
 patches_url      = "https://github.com/gregordinary/patches.git"
 supported_socs   = ["rk3588"]
 ```
 
 The series name is unchanged — series names are semantic, never version-suffixed, so the
-kernel definitions referencing them stay stable. Then let the board resolve it, in
-`devices/turing-rk1.toml`:
+kernel definitions referencing them stay stable. The Debian baseline fragment is the
+exception, since it is generated for each kernel generation. The 7.5 definition
+therefore names a `base/debian-arm64-7.5` regenerated against the 7.5 `defconfig`. Then
+let the board resolve it, in `devices/turing-rk1.toml`:
 
 ```toml
-supported_kernels = ["rk3588-mainline-7.3", "rk3588-mainline-7.4"]
-default_kernel    = "rk3588-mainline-7.3"        # still the one with board evidence
+supported_kernels = ["rk3588-mainline-7.4", "rk3588-mainline-7.5"]
+default_kernel    = "rk3588-mainline-7.4"        # still the one with board evidence
 ```
 
 Check the point resolves before pinning anything — `--kernel` selects the definition for a
 resolve without touching a file:
 
 ```sh
-boot2deb resolve turing-rk1/forky --kernel rk3588-mainline-7.4
+boot2deb resolve turing-rk1/forky --kernel rk3588-mainline-7.5
 ```
 
 ### Step 5: adopt it in a recipe
 
 `update` has no `--kernel` flag. Which definition a recipe pins is the recipe's own
-`kernel` field, not a per-run choice, so adopting 7.4 is a recipe edit. Do it in a **new
+`kernel` field, not a per-run choice, so adopting 7.5 is a recipe edit. Do it in a **new
 leaf** rather than in `forky.toml`, and the board keeps a validated recipe while the new
-one is unproven. That leaf is `recipes/turing-rk1/forky-7.4.toml`:
+one is unproven. That leaf is `recipes/turing-rk1/forky-7.5.toml`:
 
 ```toml
 device   = "turing-rk1"
-kernel   = "rk3588-mainline-7.4"
+kernel   = "rk3588-mainline-7.5"
 suite    = "forky"
 features = []
 layout   = "combined"
@@ -277,16 +279,16 @@ date   = "2026-10-19"       # the day the claim was last assessed
 ```
 
 Then run the same sequence as shape 1 against the new leaf, on the locked path this time.
-There is no `--kernel`, because the lock now names 7.4 itself:
+There is no `--kernel`, because the lock now names 7.5 itself:
 
 ```sh
-boot2deb update         turing-rk1/forky-7.4 --kernel-ref v7.4
-boot2deb verify-patches turing-rk1/forky-7.4 --kernel-src ../linux
-boot2deb verify-config  turing-rk1/forky-7.4
-boot2deb build          turing-rk1/forky-7.4
+boot2deb update         turing-rk1/forky-7.5 --kernel-ref v7.5
+boot2deb verify-patches turing-rk1/forky-7.5 --kernel-src ../linux
+boot2deb verify-config  turing-rk1/forky-7.5
+boot2deb build          turing-rk1/forky-7.5
 ```
 
-If you skipped ahead and pinned 7.4 before widening the envelope, nothing is broken. The
+If you skipped ahead and pinned 7.5 before widening the envelope, nothing is broken. The
 envelope check is pure metadata, so `update` reports the mismatch and keeps going, since
 pinning is the first step of adopting. `build` refuses before cloning anything, and names
 the `verify-patches --kernel` line to run instead. That is the cheap check telling you
@@ -300,13 +302,19 @@ naming one that no longer exists silently stops setting anything. `verify-config
 the merge, and with a reference config it asserts byte-identical `CONFIG_*` parity:
 
 ```sh
-boot2deb verify-config turing-rk1/forky-7.4 \
+boot2deb verify-config turing-rk1/forky-7.5 \
     --reference-config build/turing-rk1/forky/linux/.config
 ```
 
 Comparing the new kernel's generated config against the old one's is the fastest way to see
 what the bump changed on its own. Expect differences and read them. The ones that matter
-are options you *asked* for and did not get.
+are options you *asked* for and did not get, and options you turned off that came back.
+
+The merge check cannot see the second kind when a rename causes it. A line that turns a
+symbol off reads as met when the tree has no such symbol. In 7.4 the Google firmware
+drivers moved to `COREBOOT_*` names, and the arm64 `defconfig` turned them on. A
+baseline that disabled them by their old names then stopped disabling anything, and
+every merge still came back clean. Only the comparison shows the drivers arriving.
 
 ### Step 7: boot it
 
@@ -329,7 +337,7 @@ A kernel bump is not finished when the image builds:
 3. **Check the pins are durable.** `verify-sources` grades every pin in the lock — a tag is
    durable, a branch tip is ephemeral, a force-pushed branch is orphaned:
    ```sh
-   boot2deb verify-sources turing-rk1/forky-7.4
+   boot2deb verify-sources turing-rk1/forky-7.5
    ```
 4. **Retire the old definition** once the new one is validated: delete the superseded
    recipe leaf and kernel file, and drop the id from `supported_kernels`. Old locks name old

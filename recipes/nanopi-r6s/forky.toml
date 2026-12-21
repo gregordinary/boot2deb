@@ -1,6 +1,6 @@
 # recipes/nanopi-r6s/forky.toml — the NanoPi R6S base image on Debian forky.
 # A minimal image: Debian's standard userland, no feature, and the
-# rk3588-mainline-7.3 kernel with the rk3588-accel series and the accel/full kconfig.
+# rk3588-mainline-7.4 kernel with the rk3588-accel series and the accel/full kconfig.
 # The video, RGA and NPU drivers are in the kernel and the Rockchip media userspace is
 # not in the image.
 #
@@ -8,33 +8,47 @@
 # of rkbin's prebuilt one. The DDR init stays rkbin's.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "nanopi-r6s"
-kernel     = "rk3588-mainline-7.3"       # omit -> device default_kernel
+kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "forky"                     # omit -> device default_suite
 features   = []
 layout     = "combined"                  # omit -> device default_layout
 bl31       = "tfa"                       # omit -> device default_bl31 (rkbin)
 image_size = "2G"
 
-# The pin is v7.3.8, the series' floor. Its rocket driver keeps the IOVA allocator in
-# `rocket_vm`, the refcounted address space a file, its buffers and its jobs share, and
-# numbers the cores by devicetree position, so the series includes neither fix and its
-# NPU patches are written against `rocket_vm`. 7.3.4 removes the gen_pool_destroy() call
-# from rkvdec's probe error path, a borrowed SRAM pool the driver never owned, and 044 is
-# written against that function without it. On this image's other paths 7.3.4 fixes
-# allocation leaks in the AV1 decoder's init, disables hantro's runtime PM before its
-# teardown, guards hantro's MPEG-2 controls against a missing one, and gives an HEVC SPS
-# control a 4:2:0 default. It also removes the sata_inic162x driver, which the base
-# kconfig fragment no longer names. 7.3.5 to 7.3.8 reach this board too:
+# The pin is v7.4, the series' floor. Its rocket driver keeps the IOVA allocator in
+# `rocket_vm`, the refcounted address space a file, its buffers and its jobs share,
+# numbers the cores by devicetree position, requests the core clocks by name, takes the
+# completion writes under job_lock, waits for a running interrupt handler before a
+# reset, lets a core suspend after one, and checks each task's register-command address
+# and count at submit. The NPU patches are written against that driver. rkvdec and
+# hantro use devm_kzalloc_obj() and PM ops behind pm_ptr(), which 044 is written
+# against, and the series includes Daniel Golle's rkvdec HEVC fixes 086 and 087. What
+# 7.4 moves on this image's other paths:
 #
-# - The board's device tree reserves through pinctrl the pins it drives as the PCIe
-#   reset lines and reads as the microSD card-detect line.
-# - The combo PHYs behind both PCIe 2.0 links work around an erratum that can miss the
-#   far end's receiver termination at a temperature extreme.
-# - The HDMI sound card is named `RK3588 HDMI0`.
-# - The USB-DP PHY takes a run of fixes, most of them to DisplayPort mode switching,
-#   which this board does not use.
-# - ath11k's AHB driver selects QRTR and QRTR_SMD, so the base fragment leaves both to
-#   it and the kernel builds them as modules. Nothing on this board loads them.
+# - The board's device tree no longer keeps `vdd_npu_s0` always on. The NPU domain names
+#   it as its supply, so the rail switches with the domain, and the power-domain driver
+#   switches off any NPU subdomain the bootloader left on when it takes the domain at
+#   probe.
+# - The device tree supplies both PCIe 2.0 links from `vcc_3v3_s3` directly, gives the
+#   GbE PHY its supply, wires the CLKREQ# line of `pcie2x1l2`, and leaves the RTC
+#   interrupt line's pull-up to the board's own resistor. The nodes the NanoPi boards
+#   share move to rk3588s-nanopi.dtsi, which rk3588s-nanopi-r6.dtsi includes.
+# - The PCIe controller driver clears the stale link-down interrupt before it unmasks
+#   it. Left pending, that interrupt sends a root port it has just reset into an endless
+#   recovery loop.
+# - HDMI reaches HDMI 2.0. The `dw_hdmi_qp` bridge scrambles above 340 MHz TMDS, so a
+#   display's 4K50 and 4K60 modes enter the mode list. The same series reworks hotplug
+#   detection.
+# - The USB-DP PHY takes fixes to its LFPS detection threshold and SSC deviation, and
+#   keeps its clocks running across a re-init.
+# - The kernel configuration changes as turing-rk1/forky's does, on the same base
+#   fragment.
+#
+# From the 7.3 point releases, the device tree reserves through pinctrl the pins it
+# drives as the PCIe reset lines and reads as the microSD card-detect line, the combo
+# PHYs behind both PCIe 2.0 links work around an erratum that can miss the far end's
+# receiver termination at a temperature extreme, and the HDMI sound card is named
+# `RK3588 HDMI0`.
 #
 # 7.3.6 moves the PMIC's power-off handler into the final phase of power-off, where
 # interrupts are off, and it runs ahead of PSCI's. This board's RK806 is on SPI, and the
@@ -51,4 +65,4 @@ image_size = "2G"
 # BL31.
 [support]
 status = "experimental"
-date   = "2026-12-09"
+date   = "2026-12-21"

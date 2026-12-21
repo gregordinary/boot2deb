@@ -2,19 +2,18 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "bcm2835-mainline-7.3"
+id = "bcm2835-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "0c5576333b29e89a4228391e88168c8abb60c456b112f1240c819c5c28dac087"
+config_sha256 = "0899303bca1f68af6b004af11fc15df98c1cabf6db9cc4224d9dd4eadec40689"
 
 [rootfs]
 distro = "raspbian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-manifest_sha256 = "a26fec154a99ab6600d1061c642496c985839fd0c418739cc7da2b9c6f2f0b70"
-source_date_epoch = 1796623681
+source_date_epoch = 1797878907
 
 [gpu_firmware]
 source = "https://github.com/raspberrypi/firmware.git"

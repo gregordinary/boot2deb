@@ -2,21 +2,21 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3288-mainline-7.3"
+id = "rk3288-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-ref = "v7.3.8"
-commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+ref = "v7.4"
+commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "428efdcfb3a6838668d71cfaddd7980187b077958f34403e982f43e63aa01f6f"
+config_sha256 = "0aeb188015668077d6a2df34e294228460e0297c80a0c4c4caf525ff8b789043"
 
 [patches]
 series = ["rk3288-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
-commit = "bb33e24d126a7dac127219e26a7e7b1859575068"
+commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "mainline-forky.pkgs.lock"
-source_date_epoch = 1796865119
+source_date_epoch = 1797878912

@@ -168,7 +168,7 @@ that compiles nothing would read as configured and boot as broken.
 A compiled kernel can declare `libre = true`, which says its source is
 [GNU Linux-libre](https://www.fsfla.org/ikiwiki/selibre/linux-libre/). Every
 nonfree-firmware loader has been removed from the tree, so no driver it builds can read
-a blob. `kernels/rk3288-libre-7.3.toml` is the shipped one.
+a blob. `kernels/rk3288-libre-7.4.toml` is the shipped one.
 
 That is a property of the *source*, but it decides things well outside the kernel.
 Resolution therefore propagates it to the whole build, rather than leaving each layer

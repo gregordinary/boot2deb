@@ -2,7 +2,7 @@
 
 The Radxa ZERO 3E is a credit-card-sized board built on the Rockchip **RK3566**: four
 Cortex-A55 cores, a Mali-G52 2EE GPU, and the RK3568's video blocks. boot2deb turns it
-into a mainline Debian box: kernel `v7.3.8` with no patch series, and u-boot `v2026.10`
+into a mainline Debian box: kernel `v7.4` with no patch series, and u-boot `v2026.10`
 from the board's own defconfig.
 
 | | |
@@ -67,7 +67,7 @@ board.
 | GPU | panfrost | Mesa from the Debian mirror, with no firmware blob |
 | NPU | none | no mainline driver |
 
-The SoC's main video decoder, VDPU346, has no mainline driver in Linux 7.3, so HEVC and
+The SoC's main video decoder, VDPU346, has no mainline driver in Linux 7.4, so HEVC and
 VP9 decode in software.
 
 Mainline's device tree describes the board as an RK3566T. The CPU therefore runs at up
