@@ -92,7 +92,7 @@ recovery media) document it on their [board page](../boards/turing-rk1.md).
 | --- | --- |
 | `list-*` | one JSON array, where an unreadable entry is included as `{"name", "error"}` |
 | `resolve` | the fully resolved build as one JSON document. Everything only an *image* has — the kernel, suite, rootfs set, localization, account, out-of-tree modules, media-accel sources — is nested under `image`, which is absent on a `deliverable = "uboot"` recipe |
-| `doctor` | host facts, every check with its status and remedy, the trust anchors, and a `result` |
+| `doctor` | host facts, every check with its status and remedy, the trust anchors with each key's `expires` and `warning`, and a `result` |
 | `verify-patches` | per axis: how many patches applied, and every one that did not |
 | `verify-config` | the merge or parity verdict, with each differing `CONFIG_*` |
 | `verify-sources` | per pin: its durability class and the detail behind it |
@@ -185,6 +185,11 @@ boot2deb doctor turing-rk1/forky
   vendored apt trust anchors), so it is useful before a recipe is chosen. Either way a
   missing required tool is a non-zero exit, so it gates CI. See
   [Getting started](../getting-started.md).
+
+  Each trust anchor is listed with the date its keys expire. A signing key that has
+  expired, or expires within 180 days, is a warning naming the keyring to refresh. It
+  does not change the exit code, since the keyring does not say which of its keys an
+  archive signs with.
 - **`cli-reference`** prints [Every flag](cli-flags.md) — the whole argument surface,
   generated from the command tree. `--markdown` regenerates the committed page, and a
   test fails when it goes stale.

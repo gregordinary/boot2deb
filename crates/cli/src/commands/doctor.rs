@@ -13,6 +13,7 @@ use crate::workdir::work_dir_for;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::checks::{Check, CheckStatus};
+use boot2deb_engine::keyring::{KeyHorizon, Lapse};
 use serde_json::json;
 
 /// Run `doctor [target]`.
@@ -185,8 +186,9 @@ pub(crate) fn run(
     finish(blocking, json, doc, "all required host tools present")
 }
 
-/// One verified trust anchor: the keyring file's name and the vetted keys it contains.
-type Anchor = (String, Vec<boot2deb_engine::keyring::Key>);
+/// One verified trust anchor: the keyring file's name, and the vetted keys it contains
+/// with when each one lapses.
+type Anchor = (String, Vec<KeyHorizon>);
 
 /// Verify every apt keyring this run bootstraps against — each named distro's archive
 /// keyring plus one per third-party source — and return each with its vetted keys.
@@ -220,7 +222,7 @@ fn trust_anchors(
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        out.push((name, boot2deb_engine::keyring::verify(&path)?));
+        out.push((name, boot2deb_engine::keyring::horizon(&path)?));
     }
     Ok(out)
 }
@@ -231,6 +233,10 @@ fn trust_anchors(
 /// The anchors are printed in full rather than summarized: the point of the
 /// fingerprint manifests is that *whose keys you trust* is something you can see, and
 /// a preflight that only said "ok" would put that back behind a binary blob.
+///
+/// A key that has lapsed, or is about to, is a warning and never blocks. The keyring does
+/// not say which of its keys an archive signs with, so a lapsed one may be a superseded
+/// release's. A bootstrap that did rest on it is refused by the verifier.
 fn report(
     checks: &[Check],
     anchors: &[Anchor],
@@ -238,6 +244,9 @@ fn report(
     doc: &mut serde_json::Value,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let blocking = checks.iter().filter(|c| c.is_blocking()).count();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     if json {
         doc["checks"] = checks
             .iter()
@@ -258,7 +267,15 @@ fn report(
                 json!({
                     "keyring": name,
                     "keys": keys.iter().map(|k| json!({
-                        "fingerprint": k.fingerprint, "label": k.label,
+                        "fingerprint": k.key.fingerprint, "label": k.key.label,
+                        "expires": match k.lapse {
+                            Lapse::At(at) => boot2deb_core::datetime::format_rfc3339(
+                                u64::try_from(at).unwrap_or(0),
+                            ),
+                            Lapse::Never => "never".into(),
+                            Lapse::Unknown => "unknown".into(),
+                        },
+                        "warning": k.warning(now),
                     })).collect::<Vec<_>>(),
                 })
             })
@@ -281,9 +298,21 @@ fn report(
         println!("  none vendored — bootstrapping against the host's apt trust store");
     }
     for (name, keys) in anchors {
-        println!("  ok      {name} — {} vetted key(s)", keys.len());
-        for key in keys {
-            println!("            {key}");
+        let warned = keys.iter().filter(|k| k.warning(now).is_some()).count();
+        if warned == 0 {
+            println!("  ok      {name} — {} vetted key(s)", keys.len());
+        } else {
+            println!(
+                "  warning {name} — {} vetted key(s), {warned} expired or about to: vendor \
+                 the archive's current keyring and update its .fingerprints",
+                keys.len()
+            );
+        }
+        for held in keys {
+            match held.warning(now) {
+                None => println!("            {}, {}", held.key, held.lapse),
+                Some(warning) => println!("          ! {}, {warning}", held.key),
+            }
         }
     }
     Ok(blocking)

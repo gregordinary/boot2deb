@@ -27,8 +27,13 @@
 //! same policy the bootstrap judges a signature under. One that holds none is a
 //! trust anchor that can never vouch for a release. [`verify`] refuses it, rather
 //! than leaving it to fail the first bootstrap that needed it.
+//!
+//! A certificate also has a shelf life: once it lapses, no release it signs is accepted.
+//! [`horizon`] reads when each one does, and [`KeyHorizon::warning`] says which are
+//! close to it. `doctor` prints both, ahead of the bootstrap that would be refused.
 
-use crate::error::EngineError;
+use crate::error::{cage_message, EngineError};
+use ferroday_cage::provision::debian::{Expiry, Repository};
 use irongall::cert;
 use irongall::policy::Policy;
 use std::collections::BTreeSet;
@@ -138,6 +143,115 @@ impl std::fmt::Display for Key {
             write!(f, "{} ({})", self.fingerprint, self.label)
         }
     }
+}
+
+/// How many days before a key lapses [`KeyHorizon::warning`] starts to name it. Half a
+/// year, which is time to vendor and vet a refreshed keyring in the ordinary run of work.
+pub const LAPSE_WARNING_DAYS: i64 = 180;
+
+/// When a certificate stops being able to vouch for a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lapse {
+    /// At this moment, in seconds since the Unix epoch.
+    At(i64),
+    /// Never: the certificate states no expiry.
+    Never,
+    /// The certificate states nothing the verifier can rest on, as a revoked one does.
+    Unknown,
+}
+
+impl std::fmt::Display for Lapse {
+    /// `expires 2029-01-15` (UTC), `never expires` or `expiry unknown`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Lapse::At(at) => write!(f, "expires {}", date(*at)),
+            Lapse::Never => f.write_str("never expires"),
+            Lapse::Unknown => f.write_str("expiry unknown"),
+        }
+    }
+}
+
+/// A vetted key and how long it can still be relied on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyHorizon {
+    /// The key, as its manifest names it.
+    pub key: Key,
+    /// When the last signature by the certificate would still be accepted. For one that
+    /// signs with a subkey that is the subkey's lapse, where it comes first.
+    pub lapse: Lapse,
+    /// Whether the verifier accepts a release signed by any key under the certificate.
+    /// Nothing rests on the expiry of one where it accepts none.
+    pub signs: bool,
+}
+
+impl KeyHorizon {
+    /// What is wrong with relying on this key at `now` (seconds since the Unix epoch), or
+    /// `None` while nothing is.
+    ///
+    /// A signing key is named once it has lapsed, and from [`LAPSE_WARNING_DAYS`] before.
+    /// The keyring does not say which of its keys an archive signs with, so every signing
+    /// key is held to the same rule.
+    pub fn warning(&self, now: i64) -> Option<String> {
+        let Lapse::At(at) = self.lapse else {
+            return None;
+        };
+        if !self.signs {
+            return None;
+        }
+        if at <= now {
+            return Some(format!(
+                "expired on {}: no release it signs is accepted",
+                date(at)
+            ));
+        }
+        let days = (at - now) / 86_400;
+        (days < LAPSE_WARNING_DAYS).then(|| format!("expires on {}, in {days} day(s)", date(at)))
+    }
+}
+
+/// The UTC calendar date of `at`, `YYYY-MM-DD`.
+fn date(at: i64) -> String {
+    let mut stamp = boot2deb_core::datetime::format_rfc3339(u64::try_from(at).unwrap_or(0));
+    stamp.truncate("YYYY-MM-DD".len());
+    stamp
+}
+
+/// [`verify`] a vendored keyring, and read how long each of its keys can be relied on, in
+/// manifest order.
+///
+/// The dates are the bootstrap verifier's own judgment of the certificates
+/// ([`Repository::keyring_horizon`]), so what is reported here is what a bootstrap acts on.
+pub fn horizon(keyring: &Path) -> Result<Vec<KeyHorizon>, EngineError> {
+    let vetted = verify(keyring)?;
+    // A repository is what the library reads a keyring through. Building one fetches
+    // nothing, so the suite and the mirror it is asked for are never used.
+    let certificates = Repository::builder("stable")
+        .mirror("https://deb.debian.org/debian")
+        .keyring(keyring)
+        .build()
+        .map_err(|source| EngineError::KeyringMalformed {
+            keyring: keyring.display().to_string(),
+            reason: cage_message(&source),
+        })?
+        .keyring_horizon()
+        .unwrap_or_default();
+    Ok(vetted
+        .into_iter()
+        .map(|key| {
+            let read = certificates
+                .iter()
+                .find(|c| c.fingerprint == key.fingerprint);
+            KeyHorizon {
+                key,
+                lapse: match read.map(|c| c.expires) {
+                    Some(Expiry::At(at)) => Lapse::At(at),
+                    Some(Expiry::Never) => Lapse::Never,
+                    _ => Lapse::Unknown,
+                },
+                signs: read.is_some_and(|c| c.signs),
+            }
+        })
+        .collect())
 }
 
 /// Parse a fingerprint manifest: one key per line as `<hex fingerprint>[ label]`, with
@@ -509,6 +623,59 @@ mod tests {
         let v6 = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9";
         let keys = parse_manifest(&format!("{v6}  A v6 Key\n")).unwrap();
         assert_eq!(keys[0].fingerprint, v6);
+    }
+
+    /// The warning starts [`LAPSE_WARNING_DAYS`] ahead, changes once the key has lapsed,
+    /// and never names a key whose expiry nothing rests on.
+    #[test]
+    fn a_signing_key_is_named_as_its_lapse_comes_near() {
+        const DAY: i64 = 86_400;
+        // 2029-01-15T00:00:00Z.
+        const AT: i64 = 1_863_129_600;
+        let held = |lapse, signs| KeyHorizon {
+            key: Key {
+                fingerprint: "AB".repeat(20),
+                label: "Test Key".into(),
+            },
+            lapse,
+            signs,
+        };
+        let key = held(Lapse::At(AT), true);
+        assert_eq!(key.lapse.to_string(), "expires 2029-01-15");
+        assert_eq!(key.warning(AT - LAPSE_WARNING_DAYS * DAY), None);
+        let near = key.warning(AT - (LAPSE_WARNING_DAYS - 1) * DAY).unwrap();
+        assert_eq!(near, "expires on 2029-01-15, in 179 day(s)");
+        let gone = key.warning(AT).unwrap();
+        assert!(gone.starts_with("expired on 2029-01-15"), "{gone}");
+
+        assert_eq!(held(Lapse::At(AT), false).warning(AT), None);
+        assert_eq!(held(Lapse::Never, true).warning(i64::MAX), None);
+        assert_eq!(held(Lapse::Unknown, false).warning(AT), None);
+    }
+
+    /// The dates read off the shipped Debian keyring are the ones its certificates state,
+    /// and every key of the manifest gets one. The Debian 11 keys lapse first.
+    #[test]
+    fn the_shipped_debian_keys_have_their_published_expiry() {
+        let keyrings = crate::bootstrap::test_keyring();
+        let read = horizon(&keyrings).unwrap();
+        assert_eq!(read.len(), verify(&keyrings).unwrap().len());
+        assert!(read.iter().all(|k| k.signs), "{read:?}");
+        let expiry = |label: &str| {
+            read.iter()
+                .find(|k| k.key.label.starts_with(label))
+                .unwrap_or_else(|| panic!("no {label}"))
+                .lapse
+                .to_string()
+        };
+        assert_eq!(
+            expiry("Debian Archive Automatic Signing Key (11/bullseye)"),
+            "expires 2029-01-15"
+        );
+        assert_eq!(
+            expiry("Debian Archive Automatic Signing Key (13/trixie)"),
+            "expires 2035-03-28"
+        );
     }
 
     #[test]
