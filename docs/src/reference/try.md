@@ -112,11 +112,15 @@ the table leaves out has no `try`. The kernel is fetched and installed through t
 same provisioner every root here is built with.
 
 Its initramfs is built by `initramfs-tools` inside a target-arch root `try`
-provisions for the harvest and discards afterwards. The kernel is a fixture, and the
-userland is what is under test. For a `distro-package` kernel build the two coincide,
-and `try` says so. The UEFI firmware an `efi` image needs is harvested from the same
-root. The fixture is cached under the recipe's work dir, and `--refresh-fixture`
-re-harvests it when the suite's kernel or firmware moves.
+provisions for the harvest and discards afterwards. The harvest names the virtio and
+ext4 drivers the guest boots with, and fails when the built initramfs lacks one. It also
+names `cfg80211`, because `wpa_supplicant` exits on a kernel without `nl80211`.
+
+The kernel is a fixture, and the userland is what is under test. For a `distro-package`
+kernel build the two coincide, and `try` says so. The UEFI firmware an `efi` image needs
+is harvested from the same root. The fixture is cached under the recipe's work dir. A run
+harvests it again when the cached initramfs was built with a different module list.
+`--refresh-fixture` harvests it again when the suite's kernel or firmware moves.
 
 ## Mechanics worth knowing
 
@@ -129,6 +133,10 @@ re-harvests it when the suite's kernel or firmware moves.
 - `systemd-modules-load.service` is masked on the guest's kernel command line.
   The image force-loads board-kernel modules the fixture kernel cannot have,
   and that is a fact about this boot, not about the image.
+- A 32-bit ARM guest runs on `-M virt,highmem=off`. The machine otherwise puts its PCIe
+  configuration window above 4 GiB, which Debian's `armmp` kernel cannot address.
+- A guest that exits early, on a kernel panic for example, ends the run at once. The
+  error quotes the end of its console output.
 - Runtime is minutes under TCG emulation on an x86 host — this replaces a
   flash-and-serial cycle, not a unit test. On a matching host with `/dev/kvm`
   (an arm64 box building arm64 images), KVM makes it fast.

@@ -37,7 +37,9 @@ mod provisioner;
 pub use provisioner::{
     build_rootfs, read_plan_record, read_plan_weights, sweep_provisioned, PlanRecord, PlanWeights,
 };
-pub(crate) use provisioner::{feature_repositories, provisioned_dir, ProvisionedRoot};
+pub(crate) use provisioner::{
+    feature_repositories, initrd_report, provisioned_dir, ProvisionedRoot,
+};
 
 use crate::error::EngineError;
 use crate::event::Step;

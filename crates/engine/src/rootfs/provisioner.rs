@@ -55,6 +55,7 @@ use crate::repo::LocalDistsRepo;
 use crate::rootcache::{self, RootfsStore};
 use crate::sandbox::{forward_bootstrap_event, StepObserver};
 use boot2deb_core::distro::InitramfsGenerator;
+use boot2deb_core::initramfs::InitrdReport;
 use boot2deb_core::model::{ImageBuild, ResolvedImage};
 use boot2deb_core::weight::PlannedWeight;
 use ferroday_cage::provision::debian::{Debian, DebianEvent, Plan, Priority, Repository};
@@ -895,7 +896,7 @@ fn customize(
 
 /// The target-side initrd report program: one committed POSIX `sh` file, like
 /// [`CUSTOMIZE`], that prints what the built initrd holds in the tagged-line grammar
-/// [`InitrdReport`](boot2deb_core::initramfs::InitrdReport) parses. It reports and
+/// [`InitrdReport`] parses. It reports and
 /// never judges. The rules are [`coverage`](boot2deb_core::initramfs::coverage) and
 /// [`missing_builtin_firmware`](boot2deb_core::initramfs::missing_builtin_firmware).
 const INITRD_REPORT: &str = include_str!("customize/initrd-report.sh");
@@ -923,12 +924,7 @@ fn check_initrd(
     modules: &[String],
     step: &Step,
 ) -> Result<(), EngineError> {
-    let report = boot2deb_core::initramfs::InitrdReport::parse(&run_initrd_report(
-        rootfs,
-        generator,
-        !modules.is_empty(),
-    )?)
-    .map_err(|message| EngineError::InitrdReport { message })?;
+    let report = initrd_report(rootfs, generator, !modules.is_empty())?;
 
     let missing = boot2deb_core::initramfs::missing_builtin_firmware(&report);
     if !missing.is_empty() {
@@ -977,6 +973,16 @@ fn check_initrd(
         verdict.built_in.len()
     ));
     Ok(())
+}
+
+/// What the initrd built in `rootfs` holds: [`run_initrd_report`]'s output, parsed.
+pub(crate) fn initrd_report(
+    rootfs: &Path,
+    generator: InitramfsGenerator,
+    module_firmware: bool,
+) -> Result<InitrdReport, EngineError> {
+    InitrdReport::parse(&run_initrd_report(rootfs, generator, module_firmware)?)
+        .map_err(|message| EngineError::InitrdReport { message })
 }
 
 /// Run [`INITRD_REPORT`] in a cage rooted at the customized `rootfs` and return what it

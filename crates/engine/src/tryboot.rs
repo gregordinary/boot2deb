@@ -48,15 +48,18 @@
 
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step, Stream};
-use crate::rootfs::{provisioned_dir, sweep_provisioned, ProvisionedRoot};
+use crate::rootfs::{
+    initramfs_modules_drop_in, initrd_report, provisioned_dir, sweep_provisioned, ProvisionedRoot,
+};
 use crate::sandbox::{forward_bootstrap_event, SandboxRun};
-use boot2deb_core::distro::ResolvedDistro;
+use boot2deb_core::distro::{InitramfsGenerator, ResolvedDistro};
 use boot2deb_core::model::{Arch, Loader, ResolvedBuild, ResolvedImage, SudoPolicy};
 use ferroday_cage::provision;
 use ferroday_cage::provision::debian::{Debian, DebianEvent};
 use ferroday_cage::IdentityMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// Names the fixture harvest: the step a `try` run reports it under, and the label
@@ -73,6 +76,23 @@ const POWEROFF_TIMEOUT: Duration = Duration::from_secs(300);
 /// --failed` and the selftest — nothing long-running — but a TCG guest under a
 /// loaded host is slow enough that a tight bound would flake.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The modules a guest needs from the fixture initramfs: the virtio disk and its
+/// transport, the filesystem on it, the virtio NIC, and `cfg80211`. The last two have no
+/// later chance, since the image's `/lib/modules` is the board kernel's. An image with
+/// Wi-Fi enables `wpa_supplicant`, which exits when the kernel has no `nl80211`, and
+/// `cfg80211` is what provides it. No wireless device is needed.
+///
+/// They are named rather than left to `initramfs-tools`' `MODULES=most`. That setting
+/// selects a driver by asking `dracut-install` for a whole directory, and a 32-bit
+/// `dracut-install` under `qemu-user` finds nothing in one. The 64-bit host kernel hands
+/// it ext4 directory offsets its `fts` cannot hold, so the walk ends early, and it exits
+/// 0. A module requested by name is looked up in `modules.dep` instead.
+const GUEST_MODULES: [&str; 5] = ["virtio_pci", "virtio_blk", "virtio_net", "ext4", "cfg80211"];
+
+/// The file beside a cached fixture that records the [`GUEST_MODULES`] its initramfs was
+/// built with. It is written last, so it also marks the harvest complete.
+const FIXTURE_MODULES_FILE: &str = "modules";
 
 /// The distribution's generic kernel this architecture boots under `-M virt`, the
 /// fixture: [`ResolvedDistro::virt_kernel`]. A distro-package kernel build coincides
@@ -145,8 +165,8 @@ pub struct FixtureKernel {
     /// The kernel image (`vmlinuz`).
     pub kernel: PathBuf,
     /// The matching initramfs, built by `initramfs-tools` inside a target-arch
-    /// root at harvest time, with its `MODULES=most` default. That default is what
-    /// puts the virtio drivers in it.
+    /// root at harvest time. The harvest names the drivers the guest boots with and
+    /// fails when the initramfs lacks one ([`fixture_kernel`]).
     pub initrd: PathBuf,
     /// The UEFI firmware ([`uefi_firmware`]), harvested when the spec asked for it
     /// ([`FixtureSpec::uefi`]).
@@ -201,16 +221,21 @@ pub struct FixtureSpec<'a> {
 /// The distribution's generic kernel metapackage ([`FixtureSpec::kernel`]) and
 /// `initramfs-tools` are installed into a freshly provisioned target-arch root of the
 /// image's suite. The kernel's own postinst therefore builds the
-/// initramfs inside a real userland of the pinned suite. That is what puts the virtio
-/// drivers in it, and the reason this needs no host `dpkg`.
+/// initramfs inside a real userland of the pinned suite, so this needs no host `dpkg`.
+///
+/// The drivers the guest boots with are listed for `initramfs-tools` before that postinst
+/// runs. The built initramfs is then held to the list by the check an image's own is held
+/// to ([`coverage`](boot2deb_core::initramfs::coverage)). A fixture that could not find
+/// its disk fails here, naming the module, and is never cached.
 ///
 /// The root is a plain directory under the subordinate identity map, and is removed
 /// through that map when the harvest returns. [`FixtureSpec`] says why it cannot be one
 /// of the build's layered roots.
 ///
-/// The kernel and initramfs are copied out and reused on later runs. `refresh`
-/// discards the cached pair and harvests again, which is how a new point release of
-/// the suite kernel is picked up.
+/// The kernel and initramfs are copied out and reused on later runs. A pair whose
+/// initramfs was built with other modules is harvested again. `refresh` discards the
+/// cached pair and harvests again, which is how a new point release of the suite kernel is
+/// picked up.
 pub fn fixture_kernel(
     spec: &FixtureSpec,
     dir: &Path,
@@ -228,6 +253,7 @@ pub fn fixture_kernel(
         && kernel.is_file()
         && initrd.is_file()
         && firmware_path.as_ref().is_none_or(|path| path.is_file())
+        && built_with_guest_modules(dir)
     {
         step.log(format!(
             "reusing the fixture at {} (--refresh-fixture re-harvests)",
@@ -240,6 +266,15 @@ pub fn fixture_kernel(
         });
     }
     std::fs::create_dir_all(dir).map_err(|s| EngineError::io(dir, s))?;
+    // An interrupted harvest can leave one new file beside an old one, so the record that
+    // calls the set complete goes first.
+    let record = dir.join(FIXTURE_MODULES_FILE);
+    match std::fs::remove_file(&record) {
+        Err(s) if s.kind() != std::io::ErrorKind::NotFound => {
+            return Err(EngineError::io(&record, s));
+        }
+        _ => {}
+    }
     let package = spec.kernel;
     let arch = spec.arch.debian_arch();
     step.log(format!(
@@ -250,7 +285,13 @@ pub fn fixture_kernel(
     std::fs::create_dir_all(spec.scratch_dir).map_err(|s| EngineError::io(spec.scratch_dir, s))?;
     sweep_provisioned(spec.scratch_dir);
     let root = provisioned_dir(spec.scratch_dir, "fixture");
-    let mut debian = fixture_provisioner(spec, package, firmware.as_ref().map(|(f, _)| f.package))?;
+    let overlay = fixture_overlay(spec.scratch_dir)?;
+    let mut debian = fixture_provisioner(
+        spec,
+        package,
+        firmware.as_ref().map(|(f, _)| f.package),
+        overlay.path(),
+    )?;
     let mut sink = |event: DebianEvent<'_>| forward_bootstrap_event(step, event);
     provision::ensure(&root, &mut debian.observe(&mut sink)).map_err(|source| {
         EngineError::Bootstrap {
@@ -259,6 +300,7 @@ pub fn fixture_kernel(
         }
     })?;
     let _provisioned = ProvisionedRoot::new(root.clone());
+    check_fixture_initrd(&root, step)?;
 
     // One kernel exists in a fresh root, so the globs are unambiguous. The copy runs
     // inside the root because `initramfs-tools` writes its initrd `0600 root:root`,
@@ -292,6 +334,7 @@ pub fn fixture_kernel(
         step,
     )?;
     unwrap_fixture_kernel(&kernel, spec.arch, step)?;
+    std::fs::write(&record, guest_modules_list()).map_err(|s| EngineError::io(&record, s))?;
     Ok(FixtureKernel {
         kernel,
         initrd,
@@ -417,9 +460,64 @@ fn unpack_zboot(image: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// [`GUEST_MODULES`], one to a line: the form `initramfs-tools` reads and
+/// [`FIXTURE_MODULES_FILE`] records.
+fn guest_modules_list() -> String {
+    GUEST_MODULES.join("\n") + "\n"
+}
+
+/// Whether the fixture cached in `dir` is a complete harvest whose initramfs was built
+/// with the current [`GUEST_MODULES`].
+fn built_with_guest_modules(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(FIXTURE_MODULES_FILE))
+        .is_ok_and(|recorded| recorded == guest_modules_list())
+}
+
+/// The overlay laid into the fixture root before its packages are configured: the
+/// `initramfs-tools` drop-in that lists [`GUEST_MODULES`]. A directory under `scratch`,
+/// removed when the handle drops.
+fn fixture_overlay(scratch: &Path) -> Result<tempfile::TempDir, EngineError> {
+    let dir = tempfile::Builder::new()
+        .prefix("try-fixture-overlay-")
+        .tempdir_in(scratch)
+        .map_err(|s| EngineError::io(scratch, s))?;
+    let drop_in = dir.path().join(initramfs_modules_drop_in(
+        InitramfsGenerator::InitramfsTools,
+    ));
+    let parent = drop_in.parent().expect("the drop-in is inside the overlay");
+    std::fs::create_dir_all(parent).map_err(|s| EngineError::io(parent, s))?;
+    std::fs::write(&drop_in, guest_modules_list()).map_err(|s| EngineError::io(&drop_in, s))?;
+    Ok(dir)
+}
+
+/// Fail unless the initramfs built in the fixture `root` covers [`GUEST_MODULES`], each
+/// as a module it holds or one the kernel builds in.
+fn check_fixture_initrd(root: &Path, step: &Step) -> Result<(), EngineError> {
+    let report = initrd_report(root, InitramfsGenerator::InitramfsTools, false)?;
+    let verdict = boot2deb_core::initramfs::coverage(&GUEST_MODULES.map(String::from), &report);
+    if !verdict.complete() {
+        return Err(err(
+            "harvest the fixture kernel",
+            format!(
+                "the initramfs built for kernel {} lacks {}, neither in it nor built into \
+                 the kernel, so a guest could not boot from its virtio disk",
+                report.kernel,
+                verdict.missing.join(", ")
+            ),
+        ));
+    }
+    step.log(format!(
+        "the fixture initramfs for kernel {} covers {}",
+        report.kernel,
+        GUEST_MODULES.join(", ")
+    ));
+    Ok(())
+}
+
 /// The provisioner the fixture root is bootstrapped with: `spec`'s archive, the
 /// subordinate identity map, and the kernel packages as the only includes over a
-/// `required`-priority base.
+/// `required`-priority base. `overlay` is [`fixture_overlay`]'s directory, in place
+/// before the kernel's postinst builds the initramfs.
 ///
 /// `busybox` is named outright because Debian's `initramfs-tools` only Recommends it,
 /// and Recommends are never installed — an initramfs built without it has no rescue
@@ -431,11 +529,13 @@ fn fixture_provisioner(
     spec: &FixtureSpec,
     package: &str,
     firmware: Option<&str>,
+    overlay: &Path,
 ) -> Result<Debian, EngineError> {
     let b = Debian::builder(spec.archive.suite())
         .architecture(spec.arch.debian_arch())
         .identity_map(IdentityMap::Subordinate)
         .cache_dir(spec.deb_cache)
+        .pre_configure_overlay(overlay)
         .include(
             [package, "initramfs-tools", "busybox"]
                 .into_iter()
@@ -578,6 +678,10 @@ const ESP_MOUNT_UNIT: &str = "boot-efi.mount";
 
 /// The QEMU invocation for one boot. Pure so the shape is testable; `kvm` is a
 /// host fact the caller supplies ([`kvm_usable`]).
+///
+/// An armv7 guest runs with `highmem=off`. `-M virt` otherwise places the PCIe
+/// configuration window above 4 GiB, and Debian's `armmp` kernel has no LPAE to address
+/// it with, so the host bridge fails to probe and the guest has no disk.
 fn qemu_argv(
     arch: Arch,
     fixture: &FixtureKernel,
@@ -587,13 +691,13 @@ fn qemu_argv(
 ) -> Result<Vec<String>, EngineError> {
     // `max` is TCG's most capable CPU either way; under KVM the host CPU is the
     // only honest choice.
-    let (cpu, memory) = match arch {
-        Arch::Arm64 => (if kvm { "host" } else { "max" }, "2048"),
-        _ => ("max", "1024"),
+    let (machine, cpu, memory) = match arch {
+        Arch::Arm64 => ("virt", if kvm { "host" } else { "max" }, "2048"),
+        _ => ("virt,highmem=off", "max", "1024"),
     };
     let mut argv: Vec<String> = vec![
         "-M".into(),
-        "virt".into(),
+        machine.into(),
         "-cpu".into(),
         cpu.into(),
         "-m".into(),
@@ -732,6 +836,9 @@ impl VtFilter {
     }
 }
 
+/// How much of the transcript's end an error message quotes, in bytes.
+const CONSOLE_TAIL: usize = 2000;
+
 /// The guest's serial console: bytes in from a reader thread, lines out through
 /// a writer, and an accumulated transcript the expect calls scan.
 ///
@@ -751,6 +858,9 @@ struct Console {
     /// Start of the first not-yet-relayed line, for streaming the transcript to
     /// the event sink as it arrives.
     line_start: usize,
+    /// Set once the guest's end has closed and everything it wrote has been read. QEMU
+    /// has exited, so nothing waited for can still arrive.
+    closed: bool,
 }
 
 impl Console {
@@ -781,6 +891,7 @@ impl Console {
             buf: String::new(),
             cursor: 0,
             line_start: 0,
+            closed: false,
         }
     }
 
@@ -803,18 +914,32 @@ impl Console {
     }
 
     /// Pull whatever the guest has produced, without blocking longer than
-    /// `wait`.
+    /// `wait`. Returns at once when the guest has exited, with
+    /// [`closed`](Self::closed) set.
     fn pump(&mut self, wait: Duration, step: &Step) {
-        if let Ok(chunk) = self.rx.recv_timeout(wait) {
-            let text = self.filter.push(&chunk);
-            self.buf.push_str(&text);
-            // Drain anything else already queued.
-            while let Ok(more) = self.rx.try_recv() {
-                let text = self.filter.push(&more);
+        match self.rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                let text = self.filter.push(&chunk);
                 self.buf.push_str(&text);
+                // Drain anything else already queued.
+                while let Ok(more) = self.rx.try_recv() {
+                    let text = self.filter.push(&more);
+                    self.buf.push_str(&text);
+                }
+                self.relay_lines(step);
             }
-            self.relay_lines(step);
+            Err(RecvTimeoutError::Disconnected) => self.closed = true,
+            Err(RecvTimeoutError::Timeout) => {}
         }
+    }
+
+    /// The last of the transcript, for an error message.
+    fn tail(&self) -> &str {
+        let start = self.buf.len().saturating_sub(CONSOLE_TAIL);
+        let start = (start..=self.buf.len())
+            .find(|&at| self.buf.is_char_boundary(at))
+            .unwrap_or(self.buf.len());
+        &self.buf[start..]
     }
 
     /// Wait until any of `patterns` appears in the transcript after the cursor;
@@ -840,19 +965,24 @@ impl Console {
                 self.cursor += pos + len;
                 return Ok((idx, before));
             }
-            let now = Instant::now();
-            if now >= deadline {
-                let tail: String = self.buf.chars().rev().take(2000).collect::<Vec<_>>()[..]
-                    .iter()
-                    .rev()
-                    .collect();
+            if self.closed {
                 return Err(err(
                     "wait for the guest console",
                     format!(
-                        "timed out after {}s waiting for one of {:?}; console tail:\n{}",
+                        "the guest exited while the run waited for one of {patterns:?}; \
+                         console tail:\n{}",
+                        self.tail()
+                    ),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(err(
+                    "wait for the guest console",
+                    format!(
+                        "timed out after {}s waiting for one of {patterns:?}; console tail:\n{}",
                         timeout.as_secs(),
-                        patterns,
-                        tail
+                        self.tail()
                     ),
                 ));
             }
@@ -1035,6 +1165,15 @@ fn run_cmd(
                 None => output,
             };
             return Ok((rc, output));
+        }
+        if console.closed {
+            return Err(err(
+                "run a command in the guest",
+                format!(
+                    "the guest exited while running '{cmd}'; console tail:\n{}",
+                    console.tail()
+                ),
+            ));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1434,7 +1573,7 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
         let _ = stderr.read_to_string(&mut buf);
         buf
     });
-    let mut guest = Guest { child };
+    let guest = Guest { child };
     let mut console = Console::new(stdout, stdin);
 
     let run = (|| {
@@ -1444,36 +1583,12 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
                 format!("{what}; console before it:\n{}", before.trim()),
             )
         };
-        // Wait for any of `patterns`, a few seconds at a time, so a QEMU that has
-        // exited is reported at once rather than when the whole timeout runs out.
-        let mut expect = |console: &mut Console,
-                          patterns: &[&str],
-                          timeout: Duration|
-         -> Result<(usize, String), EngineError> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                let slice = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(5));
-                match console.wait_for(patterns, slice, step) {
-                    Ok(hit) => return Ok(hit),
-                    Err(e) if Instant::now() >= deadline => return Err(e),
-                    Err(_) => {}
-                }
-                if let Ok(Some(status)) = guest.child.try_wait() {
-                    return Err(err(
-                        "UEFI boot",
-                        format!("QEMU exited ({status}) while waiting for one of {patterns:?}"),
-                    ));
-                }
-            }
-        };
         // The firmware found GRUB at the removable path and GRUB reached its menu,
         // which it draws only once the core image has found /boot/grub and read the
         // menu there.
         let mut patterns = vec!["GNU GRUB"];
         patterns.extend(UEFI_FAILURES);
-        let (idx, before) = expect(&mut console, &patterns, opts.boot_timeout)?;
+        let (idx, before) = console.wait_for(&patterns, opts.boot_timeout, step)?;
         if idx != 0 {
             return Err(fail(
                 &format!(
@@ -1487,14 +1602,14 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
         console.send_line("")?;
         let mut patterns = vec!["Loading Linux "];
         patterns.extend(UEFI_FAILURES);
-        let (idx, before) = expect(&mut console, &patterns, COMMAND_TIMEOUT)?;
+        let (idx, before) = console.wait_for(&patterns, COMMAND_TIMEOUT, step)?;
         if idx != 0 {
             return Err(fail("GRUB's default entry did not start", &before));
         }
-        let (_, kernel) = expect(&mut console, &[" ..."], COMMAND_TIMEOUT)?;
+        let (_, kernel) = console.wait_for(&[" ..."], COMMAND_TIMEOUT, step)?;
         let mut patterns = vec!["Loading initial ramdisk"];
         patterns.extend(UEFI_FAILURES);
-        let (idx, before) = expect(&mut console, &patterns, COMMAND_TIMEOUT)?;
+        let (idx, before) = console.wait_for(&patterns, COMMAND_TIMEOUT, step)?;
         if idx != 0 {
             return Err(fail("GRUB could not load the kernel", &before));
         }
@@ -1525,11 +1640,8 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
                     tail,
                 ));
             }
-            if let Ok(Some(status)) = guest.child.try_wait() {
-                return Err(fail(
-                    &format!("QEMU exited ({status}) before the kernel was seen running"),
-                    tail,
-                ));
+            if console.closed {
+                return Err(fail("QEMU exited before the kernel was seen running", tail));
             }
             if Instant::now() >= deadline {
                 return Err(fail(
@@ -1761,9 +1873,10 @@ mod tests {
         let keyring = crate::bootstrap::test_keyring();
         let tmp = tempfile::tempdir().unwrap();
         let spec = fixture_spec(&archive, &components, &keyring, tmp.path());
+        let overlay = fixture_overlay(tmp.path()).unwrap();
         let rendered = format!(
             "{:?}",
-            fixture_provisioner(&spec, spec.kernel, None).unwrap()
+            fixture_provisioner(&spec, spec.kernel, None, overlay.path()).unwrap()
         );
         assert!(!rendered.contains("qemu-efi-aarch64"), "{rendered}");
         assert!(
@@ -1780,10 +1893,71 @@ mod tests {
         let firmware = uefi_firmware(Arch::Arm64).unwrap();
         let rendered = format!(
             "{:?}",
-            fixture_provisioner(&spec, spec.kernel, Some(firmware.package)).unwrap()
+            fixture_provisioner(&spec, spec.kernel, Some(firmware.package), overlay.path())
+                .unwrap()
         );
         assert!(rendered.contains("qemu-efi-aarch64"), "{rendered}");
         assert!(uefi_firmware(Arch::Armv7).is_err());
+    }
+
+    /// The guest's drivers are listed where `mkinitramfs` reads them, and the provisioner
+    /// lays that list in before any postinst builds the initramfs.
+    #[test]
+    fn the_guests_drivers_are_listed_before_the_initramfs_is_built() {
+        let (archive, components) = crate::bootstrap::test_archive("forky");
+        let keyring = crate::bootstrap::test_keyring();
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fixture_spec(&archive, &components, &keyring, tmp.path());
+        let overlay = fixture_overlay(tmp.path()).unwrap();
+        let listed = std::fs::read_to_string(
+            overlay
+                .path()
+                .join("usr/share/initramfs-tools/modules.d/boot2deb"),
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            "virtio_pci\nvirtio_blk\nvirtio_net\next4\ncfg80211\n"
+        );
+        let rendered = format!(
+            "{:?}",
+            fixture_provisioner(&spec, spec.kernel, None, overlay.path()).unwrap()
+        );
+        assert!(
+            rendered.contains(&overlay.path().display().to_string()),
+            "{rendered}"
+        );
+    }
+
+    /// A cached fixture is reused only when its record names the modules a guest needs: one
+    /// with no record, or with another list, is harvested again.
+    #[test]
+    fn a_fixture_built_with_other_modules_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!built_with_guest_modules(dir.path()));
+        let record = dir.path().join(FIXTURE_MODULES_FILE);
+        std::fs::write(&record, "virtio_blk\n").unwrap();
+        assert!(!built_with_guest_modules(dir.path()));
+        std::fs::write(&record, guest_modules_list()).unwrap();
+        assert!(built_with_guest_modules(dir.path()));
+    }
+
+    /// Debian's `armmp` kernel cannot address a PCIe window above 4 GiB, and an arm64
+    /// guest keeps the machine's default layout.
+    #[test]
+    fn an_armv7_guest_keeps_pcie_below_four_gib() {
+        let fixture = FixtureKernel {
+            kernel: "/f/vmlinuz".into(),
+            initrd: "/f/initrd.img".into(),
+            firmware: None,
+        };
+        let machine = |arch| {
+            let argv = qemu_argv(arch, &fixture, Path::new("/w/d.img"), "x", false).unwrap();
+            let at = argv.iter().position(|a| a == "-M").unwrap();
+            argv[at + 1].clone()
+        };
+        assert_eq!(machine(Arch::Armv7), "virt,highmem=off");
+        assert_eq!(machine(Arch::Arm64), "virt");
     }
 
     /// The UEFI phase gives the firmware the disk and nothing else to boot: no kernel,
@@ -2225,6 +2399,36 @@ mod tests {
         // The shell still works after the relogin.
         let (rc, _) = run_cmd(&mut console, "sync", Duration::from_secs(10), &step).unwrap();
         assert_eq!(rc, 0);
+    }
+
+    /// A guest that exits (a kernel panic, a QEMU that refuses its arguments) ends the
+    /// wait at once and shows its last words, long before the timeout. What it wrote
+    /// before exiting is still matched.
+    #[test]
+    fn an_exited_guest_ends_the_wait_at_once() {
+        let sink = step_sink();
+        let step = Step::start(&sink, "test");
+        let started = Instant::now();
+        let guest = |says: &str| {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            theirs.write_all(says.as_bytes()).unwrap();
+            Console::new(ours.try_clone().unwrap(), ours)
+        };
+        let long = Duration::from_secs(600);
+
+        let mut console = guest("login:\r\nKernel panic - not syncing: no root\r\n");
+        console.wait_for(&[P_LOGIN], long, &step).unwrap();
+        let e = console
+            .wait_for(&[P_PASSWORD], long, &step)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the guest exited"), "{e}");
+        assert!(e.contains("Kernel panic"), "{e}");
+
+        let mut console = guest("");
+        console.pump(long, &step);
+        assert!(console.closed);
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     #[test]
