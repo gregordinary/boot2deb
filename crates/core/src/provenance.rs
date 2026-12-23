@@ -370,9 +370,20 @@ pub struct SandboxSyscallRefusal {
     pub syscall: String,
     /// The low 32 bits of the call's first argument where the call is refused: the
     /// address family for `socket`, the call number for `socketcall`. Absent where the
-    /// call is refused whatever its arguments.
+    /// refusal does not depend on it. A refusal naming none of the three arguments holds
+    /// whatever they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_argument: Option<u32>,
+    /// The low 32 bits of the call's second argument where the call is refused: the
+    /// request for `ioctl`, the level for `setsockopt`. Absent where the refusal does not
+    /// depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_argument: Option<u32>,
+    /// The low 32 bits of the call's third argument where the call is refused: the
+    /// protocol for `socket`, the option for `setsockopt`. Absent where the refusal does
+    /// not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third_argument: Option<u32>,
     /// The errno the command reads in place of the call's result, as the kernel numbers
     /// it.
     pub errno: u16,
@@ -2224,17 +2235,29 @@ pub(crate) mod tests {
                 landlock_net: Vec::new(),
                 landlock_scope: None,
                 landlock_abi: None,
-                // A vsock socket refused by its address family, and an io_uring refused
-                // whatever its arguments: both shapes a refusal takes.
+                // A vsock socket refused by its address family, a vhost-vsock device
+                // refused by its `ioctl` request, and an io_uring refused whatever its
+                // arguments.
                 network_filter: vec![
                     SandboxSyscallRefusal {
                         syscall: "socket".into(),
                         first_argument: Some(40),
+                        second_argument: None,
+                        third_argument: None,
                         errno: 97,
+                    },
+                    SandboxSyscallRefusal {
+                        syscall: "ioctl".into(),
+                        first_argument: None,
+                        second_argument: Some(0x4008_af60),
+                        third_argument: None,
+                        errno: 25,
                     },
                     SandboxSyscallRefusal {
                         syscall: "io_uring_setup".into(),
                         first_argument: None,
+                        second_argument: None,
+                        third_argument: None,
                         errno: 38,
                     },
                 ],
@@ -3608,10 +3631,17 @@ pub(crate) mod tests {
         // The network filter's refusals are rows of `[sandbox]` itself, and a refusal
         // whatever its arguments states no argument rather than an empty one.
         let refusals = parsed["sandbox"]["network_filter"].as_array().unwrap();
-        assert_eq!(refusals.len(), 2);
+        assert_eq!(refusals.len(), 3);
         assert_eq!(refusals[0]["first_argument"].as_integer(), Some(40));
-        assert!(refusals[1].get("first_argument").is_none());
-        assert_eq!(refusals[1]["errno"].as_integer(), Some(38));
+        assert!(refusals[0].get("second_argument").is_none());
+        assert_eq!(
+            refusals[1]["second_argument"].as_integer(),
+            Some(0x4008_af60)
+        );
+        for argument in ["first_argument", "second_argument", "third_argument"] {
+            assert!(refusals[2].get(argument).is_none(), "{argument}");
+        }
+        assert_eq!(refusals[2]["errno"].as_integer(), Some(38));
         // The environment is the whole of what a compile sees, declared by boot2deb
         // rather than composed over the sandbox library's base.
         let env = parsed["sandbox_env"].as_table().unwrap();

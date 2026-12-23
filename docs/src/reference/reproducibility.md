@@ -158,16 +158,15 @@ rather than being read on a guess about what its fields meant:
 ```console
 $ boot2deb reproduce turing-rk1/forky --from published/
 error: read the pinned plan published/turing-rk1-forky.plan: the document is in format
-"ferroday-cage-plan 1", and this library reads "ferroday-cage-plan 2"
+"ferroday-cage-plan 2", and this library reads "ferroday-cage-plan 3"; resolve the plan
+again with this library to write one it reads
 ```
 
-That is the correct failure and not a gap to work around. The version moved because a
-field changed *meaning*. `Signed-By` named the signing subkey, and now names the
-certificate's primary key.
-
-Reading an old document under the new rule would silently report a different key for an
-archive that never rotated one. That is exactly the event a recorded fingerprint exists
-to catch. Rebuild the image from its lock to get a plan in the current format.
+That is the correct failure and not a gap to work around. A format version moves when a
+document in the older one cannot answer what the reader has to know. The current format
+states in its `Kind` field whether the plan installs a whole root or an increment over
+one. A document that does not say cannot be installed safely as either. Rebuild the
+image from its lock to get a plan in the current format.
 
 Replaying a plan **moves the trust anchor**, which is why it is `reproduce`'s to do and
 not something a `build` flag can turn on. A pinned install reads neither a release nor a
@@ -198,6 +197,12 @@ Snapshot has three modes:
   mirror's release is still held to its `Valid-Until`, and only the snapshot's is
   accepted past it.
 - `pin`, the snapshot only, for a fully deterministic userland.
+
+A live mirror is also held to what it served before. The download cache records the date
+and the codename of the newest release each mirror served for a suite. A release dated
+before that record is refused, and so is one that names another series. The error names
+what the cache recorded, and for a changed series it names the record files whose removal
+accepts the change. A snapshot is a past state by design, so none is recorded for one.
 
 Capture a timestamp with `--save-snapshot`, and activate a mode with
 `--snapshot fallback|pin`. A `fallback`/`pin` with no captured timestamp is refused

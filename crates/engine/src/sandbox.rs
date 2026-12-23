@@ -631,8 +631,8 @@ impl SandboxBase {
     /// shows up as a resolution result rather than as an error.
     ///
     /// The caller adds what is its own: [`ensure`](Self::ensure) the base package set,
-    /// [`build_root`](BuildSandbox::build_root) the base layer, the component's
-    /// packages, and any feed-forward pool.
+    /// [`build_root`](BuildSandbox::build_root) the component's packages and any
+    /// feed-forward pool.
     fn debian_builder(&self) -> Result<DebianBuilder, EngineError> {
         let builder = Debian::builder(self.archive.suite())
             .architecture(&self.arch)
@@ -980,10 +980,6 @@ impl BuildSandbox for RootlessSandbox {
         let mut builder = self
             .base
             .debian_builder()?
-            // The base is the overlay's lower and the resolver's already-installed set,
-            // read from its own dpkg status — so the increment closes over only what the
-            // base lacks, and the ids the resolver assumes match the files on disk.
-            .base_layer(&self.base.rootfs)
             .include(spec.packages.iter().copied());
         // The build's own `.deb`s, when an earlier stage fed them forward. A real
         // repository rather than a push into the tree, so the resolver pulls each
@@ -1022,9 +1018,12 @@ impl BuildSandbox for RootlessSandbox {
             }
             forward_bootstrap_event(step, event);
         };
+        // The base is the overlay's lower and the resolver's already-installed set, read
+        // from its own dpkg status — so the increment closes over only what the base
+        // lacks, and the ids the resolver assumes match the files on disk.
         let layer = debian
             .observe(&mut sink)
-            .stage_layer(&upper)
+            .stage_layer(&self.base.rootfs, &upper)
             .map_err(|source| EngineError::Bootstrap {
                 context: format!("stage the {} build root at {}", spec.stage, upper.display()),
                 message: cage_message(&source),
@@ -1818,6 +1817,8 @@ fn project_posture(inputs: &ferroday_cage::ResolvedInputs) -> SandboxPosture {
             .map(|refusal| SandboxSyscallRefusal {
                 syscall: refusal.syscall.clone(),
                 first_argument: refusal.first_argument,
+                second_argument: refusal.second_argument,
+                third_argument: refusal.third_argument,
                 errno: refusal.errno,
             })
             .collect(),
@@ -2518,9 +2519,10 @@ mod tests {
     /// Left out by decision, each for the reason the projection's doc gives: the root's
     /// path, which is the stand-in tree this resolved against, and so a property of the
     /// machine. `env` is a map read whole, so its variable names are values here rather
-    /// than keys. `cgroup` and `present-as` are `null` under this profile, which names
-    /// no cgroup and presents no identity; setting either would bring keys beneath it
-    /// that fail this test.
+    /// than keys. `cgroup`, `present-as`, `mount-filter` and `process-filter` are `null`
+    /// under this profile, which names no cgroup, presents no identity, mounts nothing
+    /// inside a writable bind and keeps its own PID namespace. Setting any of them would
+    /// bring keys beneath it that fail this test.
     #[test]
     fn the_projection_decides_every_resolved_key() {
         const DECIDED: &[&str] = &[
@@ -2532,6 +2534,8 @@ mod tests {
             "hostname",
             "identity",
             "identity.kind",
+            // Null: no mount of the profile rests on a name the command can move.
+            "mount-filter",
             "mounts",
             "mounts[]",
             "mounts[].data",
@@ -2548,11 +2552,15 @@ mod tests {
             "network-filter.refusals[]",
             "network-filter.refusals[].errno",
             "network-filter.refusals[].first-argument",
+            "network-filter.refusals[].second-argument",
             "network-filter.refusals[].syscall",
+            "network-filter.refusals[].third-argument",
             "no-new-privileges",
             "pid-namespace",
             // Null: the profile presents the caller as no other identity.
             "present-as",
+            // Null: the command has a PID namespace of its own.
+            "process-filter",
             "rlimits",
             "root",
             "root.kind",

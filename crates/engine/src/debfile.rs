@@ -8,6 +8,10 @@
 //! regular file's first [`ELF_IDENT_LEN`] bytes are read, which is what the ELF rules
 //! need to identify it.
 //!
+//! The tar members are read by [`ferrotape`] at its strict level, as the provisioner that
+//! installs the package reads them. An archive the common tar readers would unpack
+//! differently is refused, so the members the rules see are the ones `dpkg` lays down.
+//!
 //! Every package boot2deb produces passes through [`check`] before the build records
 //! it as local-repository input. That is the one place a produced package is admitted,
 //! whether it was compiled on this run or restored from the artifact cache.
@@ -17,6 +21,7 @@ use boot2deb_core::debcheck::{
     self, elf_ident, DebContents, DebEntry, EntryKind, Finding, ELF_IDENT_LEN,
 };
 use boot2deb_core::model::Arch;
+use ferrotape::{EntryKind as TarKind, Reader};
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -32,7 +37,8 @@ const AR_HEADER_LEN: usize = 60;
 ///
 /// A file that cannot be read, or is not a `.deb` this reader understands: a malformed
 /// `ar` container, or a missing tar member. A tar member in an unknown compression, or
-/// whose stream does not parse, is an error too. Rule findings are not errors, since
+/// whose stream does not parse or that tar readers would read differently, is an error
+/// too. Rule findings are not errors, since
 /// they are the result.
 pub fn check(path: &Path, arch: Arch) -> Result<Vec<Finding>, EngineError> {
     Ok(debcheck::check(&read(path)?, arch))
@@ -127,44 +133,57 @@ fn decompress<'a, R: Read + 'a>(
     })
 }
 
+/// The most a control file may hold. Real ones are a few kilobytes; the bound keeps a
+/// malformed size from being read into memory.
+const CONTROL_MAX: u64 = 16 << 20;
+
+/// The most that may follow a tar member's end marker, all of it zeros: the padding a
+/// writer fills its last record with.
+const TRAILING_MAX: u64 = 1 << 20;
+
 /// The text of the `./control` member of a control tarball.
+///
+/// A second control member is refused rather than passed over: `dpkg` unpacks the whole
+/// archive, so the last one is the one it would install by.
 fn read_control(stream: impl Read) -> std::io::Result<String> {
-    let mut archive = tar::Archive::new(stream);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        if path == "./control" || path == "control" {
-            let mut text = String::new();
-            entry.read_to_string(&mut text)?;
-            return Ok(text);
+    let mut archive = Reader::new(stream);
+    let mut control = None;
+    while let Some(entry) = archive.next_entry().map_err(std::io::Error::other)? {
+        if !matches!(entry.path(), b"./control" | b"control") {
+            continue;
         }
+        if control.is_some() {
+            return Err(std::io::Error::other(
+                "the control archive holds two control files",
+            ));
+        }
+        let text = archive
+            .read_entry(CONTROL_MAX)
+            .map_err(std::io::Error::other)?;
+        control = Some(String::from_utf8(text).map_err(std::io::Error::other)?);
     }
-    Err(std::io::Error::other(
-        "no control file in the control archive",
-    ))
+    archive
+        .finish(TRAILING_MAX)
+        .map_err(std::io::Error::other)?;
+    control.ok_or_else(|| std::io::Error::other("no control file in the control archive"))
 }
 
 /// Every member of a data tarball, with each regular file's ELF identity.
 fn read_data(stream: impl Read) -> std::io::Result<Vec<DebEntry>> {
-    let mut archive = tar::Archive::new(stream);
+    let mut archive = Reader::new(stream);
     let mut out = Vec::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let header = entry.header();
-        let kind = match header.entry_type() {
-            tar::EntryType::Regular | tar::EntryType::Continuous => EntryKind::File,
-            tar::EntryType::Directory => EntryKind::Dir,
-            tar::EntryType::Symlink => EntryKind::Symlink,
-            tar::EntryType::Link => EntryKind::Hardlink,
+    while let Some(entry) = archive.next_entry().map_err(std::io::Error::other)? {
+        let kind = match entry.kind() {
+            TarKind::File => EntryKind::File,
+            TarKind::Directory => EntryKind::Dir,
+            TarKind::Symlink => EntryKind::Symlink,
+            TarKind::HardLink => EntryKind::Hardlink,
             _ => EntryKind::Other,
         };
-        let mode = header.mode()?;
-        let uid = header.uid()?;
-        let gid = header.gid()?;
-        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         let elf = if kind == EntryKind::File {
             let mut prefix = Vec::with_capacity(ELF_IDENT_LEN);
-            (&mut entry)
+            archive
+                .data()
                 .take(ELF_IDENT_LEN as u64)
                 .read_to_end(&mut prefix)?;
             elf_ident(&prefix)
@@ -172,14 +191,17 @@ fn read_data(stream: impl Read) -> std::io::Result<Vec<DebEntry>> {
             None
         };
         out.push(DebEntry {
-            path,
+            path: String::from_utf8_lossy(entry.path()).into_owned(),
             kind,
-            mode,
-            uid,
-            gid,
+            mode: entry.mode(),
+            uid: entry.uid().into(),
+            gid: entry.gid().into(),
             elf,
         });
     }
+    archive
+        .finish(TRAILING_MAX)
+        .map_err(std::io::Error::other)?;
     Ok(out)
 }
 
@@ -187,37 +209,31 @@ fn read_data(stream: impl Read) -> std::io::Result<Vec<DebEntry>> {
 mod tests {
     use super::*;
     use boot2deb_core::debcheck::Rule;
+    use ferrotape::Header;
 
     /// One tar member to assemble a fixture archive from.
     struct Member<'a> {
         path: &'a str,
-        kind: tar::EntryType,
+        kind: EntryKind,
         mode: u32,
-        uid: u64,
+        uid: u32,
         body: &'a [u8],
     }
 
-    /// A tar stream holding `members` under their paths exactly as given. Written
-    /// through the raw name field, because the builder's own path setter drops the
-    /// `./` that `dpkg-deb` stores and the reader has to see.
+    /// A tar stream holding `members` under their paths exactly as given, the `./`
+    /// `dpkg-deb` stores included.
     fn tarball(members: &[Member]) -> Vec<u8> {
-        let mut builder = tar::Builder::new(Vec::new());
+        let mut writer = ferrotape::Writer::new(Vec::new());
         for m in members {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(m.kind);
-            header.set_mode(m.mode);
-            header.set_uid(m.uid);
-            header.set_gid(0);
-            header.set_size(m.body.len() as u64);
-            if m.kind == tar::EntryType::Symlink {
-                header.set_link_name("target").unwrap();
-            }
-            let name = &mut header.as_old_mut().name;
-            name[..m.path.len()].copy_from_slice(m.path.as_bytes());
-            header.set_cksum();
-            builder.append(&header, m.body).unwrap();
+            let mut header = match m.kind {
+                EntryKind::Dir => Header::directory(m.path),
+                EntryKind::Symlink => Header::symlink(m.path, "target"),
+                _ => Header::file(m.path, m.body.len() as u64),
+            };
+            header.set_mode(m.mode).set_owner(m.uid, 0);
+            writer.append(&header, m.body).unwrap();
         }
-        builder.into_inner().unwrap()
+        writer.finish().unwrap()
     }
 
     fn ar(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -279,7 +295,7 @@ mod tests {
     fn control_tar() -> Vec<u8> {
         tarball(&[Member {
             path: "./control",
-            kind: tar::EntryType::Regular,
+            kind: EntryKind::File,
             mode: 0o644,
             uid: 0,
             body: CONTROL,
@@ -292,28 +308,28 @@ mod tests {
         let data = tarball(&[
             Member {
                 path: "./usr/",
-                kind: tar::EntryType::Directory,
+                kind: EntryKind::Dir,
                 mode: 0o755,
                 uid: 0,
                 body: b"",
             },
             Member {
                 path: "./usr/bin/tool",
-                kind: tar::EntryType::Regular,
+                kind: EntryKind::File,
                 mode: 0o755,
                 uid: 0,
                 body: &elf,
             },
             Member {
                 path: "./usr/bin/link",
-                kind: tar::EntryType::Symlink,
+                kind: EntryKind::Symlink,
                 mode: 0o777,
                 uid: 0,
                 body: b"",
             },
             Member {
                 path: "./usr/share/doc/x/README",
-                kind: tar::EntryType::Regular,
+                kind: EntryKind::File,
                 mode: 0o644,
                 uid: 0,
                 body: b"odd",
@@ -362,7 +378,7 @@ mod tests {
         // An odd-sized member is followed by one pad byte the reader has to step over.
         let data = tarball(&[Member {
             path: "./etc/x.conf",
-            kind: tar::EntryType::Regular,
+            kind: EntryKind::File,
             mode: 0o644,
             uid: 1000,
             body: b"k=v\n",
@@ -373,6 +389,25 @@ mod tests {
         let findings = check(&path, Arch::Arm64).unwrap();
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].rule, Rule::Owner);
+    }
+
+    /// `dpkg` installs by the last control file and a reader stopping at the first would
+    /// hold the package to the other one.
+    #[test]
+    fn a_second_control_file_is_refused() {
+        let member = |path| Member {
+            path,
+            kind: EntryKind::File,
+            mode: 0o644,
+            uid: 0,
+            body: CONTROL,
+        };
+        let control = tarball(&[member("./control"), member("control")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("x.deb");
+        std::fs::write(&path, deb(tarball(&[]), "data.tar", "control.tar", control)).unwrap();
+        let err = read(&path).unwrap_err().to_string();
+        assert!(err.contains("two control files"), "{err}");
     }
 
     #[test]

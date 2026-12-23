@@ -74,10 +74,10 @@ use crate::image::geometry::EXT4_BLOCK;
 use boot2deb_core::provenance::{FilesystemGeometry, FilesystemProvenance};
 use ferrosys::ext::{
     Anomaly, EntryKind, ErrorBehavior, FeatureSet, FileContent, FormatOptions, FormatPlan,
-    GrowReservation, InodeCount, Layout, Location, Reader, ReservedRatio, ScanReport, Source,
-    SourceEntry, TreeBuilder,
+    GrowReservation, InodeCount, Layout, Location, OpenOptions, Reader, ReservedRatio, ScanReport,
+    Source, SourceEntry, TreeBuilder,
 };
-use ferrosys::{ArchiveSource, Slack, Timestamp};
+use ferrosys::{ArchiveSource, ReadPolicy, Slack, Timestamp};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -563,7 +563,9 @@ const E2FSCK_MIN: (u32, u32) = (1, 43);
 /// records and its extended attributes, the journal superblock, and the coherence of
 /// what an inode's bytes claim against what the feature words promise. It reports
 /// everything it finds rather than stopping at the first, which is what makes a
-/// formatter defect diagnosable from one build's output.
+/// formatter defect diagnosable from one build's output. The image is opened leniently
+/// for it, so a fault that an open refuses is one of the findings. The strict open every
+/// other reader of the image uses has to succeed as well.
 ///
 /// **Any** anomaly fails, at any severity, including a cosmetic one. The general-purpose
 /// threshold does not apply here: this image was written seconds ago by the formatter
@@ -586,15 +588,19 @@ const E2FSCK_MIN: (u32, u32) = (1, 43);
 fn verify_clean(dest: &Path, step: &Step) -> Result<Vec<String>, EngineError> {
     step.log("verifying ext4 image (ferrosys scan: checksums, placement, every inode)");
     let file = std::fs::File::open(dest).map_err(|s| EngineError::io(dest, s))?;
-    let mut reader = Reader::open(file).map_err(|e| EngineError::Ext4Format {
+    let unreadable = |e| EngineError::Ext4Format {
         detail: format!("re-reading the formatted image: {e}"),
-    })?;
-    let report = reader.scan();
+    };
+    let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+    let report = Reader::open_with(&file, &lenient)
+        .map_err(unreadable)?
+        .scan();
     if !report.is_clean() {
         return Err(EngineError::Ext4Format {
             detail: scan_failure(&report),
         });
     }
+    Reader::open(&file).map_err(unreadable)?;
     let mut ran = vec!["ferrosys-scan".to_string()];
 
     // `-V`, not `--version`: e2fsck rejects the long form (exit 16) and prints its
@@ -1224,7 +1230,7 @@ mod tests {
     fn the_format_policy_is_exactly_this_document() {
         assert_eq!(
             pinned_options().policy_pin(),
-            "ferrosys-policy-pin 1\n\
+            "ferrosys-policy-pin 2\n\
              compat 0x0000003c has_journal ext_attr resize_inode dir_index\n\
              incompat 0x000022c2 filetype extent 64bit flex_bg metadata_csum_seed\n\
              ro_compat 0x0000046b sparse_super large_file huge_file dir_nlink extra_isize \

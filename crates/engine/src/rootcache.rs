@@ -72,7 +72,7 @@ use std::path::{Path, PathBuf};
 /// bootstrapped tree's dpkg state, apt configuration, and configure ordering, so a
 /// dependency bump that changes the emitted tree for unchanged inputs is a bump here
 /// too.
-const ROOTFS_STAGE_VERSION: u32 = 16;
+const ROOTFS_STAGE_VERSION: u32 = 17;
 
 /// Everything that determines the produced rootfs tree *except* the per-image
 /// password (applied on restore) — the inputs [`cache_key`] hashes.
@@ -682,7 +682,7 @@ mod tests {
         let debs = vec!["def".to_string()];
         assert_eq!(
             cache_key(&inputs(&solved, &overlay, &debs)).as_str(),
-            "32cdeeab779035766338080dcbcc5c6da692c34b7d8077bf248d10940adaa02d"
+            "1542dbfcb0a02e8091e97e543df8c432f07e61288677bf95cfe43804d42d9b7e"
         );
     }
 

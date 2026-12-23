@@ -30,7 +30,7 @@ rsa = { version = "0.10", features = ["pkcs1v15"] }
 # whether a key is one the bootstrap's signature verifier can use. The same OpenPGP
 # implementation ferroday-cage verifies archive signatures with, so the audit and the
 # verifier read a keyring alike. Safe Rust with no dependencies of its own.
-irongall = "0.2.1"
+irongall = "0.2.2"
 # Pure-Rust image assembly: GPT tables, ext4 formatting, and .xz compression — no
 # C deps. lzma-rust2's `optimization` feature (its only `unsafe`) is left off.
 gpt = "4"
@@ -47,7 +47,7 @@ uuid.workspace = true
 # Held at the version `ferroday-cage` reads its own `.xz` through, so the graph
 # contains one copy of the format rather than two. This line's encoder takes a single
 # stream past 2 GiB, which is inside the range an image reaches.
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
 # `.gz` image compression, for the one consumer that cannot read `.xz`: u-boot's
 # `gzwrite` decompresses gzip only, so an image a board writes to its own disk from
 # the bootloader has to be in that container. `rust_backend` is miniz_oxide — pure
@@ -55,9 +55,9 @@ lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "x
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Reads the `.deb`s a build produces so the package rules can hold them (debfile.rs):
 # the tar members stream through their decompressor, and a `zstd`-compressed member
-# reads through ruzstd. Both are already in the tree, tar under ferrosys with the same
-# features off and ruzstd under ferroday-cage, so neither adds a crate to the build.
-tar = { version = "0.4", default-features = false }
+# reads through ruzstd. Both are the crates ferroday-cage installs a `.deb` through, so
+# the rules see the members the provisioner does and neither adds a crate to the build.
+ferrotape = "0.1.1"
 ruzstd = "0.9"
 # Pure-Rust ext2/3/4 formatter (see the engine's image::ext4): builds the resize-safe
 # rootfs filesystem directly from the rootfs tar, replacing host mke2fs/e2fsprogs and
@@ -75,14 +75,14 @@ ruzstd = "0.9"
 # every family it has, APFS and its decoders among them. With this set ferrosys
 # compiles only its own MIT OR Apache-2.0 code, and only the families boot2deb writes
 # and reads.
-ferrosys = { version = "0.9", default-features = false, features = ["ext", "tar", "fat", "dir"] }
+ferrosys = { version = "0.10", default-features = false, features = ["ext", "tar", "fat", "dir"] }
 # Pure-Rust build sandbox (see the engine's sandbox module): enters the
 # target-arch rootfs and runs each package-build command in fresh namespaces
 # with the caller mapped to root, replacing the external `bwrap` binary. The
 # `debian` feature adds the in-process archive provisioner that bootstraps the
 # target suite/arch rootfs (pure Rust: tar extraction + OpenPGP release
 # verification, no external binary, no C dep).
-ferroday-cage = { version = "0.6", features = ["debian", "subid"] }
+ferroday-cage = { version = "0.7", features = ["debian", "subid"] }
 # Randomly-named, fail-if-exists staging dirs for the build's intermediate trees,
 # so a local user cannot pre-create and own one.
 tempfile.workspace = true
@@ -125,7 +125,7 @@ serde_json.workspace = true
 # The same ferroday-cage with its `serde` feature, for tests only: the sandbox record's
 # completeness test reads every key the library's resolved inputs contain through the
 # library's own serialization of them.
-ferroday-cage = { version = "0.6", features = ["serde"] }
+ferroday-cage = { version = "0.7", features = ["serde"] }
 
 [lints]
 workspace = true

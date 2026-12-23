@@ -1775,8 +1775,6 @@ mod tests {
         for package in ["linux-image-arm64", "initramfs-tools", "busybox"] {
             assert!(rendered.contains(package), "{package} missing: {rendered}");
         }
-        // Nothing layers this root, so it has no base to increment.
-        assert!(rendered.contains("base_layer: None"), "{rendered}");
 
         // An efi image's run harvests the UEFI firmware from the same root.
         let firmware = uefi_firmware(Arch::Arm64).unwrap();

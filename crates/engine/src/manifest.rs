@@ -146,7 +146,8 @@ mod tests {
     /// `(name, digest field)` pair such as `("bash", "SHA256: …")`.
     fn plan_of(packages: &[(&str, String)]) -> Plan {
         let mut document = format!(
-            "Format: ferroday-cage-plan 2\n\
+            "Format: ferroday-cage-plan 3\n\
+             Kind: whole-root\n\
              Suite: forky\n\
              Architecture: arm64\n\
              \n\

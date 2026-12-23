@@ -1362,7 +1362,8 @@ mod tests {
     /// *settings* the installing provisioner contains, not what it would install.
     fn sample_plan(suite: &str, architecture: &str) -> Plan {
         Plan::parse_document(&format!(
-            "Format: ferroday-cage-plan 2\n\
+            "Format: ferroday-cage-plan 3\n\
+             Kind: whole-root\n\
              Suite: {suite}\n\
              Architecture: {architecture}\n\
              \n\
@@ -1537,7 +1538,8 @@ mod tests {
     #[test]
     fn the_published_plan_drops_the_local_pool_path_and_keeps_every_other_mirror() {
         let plan = Plan::parse_document(&format!(
-            "Format: ferroday-cage-plan 2\n\
+            "Format: ferroday-cage-plan 3\n\
+             Kind: whole-root\n\
              Suite: forky\n\
              Architecture: arm64\n\
              \n\
@@ -1601,7 +1603,8 @@ mod tests {
     #[test]
     fn the_archive_rows_drop_a_build_host_path_and_keep_an_empty_signer() {
         let plan = Plan::parse_document(&format!(
-            "Format: ferroday-cage-plan 2\n\
+            "Format: ferroday-cage-plan 3\n\
+             Kind: whole-root\n\
              Suite: forky\n\
              Architecture: arm64\n\
              \n\
