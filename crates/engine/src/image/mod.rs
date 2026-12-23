@@ -2104,9 +2104,6 @@ mod tests {
         let base = rootfs.first_lba * geometry::SECTOR;
         // The GPT's last LBA is inclusive.
         let len = (rootfs.last_lba - rootfs.first_lba + 1) * geometry::SECTOR;
-        let bytes = std::fs::read(path).unwrap();
-        let at = usize::try_from(base).unwrap() + 1024 + 0x68;
-        let uuid = Uuid::from_slice(&bytes[at..at + 16]).unwrap();
         let mut reader = ExtReader::open_with(
             std::fs::File::open(path).unwrap(),
             &ExtOpen::new().base(base).len(len),
@@ -2219,6 +2216,18 @@ mod tests {
         // The fixture kernel was signed for this root, so the build's identity names it.
         let mut built = ImageIdentity::derive("asus-c201/forky", "asus-c201");
         built.rootfs_partuuid = Uuid::parse_str("0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f").unwrap();
+    /// The block count of the ext4 filesystem that starts at byte `base` of the image at
+    /// `path`. Panics where none does.
+    fn blocks_of_ext4_at(path: &Path, base: u64) -> u64 {
+        ferrosys::ext::Reader::open_with(
+            std::fs::File::open(path).unwrap(),
+            &ferrosys::ext::OpenOptions::new().base(base),
+        )
+        .unwrap()
+        .superblock()
+        .blocks_count
+    }
+
         let fresh = ImageIdentity::derive("a fresh seed", "asus-c201");
         let tmp = tempfile::tempdir().unwrap();
         let rootfs_tar = tmp.path().join("rootfs.tar");
@@ -2235,6 +2244,7 @@ mod tests {
                 ("/usr/share/vboot/devkeys/kernel_data_key.vbprivk", DATA_KEY),
             ],
         );
+        let uuid = Uuid::from_bytes(reader.superblock().uuid);
         let mut build =
             resolve_recipe(&repo_root(), "asus-c201/forky", &Overrides::default()).unwrap();
         build.image.as_mut().unwrap().image_size = "fit+20%".into();
@@ -2333,11 +2343,9 @@ mod tests {
         at(32 * 1024, b"IDBLOADER-PAYLOAD");
         at(8 * 1024 * 1024, b"UBOOT-ITB-PAYLOAD");
         assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR");
-        let sb = 16 * 1024 * 1024 + 1024;
-        assert_eq!(&bytes[sb - 1024 + 0x438..sb - 1024 + 0x43a], &[0x53, 0xEF]);
 
         // The disk is the head, the filesystem, and the backup table — nothing more.
-        let blocks = u32::from_le_bytes(bytes[sb + 4..sb + 8].try_into().unwrap()) as u64;
+        let blocks = blocks_of_ext4_at(image, 16 * 1024 * 1024);
         assert_eq!(
             len,
             16 * 1024 * 1024 + blocks * 4096 + 33 * 512,
@@ -2401,24 +2409,20 @@ mod tests {
         let at = |off: usize, tag: &[u8]| assert_eq!(&bytes[off..off + tag.len()], tag);
         at(32 * 1024, b"IDBLOADER-PAYLOAD");
         at(8 * 1024 * 1024, b"UBOOT-ITB-PAYLOAD");
-        // Protective MBR signature at 0x1FE, ext4 magic (0xEF53) at partition + 0x438.
+        // Protective MBR signature at 0x1FE.
         assert_eq!(&bytes[510..512], &[0x55, 0xAA]);
-        let ext4_magic = 16 * 1024 * 1024 + 0x438;
-        assert_eq!(&bytes[ext4_magic..ext4_magic + 2], &[0x53, 0xEF]);
 
         // The formatted filesystem must not claim more blocks than its GPT
         // partition holds — a filesystem larger than its device is "bad geometry:
         // block count N exceeds size of device" and will not mount. The geometry
         // sizes the filesystem to exactly the partition; assert the on-disk
-        // superblock agrees. s_blocks_count_lo is a little-endian u32 at superblock
-        // offset 0x04, and the superblock starts 1024 bytes into the partition.
+        // superblock agrees.
         let ImageSize::Fixed(total) = parse_image_size(&image_of(&build).image_size).unwrap()
         else {
             unreachable!("the fixture names an explicit size")
         };
         let geom = Geometry::resolve(&build.boot, None, total).unwrap();
-        let sb = 16 * 1024 * 1024 + 1024;
-        let blocks_count = u32::from_le_bytes(bytes[sb + 4..sb + 8].try_into().unwrap()) as u64;
+        let blocks_count = blocks_of_ext4_at(&image, 16 * 1024 * 1024);
         assert_eq!(
             blocks_count,
             geom.rootfs_bytes / 4096,
@@ -2821,8 +2825,7 @@ mod tests {
                 assert_eq!(rf, 192 * 1024 * 1024);
                 let rfbytes = std::fs::read(rootfs).unwrap();
                 assert_eq!(&rfbytes[32 * 1024..32 * 1024 + 3], b"\0\0\0"); // gap empty
-                let m = 16 * 1024 * 1024 + 0x438;
-                assert_eq!(&rfbytes[m..m + 2], &[0x53, 0xEF]);
+                assert!(blocks_of_ext4_at(rootfs, 16 * 1024 * 1024) > 0);
             }
             other => panic!("expected split, got {other:?}"),
         }

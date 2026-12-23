@@ -14,8 +14,8 @@
 //!
 //! The table is read by this crate's strict readers (the `gptread` and `mbr` modules).
 //! Every partition extent is held to the image's length with checked arithmetic before
-//! anything is read inside it. Each read is of a fixed size (a superblock), or of an extent the
-//! table and the image both bound. A corrupt or truncated
+//! anything is read inside it. The filesystems are read by ferrosys, the library that wrote
+//! them, each held to its partition's extent. A corrupt or truncated
 //! artifact is an error that says what is wrong with it. It is never an allocation the
 //! size of a field's claim.
 //!
@@ -32,9 +32,10 @@ use super::{bootvol, mbr, table, PartUuid};
 use crate::error::EngineError;
 use crate::press::verify::TableEntry;
 use boot2deb_core::model::{BootVolume, ImageBuild, PartitionTable};
+use ferrosys::ext;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -45,44 +46,6 @@ pub const LINUX_FS_TYPE: Uuid = Uuid::from_u128(0x0fc63daf_8483_4772_8e79_3d69d8
 
 /// The GPT type GUID of an EFI system partition, which firmware selects the partition by.
 pub const EFI_SYSTEM_TYPE: Uuid = Uuid::from_u128(0xc12a7328_f81f_11d2_ba4b_00a0c93ec93b);
-
-/// Offset of the ext4 superblock within its partition. Fixed by the format: the first
-/// 1024 bytes are reserved for a boot block.
-const SUPERBLOCK_OFFSET: u64 = 1024;
-
-/// Bytes of the superblock this reads: the whole structure, which reaches every field
-/// below.
-const SUPERBLOCK_BYTES: usize = 1024;
-
-/// `s_blocks_count_lo`, at offset 0x04.
-const BLOCKS_LO_OFFSET: usize = 0x04;
-
-/// `s_free_blocks_count_lo`, at offset 0x0C.
-const FREE_BLOCKS_LO_OFFSET: usize = 0x0C;
-
-/// `s_log_block_size`, at offset 0x18: the block size is `1024 << s_log_block_size`.
-const LOG_BLOCK_SIZE_OFFSET: usize = 0x18;
-
-/// `s_magic`, at offset 0x38.
-const MAGIC_OFFSET: usize = 0x38;
-
-/// `s_feature_incompat`, at offset 0x60.
-const INCOMPAT_OFFSET: usize = 0x60;
-
-/// `INCOMPAT_64BIT`: the block counts have high halves.
-const INCOMPAT_64BIT: u32 = 0x80;
-
-/// `s_blocks_count_hi`, at offset 0x150.
-const BLOCKS_HI_OFFSET: usize = 0x150;
-
-/// `s_free_blocks_count_hi`, at offset 0x158.
-const FREE_BLOCKS_HI_OFFSET: usize = 0x158;
-
-/// The value `s_magic` must hold for the bytes to be an ext2/3/4 superblock.
-const EXT_MAGIC: u16 = 0xEF53;
-
-/// The largest `s_log_block_size` ext4 defines (64 KiB blocks).
-const MAX_LOG_BLOCK_SIZE: u32 = 6;
 
 /// GPT attribute bit 2, "legacy BIOS bootable", read back here as the writer's
 /// [`gpt`](super::gpt) side sets it.
@@ -171,16 +134,6 @@ impl RawImage {
         self.file
             .try_clone()
             .map_err(|s| EngineError::io(&self.artifact, s))
-    }
-
-    /// Read `len` bytes at `offset`, held to the image's end.
-    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, EngineError> {
-        self.check_extent(offset, len as u64, "the read")?;
-        let mut buf = vec![0u8; len];
-        self.file
-            .read_exact_at(&mut buf, offset)
-            .map_err(|s| EngineError::io(&self.artifact, s))?;
-        Ok(buf)
     }
 
     /// The sha256 of `len` bytes at `offset`, read a chunk at a time.
@@ -402,48 +355,42 @@ impl Superblock {
     }
 }
 
-/// Read the ext4 superblock at the start of `part`.
+/// Open the ext4 filesystem in `part`, where it sits in the image.
 ///
-/// Both halves of each 64-bit count are read when the filesystem has `64bit` set, which
-/// every image this writes has. Taking the low half alone would silently truncate a
-/// filesystem above 16 TiB.
+/// The reader is ferrosys's, the library that wrote the filesystem. It is held to the
+/// partition's extent as well as its start, so it reads what a kernel mounting the
+/// partition reads. A read past the partition's end fails, as one past the image's end
+/// does, rather than taking bytes from whatever follows.
+///
+/// The open is strict: a superblock whose checksum does not hold is refused, and so is a
+/// filesystem longer than its partition.
+pub(super) fn open_ext4(
+    image: &RawImage,
+    part: &Partition,
+) -> Result<ext::Reader<BufReader<File>>, EngineError> {
+    let options = ext::OpenOptions::new().base(part.start).len(part.bytes);
+    ext::Reader::open_with(BufReader::new(image.handle()?), &options).map_err(|e| {
+        image.invalid(format!(
+            "partition {} does not open as an ext4 filesystem: {e}",
+            part.index
+        ))
+    })
+}
+
+/// Read what the superblock of the ext4 filesystem in `part` says about its size.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageFileInvalid`] when the partition is too short to hold a
-/// superblock, or the bytes there are not one.
+/// [`EngineError::ImageFileInvalid`] when the partition does not hold an ext4 filesystem
+/// that a strict open accepts.
 pub fn superblock(image: &RawImage, part: &Partition) -> Result<Superblock, EngineError> {
-    if part.bytes < SUPERBLOCK_OFFSET + SUPERBLOCK_BYTES as u64 {
-        return Err(image.invalid(format!(
-            "partition {} ({} bytes) is too short to hold an ext4 superblock",
-            part.index, part.bytes
-        )));
-    }
-    let sb = image.read_at(part.start + SUPERBLOCK_OFFSET, SUPERBLOCK_BYTES)?;
-    let u16_at = |off: usize| u16::from_le_bytes([sb[off], sb[off + 1]]);
-    let u32_at = |off: usize| u32::from_le_bytes([sb[off], sb[off + 1], sb[off + 2], sb[off + 3]]);
-    let magic = u16_at(MAGIC_OFFSET);
-    if magic != EXT_MAGIC {
-        return Err(image.invalid(format!(
-            "partition {} holds no ext4 superblock (magic {magic:#06x}, want {EXT_MAGIC:#06x})",
-            part.index
-        )));
-    }
-    let log = u32_at(LOG_BLOCK_SIZE_OFFSET);
-    if log > MAX_LOG_BLOCK_SIZE {
-        return Err(image.invalid(format!(
-            "partition {}'s superblock declares a block size of 1024 << {log}",
-            part.index
-        )));
-    }
-    let wide = u32_at(INCOMPAT_OFFSET) & INCOMPAT_64BIT != 0;
-    let count = |lo: usize, hi: usize| {
-        u64::from(u32_at(lo)) | if wide { u64::from(u32_at(hi)) << 32 } else { 0 }
-    };
+    let reader = open_ext4(image, part)?;
+    let sb = reader.superblock();
     Ok(Superblock {
-        block_size: 1024 << log,
-        blocks: count(BLOCKS_LO_OFFSET, BLOCKS_HI_OFFSET),
-        free_blocks: count(FREE_BLOCKS_LO_OFFSET, FREE_BLOCKS_HI_OFFSET),
+        // The open bounded the shift: it refuses a block size ext4 does not define.
+        block_size: 1024 << sb.log_block_size,
+        blocks: sb.blocks_count,
+        free_blocks: sb.free_blocks_count,
     })
 }
 
@@ -559,9 +506,8 @@ fn decompress_sparse(artifact: &Path, out: &mut File) -> Result<(), EngineError>
 mod tests {
     use super::*;
 
-    /// The reader, against a real shipped artifact. The offsets above are a claim
-    /// about the on-disk format; this is the claim exercised: the filesystem fills its
-    /// partition, and the free-block count is a plausible fraction of it.
+    /// The reader, against a real shipped artifact: the filesystem fills its partition,
+    /// and the free-block count is a plausible fraction of it.
     ///
     /// `#[ignore]` because it needs a built image, which a plain `cargo test` has no
     /// business producing. Run it with an artifact of a GPT image and the build point's
@@ -585,23 +531,6 @@ mod tests {
         let sb = superblock(&image, &part).unwrap();
         assert_eq!(sb.bytes(), Some(part.bytes));
         assert!(sb.free_blocks > 0 && sb.free_blocks < sb.blocks);
-    }
-
-    #[test]
-    fn the_superblock_offsets_are_the_ones_the_format_fixes() {
-        // Stated as a test because they are the whole of this module's contract with
-        // the on-disk format: a wrong offset reads a different field and reports a
-        // plausible number. These are `ext2_fs.h`'s, and they do not move.
-        assert_eq!(SUPERBLOCK_OFFSET, 1024);
-        assert_eq!(BLOCKS_LO_OFFSET, 0x04);
-        assert_eq!(FREE_BLOCKS_LO_OFFSET, 0x0C);
-        assert_eq!(LOG_BLOCK_SIZE_OFFSET, 0x18);
-        assert_eq!(MAGIC_OFFSET, 0x38);
-        assert_eq!(INCOMPAT_OFFSET, 0x60);
-        assert_eq!(BLOCKS_HI_OFFSET, 0x150);
-        assert_eq!(FREE_BLOCKS_HI_OFFSET, 0x158);
-        assert_eq!(EXT_MAGIC, 0xEF53);
-        const _: () = assert!(SUPERBLOCK_BYTES >= FREE_BLOCKS_HI_OFFSET + 4);
     }
 
     /// The type GUIDs are the specification's, spelled the way the table reader
@@ -653,30 +582,76 @@ mod tests {
             .is_err());
     }
 
-    /// A partition too short for a superblock, and one whose superblock is not ext4, are
-    /// errors with no read beyond the fixed superblock window.
+    /// A bootable Linux partition at byte `start`, `bytes` long.
+    fn linux_partition(start: u64, bytes: u64) -> Partition {
+        Partition {
+            index: 1,
+            name: "x".into(),
+            start,
+            bytes,
+            part_type: PartType::Gpt(LINUX_FS_TYPE),
+            bootable: true,
+        }
+    }
+
+    /// A partition holding no ext4 filesystem is an error naming the partition, and so is
+    /// one too short to hold a superblock.
     #[test]
-    fn a_superblock_is_read_only_where_one_can_be() {
+    fn a_partition_without_ext4_is_an_error_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.img");
         std::fs::write(&path, vec![0u8; 8192]).unwrap();
         let image = RawImage::open(&path, dir.path()).unwrap();
-        let part = |bytes| Partition {
-            index: 1,
-            name: "x".into(),
-            start: 0,
-            bytes,
-            part_type: PartType::Gpt(LINUX_FS_TYPE),
-            bootable: true,
-        };
-        assert!(superblock(&image, &part(1024))
-            .unwrap_err()
-            .to_string()
-            .contains("too short"));
-        assert!(superblock(&image, &part(8192))
-            .unwrap_err()
-            .to_string()
-            .contains("no ext4 superblock"));
+        for bytes in [1024, 8192] {
+            let err = superblock(&image, &linux_partition(0, bytes))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("partition 1 does not open as an ext4"),
+                "{err}"
+            );
+        }
+    }
+
+    /// The superblock is read at the partition's own offset, and its numbers are the ones
+    /// the formatter wrote. A filesystem longer than its partition is refused, which is
+    /// the image that will not mount, and so is a superblock whose checksum fails.
+    #[test]
+    fn a_superblock_is_read_from_the_filesystem_in_its_partition() {
+        const START: u64 = 1 << 20;
+        const BYTES: u64 = 64 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.img");
+        let mut fs = std::io::Cursor::new(Vec::new());
+        ext::FormatPlan::new(
+            Vec::<ferrosys::SourceEntry>::new(),
+            BYTES,
+            ext::FormatOptions::new(
+                [7; 16],
+                ferrosys::Timestamp::from_secs(1_700_000_000),
+                [9; 16],
+            ),
+        )
+        .unwrap()
+        .write_to(&mut fs)
+        .unwrap();
+        let mut disk = vec![0u8; START as usize];
+        disk.extend(fs.into_inner());
+        std::fs::write(&path, disk).unwrap();
+
+        let image = RawImage::open(&path, dir.path()).unwrap();
+        let sb = superblock(&image, &linux_partition(START, BYTES)).unwrap();
+        assert_eq!(sb.block_size, 4096);
+        assert_eq!(sb.bytes(), Some(BYTES));
+        assert!(sb.free_blocks > 0 && sb.free_blocks < sb.blocks);
+
+        assert!(superblock(&image, &linux_partition(START, BYTES - 4096)).is_err());
+        assert!(superblock(&image, &linux_partition(0, BYTES)).is_err());
+
+        // A byte of the volume label, which nothing but the checksum covers.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(&[0xff], START + 1024 + 0x78).unwrap();
+        assert!(superblock(&image, &linux_partition(START, BYTES)).is_err());
     }
 
     /// An MBR entry reads back with its type byte, its active status as the bootable

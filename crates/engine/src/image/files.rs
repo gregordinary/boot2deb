@@ -37,10 +37,8 @@ pub fn manifest_of(ext4: &Path) -> Result<FileManifest, EngineError> {
 /// Read the rootfs file manifest back out of a finished image: the partition `part`,
 /// walked where it sits.
 ///
-/// The reader is held to the partition's extent as well as its start, so it reads what a
-/// kernel mounting the partition reads. A read past the partition's end fails as one past
-/// the end of the image does, rather than taking bytes from whatever follows it. Which
-/// partition is the rootfs is the caller's to establish, by the PARTUUID the image's
+/// The reader is held to the partition's extent, as `inspect` opens it. Which partition
+/// is the rootfs is the caller's to establish, by the PARTUUID the image's
 /// identity gives it ([`inspect::DiskTable::by_partuuid`](super::inspect::DiskTable::by_partuuid)).
 ///
 /// # Errors
@@ -51,12 +49,7 @@ pub fn manifest_of_image(
     image: &super::inspect::RawImage,
     part: &super::inspect::Partition,
 ) -> Result<FileManifest, EngineError> {
-    let options = ferrosys::ext::OpenOptions::new()
-        .base(part.start)
-        .len(part.bytes);
-    let reader = Reader::open_with(std::io::BufReader::new(image.handle()?), &options)
-        .map_err(|e| read_failed(image.artifact(), e))?;
-    walk(reader, image.artifact())
+    walk(super::inspect::open_ext4(image, part)?, image.artifact())
 }
 
 /// Walk an open reader's tree into a manifest. `source` names the image in errors.
