@@ -47,7 +47,7 @@ uuid.workspace = true
 # Held at the version `ferroday-cage` reads its own `.xz` through, so the graph
 # contains one copy of the format rather than two. This line's encoder takes a single
 # stream past 2 GiB, which is inside the range an image reaches.
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 # `.gz` image compression, for the one consumer that cannot read `.xz`: u-boot's
 # `gzwrite` decompresses gzip only, so an image a board writes to its own disk from
 # the bootloader has to be in that container. `rust_backend` is miniz_oxide — pure
