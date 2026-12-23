@@ -82,7 +82,8 @@ impl StepOutcome {
 /// Consumers render or forward these. They are the whole observable surface of a
 /// running build. `pct` on [`Progress`](Event::Progress) is coarse and
 /// phase-based (a stage reports it at sub-step boundaries), not a fine-grained
-/// byte/line ratio.
+/// byte/line ratio. The exception is the image step's `.xz` compression, which reports
+/// the share of bytes compressed, within its own part of the range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {

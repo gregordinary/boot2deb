@@ -67,6 +67,9 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// `.xz` compression preset. Level 6 is the `xz(1)` default — a balanced size/time
@@ -161,6 +164,51 @@ pub struct CompressedImage {
 /// exceeds the preset-6 dictionary (8 MiB), so the ratio hit from blocking is
 /// negligible while a multi-GiB image still parallelizes well.
 const XZ_BLOCK_SIZE: u64 = 32 * 1024 * 1024;
+
+/// Where the image step's progress stands once the raw images are written. Compression
+/// has the rest, being most of the step's time.
+const COMPRESS_FROM: u8 = 20;
+
+/// Where it stands once every container is written.
+const COMPRESS_TO: u8 = 99;
+
+/// The fewest percentage points between two progress events of one compression, so a
+/// build log gains about fifteen lines rather than one per percent.
+const PROGRESS_STRIDE: u8 = 5;
+
+/// How often a running compression looks at how far it has got.
+const PROGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The part of the image step's `0..=100` that one container's compression covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProgressShare {
+    /// The step's percentage when the compression starts.
+    from: u8,
+    /// Its percentage when the container is written.
+    to: u8,
+}
+
+impl ProgressShare {
+    /// The share of container `index` out of `count`, each an equal part of
+    /// [`COMPRESS_FROM`] to [`COMPRESS_TO`].
+    fn of_compression(index: usize, count: usize) -> Self {
+        let span = usize::from(COMPRESS_TO - COMPRESS_FROM);
+        let at = |i: usize| COMPRESS_FROM + (span * i / count.max(1)) as u8;
+        Self {
+            from: at(index),
+            to: at(index + 1),
+        }
+    }
+
+    /// The step's percentage once `done` of `total` bytes are compressed.
+    fn at(self, done: u64, total: u64) -> u8 {
+        if total == 0 {
+            return self.to;
+        }
+        let span = u128::from(self.to - self.from);
+        self.from + (span * u128::from(done.min(total)) / u128::from(total)) as u8
+    }
+}
 
 /// Where the image's boot payload comes from, per boot method.
 #[derive(Debug, Clone, Copy)]
@@ -622,7 +670,7 @@ pub fn build_image(
             geom
         }
     };
-    step.progress(50);
+    step.progress(10);
 
     // The built-in seed: an empty template an operator (or `flash --hostname`)
     // later replaces. Deterministic — the volume serial comes off the derived
@@ -703,7 +751,7 @@ pub fn build_image(
             ImageOutput::Split { bootloader, rootfs }
         }
     };
-    step.progress(80);
+    step.progress(COMPRESS_FROM);
 
     // The disks' own digests, taken while the raw images exist: a container is a
     // record of these bytes, and the raw images may not outlive compression.
@@ -716,14 +764,19 @@ pub fn build_image(
     let mut compressed = Vec::new();
     let mut raw_removed = false;
     if !opts.compress.is_empty() {
+        let containers = output.images().len() * opts.compress.len();
         for image in output.images() {
             for &format in opts.compress {
                 let dst = append_ext(image, format.extension());
+                let share = ProgressShare::of_compression(compressed.len(), containers);
                 match format {
-                    ImageCompression::Xz => compress_xz(image, &dst, opts.jobs, &step)?,
+                    ImageCompression::Xz => {
+                        compress_xz(image, &dst, opts.jobs, &step, share)?;
+                    }
                     ImageCompression::Gz => compress_gz(image, &dst, &step)?,
                 }
                 step.log(format!("compressed {}", dst.display()));
+                step.progress(share.to);
                 compressed.push(CompressedImage {
                     source: image.to_path_buf(),
                     path: dst,
@@ -1412,11 +1465,17 @@ fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
 /// encode across `jobs` workers ([`XzWriterMt`], one block per worker), defaulting to
 /// the host's available parallelism when the build set no cap; a small input
 /// degenerates to a single block. The container is standard `.xz` either way.
+///
+/// The encoder counts the bytes its workers have compressed, and the step reports them
+/// as progress over `share`. The encode runs on a thread of its own for that: `finish`
+/// is one blocking call that compresses everything still queued, which is a block per
+/// worker and more, so a report made between writes would go quiet for it.
 fn compress_xz(
     src: &Path,
     dst: &Path,
     jobs: Option<usize>,
     step: &Step,
+    share: ProgressShare,
 ) -> Result<(), EngineError> {
     let workers = xz_workers(jobs);
     step.log(format!(
@@ -1425,6 +1484,7 @@ fn compress_xz(
         dst.display()
     ));
     let input = std::fs::File::open(src).map_err(|s| EngineError::io(src, s))?;
+    let total = input.metadata().map_err(|s| EngineError::io(src, s))?.len();
     let output = std::fs::File::create(dst).map_err(|s| EngineError::io(dst, s))?;
     let mut opts = XzOptions::with_preset(XZ_PRESET);
     // MT requires an explicit block size — it is the work-unit boundary.
@@ -1432,10 +1492,36 @@ fn compress_xz(
         NonZeroU64::new(XZ_BLOCK_SIZE).expect("block size is non-zero"),
     ));
     let mut writer = XzWriterMt::new(output, opts, workers).map_err(|s| EngineError::io(dst, s))?;
-    std::io::copy(&mut std::io::BufReader::new(input), &mut writer)
-        .map_err(|s| EngineError::io(src, s))?;
-    writer.finish().map_err(|s| EngineError::io(dst, s))?;
-    Ok(())
+    let done = Arc::new(AtomicU64::new(0));
+    writer
+        .set_progress(Arc::clone(&done))
+        .map_err(|s| EngineError::io(dst, s))?;
+    let encode = move || {
+        std::io::copy(&mut std::io::BufReader::new(input), &mut writer)
+            .map_err(|s| EngineError::io(src, s))?;
+        writer.finish().map_err(|s| EngineError::io(dst, s))?;
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        // The sender drops when the encode ends, however it ends, which wakes this side
+        // at once rather than at its next look.
+        let (ended, wait) = std::sync::mpsc::channel::<()>();
+        let encoder = scope.spawn(move || {
+            let _ended = ended;
+            encode()
+        });
+        let mut reported = share.from;
+        while wait.recv_timeout(PROGRESS_POLL) == Err(RecvTimeoutError::Timeout) {
+            let pct = share.at(done.load(Ordering::Relaxed), total);
+            if pct >= reported.saturating_add(PROGRESS_STRIDE) {
+                step.progress(pct);
+                reported = pct;
+            }
+        }
+        encoder
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// The `.xz` worker count for a build's [`jobs`](crate::build::BuildEnv::jobs) cap:
@@ -1676,7 +1762,7 @@ mod tests {
         let xz = tmp.path().join("data.bin.xz");
         let sink = |_: crate::event::Event| {};
         let step = Step::start(&sink, "image");
-        compress_xz(&src, &xz, None, &step).unwrap();
+        compress_xz(&src, &xz, None, &step, ProgressShare::of_compression(0, 1)).unwrap();
 
         let out = Command::new("xz").args(["-dc"]).arg(&xz).output().unwrap();
         assert!(
@@ -1685,6 +1771,43 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(out.stdout, payload);
+    }
+
+    /// The containers of one build divide the step's compression range between them, in
+    /// order and without a gap, and a share ends where its last byte is compressed.
+    #[test]
+    fn the_containers_divide_the_compression_range() {
+        let whole = ProgressShare::of_compression(0, 1);
+        assert_eq!((whole.from, whole.to), (COMPRESS_FROM, COMPRESS_TO));
+        for count in 1..=4 {
+            let shares: Vec<_> = (0..count)
+                .map(|i| ProgressShare::of_compression(i, count))
+                .collect();
+            assert_eq!(shares[0].from, COMPRESS_FROM);
+            assert_eq!(shares[count - 1].to, COMPRESS_TO);
+            assert!(shares.windows(2).all(|w| w[0].to == w[1].from));
+        }
+        let gib = 1u64 << 30;
+        assert_eq!(whole.at(0, 4 * gib), COMPRESS_FROM);
+        assert_eq!(whole.at(2 * gib, 4 * gib), 59);
+        assert_eq!(whole.at(4 * gib, 4 * gib), COMPRESS_TO);
+        // An empty input has nothing left to do, and a source that grew stays in range.
+        assert_eq!(whole.at(0, 0), COMPRESS_TO);
+        assert_eq!(whole.at(9 * gib, 4 * gib), COMPRESS_TO);
+    }
+
+    /// A failing encode is reported as its own error, not lost with its thread.
+    #[test]
+    fn a_failed_xz_encode_is_the_callers_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A directory opens and then refuses to be read.
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let sink = |_: crate::event::Event| {};
+        let step = Step::start(&sink, "image");
+        let share = ProgressShare::of_compression(0, 1);
+        let err = compress_xz(&src, &tmp.path().join("out.xz"), Some(1), &step, share).unwrap_err();
+        assert!(matches!(err, EngineError::Io { .. }), "{err:?}");
     }
 
     #[test]
@@ -2096,6 +2219,18 @@ mod tests {
         }
     }
 
+    /// The block count of the ext4 filesystem that starts at byte `base` of the image at
+    /// `path`. Panics where none does.
+    fn blocks_of_ext4_at(path: &Path, base: u64) -> u64 {
+        ferrosys::ext::Reader::open_with(
+            std::fs::File::open(path).unwrap(),
+            &ferrosys::ext::OpenOptions::new().base(base),
+        )
+        .unwrap()
+        .superblock()
+        .blocks_count
+    }
+
     /// The ext4 superblock UUID and a file's content, read from the image at `path`.
     fn read_back_rootfs(path: &Path, file: &[u8]) -> (Uuid, Vec<u8>) {
         use ferrosys::ext::{OpenOptions as ExtOpen, Reader as ExtReader};
@@ -2109,6 +2244,7 @@ mod tests {
             &ExtOpen::new().base(base).len(len),
         )
         .unwrap();
+        let uuid = Uuid::from_bytes(reader.superblock().uuid);
         let entry = reader
             .walk()
             .unwrap()
@@ -2216,18 +2352,6 @@ mod tests {
         // The fixture kernel was signed for this root, so the build's identity names it.
         let mut built = ImageIdentity::derive("asus-c201/forky", "asus-c201");
         built.rootfs_partuuid = Uuid::parse_str("0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f").unwrap();
-    /// The block count of the ext4 filesystem that starts at byte `base` of the image at
-    /// `path`. Panics where none does.
-    fn blocks_of_ext4_at(path: &Path, base: u64) -> u64 {
-        ferrosys::ext::Reader::open_with(
-            std::fs::File::open(path).unwrap(),
-            &ferrosys::ext::OpenOptions::new().base(base),
-        )
-        .unwrap()
-        .superblock()
-        .blocks_count
-    }
-
         let fresh = ImageIdentity::derive("a fresh seed", "asus-c201");
         let tmp = tempfile::tempdir().unwrap();
         let rootfs_tar = tmp.path().join("rootfs.tar");
@@ -2244,7 +2368,6 @@ mod tests {
                 ("/usr/share/vboot/devkeys/kernel_data_key.vbprivk", DATA_KEY),
             ],
         );
-        let uuid = Uuid::from_bytes(reader.superblock().uuid);
         let mut build =
             resolve_recipe(&repo_root(), "asus-c201/forky", &Overrides::default()).unwrap();
         build.image.as_mut().unwrap().image_size = "fit+20%".into();
