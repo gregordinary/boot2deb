@@ -10,19 +10,19 @@ features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# The pin is v7.4. An image from this recipe at v7.3.8, built from f9490e91456c, booted
-# the board on 2026-12-13: the GPU firmware started the kernel, the image reached a
-# login prompt on the screen, first boot grew the rootfs to fill the card, and nmtui
-# joined a Wi-Fi network. What 7.4 moves on this board's paths: the SD host driver
-# restores its scatterlist when a DMA setup fails; dwc2, behind the board's one USB
-# port, waits for a hub's transaction-translator clear before it disables an endpoint
-# and fixes its gadget-side FIFO handling; and vc4 re-enables the V3D interrupt after a
-# GPU reset and recovers from a GPU hang through the reset controller, which the
-# console's display path does not reach. The base fragment follows 7.4's Kconfig: the
-# coreboot drivers keep their settings under their 7.4 names, 7.4 removes five symbols
-# Debian's baseline set, none of them used by this board, and the staging RTL8723BS
-# driver gives way to rtw88's. The Raspberry Pi firmware RTC driver builds in, and its
-# device is registered only on a BCM2712.
+# The pin is v7.4. An image from this recipe at v7.3.8 booted the board on 2026-12-13:
+# the GPU firmware started the kernel, the image reached a login prompt on the screen,
+# first boot grew the rootfs to fill the card, and nmtui joined a Wi-Fi network. What
+# 7.4 moves on this board's paths: the SD host driver restores its scatterlist when a
+# DMA setup fails; dwc2, behind the board's one USB port, waits for a hub's
+# transaction-translator clear before it disables an endpoint and fixes its gadget-side
+# FIFO handling; and vc4 re-enables the V3D interrupt after a GPU reset and recovers
+# from a GPU hang through the reset controller, which the console's display path does
+# not reach. The base fragment follows 7.4's Kconfig: the coreboot drivers keep their
+# settings under their 7.4 names, 7.4 removes five symbols Debian's baseline set, none
+# of them used by this board, and the staging RTL8723BS driver gives way to rtw88's. The
+# Raspberry Pi firmware RTC driver builds in, and its device is registered only on a
+# BCM2712.
 #
 # `expected` until an image from this pin boots.
 [support]
