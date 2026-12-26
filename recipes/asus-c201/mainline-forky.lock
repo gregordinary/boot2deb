@@ -6,8 +6,8 @@ id = "rk3288-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "0aeb188015668077d6a2df34e294228460e0297c80a0c4c4caf525ff8b789043"
+revision = 2
+config_sha256 = "d367b46b4e186095a961d6c05a358a6096c634bd26dbeb29697342a236f0507e"
 
 [patches]
 series = ["rk3288-fixes"]
