@@ -10,7 +10,7 @@ It covers two things:
   and whether it is known to work. The crate packs and unpacks those bits, and gives the
   order the firmware tries a disk's slots in.
 - **The kernel.** The partition contains a kernel signed for verified boot. The crate
-  parses it, verifies its signatures, reads its command line, and signs it again under a new
+  parses it, verifies its checksum and signatures, reads its command line, and signs it again under a new
   one.
 
 It takes bytes and returns bytes. It opens no files, runs no tools, and links no C code. It

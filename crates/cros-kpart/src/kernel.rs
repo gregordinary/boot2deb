@@ -5,7 +5,8 @@
 //!
 //! - The **keyblock** contains the *data key*, the public half of the key that signs
 //!   everything after it. The firmware checks the keyblock against its own kernel subkey.
-//!   Signing again keeps the keyblock unchanged.
+//!   A SHA-512 checksum covers the header and the data key, so damage shows without that
+//!   subkey. Signing again keeps the keyblock unchanged.
 //! - The **preamble** records where the body loads and where its bootloader stub sits,
 //!   and contains the body's signature. Its own signature covers its header and that body
 //!   signature.
@@ -23,7 +24,7 @@
 use crate::error::{malformed, Error, Region};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, PublicKey};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::fmt;
 use std::ops::Range;
 
@@ -72,6 +73,8 @@ const STRUCT_VERSION_MAJOR: u32 = 2;
 const KB_VERSION_MAJOR: usize = 8;
 /// Keyblock: its total size, padding included.
 const KB_SIZE: usize = 16;
+/// Keyblock: the header of its checksum, a SHA-512 digest in the form of a signature.
+const KB_HASH: usize = 48;
 /// Keyblock: the packed data key's header.
 const KB_DATA_KEY: usize = 80;
 /// Packed key header: the key data's offset from the header.
@@ -82,6 +85,8 @@ const KEY_SIZE: usize = 8;
 const KEY_ALGORITHM: usize = 16;
 /// Packed key header: its size.
 const KEY_HEADER: usize = 32;
+/// The keyblock's fixed header, which ends with the packed data key's.
+const KB_HEADER: usize = KB_DATA_KEY + KEY_HEADER;
 /// Preamble: its total size, padding included.
 const PRE_SIZE: usize = 0;
 /// Preamble: the signature over the preamble.
@@ -115,11 +120,13 @@ fn sha256_modulus_bits(algorithm: u64) -> Option<usize> {
     }
 }
 
-/// A signed kernel partition, parsed and with both of its signatures verified.
+/// A signed kernel partition, parsed and with its checksum and both signatures verified.
 ///
-/// The signatures are checked against the data key inside the partition. That proves the
-/// contents are intact and were signed with that key. It does not prove that a given
-/// board's firmware trusts the key.
+/// The signatures are checked against the data key inside the partition, and that key
+/// against the keyblock's checksum. That proves the contents are intact and were signed
+/// with that key. It does not prove that a given board's firmware trusts the key: the
+/// keyblock's own signature is made with a key the partition does not contain, and is not
+/// checked.
 #[derive(Clone)]
 pub struct KernelPartition {
     // Every range is an absolute byte range of the partition, checked to lie inside it, so
@@ -143,8 +150,12 @@ pub struct KernelPartition {
 }
 
 impl KernelPartition {
-    /// Parse a signed kernel partition and verify both of its signatures against the
-    /// data key its keyblock contains.
+    /// Parse a signed kernel partition. Verify its keyblock's checksum, then both of its
+    /// signatures against the data key the keyblock contains.
+    ///
+    /// The checksum and the preamble's signature must cover every field read from the
+    /// structure they protect, as the firmware requires. A field outside them can change
+    /// without either one showing it.
     ///
     /// Verification comes first because it proves the layout was read correctly. A
     /// partition whose fields were misread fails here instead of being signed again into
@@ -159,6 +170,7 @@ impl KernelPartition {
     /// - [`Error::Version`] or [`Error::Algorithm`] when the partition is of a kind this
     ///   crate does not read.
     /// - [`Error::Malformed`] when it is truncated, or its fields contradict each other.
+    /// - [`Error::KeyblockChecksum`] when the keyblock does not match its checksum.
     /// - [`Error::BadSignature`] when a signature does not verify.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, Error> {
         if !bytes.starts_with(KEYBLOCK_MAGIC) {
@@ -181,9 +193,10 @@ impl KernelPartition {
             .ok_or_else(|| malformed("its data key's offset overflows"))?;
         let key_len = usize_at(keyblock, KB_DATA_KEY + KEY_SIZE)?;
         let key_data = within(keyblock, span(key_start, key_len)?, "the data key")?;
-        if key_start < KB_DATA_KEY + KEY_HEADER {
+        if key_start < KB_HEADER {
             return Err(malformed("its data key overlaps the key header"));
         }
+        verify_keyblock_checksum(keyblock, key_start + key_len)?;
         let data_key = packed_public_key(key_data, bits)?;
         let signature_len = bits / 8;
 
@@ -210,6 +223,12 @@ impl KernelPartition {
             &preamble,
             signature_len,
         )?;
+        if preamble_signed_len < PRE_HEADER {
+            return Err(malformed(format!(
+                "its preamble signature covers {preamble_signed_len} bytes, fewer than the \
+                 {PRE_HEADER}-byte header"
+            )));
+        }
         let preamble_signed = span(preamble_start, preamble_signed_len)?;
         if preamble_signed.end > preamble.end {
             return Err(malformed(
@@ -227,6 +246,11 @@ impl KernelPartition {
             &preamble,
             signature_len,
         )?;
+        if body_signature.end > preamble_signed.end {
+            return Err(malformed(
+                "its preamble signature does not cover the body signature",
+            ));
+        }
         let body = span(preamble.end, body_len)?;
         within(&bytes, body.clone(), "the body")?;
 
@@ -445,6 +469,37 @@ fn packed_public_key(data: &[u8], bits: usize) -> Result<PublicKey, Error> {
     .map_err(|e| malformed(format!("its data key is not a usable RSA key: {e}")))
 }
 
+/// Check the keyblock against the SHA-512 checksum it contains.
+///
+/// `read` is the end of the last byte read from the keyblock, which is the data key's end.
+/// The checksum must cover the header and everything up to there.
+fn verify_keyblock_checksum(keyblock: &[u8], read: usize) -> Result<(), Error> {
+    let start = KB_HASH
+        .checked_add(usize_at(keyblock, KB_HASH)?)
+        .ok_or_else(|| malformed("its keyblock checksum's offset overflows"))?;
+    let size = usize_at(keyblock, KB_HASH + 8)?;
+    let covered = usize_at(keyblock, KB_HASH + 16)?;
+    if size != Sha512::output_size() {
+        return Err(malformed(format!(
+            "its keyblock checksum is {size} bytes, and a SHA-512 digest is {}",
+            Sha512::output_size()
+        )));
+    }
+    let stored = within(keyblock, span(start, size)?, "the keyblock checksum")?;
+    let needed = read.max(KB_HEADER);
+    if covered < needed {
+        return Err(malformed(format!(
+            "its keyblock checksum covers {covered} bytes, and the header and data key are \
+             {needed}"
+        )));
+    }
+    let data = within(keyblock, 0..covered, "the checksummed part of the keyblock")?;
+    if Sha512::digest(data)[..] != *stored {
+        return Err(Error::KeyblockChecksum);
+    }
+    Ok(())
+}
+
 /// Read a signature header at `at`: the signature's own range and the length of the data
 /// it signs. The signature must lie inside `container` and be `len` bytes, the modulus
 /// size.
@@ -630,15 +685,91 @@ mod tests {
     }
 
     /// Every header byte, damaged three ways. The keyblock's own signature is not checked
-    /// here, so some of these still parse. None may panic.
+    /// here, so damage to that alone still parses. Nothing else does, and none panics.
     #[test]
-    fn a_damaged_header_never_panics() {
-        for at in 0..0x4b8 + PRE_HEADER {
+    fn a_damaged_header_is_refused_and_never_panics() {
+        let keyblock_signature = 672 + 24..672 + 24 + 512;
+        let preamble_end = 0x4b8 + PRE_HEADER;
+        for at in 0..preamble_end {
             for value in [0x00, 0x7F, 0xFF] {
                 let mut bytes = SIGNED.to_vec();
+                if bytes[at] == value {
+                    continue;
+                }
                 bytes[at] = value;
-                let _ = KernelPartition::parse(bytes);
+                assert_eq!(
+                    KernelPartition::parse(bytes).is_ok(),
+                    keyblock_signature.contains(&at),
+                    "byte {at} set to {value:#x}"
+                );
             }
+        }
+    }
+
+    /// `bytes` with the keyblock's checksum computed again over what it covers, so that a
+    /// test reaches the check behind it.
+    fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+        let start = KB_HASH + usize_at(&bytes, KB_HASH).unwrap();
+        let covered = usize_at(&bytes, KB_HASH + 16).unwrap();
+        let digest = Sha512::digest(&bytes[..covered]);
+        bytes[start..start + digest.len()].copy_from_slice(&digest);
+        bytes
+    }
+
+    #[test]
+    fn a_damaged_keyblock_is_refused_by_its_checksum() {
+        // The keyblock's flags, which nothing here reads and only the checksum covers.
+        let mut bytes = SIGNED.to_vec();
+        bytes[72] ^= 1;
+        assert_eq!(
+            KernelPartition::parse(bytes.clone()).unwrap_err(),
+            Error::KeyblockChecksum
+        );
+        KernelPartition::parse(with_checksum(bytes)).unwrap();
+    }
+
+    /// A checksum over fewer bytes than were read vouches for less than it seems to, even
+    /// when it matches what it covers.
+    #[test]
+    fn a_keyblock_checksum_must_cover_the_header_and_the_data_key() {
+        for covered in [0u64, 48, KB_HEADER as u64, 631] {
+            let mut bytes = SIGNED.to_vec();
+            bytes[KB_HASH + 16..][..8].copy_from_slice(&covered.to_le_bytes());
+            let err = KernelPartition::parse(with_checksum(bytes)).unwrap_err();
+            assert!(
+                matches!(&err, Error::Malformed { detail } if detail.contains("checksum covers")),
+                "{covered}: {err}"
+            );
+        }
+    }
+
+    /// The same for the preamble, signed again by the right key over too few bytes: it
+    /// verifies, and leaves fields that were read outside the signature.
+    #[test]
+    fn a_preamble_signature_must_cover_every_field_read() {
+        let preamble = 0x4b8;
+        let shortened = |covered: usize| {
+            let mut bytes = SIGNED.to_vec();
+            bytes[preamble + PRE_SIGNATURE + 16..][..8]
+                .copy_from_slice(&(covered as u64).to_le_bytes());
+            let signature = key().sign(&bytes[preamble..preamble + covered]).unwrap();
+            let start = preamble + PRE_SIGNATURE + usize_at(SIGNED, preamble + 8).unwrap();
+            bytes[start..start + signature.len()].copy_from_slice(&signature);
+            KernelPartition::parse(bytes)
+        };
+        // Everything futility signs.
+        shortened(372).unwrap();
+        // Part of the header, then the header without the body signature it refers to.
+        for (covered, why) in [
+            (PRE_HEADER - 1, "header"),
+            (PRE_HEADER, "body signature"),
+            (371, "body signature"),
+        ] {
+            let err = shortened(covered).unwrap_err();
+            assert!(
+                matches!(&err, Error::Malformed { detail } if detail.contains(why)),
+                "{covered}: {err}"
+            );
         }
     }
 

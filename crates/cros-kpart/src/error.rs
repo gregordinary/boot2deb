@@ -68,6 +68,10 @@ pub enum Error {
         /// What is wrong.
         detail: String,
     },
+    /// The keyblock does not match the SHA-512 checksum it contains. It was damaged or
+    /// changed after it was made.
+    #[error("its keyblock does not match the checksum it contains")]
+    KeyblockChecksum,
     /// A signature does not match the bytes it covers. The partition was damaged or
     /// changed after it was signed.
     #[error("its {0} signature does not verify against its own data key")]
