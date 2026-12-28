@@ -25,7 +25,7 @@ use boot2deb_core::provenance::{
 };
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
 use boot2deb_core::{manifest, resolve_recipe, ConfigRoot};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// The recipe rendered: the media-accel RK1, which is the build point that exercises
@@ -168,14 +168,14 @@ fn both_formats_render_from_the_shipped_configuration() {
         ),
     );
     // Source attribution comes from the published plan, which this test has no build to
-    // produce — so the empty index is exercised here, which is also what an image handed
+    // produce — so the empty plan is exercised here, which is also what an image handed
     // over without its plan produces. The populated case is a unit test beside the
     // model, where the assertion is about content rather than about the documents
     // existing.
     let sbom = Sbom::from_provenance(
         &provenance,
         &packages,
-        &BTreeMap::new(),
+        &[],
         // This recipe compiles no app, so it has no NuGet sidecar.
         &[],
         "turing-rk1-media-accel-forky",
@@ -204,5 +204,117 @@ fn both_formats_render_from_the_shipped_configuration() {
             "{name} should name the packages it describes"
         );
         assert!(value.is_object());
+    }
+    check_spdx(&serde_json::from_str(&spdx).unwrap());
+    check_cyclonedx(&serde_json::from_str(&cdx).unwrap());
+}
+
+/// The objects under `key`.
+fn rows<'a>(doc: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    doc[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("{key} is an array"))
+}
+
+/// Whether `value` is one of the strings `allowed`, or absent where `optional`.
+fn one_of(value: &serde_json::Value, optional: bool, allowed: &[&str]) {
+    match value.as_str() {
+        Some(v) => assert!(allowed.contains(&v), "{v} is not one of {allowed:?}"),
+        None => assert!(optional && value.is_null(), "{value} is not a string"),
+    }
+}
+
+/// A package URL names a vendor for a `deb`, and its version and qualifiers are encoded.
+fn check_purl(purl: &str) {
+    let rest = purl.strip_prefix("pkg:").expect("a purl starts with pkg:");
+    let (path, qualifiers) = rest.split_once('?').unwrap_or((rest, ""));
+    let (path, version) = path.rsplit_once('@').expect("a purl with a version");
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts[0] {
+        "deb" => assert_eq!(parts.len(), 3, "{purl}"),
+        "generic" | "nuget" => assert_eq!(parts.len(), 2, "{purl}"),
+        other => panic!("unexpected purl type {other}: {purl}"),
+    }
+    for text in parts.iter().copied().chain([version]) {
+        assert!(!text.is_empty(), "{purl}");
+        assert!(!text.contains([':', '+', ' ']), "{purl}");
+    }
+    if parts[0] == "deb" {
+        assert!(qualifiers.starts_with("arch="), "{purl}");
+    }
+}
+
+/// The rules of the SPDX 2.3 schema that these documents can break: the ids and the
+/// references between them, the enumerated values and the digest lengths.
+fn check_spdx(doc: &serde_json::Value) {
+    let mut ids = BTreeSet::from(["SPDXRef-DOCUMENT"]);
+    for p in rows(doc, "packages") {
+        let id = p["SPDXID"].as_str().expect("an id");
+        let body = id.strip_prefix("SPDXRef-").expect("an SPDXRef id");
+        assert!(body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+        assert!(ids.insert(id), "{id} is used twice");
+        assert!(!p["name"].as_str().expect("a name").is_empty());
+        let location = p["downloadLocation"].as_str().expect("a location");
+        assert!(
+            location == "NOASSERTION" || location.contains("://"),
+            "{location}"
+        );
+        for sum in p["checksums"].as_array().into_iter().flatten() {
+            one_of(&sum["algorithm"], false, &["SHA256", "SHA512"]);
+            let digits = if sum["algorithm"] == "SHA256" {
+                64
+            } else {
+                128
+            };
+            assert_eq!(sum["checksumValue"].as_str().unwrap().len(), digits);
+        }
+        for r in p["externalRefs"].as_array().into_iter().flatten() {
+            assert_eq!(r["referenceCategory"], "PACKAGE-MANAGER");
+            assert_eq!(r["referenceType"], "purl");
+            check_purl(r["referenceLocator"].as_str().unwrap());
+        }
+    }
+    for r in rows(doc, "relationships") {
+        one_of(
+            &r["relationshipType"],
+            false,
+            &["DESCRIBES", "CONTAINS", "GENERATED_FROM"],
+        );
+        for end in ["spdxElementId", "relatedSpdxElement"] {
+            assert!(ids.contains(r[end].as_str().unwrap()), "dangling: {r}");
+        }
+    }
+}
+
+/// The rules of the CycloneDX 1.6 schema that these documents can break: unique refs that
+/// resolve, the enumerated values and the digest lengths.
+fn check_cyclonedx(doc: &serde_json::Value) {
+    let image = &doc["metadata"]["component"];
+    let mut refs = BTreeSet::from([image["bom-ref"].as_str().expect("a ref")]);
+    for c in rows(doc, "components") {
+        let id = c["bom-ref"].as_str().expect("a ref");
+        assert!(refs.insert(id), "{id} is used twice");
+        assert!(!c["name"].as_str().expect("a name").is_empty());
+        one_of(&c["type"], false, &["library", "file"]);
+        one_of(&c["scope"], true, &["required", "optional", "excluded"]);
+        if let Some(purl) = c["purl"].as_str() {
+            check_purl(purl);
+        }
+        for h in c["hashes"].as_array().into_iter().flatten() {
+            one_of(&h["alg"], false, &["SHA-256", "SHA-512"]);
+            let digits = if h["alg"] == "SHA-256" { 64 } else { 128 };
+            assert_eq!(h["content"].as_str().unwrap().len(), digits);
+        }
+        for r in c["externalReferences"].as_array().into_iter().flatten() {
+            one_of(&r["type"], false, &["vcs", "distribution"]);
+        }
+    }
+    for d in rows(doc, "dependencies") {
+        assert!(refs.contains(d["ref"].as_str().unwrap()));
+        for on in rows(d, "dependsOn") {
+            assert!(refs.contains(on.as_str().unwrap()), "dangling: {on}");
+        }
     }
 }

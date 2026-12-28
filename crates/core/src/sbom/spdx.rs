@@ -291,7 +291,9 @@ mod tests {
         };
         assert_eq!(verb("Package-0"), "CONTAINS");
         assert_eq!(verb("Blob-0"), "CONTAINS");
-        assert_eq!(verb("ExtraDeb-0"), "CONTAINS");
+        // A pre-built deb the image installs, and one that only FFmpeg was compiled with.
+        assert_eq!(verb("Package-2"), "CONTAINS");
+        assert_eq!(verb("ExtraDeb-0"), "GENERATED_FROM");
         assert_eq!(verb("Source-0"), "GENERATED_FROM");
         // Every component is related exactly once, plus the DESCRIBES edge.
         assert_eq!(doc.relationships.len(), doc.packages.len());

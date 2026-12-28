@@ -28,6 +28,13 @@
 //!
 //! Recording real license data is a follow-on with its own accuracy question.
 //!
+//! **A package URL names whoever built the package.** A scanner looks a `pkg:deb` URL up
+//! in the advisories of the distribution it names. Only a package from the image's own
+//! distribution therefore gets that name. One this build compiled is
+//! `pkg:deb/boot2deb/…`, which is no distribution's. One from a repository a feature adds
+//! has the name of that repository. A pre-built `.deb` has a URL and a digest and no
+//! package URL, since boot2deb does not know who maintains it.
+//!
 //! **The document is deterministic.** Its identity — the SPDX `documentNamespace` and
 //! the CycloneDX `serialNumber` — is derived from the solved manifest's digest. Two
 //! SBOMs of the same package set are therefore byte-identical rather than differing in
@@ -39,8 +46,10 @@ pub mod cyclonedx;
 pub mod spdx;
 
 use crate::manifest::Package;
+use crate::model::{ExtraDeb, ExtraDebTarget};
 use crate::provenance::ProvenanceManifest;
-use std::collections::BTreeMap;
+use crate::weight::PlannedWeight;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a component is, which decides how each renderer types it and how it relates
 /// to the image.
@@ -48,7 +57,8 @@ use std::collections::BTreeMap;
 pub enum ComponentKind {
     /// The image itself — the document's subject.
     Image,
-    /// A Debian binary package installed into the rootfs, from the solved manifest.
+    /// A binary package installed into the rootfs, from the solved manifest: the
+    /// distribution's, a feature's repository's, or one this build compiled.
     DebianPackage,
     /// A pinned source tree the build compiled from. Not *in* the image. The image
     /// was generated from it.
@@ -56,8 +66,9 @@ pub enum ComponentKind {
     /// A boot blob consumed by the boot chain (rkbin ATF / TPL / BL32, or a Raspberry
     /// Pi's GPU firmware), identified by its sha256 rather than by a version.
     Blob,
-    /// A pre-built `.deb` pulled from outside the Debian mirror and content-pinned by
-    /// sha256.
+    /// A pre-built `.deb` pulled from outside every archive and content-pinned by
+    /// sha256. The image contains one that its package set installs. One that only a
+    /// compile stage installs is something the image was generated from.
     ExtraDeb,
     /// A NuGet package an app's build restored and shipped inside its deb,
     /// content-pinned by the sha512 of the `.nupkg`.
@@ -144,18 +155,18 @@ impl Sbom {
     /// RFC 3339 UTC timestamp ([`crate::datetime::format_rfc3339`]). Pass the value of
     /// `SOURCE_DATE_EPOCH` through it for a reproducible document.
     ///
-    /// `packages` must be the manifest whose digest the provenance records. Nothing
-    /// here re-checks that, because the caller reads both files and is the only party
-    /// that can. A mismatch would make the document describe one image's packages
-    /// under another's identity.
+    /// `packages` must be the manifest whose digest the provenance records, and `plan` and
+    /// `nuget` the documents whose digests it records. Nothing here re-checks that,
+    /// because the caller reads the files and is the only party that can. A mismatch
+    /// would make the document describe one image's packages under another's identity.
     ///
-    /// `sources` maps a binary package name to the source package it was built from,
-    /// for the packages whose source has a different name
-    /// ([`weight::source_index`](crate::weight::source_index) builds it from the
-    /// published plan). It ties the several binary packages of one source back to the
-    /// thing that was built, which no other document boot2deb writes can answer. Empty
-    /// is legitimate — an image handed over without its plan — and simply leaves the
-    /// attribution out rather than guessing it from a name.
+    /// `plan` is the published plan's package rows. It supplies two facts that no other
+    /// document does: the source package a binary package was built from, and the
+    /// repository it came from. Empty is legitimate, for an image handed over without its
+    /// plan. The source attribution is then left out. A package from a repository a
+    /// feature adds is then listed as the distribution's, which the caller reports. A
+    /// package this build compiled is still recognized, by its digest among the build's
+    /// [outputs](ProvenanceManifest::outputs).
     ///
     /// `nuget` is each compiled app's NuGet sidecar, keyed by the app's name: the
     /// packages its build restored, which its deb ships as assemblies. Empty for an
@@ -163,36 +174,71 @@ impl Sbom {
     pub fn from_provenance(
         manifest: &ProvenanceManifest,
         packages: &[Package],
-        sources: &BTreeMap<String, String>,
+        plan: &[PlannedWeight],
         nuget: &[(String, crate::nuget::NugetManifest)],
         name: &str,
         created: &str,
     ) -> Sbom {
         let mut components = Vec::with_capacity(packages.len() + 8);
+        let sources = crate::weight::source_index(plan);
+        let origins = Origins::new(manifest, plan);
         for (i, p) in packages.iter().enumerate() {
             let source = sources.get(&p.name);
+            let origin = origins.of(p);
+            let (kind, namespace, download, about) = match origin {
+                Origin::Distribution => (
+                    ComponentKind::DebianPackage,
+                    Some(manifest.image.distro.as_str()),
+                    None,
+                    None,
+                ),
+                Origin::Repository(name) => (
+                    ComponentKind::DebianPackage,
+                    Some(name),
+                    None,
+                    Some(format!("from the {name} repository")),
+                ),
+                Origin::Built => (
+                    ComponentKind::DebianPackage,
+                    Some(BUILDER_NAMESPACE),
+                    None,
+                    Some("built by boot2deb".to_string()),
+                ),
+                Origin::Prebuilt(deb) => (
+                    ComponentKind::ExtraDeb,
+                    None,
+                    deb.url.clone(),
+                    Some(PREBUILT.to_string()),
+                ),
+            };
+            // Said in prose as well as in the purl qualifier, because the two reach
+            // different readers: a scanner parses the purl, and a person reading a
+            // rendered SBOM sees the comment.
+            let notes: Vec<String> = about
+                .into_iter()
+                .chain(source.map(|s| format!("built from source package {s}")))
+                .collect();
             components.push(Component {
                 id: format!("Package-{i}"),
                 name: p.name.clone(),
                 version: Some(p.version.clone()),
-                kind: ComponentKind::DebianPackage,
-                purl: Some(deb_purl(
-                    &p.name,
-                    &p.version,
-                    &p.architecture,
-                    source.map(String::as_str),
-                )),
+                kind,
+                purl: namespace.map(|namespace| {
+                    deb_purl(
+                        namespace,
+                        &p.name,
+                        &p.version,
+                        &p.architecture,
+                        source.map(String::as_str),
+                    )
+                }),
                 sha256: Some(p.sha256.clone()),
                 sha512: None,
-                // The archive a package came from is recorded per *repository* in the
-                // provenance, and the per-package join lives in the plan document
-                // rather than here — so rather than guess a pool URL, the digest is
-                // the locator and the download location is not asserted.
-                download: None,
-                // Said in prose as well as in the purl qualifier, because the two reach
-                // different readers: a scanner parses the purl, and a person reading a
-                // rendered SBOM sees the comment.
-                description: source.map(|s| format!("built from source package {s}")),
+                // Only a pre-built deb has a URL of its own on record. For the others the
+                // provenance records the repository and not the pool path, so the digest is
+                // the locator and no download location is asserted.
+                download,
+                description: (!notes.is_empty()).then(|| notes.join("; ")),
                 relation: Relation::Contains,
             });
         }
@@ -251,25 +297,29 @@ impl Sbom {
                 relation: Relation::Contains,
             });
         }
-        for (i, deb) in manifest.extra_debs.iter().enumerate() {
-            let name = deb
-                .url
-                .as_deref()
-                .or(deb.path.as_deref())
-                .and_then(|l| l.rsplit('/').next())
-                .unwrap_or("extra-deb")
-                .to_string();
+        // A pre-built deb the package set installs is already listed above, under its
+        // package name. What is left is one that a compile stage alone was given, and one
+        // offered to the image that its package set did not select. The second is in no
+        // part of the image, so it is not a component of it.
+        let installed: BTreeSet<&str> = packages.iter().map(|p| p.sha256.as_str()).collect();
+        let build_only = manifest.extra_debs.iter().filter(|deb| {
+            deb.targets.contains(&ExtraDebTarget::Ffmpeg) && !installed.contains(&*deb.sha256)
+        });
+        for (i, deb) in build_only.enumerate() {
+            let location = crate::diff::deb_location(deb);
             components.push(Component {
                 id: format!("ExtraDeb-{i}"),
-                name,
+                name: location.rsplit('/').next().unwrap_or(&location).to_string(),
                 version: None,
                 kind: ComponentKind::ExtraDeb,
                 purl: None,
                 sha256: Some(deb.sha256.clone()),
                 sha512: None,
                 download: deb.url.clone(),
-                description: Some("pre-built .deb from outside the Debian mirror".into()),
-                relation: Relation::Contains,
+                description: Some(format!(
+                    "{PREBUILT}, used to compile FFmpeg and not installed in the image"
+                )),
+                relation: Relation::GeneratedFrom,
             });
         }
         let mut n = 0;
@@ -376,6 +426,64 @@ impl Sbom {
     }
 }
 
+/// The purl namespace of a package this build compiled. It is no distribution's, so no
+/// scanner matches the package against a distribution's advisories.
+const BUILDER_NAMESPACE: &str = "boot2deb";
+
+/// What a pre-built `.deb` is, as its description says it.
+const PREBUILT: &str = "pre-built .deb from outside the distribution";
+
+/// Who built an installed package.
+enum Origin<'a> {
+    /// The image's distribution.
+    Distribution,
+    /// The repository of this name, which a feature adds.
+    Repository(&'a str),
+    /// This build, which published it in its own pool.
+    Built,
+    /// Whoever published the pre-built deb a config layer pins.
+    Prebuilt(&'a ExtraDeb),
+}
+
+/// Attributes installed packages, from the digests and archives a build recorded.
+struct Origins<'a> {
+    manifest: &'a ProvenanceManifest,
+    /// The sha256 of every file the build emitted, its packages among them.
+    outputs: BTreeSet<&'a str>,
+    /// The index of the repository each package came from, by package name.
+    archives: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> Origins<'a> {
+    fn new(manifest: &'a ProvenanceManifest, plan: &'a [PlannedWeight]) -> Self {
+        Origins {
+            manifest,
+            outputs: manifest.outputs.iter().map(|o| &*o.sha256).collect(),
+            archives: plan.iter().map(|w| (&*w.name, w.archive)).collect(),
+        }
+    }
+
+    /// The pre-built debs come first: the build puts them in its own pool, so the archive
+    /// alone would credit the build with them.
+    fn of(&self, package: &Package) -> Origin<'a> {
+        let prebuilt = &self.manifest.extra_debs;
+        if let Some(deb) = prebuilt.iter().find(|d| d.sha256 == package.sha256) {
+            return Origin::Prebuilt(deb);
+        }
+        let archive = self
+            .archives
+            .get(&*package.name)
+            .and_then(|index| self.manifest.archives.iter().find(|a| a.index == *index));
+        if self.outputs.contains(&*package.sha256) || archive.is_some_and(|a| a.local) {
+            return Origin::Built;
+        }
+        match archive.and_then(|a| a.apt_source.as_deref()) {
+            Some(name) => Origin::Repository(name),
+            None => Origin::Distribution,
+        }
+    }
+}
+
 /// The builder credited as the document's creator.
 ///
 /// Kept as fields rather than one rendered string, because the two formats want it
@@ -452,15 +560,29 @@ fn source_pins(manifest: &ProvenanceManifest) -> Vec<SourcePin> {
         sources.tfa_ref.as_ref(),
         sources.tfa_commit.as_ref(),
     ));
-    // The patch series has a commit and no ref of its own in this document, so the
-    // series names stand in for one — which is also what a reader is looking for here.
-    if let Some(commit) = &sources.patches_commit {
+    // A series list stands where the other pins have a ref, since which series were
+    // applied is what a reader is looking for here. The kernel's and u-boot's are pinned
+    // apart, and are two components.
+    pins.extend(patches_pin(
+        "patches",
+        &sources.patch_series,
+        sources.patches_commit.as_ref(),
+        sources.patches_source.as_ref(),
+    ));
+    pins.extend(patches_pin(
+        "u-boot-patches",
+        &sources.uboot_patch_series,
+        sources.uboot_patches_commit.as_ref(),
+        sources.uboot_patches_source.as_ref(),
+    ));
+    // Each out-of-tree module's tree, which its `.ko` files are compiled from.
+    for k in &manifest.kmods {
         pins.push(SourcePin {
-            name: "patches".into(),
-            purl_name: "patches".into(),
-            reference: sources.patch_series.join(", "),
-            commit: commit.clone(),
-            url: None,
+            name: k.name.clone(),
+            purl_name: k.name.clone(),
+            reference: k.reference.clone(),
+            commit: k.commit.clone(),
+            url: Some(k.source.clone()),
         });
     }
     for u in &manifest.userspace {
@@ -488,17 +610,29 @@ fn source_pins(manifest: &ProvenanceManifest) -> Vec<SourcePin> {
             app.packaging_ref.as_ref(),
             app.packaging_commit.as_ref(),
         ));
-        if let Some(commit) = &app.patches_commit {
-            pins.push(SourcePin {
-                name: format!("{}-patches", app.name),
-                purl_name: format!("{}-patches", app.name),
-                reference: app.patch_series.join(", "),
-                commit: commit.clone(),
-                url: None,
-            });
-        }
+        pins.extend(patches_pin(
+            &format!("{}-patches", app.name),
+            &app.patch_series,
+            app.patches_commit.as_ref(),
+            None,
+        ));
     }
     pins
+}
+
+/// One patches pin, present only when a series was applied, with the series list where
+/// another pin has its ref.
+fn patches_pin(
+    name: &str,
+    series: &[String],
+    commit: Option<&String>,
+    url: Option<&String>,
+) -> Option<SourcePin> {
+    let pin = pin(name, Some(&series.join(", ")), commit)?;
+    Some(SourcePin {
+        url: url.cloned(),
+        ..pin
+    })
 }
 
 /// One source pin, present only when the manifest records both halves of it. An axis
@@ -526,8 +660,12 @@ fn tool_identity(manifest: &ProvenanceManifest) -> Tool {
     }
 }
 
-/// A Debian binary package's purl: `pkg:deb/debian/<name>@<version>?arch=<arch>`, with
+/// A binary package's purl: `pkg:deb/<namespace>/<name>@<version>?arch=<arch>`, with
 /// `&upstream=<source>` where the source package is named separately.
+///
+/// `namespace` is the vendor. For a package of the distribution it is the distribution's
+/// own id (`debian`, `ubuntu`, `raspbian`), which is what a scanner picks the advisories
+/// by.
 ///
 /// `upstream` is the qualifier Debian-aware scanners read for that relationship, and it
 /// is emitted only where the source name differs — absence is how the ecosystem writes
@@ -536,9 +674,16 @@ fn tool_identity(manifest: &ProvenanceManifest) -> Tool {
 ///
 /// Qualifiers are ordered alphabetically, which the purl specification requires of a
 /// canonical form and which also keeps two renderings of one package identical.
-fn deb_purl(name: &str, version: &str, architecture: &str, source: Option<&str>) -> String {
+fn deb_purl(
+    namespace: &str,
+    name: &str,
+    version: &str,
+    architecture: &str,
+    source: Option<&str>,
+) -> String {
     let mut purl = format!(
-        "pkg:deb/debian/{}@{}?arch={}",
+        "pkg:deb/{}/{}@{}?arch={}",
+        percent_encode(namespace),
         percent_encode(name),
         percent_encode(version),
         percent_encode(architecture)
@@ -602,11 +747,12 @@ pub(crate) mod tests {
 
     /// The solved package set the fixture manifest describes — deliberately containing
     /// the two names that break a naive purl: an epoch in the version and a `+` in the
-    /// name.
+    /// name. The third is the pre-built deb the manifest pins.
     pub(crate) fn packages() -> Vec<Package> {
         vec![
             pkg("libc6", "2.41-1", "arm64", 'a'),
             pkg("libstdc++6", "1:14.2.0-19", "arm64", 'b'),
+            pkg("foo", "1.2", "arm64", 'c'),
         ]
     }
 
@@ -630,6 +776,12 @@ pub(crate) mod tests {
             nuget_manifest: Some("x.jellyfin.nuget.lock".into()),
             nuget_manifest_sha256: Some("4".repeat(64)),
         }];
+        m.extra_debs.push(crate::model::ExtraDeb {
+            url: None,
+            path: Some("debs/libdavs2-dev_1.7_arm64.deb".into()),
+            sha256: "d".repeat(64),
+            targets: vec![ExtraDebTarget::Ffmpeg],
+        });
         m
     }
 
@@ -650,13 +802,23 @@ pub(crate) mod tests {
         )]
     }
 
-    /// The source attribution a published plan supplies, covering one of the two
-    /// packages above and not the other — which is the real shape, since Debian gives a
-    /// `Source` only where it differs from the binary package's own name.
-    pub(crate) fn sources() -> BTreeMap<String, String> {
-        [("libstdc++6".to_string(), "gcc-14".to_string())]
-            .into_iter()
-            .collect()
+    /// The rows a published plan supplies: the archive each package came from, and the
+    /// source package of the one whose source has another name — which is the real shape,
+    /// since Debian gives a `Source` only where it differs from the binary package's own
+    /// name.
+    pub(crate) fn plan() -> Vec<PlannedWeight> {
+        let row = |name: &str, source: Option<&str>, archive| PlannedWeight {
+            name: name.into(),
+            version: "1".into(),
+            source: source.map(String::from),
+            installed_kib: None,
+            archive,
+        };
+        vec![
+            row("libc6", None, 0),
+            row("libstdc++6", Some("gcc-14"), 0),
+            row("foo", None, 1),
+        ]
     }
 
     /// The fixture SBOM, at a fixed timestamp so the documents are byte-stable.
@@ -664,7 +826,7 @@ pub(crate) mod tests {
         Sbom::from_provenance(
             &manifest(),
             &packages(),
-            &sources(),
+            &plan(),
             &nuget(),
             "turing-rk1-media-accel-forky",
             "2026-08-05T00:00:00Z",
@@ -701,7 +863,12 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(of(ComponentKind::Blob), ["atf", "tpl"]);
-        assert_eq!(of(ComponentKind::ExtraDeb), ["foo_1.2_arm64.deb"]);
+        // The installed one by its package name, and the one FFmpeg was compiled against
+        // by its file.
+        assert_eq!(
+            of(ComponentKind::ExtraDeb),
+            ["foo", "libdavs2-dev_1.7_arm64.deb"]
+        );
         assert_eq!(of(ComponentKind::NugetPackage), ["skiasharp"]);
         let nuget = sbom
             .components
@@ -780,14 +947,8 @@ pub(crate) mod tests {
                 .map(|f| format!("{f}@sha256:{}", "7".repeat(64)))
                 .collect(),
         });
-        let sbom = Sbom::from_provenance(
-            &m,
-            &packages(),
-            &sources(),
-            &[],
-            "rpi",
-            "2026-08-05T00:00:00Z",
-        );
+        let sbom =
+            Sbom::from_provenance(&m, &packages(), &plan(), &[], "rpi", "2026-08-05T00:00:00Z");
         let blobs: Vec<&Component> = sbom
             .components
             .iter()
@@ -815,7 +976,7 @@ pub(crate) mod tests {
 
         // Beside rkbin blobs the ids still count on, so neither set reuses one.
         m.blobs = manifest().blobs;
-        let both = Sbom::from_provenance(&m, &[], &sources(), &[], "x", "2026-08-05T00:00:00Z");
+        let both = Sbom::from_provenance(&m, &[], &plan(), &[], "x", "2026-08-05T00:00:00Z");
         let ids: Vec<&str> = both
             .components
             .iter()
@@ -826,18 +987,133 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_source_is_generated_from_and_everything_else_is_contained() {
+    fn what_was_only_compiled_from_is_generated_from_and_everything_else_is_contained() {
         // The distinction is the one substantive claim in the relationship graph: a
         // kernel tree is compiled into the image, not installed in it, and an SBOM
-        // that said `CONTAINS` would assert the source is shipped.
+        // that said `CONTAINS` would assert the source is shipped. The same is true of
+        // a `-dev` package that only FFmpeg's build root had.
         let sbom = sbom();
         for c in &sbom.components {
-            let expected = match c.kind {
-                ComponentKind::Source => Relation::GeneratedFrom,
-                _ => Relation::Contains,
+            let compiled_from =
+                c.kind == ComponentKind::Source || c.name == "libdavs2-dev_1.7_arm64.deb";
+            let expected = if compiled_from {
+                Relation::GeneratedFrom
+            } else {
+                Relation::Contains
             };
             assert_eq!(c.relation, expected, "{} ({:?})", c.name, c.kind);
         }
+    }
+
+    /// The package URL names who built a package, because that is what a scanner looks
+    /// its advisories up by: the image's own distribution, the repository a feature adds,
+    /// or boot2deb. A pre-built deb has the URL it was fetched from, and no package URL.
+    #[test]
+    fn a_package_url_names_whoever_built_the_package() {
+        let mut m = manifest();
+        m.image.distro = "raspbian".into();
+        let mut vendor = m.archives[0].clone();
+        vendor.index = 2;
+        vendor.apt_source = Some("jellyfin".into());
+        m.archives.push(vendor);
+        m.outputs = vec![crate::outputs::Output {
+            file: "linux-image.deb".into(),
+            step: "kernel".into(),
+            role: "image_deb".into(),
+            per_image: false,
+            size: 1,
+            sha256: "e".repeat(64),
+        }];
+        let mut packages = packages();
+        packages.push(pkg("linux-image", "7.4", "armhf", 'e'));
+        packages.push(pkg("librga2", "2.2", "armhf", 'f'));
+        packages.push(pkg("jellyfin-web", "12.4", "all", '9'));
+        let mut rows = plan();
+        for (name, archive) in [("linux-image", 1), ("librga2", 1), ("jellyfin-web", 2)] {
+            rows.push(PlannedWeight {
+                name: name.into(),
+                source: None,
+                archive,
+                ..rows[0].clone()
+            });
+        }
+        let render = |plan: &[PlannedWeight]| {
+            Sbom::from_provenance(&m, &packages, plan, &[], "x", "2026-08-05T00:00:00Z")
+        };
+        let of = |sbom: &Sbom, name: &str| -> Component {
+            let found = sbom.components.iter().find(|c| c.name == name);
+            found.unwrap_or_else(|| panic!("{name}")).clone()
+        };
+        let sbom = render(&rows);
+        let purl = |name: &str| of(&sbom, name).purl;
+        assert_eq!(
+            purl("libc6").as_deref(),
+            Some("pkg:deb/raspbian/libc6@2.41-1?arch=arm64")
+        );
+        assert_eq!(
+            purl("jellyfin-web").as_deref(),
+            Some("pkg:deb/jellyfin/jellyfin-web@12.4?arch=all")
+        );
+        // One is an output of this build, by its digest. The other is in the build's pool.
+        for name in ["linux-image", "librga2"] {
+            let c = of(&sbom, name);
+            assert!(c.purl.unwrap().starts_with("pkg:deb/boot2deb/"), "{name}");
+            assert_eq!(c.description.as_deref(), Some("built by boot2deb"));
+        }
+        let foo = of(&sbom, "foo");
+        assert_eq!(foo.purl, None);
+        assert_eq!(foo.version.as_deref(), Some("1.2"));
+        assert_eq!(
+            foo.download.as_deref(),
+            Some("https://vendor.example/foo_1.2_arm64.deb")
+        );
+
+        // With no plan, a compiled package is still known by its digest.
+        let bare = render(&[]);
+        let kernel = of(&bare, "linux-image").purl.unwrap();
+        assert!(kernel.starts_with("pkg:deb/boot2deb/"), "{kernel}");
+    }
+
+    /// Every pinned tree is a component: the modules, and each patches pin, with the
+    /// repository they were fetched from.
+    #[test]
+    fn the_modules_and_the_uboot_patches_are_source_components() {
+        let lock = crate::provenance::tests::full_lock();
+        let m = crate::provenance::tests::manifest_of(&lock);
+        let sbom = Sbom::from_provenance(&m, &[], &[], &[], "x", "2026-08-05T00:00:00Z");
+        let of = |name: &str| {
+            let found = sbom.components.iter().find(|c| c.name == name);
+            found.unwrap_or_else(|| panic!("{name}")).clone()
+        };
+        let module = of("rga3");
+        assert_eq!(module.kind, ComponentKind::Source);
+        assert_eq!(
+            module.download.as_deref(),
+            Some("git+https://example.invalid/rga3.git@kmc")
+        );
+        let patches = of("u-boot-patches");
+        assert_eq!(
+            patches.version.as_deref(),
+            Some("rk3588-uboot-fixes, turing-rk1-uboot")
+        );
+        assert_eq!(
+            patches.download.as_deref(),
+            Some("git+https://example.invalid/patches.git@upc")
+        );
+    }
+
+    /// A pre-built deb offered to the image that its package set did not select is in no
+    /// part of the image, and is not listed.
+    #[test]
+    fn a_prebuilt_deb_nothing_installed_is_not_a_component() {
+        let sbom = Sbom::from_provenance(&manifest(), &[], &[], &[], "x", "2026-08-05T00:00:00Z");
+        let debs: Vec<&str> = sbom
+            .components
+            .iter()
+            .filter(|c| c.kind == ComponentKind::ExtraDeb)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(debs, ["libdavs2-dev_1.7_arm64.deb"]);
     }
 
     #[test]
@@ -895,7 +1171,7 @@ pub(crate) mod tests {
         let other = Sbom::from_provenance(
             &other,
             &packages(),
-            &sources(),
+            &plan(),
             &[],
             "x",
             "2026-08-05T00:00:00Z",
@@ -912,7 +1188,7 @@ pub(crate) mod tests {
         let mut dirty = manifest();
         dirty.built_with.dirty = true;
         dirty.built_with.commit = None;
-        let sbom = Sbom::from_provenance(&dirty, &[], &sources(), &[], "x", "2026-08-05T00:00:00Z");
+        let sbom = Sbom::from_provenance(&dirty, &[], &plan(), &[], "x", "2026-08-05T00:00:00Z");
         assert_eq!(sbom.tool.describe(), "boot2deb 0.1.0 (dirty)");
         assert_eq!(sbom.tool.version, "0.1.0");
     }

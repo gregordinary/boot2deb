@@ -45,8 +45,8 @@ use std::collections::BTreeMap;
 ///
 /// Every field is optional because every document supplies a different subset. A `None`
 /// means "this document does not say", never "there is none". A lock and a provenance
-/// manifest both record the full set of firmware pins, so a build that has none arrives
-/// here as an empty value, and `None` is a side read from neither.
+/// manifest both record the full set of firmware pins. A build that has none therefore
+/// arrives here as an empty value, and `None` is a side read from neither.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Side {
     /// What to call this side in the report — a recipe name or a file path.

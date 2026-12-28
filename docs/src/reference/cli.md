@@ -767,17 +767,32 @@ boot2deb build turing-rk1/forky --sbom spdx --sbom cyclonedx
 | Component | How it is identified |
 | --- | --- |
 | Installed package | Name, version, sha256 and package URL |
-| Source tree | Version and commit |
+| Source tree or patch series | Version and commit |
 | Firmware file | sha256, and the commit it was fetched at |
 | Package from outside the distribution | URL and sha256 |
 | NuGet package in a .NET application | Name, version, sha512 and package URL |
 
-SPDX marks a source tree as `GENERATED_FROM`, because the image was built from it, and
-everything else as `CONTAINS`. CycloneDX says the same in each component's type and description.
+A package URL says who built the package, because scanners use it to find security advisories:
+
+| Package | Package URL |
+| --- | --- |
+| From the distribution | `pkg:deb/debian/...`, `pkg:deb/ubuntu/...` or `pkg:deb/raspbian/...` |
+| Compiled by boot2deb, such as the kernel | `pkg:deb/boot2deb/...` |
+| From a repository that a feature adds | The name of the repository, as in `pkg:deb/jellyfin/...` |
+
+SPDX marks a source tree as `GENERATED_FROM`, because the image was built from it. It marks a
+package that was only used to compile FFmpeg the same way. Everything else is `CONTAINS`.
+CycloneDX says the same in each component's type and description, and gives such a package the
+scope `excluded`.
 
 `sbom` needs the image's `.provenance.toml` and `.pkgs.lock` files, side by side. An image with
-a .NET application also needs the `.nuget.lock` file. Without the `.plan` file, `sbom` prints
-a warning and leaves out which source package each package came from.
+a .NET application also needs the `.nuget.lock` file. All the files must be from one build:
+`sbom` compares their checksums with the ones in the `.provenance.toml` file and stops if they
+differ.
+
+`sbom` prints a warning if the `.plan` file is missing or is from another build. The output then
+leaves out which source package each package came from. It also lists the packages of an added
+repository as the distribution's.
 
 boot2deb does not record licenses, so every license is `NOASSERTION`.
 

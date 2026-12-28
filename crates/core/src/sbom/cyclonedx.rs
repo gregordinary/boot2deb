@@ -10,9 +10,12 @@
 //!   on a component. That is true of a package it ships *and* of a tree it was
 //!   compiled from, so both appear there. The distinction SPDX draws with `CONTAINS`
 //!   and `GENERATED_FROM` survives in the component's `type` and description.
+//! - **A package only the build used is out of scope.** A pre-built `.deb` that no part
+//!   of the image installs has the `excluded` scope, which is CycloneDX's word for a
+//!   component used outside the runtime.
 //! - **A blob is a `file`**, since it is bytes with a digest and no package identity.
 
-use super::{Component, ComponentKind, Sbom};
+use super::{Component, ComponentKind, Relation, Sbom};
 use serde::Serialize;
 
 /// A CycloneDX 1.6 BOM.
@@ -80,6 +83,10 @@ pub struct CdxComponent {
     /// One line of context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// `excluded` for a package that only the build used. Absent otherwise, which
+    /// CycloneDX reads as `required`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<&'static str>,
     /// Package URL, where the component has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purl: Option<String>,
@@ -141,6 +148,7 @@ impl Bom {
                         name: sbom.tool.name.clone(),
                         version: Some(sbom.tool.version.clone()),
                         description: Some(sbom.tool.describe()),
+                        scope: None,
                         purl: None,
                         hashes: Vec::new(),
                         external_references: Vec::new(),
@@ -174,6 +182,8 @@ fn component(c: &Component) -> CdxComponent {
         name: c.name.clone(),
         version: c.version.clone(),
         description: c.description.clone(),
+        scope: (c.kind == ComponentKind::ExtraDeb && c.relation == Relation::GeneratedFrom)
+            .then_some("excluded"),
         purl: c.purl.clone(),
         hashes: c
             .sha256
@@ -267,9 +277,23 @@ mod tests {
         // built, not of where from — so a source pin has no reference to emit, and
         // inventing one would be inventing provenance.
         assert!(refs("linux").is_empty());
-        let deb = refs("foo_1.2_arm64.deb");
+        let deb = refs("foo");
         assert_eq!(deb[0].kind, "distribution");
         assert_eq!(deb[0].url, "https://vendor.example/foo_1.2_arm64.deb");
+    }
+
+    /// The one signal CycloneDX has for a package that was installed to compile something
+    /// and is not in the image.
+    #[test]
+    fn a_package_only_the_build_used_is_excluded_from_the_scope() {
+        let bom = Bom::render(&sbom());
+        let excluded: Vec<&str> = bom
+            .components
+            .iter()
+            .filter(|c| c.scope == Some("excluded"))
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(excluded, ["libdavs2-dev_1.7_arm64.deb"]);
     }
 
     #[test]

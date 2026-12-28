@@ -49,21 +49,9 @@ pub(crate) fn run(
     // different name, and it is the wrong file to read: it describes the recipe's
     // pinned package set, not necessarily the one this image shipped.
     let stem = artifact_stem(&path)?;
-    let packages_path = path.with_file_name(boot2deb_core::manifest::manifest_name(&stem));
-    let packages_text = std::fs::read_to_string(&packages_path).map_err(|e| {
-        format!(
-            "read the solved package manifest {}: {e}\nIt is published beside the provenance \
-             manifest by the same build; without it an SBOM would list an image's sources and \
-             none of its packages.",
-            packages_path.display()
-        )
-    })?;
-    let packages = manifest::parse(&packages_text, &packages_path.display().to_string())?;
-
-    let sources = source_index(&path.with_file_name(format!("{stem}.plan")));
     let dir = path.parent().unwrap_or(Path::new("."));
-    let nuget = nuget_sidecars(&provenance, dir, &stem)?;
-    let sbom = Sbom::from_provenance(&provenance, &packages, &sources, &nuget, &stem, &created()?);
+    let packages_path = dir.join(boot2deb_core::manifest::manifest_name(&stem));
+    let sbom = read_sbom(&provenance, &stem, dir, &packages_path)?;
     let json = match format {
         FormatArg::Spdx => serde_json::to_string_pretty(&spdx::Document::render(&sbom))?,
         FormatArg::Cyclonedx => serde_json::to_string_pretty(&cyclonedx::Bom::render(&sbom))?,
@@ -125,16 +113,7 @@ pub(crate) fn write_beside(
     if formats.is_empty() {
         return Ok(Vec::new());
     }
-    let text = std::fs::read_to_string(packages_path).map_err(|e| {
-        format!(
-            "read the solved package manifest {}: {e}",
-            packages_path.display()
-        )
-    })?;
-    let packages = manifest::parse(&text, &packages_path.display().to_string())?;
-    let sources = source_index(&out_dir.join(format!("{stem}.plan")));
-    let nuget = nuget_sidecars(provenance, out_dir, stem)?;
-    let sbom = Sbom::from_provenance(provenance, &packages, &sources, &nuget, stem, &created()?);
+    let sbom = read_sbom(provenance, stem, out_dir, packages_path)?;
     let mut written = Vec::with_capacity(formats.len());
     for format in formats {
         let path = out_dir.join(format!("{stem}.{}.json", format.extension()));
@@ -147,6 +126,54 @@ pub(crate) fn write_beside(
         written.push(path);
     }
     Ok(written)
+}
+
+/// Build the model from `provenance` and the documents published beside it in `dir`.
+///
+/// Each of them is checked against the digest the provenance manifest records of it. The
+/// document's identity is taken from that manifest, so a package list from another build
+/// would be published under this image's name.
+fn read_sbom(
+    provenance: &ProvenanceManifest,
+    stem: &str,
+    dir: &Path,
+    packages_path: &Path,
+) -> Result<Sbom> {
+    let text = std::fs::read_to_string(packages_path).map_err(|e| {
+        format!(
+            "read the solved package manifest {}: {e}\nIt is published beside the provenance \
+             manifest by the same build; without it an SBOM would list an image's sources and \
+             none of its packages.",
+            packages_path.display()
+        )
+    })?;
+    check_digest(packages_path, &text, &provenance.rootfs.manifest_sha256)?;
+    let packages = manifest::parse(&text, &packages_path.display().to_string())?;
+    let plan = plan_rows(provenance, &dir.join(format!("{stem}.plan")));
+    let nuget = nuget_sidecars(provenance, dir, stem)?;
+    Ok(Sbom::from_provenance(
+        provenance,
+        &packages,
+        &plan,
+        &nuget,
+        stem,
+        &created()?,
+    ))
+}
+
+/// Refuse a document whose bytes are not the ones the provenance manifest records.
+fn check_digest(path: &Path, text: &str, recorded: &str) -> Result<()> {
+    let actual = boot2deb_engine::blobs::sha256_hex(text.as_bytes());
+    if actual == recorded {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not the file the provenance manifest beside it describes: its sha256 is \
+         {actual}, and the manifest records {recorded}. Another build wrote one of the two. \
+         Put the files of one build together.",
+        path.display()
+    )
+    .into())
 }
 
 /// Each compiled app's NuGet sidecar, published beside the image under its stem.
@@ -175,6 +202,9 @@ fn nuget_sidecars(
                 path.display()
             )
         })?;
+        if let Some(recorded) = &app.nuget_manifest_sha256 {
+            check_digest(&path, &text, recorded)?;
+        }
         out.push((
             app.name.clone(),
             boot2deb_core::nuget::NugetManifest::from_toml_str(&text, &path.display().to_string())?,
@@ -183,28 +213,48 @@ fn nuget_sidecars(
     Ok(out)
 }
 
-/// Which source package each binary package was built from, read from the plan document
-/// published beside the image.
+/// The package rows of the plan document published beside the image: the repository each
+/// package came from, and the source package it was built from.
 ///
-/// **Best-effort, and deliberately so.** The attribution is an enrichment of an
-/// otherwise complete document, not a component of it: a plan that is absent — an image
-/// handed over without one — or written in a format version this boot2deb no longer
-/// reads should not cost the operator their SBOM. Both cases produce an empty index and
-/// one line on stderr, so the omission is visible without being fatal.
-fn source_index(plan: &Path) -> std::collections::BTreeMap<String, String> {
-    if !plan.is_file() {
-        return Default::default();
+/// **Best-effort, and deliberately so.** Both are an enrichment of an otherwise complete
+/// document. A plan that is absent, that another build wrote or that is in a format
+/// version this boot2deb does not read should not cost the operator their SBOM. Each case
+/// produces no rows and a warning that says what the document then lacks.
+fn plan_rows(
+    provenance: &ProvenanceManifest,
+    plan: &Path,
+) -> Vec<boot2deb_core::weight::PlannedWeight> {
+    let read = || -> Result<Vec<_>> {
+        let text = std::fs::read_to_string(plan)
+            .map_err(|e| format!("read the plan document {}: {e}", plan.display()))?;
+        check_digest(plan, &text, &provenance.rootfs.plan_sha256)?;
+        Ok(boot2deb_engine::rootfs::read_plan_weights(plan)?.packages)
+    };
+    read().unwrap_or_else(|e| {
+        eprintln!("warning: {e}\n{}", without_plan(provenance));
+        Vec::new()
+    })
+}
+
+/// What a document made with no plan lacks. An image with a feature's repository lacks
+/// more: its packages cannot be told from the distribution's.
+fn without_plan(provenance: &ProvenanceManifest) -> String {
+    let mut lacks = "The document does not say which source package each package was built \
+                     from."
+        .to_string();
+    let added: Vec<&str> = provenance
+        .archives
+        .iter()
+        .filter_map(|a| a.apt_source.as_deref())
+        .collect();
+    if !added.is_empty() {
+        lacks.push_str(&format!(
+            " It lists the packages from {} as {}'s.",
+            added.join(", "),
+            provenance.image.distro
+        ));
     }
-    match boot2deb_engine::rootfs::read_plan_weights(plan) {
-        Ok(weights) => boot2deb_core::weight::source_index(&weights.packages),
-        Err(e) => {
-            eprintln!(
-                "warning: {e}\nThe document is complete without it; what is missing is which \
-                 source package each binary package was built from."
-            );
-            Default::default()
-        }
-    }
+    lacks
 }
 
 /// Resolve `target` to a provenance manifest path.
@@ -308,6 +358,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("provenance.toml"), "{err}");
+    }
+
+    /// A sibling document another build wrote is refused, naming the file and both digests.
+    #[test]
+    fn a_document_the_provenance_does_not_describe_is_refused() {
+        let recorded = boot2deb_engine::blobs::sha256_hex(b"libc6 2.41\n");
+        let path = Path::new("out/x.pkgs.lock");
+        check_digest(path, "libc6 2.41\n", &recorded).unwrap();
+        let err = check_digest(path, "libc6 2.42\n", &recorded)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("out/x.pkgs.lock"), "{err}");
+        assert!(err.contains(&recorded), "{err}");
     }
 
     #[test]
