@@ -7,9 +7,9 @@
 //! be researched per board.
 //!
 //! This module turns a [`DeviceScaffold`] — the decisions a wizard (or UI) has
-//! gathered — into the exact `devices/<name>.toml` and `recipes/<name>.toml` text. It
-//! pre-fills every derivable value and marks the researched ones with `# TODO:`
-//! comments plus greppable placeholder values.
+//! gathered — into the exact `devices/<name>.toml` and
+//! `recipes/<name>/<suite>.toml` text. It pre-fills every derivable value and marks the
+//! researched ones with `# TODO:` comments plus greppable placeholder values.
 //!
 //! Pure and deterministic, doing no I/O: it renders strings and reports which fields
 //! still need a human. The CLI writes the files and runs the resolve check. A future
@@ -32,8 +32,8 @@ use std::fmt::Write as _;
 /// either derivable defaults or the researched values the caller has gathered.
 #[derive(Debug, Clone)]
 pub struct DeviceScaffold {
-    /// Device name — the `devices/<name>.toml` (and recipe) file stem, and the
-    /// `recipe.device` reference.
+    /// Device name — the `devices/<name>.toml` file stem, the folder its recipes are
+    /// in, and the `recipe.device` reference.
     pub name: String,
     /// Human-readable board description.
     pub description: String,
@@ -46,7 +46,7 @@ pub struct DeviceScaffold {
     /// Kernel definition id. Written as both `default_kernel` and the sole
     /// `supported_kernels` entry.
     pub kernel: String,
-    /// Debian suite the board defaults to.
+    /// Suite the board defaults to, and the scaffolded recipe's file stem.
     pub suite: String,
     /// Default image layout.
     pub layout: Layout,
@@ -70,7 +70,7 @@ pub struct DeviceScaffold {
     pub soc_has_tfa: bool,
     /// Features the scaffolded recipe selects. Empty means a plain base image.
     pub features: Vec<String>,
-    /// Whether to also render a `recipes/<name>.toml` pinning this device.
+    /// Whether to also render a `recipes/<name>/<suite>.toml` pinning this device.
     pub emit_recipe: bool,
 }
 
@@ -91,6 +91,14 @@ pub struct ResearchNote {
     pub value: String,
     /// Why it needs research and how to find the real value.
     pub guidance: &'static str,
+}
+
+/// `value` as a TOML string, quoted and escaped as TOML defines.
+///
+/// Rust's own `Debug` quoting is a different grammar: it writes `\u{200b}` for a
+/// character TOML spells `\u200B`, and a file with one does not parse.
+fn toml_str(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
 }
 
 impl DeviceScaffold {
@@ -164,56 +172,64 @@ impl DeviceScaffold {
              # recipe). The SoC layer supplies arch and dt_dir by inheritance.",
             name = self.name
         );
-        let _ = writeln!(s, "description             = {:?}", self.description);
         let _ = writeln!(
             s,
-            "soc                     = {:?}                # -> arch, dt_dir",
-            self.soc.as_str()
+            "description             = {}",
+            toml_str(&self.description)
         );
         let _ = writeln!(
             s,
-            "boot_method             = {:?}",
-            self.boot_method.as_str()
+            "soc                     = {}                # -> arch, dt_dir",
+            toml_str(self.soc.as_str())
         );
         let _ = writeln!(
             s,
-            "supported_boot_methods  = [{:?}]",
-            self.boot_method.as_str()
+            "boot_method             = {}",
+            toml_str(self.boot_method.as_str())
+        );
+        let _ = writeln!(
+            s,
+            "supported_boot_methods  = [{}]",
+            toml_str(self.boot_method.as_str())
         );
         if self.boot_method == BootMethod::RockchipRkbin {
             let _ = writeln!(s, "\n# TODO: verify this defconfig exists in the u-boot tree (unvalidated — fails at the u-boot build).");
             let _ = writeln!(
                 s,
-                "uboot_defconfig         = {:?}",
-                self.uboot_defconfig_suggestion()
+                "uboot_defconfig         = {}",
+                toml_str(&self.uboot_defconfig_suggestion())
             );
         }
         let _ = writeln!(s, "# TODO: verify this DTB path exists in the kernel tree (unvalidated — fails at the kernel build).");
         let _ = writeln!(
             s,
-            "kernel_dtb              = {:?}",
-            self.kernel_dtb_suggestion()
+            "kernel_dtb              = {}",
+            toml_str(&self.kernel_dtb_suggestion())
         );
         let _ = writeln!(s, "# TODO: board-specific kconfig fragments, or [] for none. Naming a fragment makes its file mandatory.");
         let _ = writeln!(s, "device_config_fragments = []");
-        let _ = writeln!(s, "supported_kernels       = [{:?}]", self.kernel);
-        let _ = writeln!(s, "default_kernel          = {:?}", self.kernel);
+        let _ = writeln!(s, "supported_kernels       = [{}]", toml_str(&self.kernel));
+        let _ = writeln!(s, "default_kernel          = {}", toml_str(&self.kernel));
         // The one suite this board has been scaffolded for, which is the only one it
         // can honestly claim yet. Widen it as each further suite is built, or use
         // ["*"] for a board whose config is genuinely suite-agnostic.
         let _ = writeln!(
             s,
-            "supported_suites        = [{:?}]        # add each suite as you build it; [\"*\"] for any",
-            self.suite
+            "supported_suites        = [{}]        # add each suite as you build it; [\"*\"] for any",
+            toml_str(&self.suite)
         );
-        let _ = writeln!(s, "default_suite           = {:?}", self.suite);
+        let _ = writeln!(s, "default_suite           = {}", toml_str(&self.suite));
         let _ = writeln!(
             s,
-            "default_layout          = {:?}               # combined | split",
-            self.layout.as_str()
+            "default_layout          = {}               # combined | split",
+            toml_str(self.layout.as_str())
         );
-        let _ = writeln!(s, "hostname                = {:?}", self.hostname);
-        let _ = writeln!(s, "image_size              = {:?}", self.image_size);
+        let _ = writeln!(s, "hostname                = {}", toml_str(&self.hostname));
+        let _ = writeln!(
+            s,
+            "image_size              = {}",
+            toml_str(&self.image_size)
+        );
         // Left commented, because the honest default for a board nobody has typed at is
         // *no* keymap: boot2deb then writes no /etc/default/keyboard and Debian's own
         // default stands. Only a board with a keyboard under the user's hands — a
@@ -271,7 +287,7 @@ impl DeviceScaffold {
                 "# override just the TPL with another file from the rkbin repository:"
             );
             let _ = writeln!(s, "#   [rkbin]");
-            let _ = writeln!(s, "#   tpl = {:?}", self.tpl_suggestion());
+            let _ = writeln!(s, "#   tpl = {}", toml_str(&self.tpl_suggestion()));
         } else {
             // No SoC default: the author must supply the whole blob set here.
             let _ = writeln!(
@@ -284,8 +300,8 @@ impl DeviceScaffold {
             );
             let _ = writeln!(s, "# TPL must match this board's memory.");
             let _ = writeln!(s, "[rkbin]");
-            let _ = writeln!(s, "atf = {:?}", self.atf_suggestion());
-            let _ = writeln!(s, "tpl = {:?}", self.tpl_suggestion());
+            let _ = writeln!(s, "atf = {}", toml_str(&self.atf_suggestion()));
+            let _ = writeln!(s, "tpl = {}", toml_str(&self.tpl_suggestion()));
             if self.soc_rkbin.upstream.is_none() {
                 // Nowhere to fetch from either: the build needs the repository too.
                 let _ = writeln!(s, "\n[rkbin.upstream]");
@@ -299,7 +315,7 @@ impl DeviceScaffold {
     /// The `[depthcharge]` half of a depthcharge device file: which board profile
     /// `depthchargectl` signs for.
     fn write_depthcharge_block(&self, s: &mut String) {
-        let board = self.board_suggestion();
+        let board = toml_str(&self.board_suggestion());
         let _ = writeln!(
             s,
             "\n# TODO: the depthcharge-tools board profile for this unit — its `board` codename"
@@ -321,11 +337,11 @@ impl DeviceScaffold {
             "# unit with replacement firmware, while the reverse is not true."
         );
         let _ = writeln!(s, "[depthcharge]");
-        let _ = writeln!(s, "board            = {board:?}");
-        let _ = writeln!(s, "supported_boards = [{board:?}]");
+        let _ = writeln!(s, "board            = {board}");
+        let _ = writeln!(s, "supported_boards = [{board}]");
     }
 
-    /// Render `recipes/<name>.toml` — the buildable point pinning this device with
+    /// Render `recipes/<name>/<suite>.toml` — the buildable point pinning this device with
     /// its default kernel, suite, features, and layout. Returns `None` when
     /// [`emit_recipe`](Self::emit_recipe) is unset.
     pub fn recipe_toml(&self) -> Option<String> {
@@ -335,23 +351,24 @@ impl DeviceScaffold {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "# recipes/{name}.toml — generated by `boot2deb new-device`.\n\
+            "# recipes/{name}/{suite}.toml — generated by `boot2deb new-device`.\n\
              # Constraints only; the exact resolution is written to the sibling .lock by\n\
-             # `boot2deb update {name}`.",
-            name = self.name
+             # `boot2deb update {name}/{suite}`.",
+            name = self.name,
+            suite = self.suite
         );
-        let _ = writeln!(s, "device     = {:?}", self.name);
-        let _ = writeln!(s, "kernel     = {:?}", self.kernel);
-        let _ = writeln!(s, "suite      = {:?}", self.suite);
+        let _ = writeln!(s, "device     = {}", toml_str(&self.name));
+        let _ = writeln!(s, "kernel     = {}", toml_str(&self.kernel));
+        let _ = writeln!(s, "suite      = {}", toml_str(&self.suite));
         let features = self
             .features
             .iter()
-            .map(|f| format!("{f:?}"))
+            .map(|f| toml_str(f))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(s, "features   = [{features}]");
-        let _ = writeln!(s, "layout     = {:?}", self.layout.as_str());
-        let _ = writeln!(s, "image_size = {:?}", self.image_size);
+        let _ = writeln!(s, "layout     = {}", toml_str(self.layout.as_str()));
+        let _ = writeln!(s, "image_size = {}", toml_str(&self.image_size));
         Some(s)
     }
 
@@ -472,6 +489,51 @@ mod tests {
         // The two unvalidated values are present (so it resolves) and TODO-flagged.
         assert!(toml.contains("uboot_defconfig"));
         assert!(toml.contains("# TODO:"));
+    }
+
+    /// Every authored string reads back unchanged, whatever characters are in it.
+    #[test]
+    fn authored_strings_are_written_as_toml() {
+        for text in [
+            "plain",
+            "zero\u{200b}width",
+            "a \"quoted\" \\ board",
+            "it's",
+            "tab\tand bell\u{7}",
+            "two\nlines",
+            "'''\"\"\"",
+        ] {
+            let mut d = rk1_like();
+            d.description = text.into();
+            d.hostname = text.into();
+            d.image_size = text.into();
+            d.features = vec![text.into()];
+            let device = d.device_toml();
+            let parsed: toml::Table = toml::from_str(&device)
+                .unwrap_or_else(|e| panic!("{text:?} does not read back: {e}\n{device}"));
+            assert_eq!(parsed["description"].as_str(), Some(text));
+            assert_eq!(parsed["hostname"].as_str(), Some(text));
+            let recipe = d.recipe_toml().unwrap();
+            let parsed: toml::Table = toml::from_str(&recipe)
+                .unwrap_or_else(|e| panic!("{text:?} does not read back: {e}\n{recipe}"));
+            assert_eq!(parsed["image_size"].as_str(), Some(text));
+            assert_eq!(parsed["features"][0].as_str(), Some(text));
+        }
+    }
+
+    /// The header gives the path the recipe is written to and the reference
+    /// `update` takes, which both include the suite.
+    #[test]
+    fn the_recipe_header_gives_the_recipes_own_path_and_reference() {
+        let recipe = rk1_like().recipe_toml().unwrap();
+        assert!(
+            recipe.starts_with("# recipes/h96-max-m9/forky.toml "),
+            "{recipe}"
+        );
+        assert!(
+            recipe.contains("`boot2deb update h96-max-m9/forky`"),
+            "{recipe}"
+        );
     }
 
     #[test]
