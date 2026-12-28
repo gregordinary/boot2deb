@@ -12,7 +12,7 @@
 //! ([`crate::repo`]). Their integrity comes from the pin and their trust boundary
 //! from that repo, never from a `dpkg -i`.
 
-use crate::debstore::DebStore;
+use crate::debstore::{DebStore, Entry};
 use crate::error::EngineError;
 use crate::event::Step;
 use boot2deb_core::model::{ExtraDeb, ExtraDebLocator};
@@ -31,11 +31,11 @@ const MAX_DEB_BYTES: u64 = 512 * 1024 * 1024;
 /// Materialize every pinned deb in `pins` into `store`, returning their stored
 /// paths in `pins` order.
 ///
-/// A store hit (`<sha256>.deb` present) is used directly. The store is
-/// content-addressed, so its bytes are already the pinned ones, and they are
-/// re-verified at install time against the solved manifest.
+/// A store hit is a file whose bytes hash to the pin, checked here every time
+/// ([`DebStore::lookup`]). Nothing later in a build compares a deb with its pin, so a
+/// damaged entry is obtained again rather than used.
 ///
-/// On a miss the deb is obtained from its locator. A `url` is fetched over HTTP(S),
+/// Otherwise the deb is obtained from its locator. A `url` is fetched over HTTP(S),
 /// and a `path` is read along the config search path (`root`, so an overlay can
 /// ship it). [`DebStore::put_bytes`] then verifies it hashes to the pin before
 /// storing. A fetch or read failure is [`EngineError::ExtraDebFetch`]. A hash
@@ -52,13 +52,21 @@ pub fn materialize(
         // the locator/hash shape before trusting them.
         pin.validate()?;
         let locator = pin.locator_label();
-        if store.has(&pin.sha256) {
-            step.log(format!(
-                "extra_deb {locator} — cached ({})",
+        match store.lookup(&pin.sha256) {
+            Entry::Verified(path) => {
+                step.log(format!(
+                    "extra_deb {locator} — cached ({})",
+                    short(&pin.sha256)
+                ));
+                paths.push(path);
+                continue;
+            }
+            Entry::Damaged => step.log(format!(
+                "extra_deb {locator} — the cached copy does not hash to its pin ({}), \
+                 obtaining it again",
                 short(&pin.sha256)
-            ));
-            paths.push(store.path_for(&pin.sha256));
-            continue;
+            )),
+            Entry::Absent => {}
         }
         let bytes = match pin.locator()? {
             ExtraDebLocator::Url(url) => {
@@ -194,7 +202,7 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(std::fs::read(&out[0]).unwrap(), body);
-        assert!(store.has(&sha));
+        assert!(matches!(store.lookup(&sha), Entry::Verified(_)));
 
         // Second call is a store hit — no server is listening now, so a re-fetch
         // would fail; it must not attempt one.
@@ -223,7 +231,12 @@ mod tests {
         }];
         let out = materialize(&root, &pins, &store, &step).unwrap();
         assert_eq!(std::fs::read(&out[0]).unwrap(), bytes);
-        assert!(store.has(&sha));
+        assert!(matches!(store.lookup(&sha), Entry::Verified(_)));
+
+        // A stored file whose bytes changed is obtained again, not handed to the build.
+        std::fs::write(&out[0], b"TAMPERED").unwrap();
+        let out = materialize(&root, &pins, &store, &step).unwrap();
+        assert_eq!(std::fs::read(&out[0]).unwrap(), bytes);
     }
 
     #[test]
@@ -288,6 +301,9 @@ mod tests {
             materialize(&root, &escaping, &store, &step).unwrap_err(),
             EngineError::Config(boot2deb_core::ConfigError::ExtraDebUnsafePath { .. })
         ));
-        assert!(!store.has(&crate::blobs::sha256_hex(b"host-secret")));
+        assert_eq!(
+            store.lookup(&crate::blobs::sha256_hex(b"host-secret")),
+            Entry::Absent
+        );
     }
 }
