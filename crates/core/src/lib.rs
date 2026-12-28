@@ -36,7 +36,6 @@ pub mod authkeys;
 pub mod base64;
 pub mod buildpoint;
 pub mod buildrecord;
-pub mod chromeos;
 pub mod credential;
 pub mod crypthash;
 pub mod datavolume;

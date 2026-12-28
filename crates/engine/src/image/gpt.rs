@@ -22,8 +22,8 @@ use crate::error::EngineError;
 use crate::image::bootvol::ESP_PARTLABEL;
 use crate::image::geometry::{BootGeometry, Geometry, PartRole, SECTOR};
 use crate::image::ImageIdentity;
-use boot2deb_core::chromeos::MAX_KPART_SLOTS;
 use boot2deb_core::model::BootVolume;
+use boot2deb_core::model::MAX_KPART_SLOTS;
 use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
@@ -38,7 +38,7 @@ use uuid::Uuid;
 /// that language, so the table says so too.
 ///
 /// The length of this array *is*
-/// [`MAX_KPART_SLOTS`](boot2deb_core::chromeos::MAX_KPART_SLOTS) — resolution rejects a
+/// [`MAX_KPART_SLOTS`] — resolution rejects a
 /// slot count above it, so indexing here cannot run off the end.
 const KPART_NAMES: [&str; MAX_KPART_SLOTS as usize] = ["KERN-A", "KERN-B", "KERN-C", "KERN-D"];
 
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(seed.part_guid, SEED_GUID);
         assert_eq!(seed.flags, 0);
 
-        let cros_kernel = Uuid::parse_str("FE3A2A5D-4F32-41A7-B725-ACCC3285A309").unwrap();
+        let cros_kernel = Uuid::from_u128(cros_kpart::KERNEL_TYPE_GUID);
 
         let kern_a = parts.get(&2).unwrap();
         assert_eq!(

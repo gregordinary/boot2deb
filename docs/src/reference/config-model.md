@@ -1031,10 +1031,11 @@ Write a recipe if you mean to test and support a combination. Otherwise, a selec
 
 ## Crates
 
-boot2deb is a Rust workspace of three crates:
+boot2deb is a Rust workspace of four crates:
 
 | Crate | What it does |
 | --- | --- |
 | `crates/core` | The config model, resolution and file formats. It does no I/O beyond reading config, and its tests run on any system |
+| `crates/cros-kpart` | The ChromeOS kernel partition format: slot attributes, and signing a kernel under a new command line. It does no I/O and does not depend on the other crates |
 | `crates/engine` | Everything that needs Linux: fetching, patching, compiling, and assembling images |
 | `crates/cli` | The `boot2deb` command |

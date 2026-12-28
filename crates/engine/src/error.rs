@@ -1217,3 +1217,12 @@ fn fmt_keys(heading: &str, keys: &[String]) -> String {
         .collect::<Vec<_>>()
         .join("")
 }
+impl From<cros_kpart::Error> for EngineError {
+    /// Every kernel partition the engine parses is one it is about to re-sign, or has just
+    /// re-signed.
+    fn from(e: cros_kpart::Error) -> Self {
+        EngineError::KpartResign {
+            detail: e.to_string(),
+        }
+    }
+}

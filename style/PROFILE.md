@@ -136,7 +136,7 @@ would search for before adding a second answer to it.
 | Is a source pin durable without a network? | `core::sources::PinForm::classify` |
 | How does a fetched patch become a `git am`-ready mbox? | `core::mbox::normalize` |
 | Which timestamp spelling does this project write? | `core::datetime::format_rfc3339` |
-| Which ChromeOS GPT attribute bits choose the kernel partition? | `core::chromeos::kpart_flags` |
+| Which ChromeOS GPT attribute bits choose the kernel partition? | `cros_kpart::SlotAttributes` |
 | Is an `authorized_keys` entry well-formed? | `core::authkeys::check_authorized_key` |
 | Where does a config asset resolve once overlays are applied? | `core::loader::ConfigRoot` |
 | What does an image's package set weigh? | `core::weight::WeightReport` |

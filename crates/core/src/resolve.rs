@@ -912,14 +912,18 @@ fn resolve_boot(
                 format!("{} {CONSOLE_LOGLEVEL_ARG} {kernel_cmdline}", l.cmdline)
             };
             validate_depthcharge_cmdline(&cmdline)?;
-            if l.kpart_slots == 0 || l.kpart_slots > crate::chromeos::MAX_KPART_SLOTS {
+            if l.kpart_slots == 0 || l.kpart_slots > crate::model::MAX_KPART_SLOTS {
                 return Err(ConfigError::InvalidKpartSlots {
                     value: l.kpart_slots,
-                    max: crate::chromeos::MAX_KPART_SLOTS,
+                    max: crate::model::MAX_KPART_SLOTS,
                 });
             }
-            let flags =
-                crate::chromeos::kpart_flags(l.kpart_priority, l.kpart_tries, l.kpart_successful)?;
+            let flags = cros_kpart::SlotAttributes::new(
+                l.kpart_priority,
+                l.kpart_tries,
+                l.kpart_successful,
+            )?
+            .to_word();
             // The rootfs begins where the last slot ends. Derived rather than
             // authored so widening a slot moves the rootfs with it instead of
             // overlapping it; the image node re-checks alignment and fit against the
@@ -6044,20 +6048,20 @@ mod tests {
     /// rootfs. Neither should be silently repaired into something that builds.
     #[test]
     fn a_kernel_slot_count_out_of_range_is_a_typed_error() {
-        for bad in [0, crate::chromeos::MAX_KPART_SLOTS + 1] {
+        for bad in [0, crate::model::MAX_KPART_SLOTS + 1] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path();
             write_minimal_depthcharge_root(p, bad);
             match resolve_device(&ConfigRoot::new(p), "dev", &Overrides::default()).unwrap_err() {
                 ConfigError::InvalidKpartSlots { value, max } => {
                     assert_eq!(value, bad);
-                    assert_eq!(max, crate::chromeos::MAX_KPART_SLOTS);
+                    assert_eq!(max, crate::model::MAX_KPART_SLOTS);
                 }
                 other => panic!("expected InvalidKpartSlots for {bad}, got {other:?}"),
             }
         }
         // The bounds themselves resolve: one slot (no spare) and the cap both build.
-        for ok in [1, crate::chromeos::MAX_KPART_SLOTS] {
+        for ok in [1, crate::model::MAX_KPART_SLOTS] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path();
             write_minimal_depthcharge_root(p, ok);

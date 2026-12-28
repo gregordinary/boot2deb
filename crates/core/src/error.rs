@@ -486,7 +486,7 @@ pub enum ConfigError {
 
     /// A ChromeOS kernel-partition attribute does not fit its field. `priority` and
     /// `tries` are 4 bits each, so a value above 15 cannot be written — see
-    /// [`kpart_flags`](crate::chromeos::kpart_flags).
+    /// [`SlotAttributes`](cros_kpart::SlotAttributes).
     #[error("{field} = {value} does not fit its 4-bit GPT attribute field (0-15)")]
     InvalidKpartAttr {
         /// The offending field (`kpart_priority` or `kpart_tries`).
@@ -497,7 +497,7 @@ pub enum ConfigError {
 
     /// `kpart_slots` is outside `1..=MAX_KPART_SLOTS`. Zero slots would leave the
     /// firmware nothing to boot. Above the cap is a typo, not an intent — see
-    /// [`MAX_KPART_SLOTS`](crate::chromeos::MAX_KPART_SLOTS).
+    /// [`MAX_KPART_SLOTS`](crate::model::MAX_KPART_SLOTS).
     #[error(
         "kpart_slots = {value} is out of range (1-{max}); 2 is what gives a kernel \
          upgrade a slot to fall back to"
@@ -505,7 +505,7 @@ pub enum ConfigError {
     InvalidKpartSlots {
         /// The authored value.
         value: u8,
-        /// The cap ([`MAX_KPART_SLOTS`](crate::chromeos::MAX_KPART_SLOTS)).
+        /// The cap ([`MAX_KPART_SLOTS`](crate::model::MAX_KPART_SLOTS)).
         max: u8,
     },
 
@@ -1450,6 +1450,18 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[a.len()]
 }
 
+impl From<cros_kpart::AttributeError> for ConfigError {
+    /// Names the config key the value was authored in.
+    fn from(e: cros_kpart::AttributeError) -> Self {
+        use cros_kpart::AttributeError;
+        let (field, value) = match e {
+            AttributeError::Priority(value) => ("kpart_priority", value),
+            AttributeError::Tries(value) => ("kpart_tries", value),
+        };
+        ConfigError::InvalidKpartAttr { field, value }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,5 +1501,19 @@ mod tests {
         // Near misses win over the fallback: they are the more specific answer.
         let hint = not_found_hint("device", &["turing-rk1".to_string()]);
         assert_eq!(hint, " — did you mean 'turing-rk1'?");
+    }
+
+    /// A slot attribute out of range is reported under the key an author wrote it in.
+    #[test]
+    fn a_slot_attribute_out_of_range_names_its_config_key() {
+        for (priority, tries, key) in [(16, 5, "kpart_priority"), (10, 16, "kpart_tries")] {
+            let e = ConfigError::from(
+                cros_kpart::SlotAttributes::new(priority, tries, true).unwrap_err(),
+            );
+            assert_eq!(
+                e.to_string(),
+                format!("{key} = 16 does not fit its 4-bit GPT attribute field (0-15)")
+            );
+        }
     }
 }

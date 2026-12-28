@@ -12,7 +12,7 @@
 root = "."
 # The pages a stranger reads: the README, then the book. A glob rather than the contents
 # order, so a chapter added to `docs/src/` and not to `SUMMARY.md` is still held.
-include = ["README.md", "docs/src/**/*.md"]
+include = ["README.md", "crates/cros-kpart/README.md", "docs/src/**/*.md"]
 # `SUMMARY.md` is the contents page and contains no prose. The other two are generated, and
 # a generated page is not the surface: its sentences were authored once and are repeated
 # once per row, so a ratchet over it measures how much the world grew rather than how the
@@ -35,7 +35,7 @@ exclude = [
 [[surfaces.doc_comments]]
 dialect = "rust"
 visibility = "public"
-include = ["crates/core/src/**/*.rs", "crates/engine/src/**/*.rs", "crates/cli/src/**/*.rs"]
+include = ["crates/cros-kpart/src/**/*.rs", "crates/core/src/**/*.rs", "crates/engine/src/**/*.rs", "crates/cli/src/**/*.rs"]
 exclude = ["crates/**/tests/**", "crates/cli/src/args.rs"]
 
 # The flag descriptions. `args.rs` is `pub(crate)` throughout, so the surface above reads

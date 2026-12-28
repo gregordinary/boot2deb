@@ -8,6 +8,9 @@ license.workspace = true
 
 [dependencies]
 boot2deb-core.workspace = true
+# The ChromeOS kernel partition: slot attributes, and the signed kernel a press re-signs
+# under a fresh identity (image::depthcharge).
+cros-kpart.workspace = true
 serde.workspace = true
 # Serializes the diffable build-signature stamp (`<tree>.sig`) that `why-rebuild`
 # diffs. Pure Rust, already in the tree via core.
@@ -19,12 +22,6 @@ toml.workspace = true
 toml_edit = "0.25"
 thiserror.workspace = true
 sha2.workspace = true
-# RSASSA-PKCS1-v1_5 signing and verification for the vboot kernel partition a press
-# re-signs under a fresh identity (image::vboot). Pure Rust, RustCrypto, with
-# constant-time arithmetic. PKCS#1 v1.5 signatures are behind the `pkcs1v15` feature;
-# the defaults add the PKCS#1 DER decoding a `.vbprivk` file holds its key in, and
-# blinding from the system RNG for the private-key operation.
-rsa = { version = "0.10", features = ["pkcs1v15"] }
 # Reads the vendored apt keyrings the trust-anchor audit holds to their fingerprint
 # manifests (keyring.rs): their certificates, each primary key's fingerprint, and
 # whether a key is one the bootstrap's signature verifier can use. The same OpenPGP

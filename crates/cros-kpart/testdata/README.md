@@ -1,7 +1,7 @@
-# vboot test files
+# Test files
 
-The tests of `image::vboot` use these files. The two signed partitions are the output of
-the real `futility` tool, so the tests compare boot2deb's signer with it byte for byte.
+The two signed partitions are the output of the real `futility` tool, so the tests compare
+this crate's signer with it byte for byte.
 
 | File | Contents |
 | --- | --- |

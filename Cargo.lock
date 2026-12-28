@@ -173,6 +173,7 @@ dependencies = [
 name = "boot2deb-core"
 version = "0.0.0"
 dependencies = [
+ "cros-kpart",
  "semver",
  "serde",
  "serde_json",
@@ -188,6 +189,7 @@ version = "0.0.0"
 dependencies = [
  "boot2deb-core",
  "crc32fast",
+ "cros-kpart",
  "ferroday-cage",
  "ferrosys",
  "ferrotape",
@@ -196,7 +198,6 @@ dependencies = [
  "gpt",
  "irongall",
  "lzma-rust2",
- "rsa",
  "rustix",
  "ruzstd",
  "serde",
@@ -417,6 +418,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "cros-kpart"
+version = "0.0.0"
+dependencies = [
+ "rsa",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

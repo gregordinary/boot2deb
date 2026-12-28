@@ -237,6 +237,9 @@ is in [`docs/`](docs/), and `mdbook serve docs` builds it locally. Good places t
 ```
 crates/core     the config model, layer resolution, and the lock and patch-series
                 formats (no side effects, unit-tested)
+crates/cros-kpart
+                the ChromeOS kernel partition: slot attributes and signed kernels (no
+                side effects, no dependency on the other crates)
 crates/engine   the work on the host: fetching, patching, compiling, the rootfs, the
                 disk image, and the checks behind `doctor`
 crates/cli      the boot2deb binary

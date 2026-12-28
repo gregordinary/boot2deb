@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/engine", "crates/cli"]
+members = ["crates/cros-kpart", "crates/core", "crates/engine", "crates/cli"]
 
 [workspace.package]
 version = "0.0.0"
@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 clap_mangen = "0.3"
 tempfile = "3"
+cros-kpart = { path = "crates/cros-kpart" }
 boot2deb-core = { path = "crates/core" }
 boot2deb-engine = { path = "crates/engine" }
 

@@ -16,7 +16,7 @@
 
 use crate::error::EngineError;
 use crate::event::Step;
-use crate::image::vboot::{KernelPartition, SigningKey};
+use cros_kpart::{KernelPartition, SigningKey, KEYBLOCK_MAGIC};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
@@ -48,11 +48,6 @@ const KEY_FILES: [&str; 3] = [
 
 /// The private data key's file name, one of [`KEY_FILES`].
 const PRIVATE_KEY_FILE: &str = "kernel_data_key.vbprivk";
-
-/// The magic at the head of a vboot keyblock — the first thing the firmware reads,
-/// and a cheap proof that what we are about to write is a signed image at all rather
-/// than, say, a bare kernel.
-const VBOOT_MAGIC: &[u8] = b"CHROMEOS";
 
 /// Extract the signed kernel partition image from the rootfs tarball.
 ///
@@ -138,11 +133,11 @@ pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), En
     let bytes = std::fs::read(kpart).map_err(|s| EngineError::io(kpart, s))?;
     let bad = |detail: String| Err(EngineError::KpartInvalid { detail });
 
-    if !bytes.starts_with(VBOOT_MAGIC) {
+    if !bytes.starts_with(KEYBLOCK_MAGIC) {
         return bad(format!(
             "it does not start with the vboot keyblock magic ({}), so the firmware would \
              not recognize it as a signed kernel",
-            String::from_utf8_lossy(VBOOT_MAGIC)
+            String::from_utf8_lossy(KEYBLOCK_MAGIC)
         ));
     }
 
@@ -275,7 +270,9 @@ fn extract_signing_key(
         Some(key_dir) => {
             let path = dir.join(key_dir).join(PRIVATE_KEY_FILE);
             match std::fs::read(&path) {
-                Ok(bytes) => SigningKey::from_vbprivk(&bytes).map(|key| (key_dir, key)),
+                Ok(bytes) => SigningKey::from_vbprivk(&bytes)
+                    .map(|key| (key_dir, key))
+                    .map_err(EngineError::from),
                 Err(_) => Err(EngineError::KpartResign {
                     detail: format!(
                         "/{key_dir} is the directory depthcharge-tools signs from, and it \
@@ -313,7 +310,7 @@ mod tests {
     /// A synthetic signed payload: the keyblock magic, then the cmdline as the
     /// firmware would find it embedded in the blob.
     fn kpart_bytes(cmdline: &str) -> Vec<u8> {
-        let mut v = VBOOT_MAGIC.to_vec();
+        let mut v = KEYBLOCK_MAGIC.to_vec();
         v.extend_from_slice(&[0u8; 32]); // keyblock padding
         v.extend_from_slice(cmdline.as_bytes());
         v.extend_from_slice(&[0u8; 32]);

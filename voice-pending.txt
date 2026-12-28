@@ -45,8 +45,6 @@ crates/core/src/buildpoint.rs restatement 1
 crates/core/src/buildpoint.rs self_assessment 1
 crates/core/src/buildrecord.rs coinage 1
 crates/core/src/buildrecord.rs inverted 1
-crates/core/src/chromeos.rs chain 1
-crates/core/src/chromeos.rs characters 3
 crates/core/src/credential.rs contrast_and 1
 crates/core/src/crypthash.rs contrast_and 1
 crates/core/src/datavolume.rs chain 3

@@ -45,7 +45,6 @@ pub(crate) mod gptread;
 pub mod inspect;
 mod mbr;
 pub(crate) mod table;
-pub(crate) mod vboot;
 
 pub use ext4::ROOTFS_FS_KIND;
 pub use table::{PartUuid, PartUuids};
@@ -54,9 +53,8 @@ use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::press::additions::TreeAdditions;
 use crate::press::identity::{PressIdentity, TreeRekey};
-use boot2deb_core::chromeos::MAX_KPART_SLOTS;
 use boot2deb_core::inventory::DiskDigest;
-use boot2deb_core::model::{Layout, ResolvedBoot};
+use boot2deb_core::model::{Layout, ResolvedBoot, MAX_KPART_SLOTS};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::FilesystemProvenance;
 use boot2deb_core::size::{parse_image_size, ImageSize};
@@ -2347,8 +2345,9 @@ mod tests {
         if !require_host_tools(&["tar"]) {
             return;
         }
-        const SIGNED: &[u8] = include_bytes!("testdata/vboot/signed.kpart");
-        const DATA_KEY: &[u8] = include_bytes!("testdata/vboot/kernel_data_key.vbprivk");
+        const SIGNED: &[u8] = include_bytes!("../../../cros-kpart/testdata/signed.kpart");
+        const DATA_KEY: &[u8] =
+            include_bytes!("../../../cros-kpart/testdata/kernel_data_key.vbprivk");
         // The fixture kernel was signed for this root, so the build's identity records it.
         let mut built = ImageIdentity::derive("asus-c201/forky", "asus-c201");
         built.rootfs_partuuid = Uuid::parse_str("0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f").unwrap();
@@ -2396,7 +2395,7 @@ mod tests {
         let bytes = std::fs::read(&card).unwrap();
         let start = usize::try_from(slot.first_lba * geometry::SECTOR).unwrap();
         let in_slot = bytes[start..start + SIGNED.len()].to_vec();
-        let kernel = vboot::KernelPartition::parse(in_slot.clone()).unwrap();
+        let kernel = cros_kpart::KernelPartition::parse(in_slot.clone()).unwrap();
         assert_eq!(
             kernel.cmdline().unwrap(),
             format!(

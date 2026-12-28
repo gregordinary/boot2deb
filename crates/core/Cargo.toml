@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# The boot attributes of a ChromeOS kernel slot, packed at resolution.
+cros-kpart.workspace = true
 serde.workspace = true
 # The strict reader for the file manifests boot2deb writes (`files`). A UAPI.16 manifest
 # contains nanosecond timestamps past 2^53, which this parser keeps exact as `u64`.

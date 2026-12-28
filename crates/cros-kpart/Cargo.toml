@@ -1,0 +1,23 @@
+[package]
+name = "cros-kpart"
+description = "The ChromeOS kernel partition: GPT slot attributes, boot order, and the signed kernel inside"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/gregordinary/boot2deb"
+readme = "README.md"
+keywords = ["chromeos", "vboot", "depthcharge", "gpt", "kernel"]
+publish = false
+
+[dependencies]
+# RSASSA-PKCS1-v1_5 signing and verification for the signed kernel. Pure Rust, RustCrypto,
+# with constant-time arithmetic. PKCS#1 v1.5 signatures are behind the `pkcs1v15` feature;
+# the defaults add the PKCS#1 DER decoding a `.vbprivk` file holds its key in, and
+# blinding from the system RNG for the private-key operation.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

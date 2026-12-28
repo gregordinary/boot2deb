@@ -1280,11 +1280,11 @@ pub struct DepthchargeLayer {
     pub kpart_size: String,
     /// How many kernel slots the image lays down, back to back from
     /// [`kpart_offset`](Self::kpart_offset). Range
-    /// 1..=[`MAX_KPART_SLOTS`](crate::chromeos::MAX_KPART_SLOTS).
+    /// 1..=[`MAX_KPART_SLOTS`].
     ///
     /// **Two is what makes a kernel upgrade survivable.** The first slot contains the
-    /// signed payload. The rest ship empty at
-    /// [`SPARE_KPART_FLAGS`](crate::chromeos::SPARE_KPART_FLAGS).
+    /// signed payload. The rest ship empty, with
+    /// [`SlotAttributes::EMPTY`](cros_kpart::SlotAttributes::EMPTY).
     ///
     /// An on-device upgrade then writes the *spare*, and leaves the running kernel
     /// intact. The firmware returns to that fallback on its own if the new one does not
@@ -1292,11 +1292,11 @@ pub struct DepthchargeLayer {
     ///
     /// At one slot there is no spare, so `depthchargectl` overwrites the running kernel
     /// in place, and a bad upgrade needs external media to recover. See
-    /// [`chromeos`](crate::chromeos) for the protocol.
+    /// [`SlotAttributes`](cros_kpart::SlotAttributes) for the protocol.
     pub kpart_slots: u8,
     /// GPT attribute bits 51:48 — boot priority of the slot that ships the payload.
     /// 15 is highest, and 0 means never boot. Range 0-15. Spare slots are not authored:
-    /// they take [`SPARE_KPART_FLAGS`](crate::chromeos::SPARE_KPART_FLAGS).
+    /// they take [`SlotAttributes::EMPTY`](cros_kpart::SlotAttributes::EMPTY).
     pub kpart_priority: u8,
     /// GPT attribute bits 55:52 — remaining boot attempts for the slot that ships
     /// the payload. The firmware decrements them on each attempt, unless
@@ -3543,15 +3543,23 @@ pub struct Offsets {
     pub partitions: String,
 }
 
+/// The most kernel slots one image can contain, and the length of the `KERN-A`..`KERN-D`
+/// name set the image node draws from.
+///
+/// Two is the useful number, because it gives an upgrade its fallback. The cap turns a
+/// typo in `kpart_slots` into a config error. Without it the typo would fill the disk
+/// with kernel slots.
+pub const MAX_KPART_SLOTS: u8 = 4;
+
 /// The resolved ChromeOS kernel slots: where they sit and the attribute bits that
 /// make the firmware boot one of them.
 ///
 /// An image lays down [`slots`](Self::slots) partitions of the ChromeOS kernel type,
 /// back to back from [`offset`](Self::offset), each [`size`](Self::size) long. The
 /// **first** contains the signed payload and the attributes below. Every other ships
-/// empty at [`SPARE_KPART_FLAGS`](crate::chromeos::SPARE_KPART_FLAGS), waiting for the
-/// first on-device kernel upgrade to write it. The spare is the entire reason an
-/// upgrade can be rolled back — see [`chromeos`](crate::chromeos).
+/// empty, with [`SlotAttributes::EMPTY`](cros_kpart::SlotAttributes::EMPTY), until the
+/// first on-device kernel upgrade writes it. The spare is the entire reason an upgrade
+/// can be rolled back. See [`SlotAttributes`](cros_kpart::SlotAttributes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Kpart {
     /// Start of the first slot (authored string, parsed to bytes by the image node).
@@ -3569,10 +3577,10 @@ pub struct Kpart {
     pub successful: bool,
     /// The three fields above packed into the payload slot's 64-bit GPT attribute
     /// word — what is actually written to disk. Computed at resolution by
-    /// [`kpart_flags`](crate::chromeos::kpart_flags), which also range-checks
+    /// [`SlotAttributes`](cros_kpart::SlotAttributes), which also range-checks
     /// `priority` and `tries`, so the image node writes a value it does not have to
     /// re-validate. Spare slots have
-    /// [`SPARE_KPART_FLAGS`](crate::chromeos::SPARE_KPART_FLAGS) instead.
+    /// [`SlotAttributes::EMPTY`](cros_kpart::SlotAttributes::EMPTY) instead.
     pub flags: u64,
 }
 

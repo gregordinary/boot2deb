@@ -25,10 +25,10 @@
 //! for both table writers, in disk order.
 
 use crate::error::EngineError;
-use boot2deb_core::chromeos::{kpart_flags, SPARE_KPART_FLAGS};
 use boot2deb_core::model::{BootVolume, Offsets, PartitionTable, ResolvedBoot};
 use boot2deb_core::press::SEED_PARTITION_BYTES;
 use boot2deb_core::size::{parse_size, Slack as CoreSlack};
+use cros_kpart::SlotAttributes;
 use ferrosys::Slack;
 
 /// Disk logical block (sector) size. Every image uses 512-byte sectors, matching the
@@ -467,9 +467,11 @@ impl BootRegion {
         // The payload slot's attribute word is recomputed from the resolved fields
         // rather than trusted: resolution already range-checked them, so this cannot
         // fail, and keeping the packing in one place means the disk can only ever contain
-        // what `kpart_flags` produces.
+        // what `SlotAttributes` packs.
         let payload_flags =
-            kpart_flags(boot.kpart.priority, boot.kpart.tries, boot.kpart.successful)?;
+            SlotAttributes::new(boot.kpart.priority, boot.kpart.tries, boot.kpart.successful)
+                .map_err(boot2deb_core::ConfigError::from)?
+                .to_word();
 
         let mut slots = Vec::with_capacity(usize::from(boot.kpart.slots));
         let mut start = offset;
@@ -485,11 +487,11 @@ impl BootRegion {
                 length_lba: size / SECTOR,
                 // Only the first slot ships a payload. Every other is empty, and an
                 // empty slot must never be a boot candidate — priority 0 is exactly
-                // that, and it is what `SPARE_KPART_FLAGS` encodes.
+                // that, and it is what `SlotAttributes::EMPTY` is.
                 flags: if i == 0 {
                     payload_flags
                 } else {
-                    SPARE_KPART_FLAGS
+                    SlotAttributes::EMPTY.to_word()
                 },
             });
             start = end;
@@ -922,7 +924,7 @@ mod tests {
                         length_lba: 32_768,
                         // The spare ships empty, and priority 0 is "never boot" — the
                         // firmware must not pick a slot with no kernel in it.
-                        flags: SPARE_KPART_FLAGS,
+                        flags: SlotAttributes::EMPTY.to_word(),
                     },
                 ],
             }

@@ -1,44 +1,41 @@
-//! The ChromeOS verified-boot (vboot) kernel partition, read, verified, and re-signed
-//! under a new kernel command line, in process.
-//!
-//! A press that gives its image a fresh identity changes the `root=` the kernel boots
-//! with ([`press::identity`](crate::press::identity)). On a depthcharge board that value
-//! sits inside the signed partition, so changing it is a re-sign. This module does that
-//! with no sandbox, no host `futility`, and no rootfs to run one in. It is pure: bytes in,
-//! bytes out.
+//! The signed kernel inside a slot: parsed, verified, and signed again under a new kernel
+//! command line.
 //!
 //! A partition is three regions laid end to end:
 //!
 //! - The **keyblock** contains the *data key*, the public half of the key that signs
-//!   everything after it. The firmware checks the keyblock against its own kernel subkey,
-//!   and a re-sign keeps it unchanged.
+//!   everything after it. The firmware checks the keyblock against its own kernel subkey.
+//!   Signing again keeps the keyblock unchanged.
 //! - The **preamble** records where the body loads and where its bootloader stub sits,
 //!   and contains the body's signature. Its own signature covers its header and that body
 //!   signature.
-//! - The **body** is the kernel blob (a FIT on these boards), a 4 KiB area holding the
-//!   NUL-terminated command line, a 4 KiB parameters area, and the bootloader stub.
+//! - The **body** is the kernel blob, a 4 KiB area holding the NUL-terminated command
+//!   line, a 4 KiB parameters area, and the bootloader stub.
 //!
-//! The command line lives in the signed body. Changing it means re-signing the body, then
-//! the preamble whose signature covers the body's. Nothing else moves: every size, every
-//! offset, the keyblock, and every other byte of the body stay as they were.
+//! The command line lives in the signed body. Changing it means signing the body again,
+//! then the preamble whose signature covers the body's. Nothing else moves: every size,
+//! every offset, the keyblock, and every other byte of the body stay as they were.
 //!
 //! Signatures are RSASSA-PKCS1-v1_5 over SHA-256, which is deterministic. The same bytes
 //! signed with the same key give the same signature. The tests therefore hold this module
 //! to partitions `futility` packed and repacked, byte for byte.
 
-use crate::error::EngineError;
+use crate::error::{malformed, Error, Region};
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::traits::PublicKeyParts;
 use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::ops::Range;
 
-/// The keyblock magic, the first eight bytes of every signed kernel partition.
-const MAGIC: &[u8] = b"CHROMEOS";
+/// The first eight bytes of every signed kernel partition.
+pub const KEYBLOCK_MAGIC: &[u8; 8] = b"CHROMEOS";
 
 /// The command-line area's size, `CROS_CONFIG_SIZE` in `futility`. The line is
 /// NUL-terminated inside it, so it has room for one byte less than this.
 const CONFIG_BYTES: usize = 4096;
+
+/// The longest command line a signed kernel has room for, in bytes.
+pub const MAX_CMDLINE: usize = CONFIG_BYTES - 1;
 
 /// The parameters area between the command line and the bootloader stub,
 /// `CROS_PARAMS_SIZE` in `futility`. It contains x86 boot parameters and is zero on ARM.
@@ -120,10 +117,13 @@ fn sha256_modulus_bits(algorithm: u64) -> Option<usize> {
 
 /// A signed kernel partition, parsed and with both of its signatures verified.
 ///
-/// Every range is an absolute byte range of the partition, checked to lie inside it, so
-/// nothing after [`parse`](Self::parse) indexes out of bounds.
-#[derive(Debug, Clone)]
-pub(crate) struct KernelPartition {
+/// The signatures are checked against the data key inside the partition. That proves the
+/// contents are intact and were signed with that key. It does not prove that a given
+/// board's firmware trusts the key.
+// Every range is an absolute byte range of the partition, checked to lie inside it, so
+// nothing after `parse` indexes out of bounds.
+#[derive(Clone)]
+pub struct KernelPartition {
     /// The whole partition image, as written to a kernel slot.
     bytes: Vec<u8>,
     /// The vboot algorithm the keyblock's data key declares.
@@ -147,45 +147,42 @@ impl KernelPartition {
     /// data key its keyblock contains.
     ///
     /// Verification comes first because it proves the layout was read correctly. A
-    /// partition whose fields were misread fails here instead of being re-signed into
+    /// partition whose fields were misread fails here instead of being signed again into
     /// something the firmware rejects.
+    ///
+    /// `bytes` can be a whole kernel slot. Whatever follows the signed kernel is kept as it
+    /// is and not checked.
     ///
     /// # Errors
     ///
-    /// [`EngineError::KpartResign`] when the bytes are not a vboot kernel partition of
-    /// structure version 2, are truncated, name an algorithm that does not hash with
-    /// SHA-256, or contain a signature that does not verify.
-    pub(crate) fn parse(bytes: Vec<u8>) -> Result<Self, EngineError> {
-        if !bytes.starts_with(MAGIC) {
-            return Err(resign_err(
-                "it does not start with the vboot keyblock magic, so it is not a signed \
-                 kernel partition",
-            ));
+    /// - [`Error::NotSigned`] when the bytes do not start with [`KEYBLOCK_MAGIC`].
+    /// - [`Error::Version`] or [`Error::Algorithm`] when the partition is of a kind this
+    ///   crate does not read.
+    /// - [`Error::Malformed`] when it is truncated, or its fields contradict each other.
+    /// - [`Error::BadSignature`] when a signature does not verify.
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, Error> {
+        if !bytes.starts_with(KEYBLOCK_MAGIC) {
+            return Err(Error::NotSigned);
         }
         let keyblock_version = u32_at(&bytes, KB_VERSION_MAJOR)?;
         if keyblock_version != STRUCT_VERSION_MAJOR {
-            return Err(resign_err(format!(
-                "its keyblock is structure version {keyblock_version}, and only version \
-                 {STRUCT_VERSION_MAJOR} is read"
-            )));
+            return Err(Error::Version {
+                structure: "keyblock",
+                version: keyblock_version,
+            });
         }
         let keyblock_len = usize_at(&bytes, KB_SIZE)?;
         let keyblock = within(&bytes, 0..keyblock_len, "the keyblock")?;
 
         let algorithm = u64_at(keyblock, KB_DATA_KEY + KEY_ALGORITHM)?;
-        let bits = sha256_modulus_bits(algorithm).ok_or_else(|| {
-            resign_err(format!(
-                "its data key is vboot algorithm {algorithm}, which does not hash with \
-                 SHA-256"
-            ))
-        })?;
+        let bits = sha256_modulus_bits(algorithm).ok_or(Error::Algorithm { algorithm })?;
         let key_start = KB_DATA_KEY
             .checked_add(usize_at(keyblock, KB_DATA_KEY + KEY_OFFSET)?)
-            .ok_or_else(|| resign_err("its data key's offset overflows"))?;
+            .ok_or_else(|| malformed("its data key's offset overflows"))?;
         let key_len = usize_at(keyblock, KB_DATA_KEY + KEY_SIZE)?;
         let key_data = within(keyblock, span(key_start, key_len)?, "the data key")?;
         if key_start < KB_DATA_KEY + KEY_HEADER {
-            return Err(resign_err("its data key overlaps the key header"));
+            return Err(malformed("its data key overlaps the key header"));
         }
         let data_key = packed_public_key(key_data, bits)?;
         let signature_len = bits / 8;
@@ -195,17 +192,17 @@ impl KernelPartition {
         let preamble = span(preamble_start, preamble_len)?;
         within(&bytes, preamble.clone(), "the preamble")?;
         if preamble_len < PRE_HEADER {
-            return Err(resign_err(format!(
+            return Err(malformed(format!(
                 "its preamble is {preamble_len} bytes, shorter than the {PRE_HEADER}-byte \
                  header"
             )));
         }
         let preamble_version = u32_at(&bytes, preamble_start + PRE_VERSION_MAJOR)?;
         if preamble_version != STRUCT_VERSION_MAJOR {
-            return Err(resign_err(format!(
-                "its preamble is structure version {preamble_version}, and only version \
-                 {STRUCT_VERSION_MAJOR} is read"
-            )));
+            return Err(Error::Version {
+                structure: "preamble",
+                version: preamble_version,
+            });
         }
         let (preamble_signature, preamble_signed_len) = signature_at(
             &bytes,
@@ -215,12 +212,12 @@ impl KernelPartition {
         )?;
         let preamble_signed = span(preamble_start, preamble_signed_len)?;
         if preamble_signed.end > preamble.end {
-            return Err(resign_err(
+            return Err(malformed(
                 "its preamble signature covers more than the preamble",
             ));
         }
         if overlaps(&preamble_signature, &preamble_signed) {
-            return Err(resign_err(
+            return Err(malformed(
                 "its preamble signature lies inside the bytes it signs",
             ));
         }
@@ -242,10 +239,11 @@ impl KernelPartition {
             .checked_sub(load)
             .and_then(|stub| usize::try_from(stub).ok())
             .and_then(|stub| stub.checked_sub(PARAMS_BYTES + CONFIG_BYTES))
-            .map(|start| body.start + start..body.start + start + CONFIG_BYTES)
+            .and_then(|start| body.start.checked_add(start))
+            .and_then(|start| Some(start..start.checked_add(CONFIG_BYTES)?))
             .filter(|config| config.end <= body.end)
             .ok_or_else(|| {
-                resign_err(format!(
+                malformed(format!(
                     "its bootloader stub at {stub:#x} leaves no command-line area in a body \
                      of {body_len} bytes loaded at {load:#x}"
                 ))
@@ -269,53 +267,47 @@ impl KernelPartition {
     ///
     /// # Errors
     ///
-    /// [`EngineError::KpartResign`] when the command-line area has no terminator or is not
-    /// UTF-8.
-    pub(crate) fn cmdline(&self) -> Result<&str, EngineError> {
+    /// [`Error::Malformed`] when the command-line area has no terminator or is not UTF-8.
+    pub fn cmdline(&self) -> Result<&str, Error> {
         let area = &self.bytes[self.config.clone()];
         let end = area
             .iter()
             .position(|&b| b == 0)
-            .ok_or_else(|| resign_err("its command line is not NUL-terminated"))?;
-        std::str::from_utf8(&area[..end]).map_err(|_| resign_err("its command line is not UTF-8"))
+            .ok_or_else(|| malformed("its command line is not NUL-terminated"))?;
+        std::str::from_utf8(&area[..end]).map_err(|_| malformed("its command line is not UTF-8"))
     }
 
-    /// Replace the command line with `cmdline`, then re-sign the body and the preamble
-    /// with `key` and verify both again.
+    /// Replace the command line with `cmdline`, then sign the body and the preamble again
+    /// with `key` and verify both.
     ///
-    /// The re-verification uses the keyblock's data key, not `key`, so it proves the
+    /// The verification uses the keyblock's data key, not `key`, so it proves the
     /// firmware's own check passes. The keyblock and every byte outside the command-line
-    /// area and the two signatures are left as they were. A refused re-sign leaves the
-    /// partition unchanged.
+    /// area and the two signatures are left as they were. On an error the partition is
+    /// unchanged.
     ///
     /// # Errors
     ///
-    /// [`EngineError::KpartResign`] when `key` is not the key the partition was signed
-    /// with, or when `cmdline` contains a NUL or does not fit the command-line area with its
-    /// terminator.
-    pub(crate) fn resign(&mut self, cmdline: &str, key: &SigningKey) -> Result<(), EngineError> {
-        if key.algorithm != self.algorithm {
-            return Err(resign_err(format!(
-                "the image's signing key is vboot algorithm {}, and the kernel was signed \
-                 with algorithm {}",
-                key.algorithm, self.algorithm
-            )));
-        }
-        if key.key.n_bytes() != self.data_key.n_bytes() {
-            return Err(resign_err(
-                "the image's signing key is not the key the kernel was signed with",
-            ));
+    /// - [`Error::WrongKey`] when `key` is not the key the partition was signed with.
+    /// - [`Error::Cmdline`] when `cmdline` contains a NUL, or is longer than
+    ///   [`MAX_CMDLINE`].
+    /// - [`Error::Key`] when the key cannot sign.
+    pub fn resign(&mut self, cmdline: &str, key: &SigningKey) -> Result<(), Error> {
+        if key.algorithm != self.algorithm || key.key.to_public_key() != self.data_key {
+            return Err(Error::WrongKey);
         }
         if cmdline.contains('\0') {
-            return Err(resign_err("the new command line holds a NUL byte"));
+            return Err(Error::Cmdline {
+                detail: "the new command line contains a NUL byte".into(),
+            });
         }
-        if cmdline.len() >= CONFIG_BYTES {
-            return Err(resign_err(format!(
-                "the new command line is {} bytes, and the command-line area holds {} with \
-                 its terminator",
-                cmdline.len(),
-                CONFIG_BYTES - 1
-            )));
+        if cmdline.len() > MAX_CMDLINE {
+            return Err(Error::Cmdline {
+                detail: format!(
+                    "the new command line is {} bytes, and the command-line area has room \
+                     for {MAX_CMDLINE}",
+                    cmdline.len()
+                ),
+            });
         }
 
         let mut bytes = self.bytes.clone();
@@ -337,33 +329,46 @@ impl KernelPartition {
         Ok(())
     }
 
-    /// The partition image, as written to a kernel slot.
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    /// The partition's bytes, as many as were [parsed](Self::parse).
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 
     /// Verify the body signature, then the preamble signature, against the data key.
-    fn verify(&self) -> Result<(), EngineError> {
-        let check = |data: &Range<usize>, signature: &Range<usize>, what: &str| {
+    fn verify(&self) -> Result<(), Error> {
+        let check = |data: &Range<usize>, signature: &Range<usize>, region: Region| {
             self.data_key
                 .verify(
                     pkcs1v15_sha256(),
                     &Sha256::digest(&self.bytes[data.clone()]),
                     &self.bytes[signature.clone()],
                 )
-                .map_err(|_| {
-                    resign_err(format!(
-                        "its {what} signature does not verify against its own data key"
-                    ))
-                })
+                .map_err(|_| Error::BadSignature(region))
         };
-        check(&self.body, &self.body_signature, "body")?;
-        check(&self.preamble_signed, &self.preamble_signature, "preamble")
+        check(&self.body, &self.body_signature, Region::Body)?;
+        check(
+            &self.preamble_signed,
+            &self.preamble_signature,
+            Region::Preamble,
+        )
+    }
+}
+
+impl fmt::Debug for KernelPartition {
+    /// The layout and the command line, without the kernel's own bytes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KernelPartition")
+            .field("len", &self.bytes.len())
+            .field("algorithm", &self.algorithm)
+            .field("body", &self.body)
+            .field("cmdline", &self.cmdline())
+            .finish_non_exhaustive()
     }
 }
 
 /// A kernel data key's private half, read from a `.vbprivk` file.
-pub(crate) struct SigningKey {
+pub struct SigningKey {
     /// The vboot algorithm id the file declares.
     algorithm: u64,
     /// The RSA key itself.
@@ -376,23 +381,34 @@ impl SigningKey {
     ///
     /// # Errors
     ///
-    /// [`EngineError::KpartResign`] when the file is shorter than its header or its key
-    /// does not decode.
-    pub(crate) fn from_vbprivk(bytes: &[u8]) -> Result<Self, EngineError> {
-        let algorithm = u64_at(bytes, 0)?;
-        let key = PrivateKey::from_pkcs1_der(&bytes[8..]).map_err(|e| {
-            resign_err(format!(
-                "the signing key does not decode as an RSA key: {e}"
-            ))
+    /// [`Error::Key`] when the file is shorter than its header or its key does not decode.
+    pub fn from_vbprivk(bytes: &[u8]) -> Result<Self, Error> {
+        let (algorithm, der) = bytes.split_first_chunk().ok_or_else(|| Error::Key {
+            detail: "the signing key is shorter than its header".into(),
+        })?;
+        let algorithm = u64::from_le_bytes(*algorithm);
+        let key = PrivateKey::from_pkcs1_der(der).map_err(|e| Error::Key {
+            detail: format!("the signing key does not decode as an RSA key: {e}"),
         })?;
         Ok(SigningKey { algorithm, key })
     }
 
     /// Sign `data`: RSASSA-PKCS1-v1_5 over its SHA-256 digest, as long as the modulus.
-    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, EngineError> {
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.key
             .sign(pkcs1v15_sha256(), &Sha256::digest(data))
-            .map_err(|e| resign_err(format!("signing failed: {e}")))
+            .map_err(|e| Error::Key {
+                detail: format!("signing failed: {e}"),
+            })
+    }
+}
+
+impl fmt::Debug for SigningKey {
+    /// The algorithm alone, so that a log never contains the key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
     }
 }
 
@@ -401,10 +417,10 @@ impl SigningKey {
 /// The key data is a word count, the Montgomery constant `-1/n[0] mod 2^32`, the modulus
 /// as that many little-endian 32-bit words, then `R^2 mod n` in the same form. Only the
 /// modulus is needed here, because the exponent is fixed.
-fn packed_public_key(data: &[u8], bits: usize) -> Result<PublicKey, EngineError> {
+fn packed_public_key(data: &[u8], bits: usize) -> Result<PublicKey, Error> {
     let words = usize::try_from(u32_at(data, 0)?).unwrap_or(usize::MAX);
     if words.checked_mul(32) != Some(bits) {
-        return Err(resign_err(format!(
+        return Err(malformed(format!(
             "its data key holds {words} modulus words, and its algorithm names a {bits}-bit \
              modulus"
         )));
@@ -416,7 +432,7 @@ fn packed_public_key(data: &[u8], bits: usize) -> Result<PublicKey, EngineError>
         BoxedUint::from(PUBLIC_EXPONENT),
         MIN_MODULUS_BITS..=MAX_MODULUS_BITS,
     )
-    .map_err(|e| resign_err(format!("its data key is not a usable RSA key: {e}")))
+    .map_err(|e| malformed(format!("its data key is not a usable RSA key: {e}")))
 }
 
 /// Read a signature header at `at`: the signature's own range and the length of the data
@@ -427,36 +443,36 @@ fn signature_at(
     at: usize,
     container: &Range<usize>,
     len: usize,
-) -> Result<(Range<usize>, usize), EngineError> {
+) -> Result<(Range<usize>, usize), Error> {
     let start = at
         .checked_add(usize_at(bytes, at)?)
-        .ok_or_else(|| resign_err("a signature offset overflows"))?;
+        .ok_or_else(|| malformed("a signature offset overflows"))?;
     let size = usize_at(bytes, at + 8)?;
     let signed = usize_at(bytes, at + 16)?;
     if size != len {
-        return Err(resign_err(format!(
+        return Err(malformed(format!(
             "a signature is {size} bytes, and its key's signatures are {len}"
         )));
     }
     let range = span(start, size)?;
     if range.start < container.start || range.end > container.end {
-        return Err(resign_err("a signature lies outside the preamble"));
+        return Err(malformed("a signature lies outside the preamble"));
     }
     Ok((range, signed))
 }
 
 /// `start..start + len`, refusing an overflow.
-fn span(start: usize, len: usize) -> Result<Range<usize>, EngineError> {
+fn span(start: usize, len: usize) -> Result<Range<usize>, Error> {
     start
         .checked_add(len)
         .map(|end| start..end)
-        .ok_or_else(|| resign_err("a field's length overflows"))
+        .ok_or_else(|| malformed("a field's length overflows"))
 }
 
 /// `bytes[range]`, or an error naming `what` when the range runs past the end.
-fn within<'a>(bytes: &'a [u8], range: Range<usize>, what: &str) -> Result<&'a [u8], EngineError> {
+fn within<'a>(bytes: &'a [u8], range: Range<usize>, what: &str) -> Result<&'a [u8], Error> {
     bytes.get(range).ok_or_else(|| {
-        resign_err(format!(
+        malformed(format!(
             "{what} runs past the end of the {}-byte partition",
             bytes.len()
         ))
@@ -469,27 +485,20 @@ fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 /// The little-endian u64 at `at`.
-fn u64_at(bytes: &[u8], at: usize) -> Result<u64, EngineError> {
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64, Error> {
     let field = within(bytes, span(at, 8)?, "a header field")?;
     Ok(u64::from_le_bytes(field.try_into().expect("eight bytes")))
 }
 
 /// The little-endian u32 at `at`.
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32, EngineError> {
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32, Error> {
     let field = within(bytes, span(at, 4)?, "a header field")?;
     Ok(u32::from_le_bytes(field.try_into().expect("four bytes")))
 }
 
 /// The little-endian u64 at `at`, as a size or an offset in this address space.
-fn usize_at(bytes: &[u8], at: usize) -> Result<usize, EngineError> {
-    usize::try_from(u64_at(bytes, at)?).map_err(|_| resign_err("a size field overflows"))
-}
-
-/// A [`KpartResign`](EngineError::KpartResign) error.
-fn resign_err(detail: impl Into<String>) -> EngineError {
-    EngineError::KpartResign {
-        detail: detail.into(),
-    }
+fn usize_at(bytes: &[u8], at: usize) -> Result<usize, Error> {
+    usize::try_from(u64_at(bytes, at)?).map_err(|_| malformed("a size field overflows"))
 }
 
 #[cfg(test)]
@@ -497,13 +506,13 @@ mod tests {
     use super::*;
 
     /// A stand-in kernel packed and signed by `futility` with the developer data key.
-    const SIGNED: &[u8] = include_bytes!("testdata/vboot/signed.kpart");
+    const SIGNED: &[u8] = include_bytes!("../testdata/signed.kpart");
     /// [`SIGNED`] repacked by `futility` with only its command line changed.
-    const RESIGNED: &[u8] = include_bytes!("testdata/vboot/resigned.kpart");
+    const RESIGNED: &[u8] = include_bytes!("../testdata/resigned.kpart");
     /// The vboot developer kernel data key, which signed both partitions.
-    const DATA_KEY: &[u8] = include_bytes!("testdata/vboot/kernel_data_key.vbprivk");
+    const DATA_KEY: &[u8] = include_bytes!("../testdata/kernel_data_key.vbprivk");
     /// A different published developer key, which signed neither.
-    const OTHER_KEY: &[u8] = include_bytes!("testdata/vboot/kernel_subkey.vbprivk");
+    const OTHER_KEY: &[u8] = include_bytes!("../testdata/kernel_subkey.vbprivk");
 
     const SIGNED_CMDLINE: &str = "kern_guid=%U console=tty1 rootwait ro loglevel=4 \
                                   root=PARTUUID=0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f";
@@ -555,14 +564,14 @@ mod tests {
         body[0x10000 + 100] ^= 1;
         assert!(matches!(
             KernelPartition::parse(body),
-            Err(EngineError::KpartResign { detail }) if detail.contains("body signature")
+            Err(Error::BadSignature(Region::Body))
         ));
         // One byte of the preamble header, which the preamble signature covers.
         let mut header = SIGNED.to_vec();
         header[0x4b8 + 40] ^= 1;
         assert!(matches!(
             KernelPartition::parse(header),
-            Err(EngineError::KpartResign { detail }) if detail.contains("preamble signature")
+            Err(Error::BadSignature(Region::Preamble))
         ));
     }
 
@@ -572,9 +581,52 @@ mod tests {
         let other = SigningKey::from_vbprivk(OTHER_KEY).unwrap();
         assert!(matches!(
             part.resign(RESIGNED_CMDLINE, &other),
-            Err(EngineError::KpartResign { .. })
+            Err(Error::WrongKey)
         ));
         assert!(part.into_bytes() == SIGNED);
+    }
+
+    #[test]
+    fn a_whole_slot_parses_and_keeps_what_follows_the_kernel() {
+        let mut slot = SIGNED.to_vec();
+        slot.resize(SIGNED.len() + 0x4000, 0xA5);
+        let mut part = KernelPartition::parse(slot).unwrap();
+        part.resign(RESIGNED_CMDLINE, &key()).unwrap();
+        let bytes = part.into_bytes();
+        assert!(bytes[..SIGNED.len()] == *RESIGNED);
+        assert!(bytes[SIGNED.len()..].iter().all(|&b| b == 0xA5));
+    }
+
+    /// The two addresses place the command line, so a stub address near the top of the
+    /// address space asks for one past the end of memory.
+    #[test]
+    fn a_bootloader_address_that_overflows_is_an_error() {
+        let mut bytes = SIGNED.to_vec();
+        let preamble = 0x4b8;
+        bytes[preamble + PRE_BODY_LOAD..][..8].fill(0);
+        bytes[preamble + PRE_BOOTLOADER..][..8].fill(0xFF);
+        assert!(matches!(
+            KernelPartition::parse(bytes),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    /// Every header byte, damaged three ways. The keyblock's own signature is not checked
+    /// here, so some of these still parse. None may panic.
+    #[test]
+    fn a_damaged_header_never_panics() {
+        for at in 0..0x4b8 + PRE_HEADER {
+            for value in [0x00, 0x7F, 0xFF] {
+                let mut bytes = SIGNED.to_vec();
+                bytes[at] = value;
+                let _ = KernelPartition::parse(bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_signing_key_is_not_printed() {
+        assert_eq!(format!("{:?}", key()), "SigningKey { algorithm: 4, .. }");
     }
 
     #[test]
@@ -583,16 +635,26 @@ mod tests {
         assert!(part.resign(&"x".repeat(CONFIG_BYTES), &key()).is_err());
         assert!(part.resign("root=/dev/sda\0x", &key()).is_err());
         // The longest line that fits leaves room for its terminator.
-        part.resign(&"x".repeat(CONFIG_BYTES - 1), &key()).unwrap();
-        assert_eq!(part.cmdline().unwrap().len(), CONFIG_BYTES - 1);
+        part.resign(&"x".repeat(MAX_CMDLINE), &key()).unwrap();
+        assert_eq!(part.cmdline().unwrap().len(), MAX_CMDLINE);
     }
 
     #[test]
     fn input_that_is_not_a_whole_signed_partition_is_refused() {
-        assert!(KernelPartition::parse(b"\x1f\x8bnot a keyblock".to_vec()).is_err());
+        // An empty slot, and something that is not a kernel.
+        for unsigned in [vec![0; 0x1000], b"\x1f\x8bnot a keyblock".to_vec(), vec![]] {
+            assert_eq!(
+                KernelPartition::parse(unsigned).unwrap_err(),
+                Error::NotSigned
+            );
+        }
         assert!(KernelPartition::parse(SIGNED[..100].to_vec()).is_err());
         assert!(KernelPartition::parse(SIGNED[..0x10000].to_vec()).is_err());
-        assert!(SigningKey::from_vbprivk(&DATA_KEY[..4]).is_err());
-        assert!(SigningKey::from_vbprivk(&DATA_KEY[..200]).is_err());
+        for truncated in [&DATA_KEY[..4], &DATA_KEY[..200]] {
+            assert!(matches!(
+                SigningKey::from_vbprivk(truncated),
+                Err(Error::Key { .. })
+            ));
+        }
     }
 }
