@@ -38,8 +38,8 @@ crc32fast = "1"
 # Deterministic ext4 UUID + GPT disk/partition GUIDs derived from the lock, so the
 # image contains no `/dev/urandom` identifiers. Same major as gpt.
 uuid.workspace = true
-# The decoder is unconditional (only the encoder is feature-gated); `flash`
-# streams a compressed image through it straight onto the target device.
+# The decoder is unconditional (only the encoder is feature-gated); `press` streams a
+# compressed image through it into the pressed file.
 #
 # Held at the version `ferroday-cage` reads its own `.xz` through, so the graph
 # contains one copy of the format rather than two. This line's encoder takes a single

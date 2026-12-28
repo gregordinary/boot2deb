@@ -546,7 +546,7 @@ impl BootRegion {
                 // The seed partition occupies the last MiB before the rootfs, so the
                 // itb's budget ends where the seed begins, not where the rootfs
                 // does — an itb that spilled into the seed would be corrupted by
-                // the very first `flash --hostname`.
+                // the very first `press --hostname`.
                 fits(
                     "u-boot.itb",
                     *itb_len,
