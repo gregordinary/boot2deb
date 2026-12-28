@@ -2,41 +2,41 @@
 
 > A build system for Debian device images, for your laptop, SBC, tablet, or TV box.
 
-boot2deb describes a device as **layered TOML config** and builds a bootable Debian image
-from it. It compiles the kernel and bootloader or installs the distribution's, bootstraps
-the rootfs, and assembles the disk. A build is a *point* across axes: device × kernel ×
-u-boot × suite × features × layout. Those layers resolve to that point, and one committed
-lock pins it.
+You describe a device in **layered TOML config**, and boot2deb builds a bootable Debian
+image for it. It bootstraps the root filesystem and assembles the disk image. If the board
+needs its own kernel or bootloader, it compiles those too.
 
-It is a typed, unit-tested Rust workspace, and every axis and layer merge is validated
-before a build runs. It ships recipes for ten boards, which are usable images and **worked
-examples of unlike hardware**. What makes a Chromebook different from a compute module is
-visible in the config.
+A build is one choice on each axis: device × kernel × u-boot × suite × features × layout.
+A *recipe* gives that combination a name, and its *lock* records the exact versions to
+build from.
+
+boot2deb is written in Rust, and it checks the whole config before a build starts. It
+ships recipes for ten boards. They build usable images, and they're also examples to copy
+from when you add a board of your own.
 
 ## Status
 
-Under active development, with breaking changes between commits. Builds run mostly on an
-x86_64 Pop!_OS laptop and a few on a Turing RK1 running an image boot2deb built.
+boot2deb is under active development, and any commit can include breaking changes. Most
+builds run on an x86_64 Pop!_OS laptop. A few run on a Turing RK1 that is itself running a
+boot2deb image.
 
-**What has actually been booted is a per-recipe, per-pin claim.** The tool generates it from
-the locks rather than from prose, so read it from the tool:
+To see which recipes have booted on real hardware, ask the tool:
 
 ```sh
 boot2deb support-matrix
 ```
 
-Each recipe contains a status and the date its claim was last established:
+Each recipe has a status, and the date it was last assessed:
 
-- `validated`: an image from these exact pins booted on the hardware.
-- `expected`: derived from a validated sibling, along an axis not expected to change the
-  outcome.
-- `experimental`: under active bring-up.
+- `validated`: an image with these exact versions booted on the hardware.
+- `expected`: based on a validated recipe, but not booted itself. The difference isn't
+  expected to matter.
+- `experimental`: still being brought up.
 
-Re-pinning retires a `validated` claim, because the evidence was about the pins that moved.
-The published rendering is the
-[support matrix](https://gregordinary.github.io/boot2deb/reference/support-matrix.html), and
-nothing here restates it. No board has been through a full sweep of its peripherals, and an
-absent claim is not a claim that the hardware does not work.
+A `validated` status only covers the versions that were tested, so updating a recipe means
+testing it again. No board has had every peripheral tested. If something isn't listed,
+that only means nobody has tested it. The same table is online as the
+[support matrix](https://gregordinary.github.io/boot2deb/reference/support-matrix.html).
 
 ## AI disclosure
 
@@ -46,174 +46,182 @@ hobby, and it comes with no guarantee of quality, accuracy, or update frequency.
 
 ## Rootless builds
 
-Cross-architecture package builds and the Debian bootstrap run in a rootless, in-process
-user-namespace sandbox. A cross-build adds `qemu-user`. The disk image is assembled with no root and no
-loop devices. GPT tables, `.xz` compression, and the ext4 filesystem are
-all pure Rust. An x86_64 host builds an arm64 image without `sudo`.
+Builds don't need `sudo` or loop devices, even when an x86_64 host builds an arm64 image.
+Packages are compiled and Debian is bootstrapped inside a sandbox that uses unprivileged
+user namespaces. Pure Rust code writes the partition table, the ext4 filesystem and the
+`.xz` compression. To build for another architecture, you also need `qemu-user`.
 
 ## Reproducible builds
 
-The `.lock` pins every input: source commits, firmware-blob hashes, and the solved apt
-manifest. Each image ships a provenance manifest recording exactly what went into it, down
-to the boot2deb commit that built it. It also records the sha256 of every output, and a
-listing of every file in the image ships beside it. `boot2deb reproduce` rebuilds an image and judges each
-output against the original's record. Package churn in a rolling suite is pinned against
-`snapshot.debian.org` on demand. See
+The lock pins source code by commit and firmware by hash. Each image also comes with a
+record of what went into it, including the exact version of every Debian package. The record
+also has the boot2deb commit that built the image and the sha256 of every output. A list of
+every file in the image ships beside it.
+
+`boot2deb reproduce` rebuilds an image and compares each output with that record. Packages
+in a rolling suite change often, so you can also pin a build to a date on
+`snapshot.debian.org`. See
 [Reproducibility](https://gregordinary.github.io/boot2deb/reference/reproducibility.html).
 
 ## Shipped boards
 
-The ten shipped configurations are deliberately unalike. Between them they exercise every
-axis of the model, so the nearest example to a board you care about is usually one of them.
+The ten boards are different from each other on purpose. If yours isn't here, start from the
+one that's closest to it.
 
 | Board | SoC / arch | What this example shows |
 | --- | --- | --- |
-| [Turing RK1](https://gregordinary.github.io/boot2deb/boards/turing-rk1.html) | RK3588 / arm64 | The full pipeline: a patched mainline kernel, u-boot written into the disk's raw gap, and an optional Rockchip media userspace (MPP + RGA + ffmpeg-rk) built in a target-arch sandbox |
-| [NanoPi R6S · R6C](https://gregordinary.github.io/boot2deb/boards/nanopi-r6s.html) | RK3588S / arm64 | A second board on the RK1's SoC layer and kernel: a device file and one kconfig line, with the R6C a variant that `extends` it. Its BL31 is Trusted Firmware-A built from source rather than rkbin's blob |
-| [H96 MAX M9](https://gregordinary.github.io/boot2deb/boards/h96-max-m9.html) | RK3576 / arm64 | A board mainline does not know: its device tree ships with the config, its Wi-Fi driver is an out-of-tree `kmods/` layer, and its u-boot is its own axis. Some recipes deliver only a maskrom-streamable bootloader |
-| [ASUS Chromebook C201](https://gregordinary.github.io/boot2deb/boards/asus-c201.html) | RK3288 / armhf | The opposite extreme: 32-bit, Debian's own kernel, ChromeOS firmware in SPI. It compiles nothing, its lock pins nothing from git, and the deliverable is a vboot-signed kernel in a ChromeOS partition. A/B slots make a bad kernel upgrade cost one reboot |
-| [ASUS C100P](https://gregordinary.github.io/boot2deb/boards/asus-c100p.html) · [Chromebit CS10](https://gregordinary.github.io/boot2deb/boards/asus-chromebit-cs10.html) | RK3288 / armhf | What a board costs once its family is here: one device file each, no overlay, no kernel, no code. Everything shared lives on the SoC layer |
-| [RK3576 EVB1 v10](https://gregordinary.github.io/boot2deb/boards/rk3576-evb1-v10.html) | RK3576 / arm64 | The reference board beside the retail one, sharing a SoC layer and a kernel while having none of the TV box's peripherals |
-| [Radxa ZERO 3E](https://gregordinary.github.io/boot2deb/boards/radxa-zero-3e.html) | RK3566 / arm64 | A new SoC family as pure config: a SoC layer, a kernel definition that applies no patch series, and a device file, with no code change |
-| [Raspberry Pi Zero W](https://gregordinary.github.io/boot2deb/boards/raspberrypi-zero-w.html) | BCM2835 / armv6 | A second distribution and a third boot method. The userland is Raspbian, Debian rebuilt for ARMv6, while the kernel still cross-compiles in a Debian root. The GPU firmware boots the kernel from a FAT volume on an MBR, pinned by tag and hash like any other blob |
+| [Turing RK1](https://gregordinary.github.io/boot2deb/boards/turing-rk1.html) | RK3588 / arm64 | The full pipeline: a patched mainline kernel, u-boot written to the raw space before the first partition, and optional Rockchip media packages (MPP, RGA and ffmpeg-rk) |
+| [NanoPi R6S · R6C](https://gregordinary.github.io/boot2deb/boards/nanopi-r6s.html) | RK3588S / arm64 | Reusing the RK1's SoC layer and kernel. The R6S adds a device file and one kconfig line, and the R6C `extends` the R6S. Trusted Firmware-A is built from source instead of using Rockchip's binary |
+| [H96 MAX M9](https://gregordinary.github.io/boot2deb/boards/h96-max-m9.html) | RK3576 / arm64 | A TV box that mainline Linux doesn't support. The config includes its device tree, and its Wi-Fi driver is built as an out-of-tree module. One recipe builds only a recovery bootloader, which you load over USB |
+| [ASUS Chromebook C201](https://gregordinary.github.io/boot2deb/boards/asus-c201.html) | RK3288 / armhf | A 32-bit Chromebook that keeps its ChromeOS firmware. The default recipe uses Debian's kernel and compiles nothing. The kernel is signed and has two slots, so if an upgrade doesn't boot, the firmware goes back to the old one |
+| [ASUS C100P](https://gregordinary.github.io/boot2deb/boards/asus-c100p.html) · [Chromebit CS10](https://gregordinary.github.io/boot2deb/boards/asus-chromebit-cs10.html) | RK3288 / armhf | Adding a board from a family that's already supported. Each one is a single device file, and everything else comes from the SoC layer |
+| [RK3576 EVB1 v10](https://gregordinary.github.io/boot2deb/boards/rk3576-evb1-v10.html) | RK3576 / arm64 | Rockchip's reference board, whose device tree is already in mainline. It shares its SoC layer and kernel with the H96 |
+| [Radxa ZERO 3E](https://gregordinary.github.io/boot2deb/boards/radxa-zero-3e.html) | RK3566 / arm64 | Adding a new SoC with config only: an SoC layer, an unpatched mainline kernel, and a device file |
+| [Raspberry Pi Zero W](https://gregordinary.github.io/boot2deb/boards/raspberrypi-zero-w.html) | BCM2835 / armv6 | A different distribution and a different way to boot. It runs Raspbian, which is Debian rebuilt for ARMv6. The GPU firmware loads the kernel from a FAT partition |
 
-Hardware video transcode is the RK1's headline capability, measured on a boot2deb-built
-image. The `h264_rkmpp` and `hevc_rkmpp` encoders produce correct streams. Hardware decode
-through `-hwaccel v4l2request` cuts decode CPU cost by 53x at 1080p and up to 143x at 4K.
+### Hardware video
 
-Jellyfin drives the encoder on the shipped image. Its hardware-decoding list is empty,
-because the stock server cannot ask for `v4l2request`. A patched server was measured
-driving both halves on the board on 2026-09-02, and the image builds the stock one. See
+On the Turing RK1, video encoding and decoding both run in hardware. The `h264_rkmpp` and
+`hevc_rkmpp` encoders produce correct streams on a boot2deb-built image. Decoding with
+`-hwaccel v4l2request` uses 53x less CPU time than software decoding at 1080p, and up to
+143x less at 4K.
+
+The Jellyfin recipes encode in hardware and decode in software, because the stock Jellyfin
+server can't use `v4l2request`. If you want both in hardware, the `jellyfin-v4l2request`
+feature builds a patched server. See
 [Accelerated Jellyfin](https://gregordinary.github.io/boot2deb/jellyfin.html).
 
-On the RK3576 the picture is narrower. Decode and 2D are driven, encode has no mainline
-driver at all, and hardware H.264 decode is not yet reliable. See
+On the RK3576, decoding runs in hardware, but mainline Linux has no driver for the encoder.
+See
 [H96 MAX M9](https://gregordinary.github.io/boot2deb/boards/h96-max-m9.html).
 
 ## Quick start
 
-Build the base Turing RK1 image on an x86_64 or arm64 Debian or Ubuntu host. The build
-itself is rootless and needs no `sudo`, though installing host packages does. From a clean
-host:
+These steps build the base Turing RK1 image.
 
-1. Install Rust from [rustup.rs](https://rustup.rs), clone this repository, and install the
-   binary. Cargo links it with a host C compiler, so install one first:
+### Requirements
+
+- An x86_64 or arm64 Linux host. Debian and Ubuntu are the main targets, and Fedora and
+  Arch work too.
+- Rust 1.95 or newer, from [rustup.rs](https://rustup.rs).
+- A C compiler, which Cargo uses to link the `boot2deb` binary. On Debian or Ubuntu:
+
+  ```sh
+  sudo apt install build-essential
+  ```
+
+### Build an image
+
+1. Clone the repository and install the tool:
 
    ```sh
-   sudo apt install build-essential   # or your distribution's C toolchain
+   git clone https://github.com/gregordinary/boot2deb.git
    cd boot2deb
    cargo install --locked --path crates/cli    # puts `boot2deb` on your PATH
    ```
 
-   `--locked` builds the tool from the dependency versions in this repository's
-   `Cargo.lock`, which are the ones CI tests. Without it, Cargo ignores that file and takes
-   the newest compatible release of every dependency.
+   `--locked` uses the dependency versions that CI tests. Run the commands below from this
+   directory, because that's where boot2deb looks for its config. If you'd rather not
+   install it, put `cargo run -p boot2deb-cli --` in place of `boot2deb`.
 
-   The crate is `boot2deb-cli`, and the binary it installs is `boot2deb`. Every command
-   below assumes it is on `PATH`, and so does every hint the tool prints. To work from a
-   checkout without installing, prefix each one with `cargo run -p boot2deb-cli --`.
-   That compiler is the only one boot2deb wants from your host. `doctor` cannot report it
-   missing, because `doctor` is the binary that did not build.
-
-2. Ask `doctor` what your host is missing:
+2. Check the host for missing tools:
 
    ```sh
    boot2deb doctor turing-rk1/forky
    ```
 
-   It probes for every build tool the recipe invokes, and it prints the exact install
-   command for *your* distribution. Run the lines it reports, then re-run until every check
-   passes.
+   For anything missing, `doctor` prints the install command for your distribution. Run
+   those commands, then run `doctor` again until every check passes.
 
-3. Build. This compiles the kernel and u-boot, bootstraps the Debian rootfs, and writes a
-   bootable disk image:
+3. Build the image:
 
    ```sh
    boot2deb build turing-rk1/forky
    ```
 
-   A cold build takes tens of minutes, and a later one is cached. The final lines print the
-   image path under `build/turing-rk1/forky/artifacts/` and a unique first-boot password for
-   user `debian`. Note that password down, or authorize your SSH key in the recipe and skip
-   typing it. For hardware video transcode, build `turing-rk1/media-accel-forky` instead.
+   The first build takes tens of minutes, and later ones reuse what's cached. The last few
+   lines show where the image is, under `build/turing-rk1/forky/artifacts/`. They also show
+   a first-boot password for the `debian` user that's unique to this image, so write it
+   down. If you add your SSH key to the config first, you won't need to type it.
 
-4. Flash it. Flashing is board-specific. For the RK1 it is the Turing Pi BMC (`tpi` or the
-   web UI), or a removable card. See
-   [Turing RK1](https://gregordinary.github.io/boot2deb/boards/turing-rk1.html).
+   For hardware video, build `turing-rk1/media-accel-forky` instead.
 
-Full walkthrough: [Getting started](https://gregordinary.github.io/boot2deb/getting-started.html).
+4. Flash the image. Each board does this differently. For the RK1, use the Turing Pi's
+   `tpi` command or its web UI, as
+   [Turing RK1](https://gregordinary.github.io/boot2deb/boards/turing-rk1.html) explains.
 
-## Features and overlays
+[Getting started](https://gregordinary.github.io/boot2deb/getting-started.html) covers the
+same steps in more detail.
 
-A shipped recipe is a starting point. `list-recipes` shows what is authored, and most
-changes need no new file at all.
+## Customizing an image
 
-### Composing features
+You can change most things without writing a new file. To see what's already there, run
+`boot2deb list-recipes`.
 
-Name any selection on `update` or `build`. Each selection is pinned and built as its own
-point, with its own lock, beside the recipe it starts from:
+### Adding features
+
+To choose the features yourself, pass them to `update`, then build the result:
 
 ```sh
 boot2deb update turing-rk1/forky --feature media-accel-rockchip --feature jellyfin
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin
 ```
 
-### Keeping your own work out-of-tree
+Your list replaces any features the recipe already has. Each combination gets its own lock,
+so the original recipe doesn't change.
 
-An overlay directory holds your devices, kernels, and recipes. It wins over the shipped tree
-name-for-name and takes the locks `update` writes, so there is nothing to fork and nothing
-to rebase. A `base.toml` there is also where your own SSH keys belong, so every image you
-build authorizes you without editing the shipped tree. See
-[the account, sudo, and SSH keys](https://gregordinary.github.io/boot2deb/access.html).
+### Keeping your changes separate
+
+Put your own devices, kernels and recipes in an *overlay*, a directory outside this
+repository, and pass it to any command with `--overlay <dir>`. If a file there has the same
+name as a shipped one, the overlay's settings win. The locks for its recipes go there too,
+so there's no fork to maintain.
+
+An overlay is also the place for your SSH keys. Add them to its `base.toml`, and every
+image you build will accept them. See
+[The account, sudo, and SSH keys](https://gregordinary.github.io/boot2deb/access.html).
 
 ### Tutorials
 
-The tutorials take these in order:
+Start with the first one, and stop when you have what you need:
 
 - [Adapting a shipped recipe](https://gregordinary.github.io/boot2deb/tutorials/adapting-a-recipe.html):
-  a different suite, feature set, or localization, from a build flag up to a device of your
-  own.
+  change the suite, the features or the language.
 - [Moving a board to a newer kernel](https://gregordinary.github.io/boot2deb/tutorials/newer-kernel.html):
-  measure whether a patch series survives a kernel you have not adopted, which changes no
-  pin. Then encode the boundary and adopt it.
+  test whether the patches still apply to a newer kernel, then switch to it.
 - [Authoring a recipe](https://gregordinary.github.io/boot2deb/tutorials/authoring-a-recipe.html):
-  name a build point, and declare what it has been taken through.
+  write a recipe of your own, and record how far it's been tested.
 - [Adding a board](https://gregordinary.github.io/boot2deb/contributing/adding-a-board.html):
-  bring up hardware that is not here yet, starting from `boot2deb new-device`.
+  support new hardware, starting from `boot2deb new-device`.
 
 ## Configuration model
 
 ### Layer resolution
 
-The hardware stack resolves `arches ← socs ← boot-methods ← devices`. The kernel, the u-boot
-series, out-of-tree modules (`kmods/`), and rootfs features (`features/`) are orthogonal
-axes. See [Config model](https://gregordinary.github.io/boot2deb/reference/config-model.html).
+The hardware config is built up in layers, from the most general to the most specific:
+`arches ← socs ← boot-methods ← devices`. The kernel, the u-boot patches, out-of-tree
+modules (`kmods/`) and features are separate choices. See
+[Config model](https://gregordinary.github.io/boot2deb/reference/config-model.html).
 
 ### Recipes and locks
 
-A *recipe* pins a build point by name. `update` is the only command that consults upstream
-and writes a sibling `.lock`, and `build` reads only that lock.
+`update` looks up the current upstream versions and writes them to a `.lock` file beside
+the recipe. `build` takes its versions from that lock, so they only change when you run
+`update` again.
 
 ### Kernel patches
 
-Version-coupled patch series and kconfig fragments live on the kernel axis, and a
-verify-applies gate holds them. A series declares which kernel versions it claims, and
-`verify-patches --kernel` measures a version it does not. See
+Patches, and the kconfig that depends on a kernel version, belong to a kernel definition
+instead of a board. Each patch series lists
+the kernel versions it supports, and boot2deb checks that it applies. To try a series on
+another version, use `verify-patches --kernel`. See
 [Adding a patch](https://gregordinary.github.io/boot2deb/contributing/adding-a-patch.html).
-
-### Stages a board needs
-
-When the board needs a kernel of its own, the build compiles one. When boot2deb provides
-the board's firmware, the build produces a bootloader. The model states what is true of each
-board.
 
 ## Documentation
 
-The full documentation is published as a book at
-**[gregordinary.github.io/boot2deb](https://gregordinary.github.io/boot2deb/)**. The sources
-live in [`docs/`](docs/). To build them locally, run `mdbook serve docs`.
-
-The book contains its own contents page. These are the entry points into it:
+The full documentation is a book at
+**[gregordinary.github.io/boot2deb](https://gregordinary.github.io/boot2deb/)**. Its source
+is in [`docs/`](docs/), and `mdbook serve docs` builds it locally. Good places to start:
 
 | Section | Start here |
 | --- | --- |
@@ -227,23 +235,23 @@ The book contains its own contents page. These are the entry points into it:
 ## Repository layout
 
 ```
-crates/core     typed model, layer resolution + validation, patch-series / lock /
-                kconfig formats (pure, unit-tested)
-crates/engine   Linux side effects: git shell-outs, lock resolver, patch verify gate,
-                kernel-config generation, the compile stages, the rootfs + image nodes,
-                and the host preflight behind `doctor`
+crates/core     the config model, layer resolution, and the lock and patch-series
+                formats (no side effects, unit-tested)
+crates/engine   the work on the host: fetching, patching, compiling, the rootfs, the
+                disk image, and the checks behind `doctor`
 crates/cli      the boot2deb binary
 
-arches/ socs/ boot-methods/ devices/ kernels/ kmods/ features/ recipes/
-                                                config layers (TOML)
-blobs/ fragments/                               apt keyrings, kconfig
-docs/                                           the mdBook
+arches/ socs/ boot-methods/ devices/            hardware config layers (TOML)
+kernels/ kmods/ features/ distros/ loaders/     the other config layers (TOML)
+recipes/                                        recipes and their locks
+base/ blobs/ fragments/ debs/                   base files, apt keyrings, kconfig,
+                                                prebuilt packages
+docs/                                           the book
 ```
 
 ## License
 
 boot2deb is licensed under the GNU General Public License v3.0 or later. See
-[`LICENSE`](LICENSE). Third-party components keep their own licenses, listed in
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Those components are the Rockchip
-`rkbin` firmware blobs a build fetches, the boot and kernel-hook scripts, and the Debian
-archive keyring.
+[`LICENSE`](LICENSE). Third-party components, such as Rockchip's `rkbin` firmware and the
+Debian archive keyring, keep their own licenses. They're listed in
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).

@@ -87,6 +87,12 @@ The forms this project uses:
 - **Support status.** The values `boot2deb support-matrix` prints: `validated`,
   `expected`, and `experimental`, each defined on `SupportStatus` in `core::model`.
 
+## A page with the right tone
+
+The repository's `README.md` is the page to copy. It talks to the reader, uses everyday
+verbs, and keeps the technical terms. `voice.conversational` in `prose-lint.toml` lists the
+pages already written that way, and the gate's `register` family checks them.
+
 ## Record zones
 
 The public documents have no record section. The record of what has booted is

@@ -124,6 +124,9 @@ units = [
 names = []
 
 [voice]
+# The pages written to the reader as "you". The `register` family reads only these. A page
+# joins the list when it is rewritten in the tone `style/PROFILE.md` takes from the README.
+conversational = ["README.md"]
 # References a stranger cannot use, as regular expressions matched anywhere on a held
 # surface. This file ships, so the list names shapes rather than names: a working note
 # named in capitals with a lowercase subject, and an address on a private network.
