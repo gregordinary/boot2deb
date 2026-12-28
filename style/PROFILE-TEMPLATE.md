@@ -1,12 +1,12 @@
 # Prose profile: <project>
 
-`STYLE.md` holds the rules. This document holds what that guide asks each project to
-supply, because the portable core cannot know it. Where this document is silent, the core
-governs. A profile refines the core and never relaxes it.
+`STYLE.md` has the rules. This document has the details that guide asks each project for,
+because it can't know them. The guide applies to anything this document doesn't cover. A
+profile can add to the rules but never relax them.
 
-Fill in the sections in the order given. Four of them are read by a script, and each of
-those is marked with its contract. The rest are read by people, so an accurate half-filled
-section beats an invented complete one. Delete a section you have nothing true to put in it.
+Fill in the sections in order. A script reads some of them, and those say exactly what
+they have to look like. People read the rest, so a short accurate section is better than a
+complete invented one. If you have nothing true to put in a section, delete it.
 
 ## Readers and depth budget
 
@@ -36,9 +36,9 @@ reviewer needs to recognize the variant. The last column says whether the term i
 field's own or the project's. A coined term needs a glossary entry and the reason no
 standard term would do.
 
-Where the project already has a document that is home to this table, leave the section out
-and point `terms.path` at that document. The same holds for the next section and
-`answers.path`. Two copies of one table is the defect both tables exist to prevent.
+If the project already keeps this table in another document, leave the section out and set
+`terms.path` to that document. Do the same with `answers.path` for the answered questions.
+Two copies of one table will drift apart.
 
 | Concept | Write | Not | Standard or coined |
 |---|---|---|---|
@@ -50,10 +50,10 @@ containing a field. The other is the verb for a thing composed of parts. Rotatin
 verbs across one idea is the defect Rule 2 names, and it is the easiest one to introduce
 without noticing.
 
-The fixed-terms table decides how a concept is *spelled*. The answered-questions table,
-below, decides where it *lives*. Do only the first and the prose stays consistent about a
-mechanism that has three implementations. Do only the second and one implementation gets
-described three ways.
+The fixed-terms table decides what a concept is *called*. The answered-questions table,
+below, says where it *lives*. You need both. With only the first, the prose can be
+consistent about something that has three implementations. With only the second, one
+implementation can be described three ways.
 
 ## House words
 
@@ -64,14 +64,14 @@ described three ways.
 - The words must be in the first table under the heading.
 - The table's first column holds the forms of one word, separated by commas. The second
   holds the replacement, which the report shows. An optional third column holds phrases in
-  which the word has its standard sense and is not reported, separated by commas.
+  which the word has its standard sense and isn't reported, separated by commas.
 
 A house word is a coinage where a standard term exists, or an ordinary word in a private
 sense (Rule 2). The rows below are a seed: words that drift into a house sense in most
 technical projects. Keep the rows that apply, delete the rest, and add the project's own.
-The list is never exhaustive. A word missing from it is not thereby approved, because
-Rule 2's test decides. The gate reports a listed word without ever reporting a page
-"clean" of house words.
+The list is never exhaustive. A word missing from it isn't thereby approved, because Rule
+2's test decides. The gate reports a listed word without ever reporting a page "clean" of
+house words.
 
 | Forms | Write instead | Standard in |
 |---|---|---|
@@ -88,10 +88,18 @@ Rule 2's test decides. The gate reports a listed word without ever reporting a p
 | lever, levers | optimization, option | |
 | knob, knobs | option, setting | |
 | load-bearing | required | |
+| answers, answered | returns, reports, gives | answers a question, answered questions |
+| names, named | lists, gives, says which | |
+| holds, held to | contains, keeps, is checked against | |
+| reaches | can access, connects to | |
+| spells, spelled | is written as | |
+| sets out | explains, describes | |
+| admits, admitted | allows, accepts | |
+| in view, in reach | visible, accessible | |
 
 ## Glossary
 
-Rule 2 defines each project term, and each abbreviation or field term your reader does not
+Rule 2 defines each project term, and each abbreviation or field term your reader doesn't
 already have, once, in a glossary. Rule 3 links a document's first use of one to that
 definition. Rule 2's subsection "The glossary" gives the entry's form. Name three things
 here:
@@ -102,7 +110,7 @@ here:
   it: "the SoC vendor's manual and the Linux kernel's driver interfaces". A term inside the
   boundary gets no entry. A term outside it gets one, even when the term is standard.
 - **The source names.** The names the Source column uses for the documents that terms come
-  from, so that one manual is not cited three ways.
+  from, so that one manual isn't cited three ways.
 
 A script reads the glossary file, not this section. It reads the file's first table. The
 first column holds one term per row, spelled as the documents write it, and the third holds
@@ -110,10 +118,10 @@ the source.
 
 ## Genre and exemplars
 
-Rule 4 uses the forms of the genre the reader already knows, and the portable core cannot
-know which genre that is. Name it, and name two or three public exemplars a writer can open.
-Candidates include a vendor's technical reference manual, a man page, an API reference and
-an errata notice.
+Rule 4 uses the forms of the genre the reader already knows, and the portable core can't
+know which genre that is. Name it, and name two or three public exemplars a writer can
+open. Candidates include a vendor's technical reference manual, a man page, an API
+reference and an errata notice.
 
 Then name the forms this project uses, and their markup:
 
@@ -121,6 +129,12 @@ Then name the forms this project uses, and their markup:
 - The erratum entry, its heading form and its fields.
 - The Conditions block, and where it sits.
 - The status values a support-status table can use.
+
+## A page with the right tone
+
+Name one page that already sounds the way this project wants to sound, so a writer has
+something to copy. A finished README is a good choice. Without a sample, each writer guesses
+at the tone from the rules.
 
 ## Record zones
 
@@ -143,8 +157,8 @@ skeleton. One `###` heading per class. Under it, a line that opens with "Applies
 the files by backticked glob patterns. A numbered list then names the top-level (`##`)
 sections in order, each item's first backticked span being the heading prefix.
 
-Mark an item `(optional)` when a document of the class can omit it. The gate checks a class
-only once `prose-lint.toml` lists it under `skeletons_adopted`.
+If a document of the class can leave an item out, mark it `(optional)`. The gate checks a
+class only once `prose-lint.toml` lists it under `skeletons_adopted`.
 
 ### Reference note
 
@@ -167,68 +181,65 @@ for an existing answer requires being able to find it.
 |---|---|
 | | |
 
-The question is the unit, and the phrasing is not decoration. A writer about to add
-something searches for the question they are answering, not for the name they would give
-the answer. They have not chosen that name yet, and the existing one is rarely what they
-would have picked. "What can one path component contain?" finds the answer. "Path
-validation" finds it only for someone who already knows it is there.
+The wording of the question matters. Someone about to add something can search for the
+question they're answering, but not for a name they haven't chosen yet. The existing name
+is rarely the one they would have picked. "What can one path component contain?" finds the
+answer. "Path validation" finds it only for someone who already knows it is there.
 
 Write each row so it can be searched and checked:
 
-- Phrase the question the way the person who has not found the answer would ask it.
+- Phrase the question the way the person who hasn't found the answer would ask it.
 - Name the answer as a reader follows it, qualified: `store::path::components` rather
   than `components`. The gate holds a citation with a slash to that path, and every other
   citation to its last segment.
-- Before adding a row, check the question is not already here under different words. Two
+- Before adding a row, check the question isn't already here under different words. Two
   rows asking one question is the defect this table exists to prevent, arriving in the
   table itself.
 
 **A second answer is sometimes right.** When it is, it says so and says why, in the
-documentation of the thing that is the second answer. An unexplained second answer is
-drift even where the code is correct. The next reader cannot tell a decision from an
-oversight, and the two age in opposite directions. Where the reason is a property of
-the domain rather than of one call site, it belongs in a note under this table.
+documentation of the thing that is the second answer. Without an explanation, the next
+reader can't tell a decision from an oversight, even if the code is correct. If the reason
+applies to more than one call site, put it in a note under this table.
 
-**A shared answer is swept for on arrival.** Where a change produces one, the change also
-moves the callers that could have used it, and not only the ones it was about. An
-abstraction that three callers out of eight use is worse than none: a reader learns the
-mechanism and then finds it does not transfer.
+**When you add a shared answer, move every caller that can use it**, not just the ones the
+change was about. An abstraction that only three callers out of eight use is worse than
+none. A reader learns how it works, then finds that the other five do something else.
 
-**What the gate checks, and what it does not.** It confirms every citation still exists,
-so a rename cannot leave a row pointing at nothing. It cannot confirm the answer still
-means what the question says. A row that has quietly become the answer to a different
-question is the failure a reader has to catch.
+**What the gate checks, and what it doesn't.** It confirms every citation still exists, so
+a rename can't leave a row pointing at nothing. It can't confirm the answer still means
+what the question says. A row that has quietly become the answer to a different question
+is the failure a reader has to catch.
 
 It also misses a rename whose new name is an ordinary English word, because the search then
 matches any prose using it. A row is only as checkable as its answer is distinctive.
 
 ## Guards
 
-Name what holds each of the two tables above to the code, what it can see, and what it
-cannot. A rule nothing enforces is a rule nothing reports on, and this section is where a
-project records which rules it has actually mechanized.
+For each of the two tables above, say what checks it against the code, and what that check
+can and can't see. If nothing enforces a rule, nobody hears about it when it's broken. Use
+this section to record which rules have a script behind them.
 
-| The concept | The guard | What it cannot see |
+| The concept | The guard | What it can't see |
 |---|---|---|
 | | | |
 
 Three properties separate a guard worth having from a rule with a script attached:
 
-- **One guard per concept.** Two guards over one idea disagree eventually, and the
-  disagreement is discovered by whoever is unlucky rather than by whoever is responsible.
+- **One guard per concept.** Two guards for one idea will disagree sooner or later, and
+  the person who finds out is rarely the one who can fix it.
 - **A guard records rather than bans.** A new site is sometimes right. A guard keyed to a
   recorded census fails on any difference from it rather than on the shape itself. That
   turns a new site into a line in a diff a reviewer can see, with its reason beside it.
-- **A guard decides nothing.** What it buys is that a second answer is *chosen*. Where a
-  guard is answering a design question, the question belonged in this profile.
+- **A guard decides nothing.** It only makes sure that a second answer is *chosen*. If a
+  guard is deciding a design question, that question belongs in this profile.
 
 ## Protected enumerations
 
 Rule 13 says to name the category rather than enumerate it. Say here where that rule stops.
 
-A gate that requires an explicit list on certain pages outranks Rule 13 on those pages, and
-only the project knows which pages those are. Name the gate, the list, and the surfaces it
-holds. Where no such gate exists, say so and delete the rest of this section.
+A gate that requires an explicit list on certain pages outranks Rule 13 on those pages,
+and only the project knows which pages those are. Name the gate, the list, and the
+surfaces it holds. If no such gate exists, say so and delete the rest of this section.
 
 ## Domain vocabulary
 
@@ -240,10 +251,10 @@ holds. Where no such gate exists, say so and delete the rest of this section.
 - The words must be separated by commas.
 
 Rule 29 exempts the words a field uses from any rule that would replace them with plainer
-ones. The gate also reads this list to tell a lowercase technical name from a list item that
-forgot its capital. That is the other reason a name belongs here. Adding a word here is how
-a technical name's spelling is admitted. It does not admit a house sense of the word: Rule 2
-still governs what the word means.
+ones. The gate also reads this list to tell a lowercase technical name from a list item
+that forgot its capital. That is the other reason a name belongs here. Adding a word here
+is how a technical name's spelling is admitted. It doesn't admit a house sense of the
+word: Rule 2 still governs what the word means.
 
 *extent tree, up-case table, bounds-check, streaming, idempotent, webhook.*
 
@@ -255,27 +266,27 @@ exhaustive.
 
 Rule 8 requires a claim to have its evidence. The spelling is per project. Some projects
 use a tag vocabulary such as `[measured]` or `[assumed]`. Others name the gate that proves
-the claim. Say which, and say whether the tags appear in public documents or in internal
-ones alone.
+the claim. Say which, and say whether the tags appear in public documents or only in
+internal ones.
 
 Say where the evidence goes (Rule 7): the inline tag, the Conditions block, and the record
 section or document.
 
-Then list every claim that is true only inside a boundary, with the boundary. Rule 8 says a
-scoped claim keeps its scope everywhere it appears. A claim whose scope is written in one
-document alone is the shape that rule exists to catch.
+Then list every claim that is true only inside a boundary, with the boundary. Rule 8 says
+a scoped claim keeps its scope everywhere it appears. That rule is there to catch a claim
+whose scope is written down in only one document.
 
 ## Surfaces that repeat one claim
 
-Rule 15's second-page rule needs the set. Where one sentence appears on several surfaces,
+Rule 15's second-page rule needs the set. If one sentence appears on several surfaces,
 name its home and name the derivations. A wording fix goes to the home first.
 
-This matters most where a surface freezes. A package registry keeps a description
-permanently, and a published commit message cannot be corrected at all.
+This matters most for text that can't be changed later. A package registry keeps a
+description permanently, and a published commit message can't be corrected at all.
 
 ## Publishing constraints
 
 What must never appear in a document that ships: internal names, planning coordinates,
-personal or machine detail, addresses. Name the document that already states this rule if
-one does, rather than restating it here and letting the two drift. If the voice gate
+personal or machine detail, addresses. If another document already states this rule, name
+it here instead of repeating it, because two copies drift apart. If the voice gate
 enforces it, the configuration's `internal_patterns` is the list.

@@ -1,12 +1,12 @@
 # Reviewing documentation
 
-The gate holds what a script can count. A page can pass every check and still cost its reader.
-Its table rows can mix two builds, or it can quote one quantity three ways. It can describe a
-default from the branch that turns it off. This document is the review that finds those,
-done as three passes, and the step that turns what each pass finds into a check.
+The gate checks what a script can count, but a page can pass every check and still be hard
+work. Its table rows can mix two builds, or it can quote one quantity three ways. It can
+describe a default by reading the code that turns it off. This guide explains how to find
+problems like those in three passes, and how to turn what you find into new checks.
 
-It assumes the gate is already running, as `ADOPTING.md` sets it up. The review reads with
-the gate's output beside the page, and it is the part of `STYLE.md` that only a reader can
+Set the gate up first, as `ADOPTING.md` explains. During the review, keep the gate's
+output next to the page. The review covers the parts of `STYLE.md` that only a person can
 apply.
 
 ## The three passes
@@ -16,19 +16,19 @@ Each pass asks one question and changes one kind of thing:
 | Pass | Question | What it changes | What it leaves alone |
 |---|---|---|---|
 | Style pass | Does each page serve the reader holding it? | Where content sits, which words name it, the genre's forms, the voice | Every fact: numbers, identifiers, claims, fenced code, link targets |
-| Fact pass | Is each statement still true? | Contradictions and stale claims, each settled from evidence | Everything its listed items do not touch |
+| Fact pass | Is each statement still true? | Contradictions and stale claims, each settled from evidence | Everything its listed items don't touch |
 | Reader-cost review | Does a true, well-written page still cost its reader? | Second statements, mixed readings, defaults and limits the prose gets wrong | The style, unless a finding needs it |
 
-Run them in that order, and keep each pass's diff to its own kind of change. A style edit that
-also changes a number cannot be reviewed as either. The style pass does not resolve the
-contradictions it meets. It lists them, and the list is the fact pass's input.
+Run them in that order, and keep each pass's diff to its own kind of change. If a style
+edit also changes a number, nobody can review it properly as either. When the style pass
+finds a contradiction, it doesn't resolve it. It adds it to a list for the fact pass.
 
-A project can run one pass alone. The reader-cost review is the one worth repeating, after any
-change to the code a document describes.
+You can also run a single pass. Repeat the reader-cost review after any change to the code
+that a document describes.
 
 ## Before any pass
 
-Four things are prepared once, by whoever runs the pass, and handed to every reviewer:
+Whoever runs the pass prepares four things and gives them to every reviewer:
 
 - **The profile.** It names the readers, the fixed terms, the house words, the record zones
   and the home of each fact. Every reviewer reads it in full first.
@@ -45,15 +45,15 @@ The worklist for one file comes from two commands:
     python3 prose-lint.py --config prose-lint.toml --all FILE
     python3 prose-lint.py --config prose-lint.toml --voice --detail all FILE
 
-A fix that belongs in another reviewer's file is reported rather than made. The report gives
-the file and the exact old and new text, and whoever runs the pass applies it. That keeps two
-reviewers from editing one file, and it keeps every cross-file change visible in one place.
+If a fix belongs in another reviewer's file, report it instead of making it. Give the file
+and the exact old and new text, and whoever runs the pass will apply it. That way, two
+reviewers never edit the same file, and every cross-file change is visible in one place.
 
 ## The style pass
 
-The style pass gives each reader their part of the page. Most documents written while the work
-happened put the result and the history of finding it in one place, in the order the work took.
-The pass separates the two, and makes four kinds of change, in this order of importance:
+The style pass puts each part of the page where its reader will look for it. Documents
+written during the work usually mix the result with the story of finding it. This pass
+separates the two. It makes four kinds of change, most important first:
 
 1. **Move the record out of the reading path** (Rules 1, 6 and 7). Run counts, harness names,
    refuted causes, older figures and method go to the record, which the profile names. The body
@@ -62,24 +62,26 @@ The pass separates the two, and makes four kinds of change, in this order of imp
    sense. A term the glossary defines stays.
 3. **Use the genre's forms** (Rules 3, 4 and 11). A bold warning becomes a Caution callout or
    an erratum entry. A requirement stated as its consequence becomes "Software must ...".
-4. **Fix the voice** (Rules 10, 15, 18, 26 and 28). Delete self-assessment and rebuttals of
+4. **Fix the voice** (Rules 10, 15, 18, 26 and 28). Read each paragraph aloud, and rewrite
+   anything you wouldn't say to a colleague. Delete self-assessment and rebuttals of
    claims nobody made. Rename a heading that is a sentence or a verdict.
 
 ### Preserved content
 
 The style pass changes where a fact sits and how it is worded, never the fact:
 
-- **Every number, identifier and measured value.** Do not round, recompute or correct one. A
-  value that looks wrong goes in the report.
+- **Every number, identifier and measured value.** Don't round, recompute or correct one.
+  A value that looks wrong goes in the report.
 - **Every claim.** A claim can move to the record, and arrives there intact, with its numbers,
   its conditions and its tag. Nothing is added, strengthened or weakened.
 - **Fenced code blocks**, verbatim, and every link target. Link text can change.
 - **A heading another document cites.** Search every document for its exact title and its
-  anchor before renaming it. Where a citation sits in a file the reviewer does not own, the
+  anchor before renaming it. If a citation sits in a file the reviewer doesn't own, the
   heading stays and the report lists it.
 
-The deletions allowed are edit-history narration, self-assessment, a rebuttal the selection
-test refuses, and references a stranger cannot use. Each one is named in the report.
+The deletions allowed are edit-history narration, self-assessment, a rebuttal the
+selection test refuses, and references a stranger can't use. Each one is named in the
+report.
 
 ### The fact-preservation check
 
@@ -88,15 +90,15 @@ numbers, code spans, link targets, evidence tags and fenced blocks. Every token 
 lists as lost is accounted for in the report, as a moved fact or an allowed deletion. Anything
 else lost is a fact the pass dropped, and it goes back.
 
-A script that extracts those tokens from both versions and diffs the two sets is a few dozen
-lines. It is the check that makes a large style pass reviewable, because the reviewer of the
-diff reads the accounting instead of every sentence.
+A script to extract those tokens from both versions and compare them only takes a few
+dozen lines. It makes a large style pass possible to review, because the reviewer can read
+the list of lost tokens instead of every sentence.
 
 ## The fact pass
 
-The fact pass resolves the contradictions and stale claims the style pass listed, and the facts
-that moved. Its bar is evidence, not plausibility. A number changed without a source in the
-report is a defect the pass added.
+The fact pass resolves the contradictions and stale claims the style pass listed, and the
+facts that moved. Go by evidence, not by what looks plausible. If you change a number
+without giving its source in the report, you've added a defect.
 
 ### Evidence sources
 
@@ -124,14 +126,14 @@ Each item ends in one of five outcomes, and the report names it:
 | Superseded | A newer measurement of the same configuration exists | The current figure in the body, and the older one in the record with its date and conditions |
 | Corrected | The text is wrong against the code, a source or its own record | The fix, with the evidence in the report |
 | Needs a measurement | Only a new run decides it | No change, and the report names the run that would decide it |
-| Cross-file | The fix belongs in a file the reviewer does not own | No change here, and the exact old and new text in the report |
+| Cross-file | The fix belongs in a file the reviewer doesn't own | No change here, and the exact old and new text in the report |
 
-Needs a measurement is a complete outcome, and the common mistake is avoiding it. Do not
+"Needs a measurement" is a perfectly good outcome, and reviewers use it too rarely. Don't
 guess, average two figures, or pick the one that looks more plausible.
 
-Leave everything the listed items do not touch. A fact pass is not a style pass, but its edits
-follow the style. A superseded figure goes to the record rather than into a "was X, now Y"
-sentence.
+Leave everything the listed items don't touch. A fact pass isn't a style pass, but its
+edits follow the style. A superseded figure goes to the record rather than into a "was X,
+now Y" sentence.
 
 ## The reader-cost review
 
@@ -148,8 +150,8 @@ Each finding is a candidate, never a verdict. Four habits decide how a reviewer 
   page's reader acts on the fact there. If not, delete it with no link. Keep one link only
   where the reader's next step needs the fact's home, at most once a section.
 - **Work `stale` by evidence, not by age.** A figure stated with its operating point is
-  correct. Where a newer measurement of the same configuration exists, it replaces the old one
-  in the body. Otherwise the figure is re-measure debt, listed in the report.
+  correct. If a newer measurement of the same configuration exists, it replaces the old
+  one in the body. Otherwise the figure is re-measure debt, listed in the report.
 - **Fix a wrong check, not the prose.** A family that fires on a correct sentence is a defect in
   the family. Report the sentence, and leave it as it is. Rewording a correct sentence to quiet
   a candidate trains the gate to miss the next real one.
@@ -234,9 +236,8 @@ that showed it, the way an adoption report does.
 
 ## Briefing a reviewer
 
-A reviewer who is another person or an agent knows only what the brief says. A brief that
-leaves a decision open gets it made differently by each reviewer. Give every brief the same
-parts:
+Another person, or an agent, only knows what the brief tells them. If the brief leaves a
+decision open, each reviewer will make it differently. Give every brief the same parts:
 
 ```markdown
 # Brief: <pass> on <set of files>

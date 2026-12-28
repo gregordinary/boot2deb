@@ -25,8 +25,8 @@ Four things are reported and not failed, because each needs a reader. An em dash
 Rule 16's "zero, or justified" and only a person judges the second half. `would`, `could`
 and `might` are the modals Rule 15 exempts inside explanatory prose. `should` is permitted
 in one sense, a recommendation with known exceptions, and each use is listed so a reader
-can check that sense. A mid-sentence `if` is Rule 28's condition-before-command, which reads
-the same as an embedded question. Each is reported with its line under `--soft`, because a
+can check that sense. An `if` or `when` after the instruction it governs is Rule 28's, and
+a script only guesses which sentences are instructions. Each is reported with its line under `--soft`, because a
 count with no location is a number a reader cannot act on.
 
 The voice mode (`--voice`) finds candidates for rules in Parts 1 to 5:
@@ -58,6 +58,15 @@ The reader-cost families find what passes every count and still costs the reader
 - A table row whose figures carry footnote marks
 - A column that repeats one figure
 - A section too long to scan
+
+The `register` family reads the pages that `voice.conversational` lists, and finds the ones
+that do not talk to their reader:
+
+- A page that never says "you"
+- A paragraph that says it in more than two sentences
+- A step that opens with it
+- "Where" standing in for "if"
+- "Alone" standing in for "only"
 
 The voice mode knows where a document's record is, from the profile's record zones, and
 holds the residue checks to the reading path alone. Each family runs as `hard`, `ratchet`,
@@ -240,6 +249,7 @@ FAMILIES = {
     "section_size": ("Rule 3", "a section too long to scan", "all"),
     "cell_size": ("Rule 3", "a table cell too long to scan", "all"),
     "ladder": ("Rule 6", "a table step whose ratio its own figures do not give", "all"),
+    "register": ("Rule 15", "a conversational page that does not talk to its reader", "path"),
 }
 MODES = ("hard", "ratchet", "report", "off")
 
@@ -266,6 +276,42 @@ SELF_ASSESSMENT = _rx([
     r"\bis the point\b", r"\bhonest(?:ly)?\b", r"\bthe real story\b", r"\bactually\b",
     r"\btruthfully\b",
 ], re.I)
+# Rule 15's register, for the pages `voice.conversational` lists. The reader is "you" about
+# once a paragraph, "if" says a condition, and "only" says a limit.
+YOU = re.compile(r"\byou(?:rs?|rself|rselves)?\b", re.I)
+YOU_SENTENCES = 2
+OPENS_WITH_YOU = re.compile(r"^\W*You\b")
+OPENS_WITH_WHERE = re.compile(r"^\W*Where\b(?!.*\?\W*$)")
+# "Let alone", "stands alone", "leave it alone" and "on its own" are other senses of the word.
+ALONE = re.compile(r"(?<!\blet )(?<!\bstand )(?<!\bstands )(?<!\bstood )\balone\b", re.I)
+LEFT_ALONE = re.compile(r"\b(?:leaves?|leaving|left)\b(?:\s+[\w'-]+){0,3}\s+alone\b", re.I)
+QUOTED = re.compile(r"\"[^\"]*\"")
+# Rule 28 wants the condition first in an instruction. A sentence is read as one when it opens
+# on one of these verbs or contains "must". A description can put its condition anywhere.
+INSTRUCTION = re.compile(
+    r"^\W*(?:Then |Next, |Now )?(?:Add|Allow|Append|Apply|Avoid|Build|Call|Change|Check|Choose|"
+    r"Close|Configure|Copy|Create|Delete|Disable|Do|Download|Drop|Edit|Enable|Exclude|Fix|"
+    r"Follow|Increase|Install|Keep|Leave|List|Lower|Make|Mark|Mount|Move|Name|Open|Pass|Pick|"
+    r"Program|Promote|Put|Raise|Re-?run|Read|Reduce|Remove|Rename|Replace|Restart|Run|Select|"
+    r"Set|Split|Start|State|Stop|Turn|Update|Use|Write)\b|\bmust\b"
+)
+CONDITION_AFTER = re.compile(r"[a-z,]\s+(?:if|when)\b")
+# "Check if the file exists" asks a question, and its "if" is not a condition on the step.
+EMBEDDED = re.compile(r"^\W*Check (?:if|when)\b")
+
+
+def late_conditions(sentence: str) -> list[str]:
+    """Each `if` or `when` that follows the instruction it governs, for Rule 28."""
+    if not INSTRUCTION.search(sentence) or EMBEDDED.match(sentence):
+        return []
+    return CONDITION_AFTER.findall(sentence)
+
+
+def limiting_alone(text: str) -> bool:
+    """Whether a text uses "alone" to mean "only"."""
+    return bool(ALONE.search(LEFT_ALONE.sub(" ", text)))
+
+
 # Rule 28: the project or its authors in the agent slot.
 AGENT = _rx([r"\bthis project(?:'s)?\b", r"\bwe\b", r"\bour\b", r"\bours\b"], re.I)
 # Rule 7: the generic half of process residue. A profile adds its own harness names.
@@ -690,17 +736,35 @@ class Config:
         )
 
 
+def section_under(text: str, heading: str) -> str | None:
+    """The text from one heading to the next at its level or above, or None without it.
+
+    A deeper heading divides the section and does not end it, so a table split under
+    sub-headings is read whole. A `#` line inside a fenced block is not a heading.
+    """
+    level = len(heading) - len(heading.lstrip("#"))
+    body: list[str] | None = None
+    fence = None
+    for line in text.splitlines():
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker:
+            fence = None if fence == marker.group(1)[0] else fence or marker.group(1)[0]
+        elif not fence:
+            if body is None and line.rstrip() == heading:
+                body = []
+                continue
+            if body is not None and re.match(r"#{1,%d}\s" % level, line):
+                break
+        if body is not None:
+            body.append(line)
+    return None if body is None else "\n".join(body)
+
+
 def profile_section(config: Config, heading: str) -> str | None:
     """The body of one profile section, or None when the profile or the heading is absent."""
     if not config.profile or not heading or not config.profile.is_file():
         return None
-    text = config.profile.read_text(encoding="utf-8")
-    parts = re.split(r"^" + re.escape(heading) + r"[ \t]*$", text, maxsplit=1, flags=re.M)
-    if len(parts) < 2:
-        return None
-    level = len(heading) - len(heading.lstrip("#"))
-    end = re.search(r"^#{1,%d}\s" % level, parts[1], flags=re.M)
-    return parts[1][: end.start()] if end else parts[1]
+    return section_under(config.profile.read_text(encoding="utf-8"), heading)
 
 
 class ProfileError(Exception):
@@ -812,6 +876,15 @@ def needle(answer: str) -> str:
     return suffixes(answer)[-1]
 
 
+def cited(answer: str) -> list[str]:
+    """The artifacts one answer names in code spans.
+
+    An absolute path is a place on the host, such as `/proc`, and the project has no file
+    to check it against.
+    """
+    return [c for c in re.findall(r"`([^`]+)`", answer) if not c.startswith("/")]
+
+
 def check_answers(config: Config) -> tuple[list[str], list[str]]:
     """Every answer the profile names, checked to still exist.
 
@@ -855,7 +928,7 @@ def check_answers(config: Config) -> tuple[list[str], list[str]]:
     missing: list[str] = []
     weak: list[str] = []
     for question, answer in rows:
-        for citation in re.findall(r"`([^`]+)`", answer):
+        for citation in cited(answer):
             matched, how = resolves(citation, haystack, config)
             if matched is None:
                 missing.append(
@@ -870,9 +943,25 @@ def check_answers(config: Config) -> tuple[list[str], list[str]]:
     return missing, weak
 
 
+NAME_CHARACTER = re.compile(r"[\w-]")
+
+
 def occurs(text: str, haystack: str) -> bool:
-    """Whether `text` appears in the corpus as a whole name rather than inside a longer one."""
-    return re.search(r"(?<![\w-])" + re.escape(text) + r"(?![\w-])", haystack) is not None
+    """Whether `text` appears in the corpus as a whole name rather than inside a longer one.
+
+    A plain search finds each place, and the characters on either side decide it. A pattern
+    that opens on a lookbehind is tried at every character, which takes minutes for a long
+    table over a large source tree.
+    """
+    start = haystack.find(text)
+    while start != -1:
+        end = start + len(text)
+        if not NAME_CHARACTER.match(haystack[max(start - 1, 0):start]) and not (
+            NAME_CHARACTER.match(haystack[end:end + 1])
+        ):
+            return True
+        start = haystack.find(text, start + 1)
+    return False
 
 
 def resolves(
@@ -900,7 +989,7 @@ def resolves(
 
 
 def read_table(path: Path, heading: str, columns: int, what: str) -> list[list[str]]:
-    """The rows of one table under one heading, as lists of cell text.
+    """The rows of every table under one heading, sub-headings included, as lists of cells.
 
     Two of the profile's sections are tables a script reads. Both are read the way a reader
     reads them, so what the gate holds and what a reviewer holds are one document. Either
@@ -911,13 +1000,13 @@ def read_table(path: Path, heading: str, columns: int, what: str) -> list[list[s
         return []
     if not path.is_file():
         raise ProfileError(f"{what} is configured and there is no file at {path}")
-    section = path.read_text(encoding="utf-8").split(heading, 1)
-    if len(section) < 2:
+    section = section_under(path.read_text(encoding="utf-8"), heading)
+    if section is None:
         raise ProfileError(
             f"{what} is configured and {path.name} has no heading matching {heading!r}"
         )
     rows: list[list[str]] = []
-    for line in section[1].split("\n#", 1)[0].splitlines():
+    for line in section.splitlines():
         line = line.strip()
         if not line.startswith("|") or set(line) <= set("| -:"):
             continue
@@ -2100,11 +2189,12 @@ def check(
                 f"{rel}:{block.locate(hit)}: Rule 15: `{hit.lower()}`, a recommendation "
                 f"with known exceptions only\n    {text[:140]}"
             )
-        for hit in re.findall(r"[a-z,]\s+(?:if|when)\b", prose):
-            soft["mid_if"].append(
-                f"{rel}:{block.locate(hit)}: Rule 28: mid-sentence `if`/`when`, or an "
-                f"embedded question\n    {text[:140]}"
-            )
+        for sentence in sentences:
+            for hit in late_conditions(sentence):
+                soft["mid_if"].append(
+                    f"{rel}:{block.locate(hit)}: Rule 28: an instruction with its "
+                    f"`if`/`when` after it\n    {sentence[:140]}"
+                )
 
         if block.is_item:
             body = re.sub(r"^\s*(?:\*\*|__)?", "", text)
@@ -3029,6 +3119,31 @@ def voice_check(
                 for hit in found:
                     add("first_paragraph", n, f"{family}: {hit}", raw)
 
+    # The register of a page the configuration calls conversational. A specimen in quotation
+    # marks is not the page speaking, so quoted text is out of it.
+    if source_line is None and any(
+        fnmatch(rel, g) for g in config.voice.get("conversational", [])
+    ):
+        addressed = False
+        for block in page_blocks:
+            if block.line in skip:
+                continue
+            spoken = QUOTED.sub('"quoted"', re.sub(r"`[^`]*`", CODE_STANDIN, block.text))
+            said = [s for s in split_sentences(spoken, names) if YOU.search(s)]
+            addressed = addressed or bool(YOU.search(spoken))
+            if len(said) > YOU_SENTENCES:
+                add("register", block.line, f"'you' in {len(said)} sentences of one paragraph",
+                    block.text)
+            if re.match(r"^\s*(?:>\s*)*\d+\.\s", lines[block.line - 1]) and OPENS_WITH_YOU.match(spoken):
+                add("register", block.line, "a step that opens with 'You'", block.text)
+            for sentence in split_sentences(spoken, names):
+                if OPENS_WITH_WHERE.match(sentence):
+                    add("register", block.line, "'Where' for 'if'", sentence)
+                if limiting_alone(sentence):
+                    add("register", block.line, "'alone' for 'only'", sentence)
+        if not addressed:
+            add("register", 1, "the page never says 'you'", rel)
+
     # A phrase that recurs down the page: refrain_words words in refrain_min or more paragraphs
     # of the reading path. A run of overlapping repeats with the same paragraphs is one finding.
     # A C header is not read down: each declaration's comment states its contract in full, as
@@ -3397,6 +3512,25 @@ def self_test(config: Config) -> int:
     if rows != [["floor, floors", "minimum", "noise floor"], ["`/(?-i:arms?)|cells?/`", "configuration", ""]]:
         failures.append(f"  the first table's rows: {rows}")
 
+    # A section runs through its sub-headings to the next heading at its own level, and a
+    # comment inside a fenced block ends nothing.
+    divided = "## A\n\n| q | a |\n\n### B\n\n```sh\n# note\n```\n\n| r | b |\n\n## C\n\n| s | c |\n"
+    got_rows = [l for l in (section_under(divided, "## A") or "").splitlines() if l.startswith("|")]
+    if got_rows != ["| q | a |", "| r | b |"]:
+        failures.append(f"  a section keeps its sub-headings' tables: {got_rows}")
+    if section_under(divided, "## D") is not None:
+        failures.append("  a heading the text lacks has no section")
+
+    # A name occurs whole, and a longer name that contains it is another name.
+    for text, haystack, want in (("read_all", "xattr::read_all(", True), ("read", "read_all re-read", False),
+                                 ("a.b", "axb", False), ("read", "unread read", True), ("end", "end", True)):
+        if occurs(text, haystack) != want:
+            failures.append(f"  {text!r} as a whole name in {haystack!r}: want {want}")
+
+    # An answer's code spans are the project's artifacts, except a path on the host.
+    if cited("`xattr::read_all`, through its `/proc` path") != ["xattr::read_all"]:
+        failures.append("  an absolute path in an answer is not a citation")
+
     # A glossary: two terms in a row, a missing source, and an order break are each found,
     # and an abbreviation's expansion does not count against the sentence budget.
     glossary = ("| Term | Definition | Source | Nearest |\n|---|---|---|---|\n"
@@ -3438,6 +3572,16 @@ def self_test(config: Config) -> int:
     # the nearest sentence that is fine.
     bench = Roles("CPU", "device", re.compile(r"\b(?:decod\w*|stream|tg\d+)\b", re.I))
     reader_cases = [
+        ("register", limiting_alone, "`--netstack` alone lets it connect.", True),
+        ("register", limiting_alone, "It stands alone, let alone on a page left alone.", False),
+        ("register", lambda s: bool(OPENS_WITH_WHERE.match(s)), "Where it cannot run, it stops.", True),
+        ("register", lambda s: bool(OPENS_WITH_WHERE.match(s)), "Where does the file go?", False),
+        ("register", lambda s: bool(OPENS_WITH_YOU.match(s)), "You install the tool.", True),
+        ("register", lambda s: bool(OPENS_WITH_YOU.match(s)), "Your path goes here.", False),
+        ("condition", lambda s: bool(late_conditions(s)), "Increase the timeout if the network is slow.", True),
+        ("condition", lambda s: bool(late_conditions(s)), "If the network is slow, increase the timeout.", False),
+        ("condition", lambda s: bool(late_conditions(s)), "The call fails when the network is slow.", False),
+        ("condition", lambda s: bool(late_conditions(s)), "Check if the network is slow.", False),
         ("contrast_and", lambda s: bool(CONTRAST_AND.search(s)),
          "Quantization saves RAM, and it does not speed prefill.", True),
         ("contrast_and", lambda s: bool(CONTRAST_AND.search(s)),
@@ -4028,7 +4172,7 @@ def self_test(config: Config) -> int:
         f"indented code over {len(indents)}, "
         f"block shapes over {len(shapes)}, exemption markers over {len(markers)}, "
         f"character references over {len(entities)}, nesting over {len(nested)}, "
-        f"the voice and reader-cost parsers over {11 + len(reader_cases) + len(ladder)}."
+        f"the voice and reader-cost parsers over {19 + len(reader_cases) + len(ladder)}."
     )
     return 0
 
@@ -4301,8 +4445,8 @@ def main() -> int:
         f"Reported and not failed: {totals['emdash']} em dashes (Rule 16, "
         f"zero or justified), {totals['loose_modal']} of would/could/might "
         f"(Rule 15 exempts a counterfactual), {totals['recommendation']} of should "
-        f"(Rule 15: a recommendation only), {totals['mid_if']} mid-sentence "
-        f"if/when (Rule 28 needs a reader).{where}"
+        f"(Rule 15: a recommendation only), {totals['mid_if']} instructions "
+        f"with a late if/when (Rule 28 needs a reader).{where}"
     )
     # A build log wants the surfaces that moved. The full listing is what a person working
     # through the ratchet reads, which is a different moment, so `--quiet` leaves it out.

@@ -46,7 +46,7 @@ and may not grow. Lower a count, or delete its line, once the prose moves.
 
 ## Where the vendored files come from
 
-The four vendored files are copied from the `style-kit` repository at commit `99fe2b5`.
+The four vendored files are copied from the `style-kit` repository at commit `207a042`.
 They are copied rather than referenced, because a fresh clone of boot2deb has no path to
 that repository. Change them upstream rather than here.
 
