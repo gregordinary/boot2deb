@@ -1,5 +1,5 @@
 //! Templated tree additions: the `{{image.<name>}}` substitution a `.tmpl`
-//! addition receives at press time, and the closed set of names it can draw on.
+//! addition receives at press time, and the closed set of values it can draw on.
 //!
 //! An addition is normally a byte-for-byte copy, which cannot express a file
 //! whose content depends on the image it is placed in. The values that matter there

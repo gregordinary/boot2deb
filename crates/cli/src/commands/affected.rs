@@ -150,7 +150,7 @@ fn run_since(root: &ConfigRoot, repo: &Path, rev: &str, json_out: bool) -> Resul
     Ok(())
 }
 
-/// `affected --claims`: each `validated` claim against the commit it names.
+/// `affected --claims`: each `validated` claim against the commit it records.
 fn run_claims(root: &ConfigRoot, repo: &Path, json_out: bool) -> Result<()> {
     struct ClaimRow {
         recipe: String,

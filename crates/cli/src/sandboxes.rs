@@ -143,9 +143,9 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
 }
 
 /// The archive keyring every bootstrap verifies its `Release` signatures against: the
-/// explicit `--keyring`, else the one `distro`'s layer names under `blobs/keyrings/`.
+/// explicit `--keyring`, else the one `distro`'s layer sets under `blobs/keyrings/`.
 ///
-/// A vendored keyring is additionally held to its fingerprint manifest. It decides whose
+/// A vendored keyring is also checked against its fingerprint manifest. It decides whose
 /// signatures a bootstrap accepts, and as a binary blob it is the one vendored file a
 /// reviewer cannot read. An explicit `--keyring` is the operator's own anchor, chosen
 /// deliberately, and is used as given.
@@ -200,8 +200,8 @@ pub(crate) fn host_archive(
 
 /// The keyring verifying [`host_archive`]'s: `keyring`, the build's own, when the
 /// build's distribution is its own host distribution, and otherwise the host
-/// distribution's vendored keyring, held to its fingerprint manifest ([`keyring`]). An
-/// explicit `--keyring` anchors the build's own archive alone.
+/// distribution's vendored keyring, checked against its fingerprint manifest
+/// ([`keyring`]). An explicit `--keyring` anchors the build's own archive alone.
 pub(crate) fn host_keyring(
     root: &ConfigRoot,
     build: &ResolvedBuild,

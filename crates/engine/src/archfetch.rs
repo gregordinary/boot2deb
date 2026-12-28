@@ -115,7 +115,7 @@ fn names_tls(request: &FetchRequest<'_>) -> bool {
 /// Fetches one `https://` body through `agent`.
 ///
 /// Free rather than a method on [`ArchiveFetch`] because a batch serves several at once
-/// from threads of its own, each holding `&ureq::Agent`, while [`Fetch::fetch`] holds
+/// from threads of its own, each with a `&ureq::Agent`, while [`Fetch::fetch`] takes
 /// `&mut self` and could hand out only one such borrow.
 fn fetch_tls(
     agent: &ureq::Agent,
@@ -159,7 +159,7 @@ fn fetch_tls(
 
 /// Serves a whole batch of `https://` jobs, [`TLS_AT_ONCE`] at a time.
 ///
-/// Answers are returned by position, as [`Fetch::fetch_all`] requires: a worker writes
+/// Results are returned by position, as [`Fetch::fetch_all`] requires: a worker writes
 /// into the slot handed out with the job it took, so no two ever hold the same one and
 /// the order jobs finish in does not reach the caller.
 fn fetch_all_tls(agent: &ureq::Agent, jobs: &mut [FetchJob<'_>]) -> Vec<Result<(), FetchError>> {
@@ -221,8 +221,8 @@ impl Fetch for ArchiveFetch {
     }
 
     fn fetch_all(&mut self, jobs: &mut [FetchJob<'_>]) -> Vec<Result<(), FetchError>> {
-        // An override answers every job in the slice — there is no way to call the
-        // default body it replaces — so each half's answers are scattered back to the
+        // An override serves every job in the slice — there is no way to call the
+        // default body it replaces — so each half's results are scattered back to the
         // positions its jobs came from, and a `None` left at the end is a partition that
         // lost one.
         let mut outcomes: Vec<Option<Result<(), FetchError>>> = jobs.iter().map(|_| None).collect();
@@ -250,8 +250,8 @@ impl Fetch for ArchiveFetch {
         let ArchiveFetch { plain, tls } = self;
         let (plain_outcomes, tls_outcomes) = if plain_batch.is_empty() || tls_batch.is_empty() {
             // A homogeneous batch is the common one, since a repository's packages sit
-            // together in the plan's order. It reaches the client that speaks for it
-            // whole, with no thread to hand an empty half to.
+            // together in the plan's order. It goes whole to the client that speaks
+            // for it, with no thread to hand an empty half to.
             (
                 plain.fetch_all(&mut plain_batch),
                 fetch_all_tls(tls, &mut tls_batch),
@@ -338,7 +338,7 @@ mod tests {
 
     /// The batch a build actually produces: the mirror's packages and a vendor
     /// repository's in one chunk. Partitioning serves them out of the order they were
-    /// asked for, and the caller reads the answers by position — so this pins that each
+    /// asked for, and the caller reads the results by position — so this pins that each
     /// one is placed at its own job's index, and that a body written by one half is not
     /// written into another job's sink.
     #[test]
@@ -382,7 +382,7 @@ mod tests {
     }
 
     /// More `https://` jobs than [`TLS_AT_ONCE`], so the batch is served by a pool of
-    /// workers rather than in a straight line: every job is still answered exactly once,
+    /// workers rather than in a straight line: every job is still served exactly once,
     /// which is what a slot handed out with its job provides.
     #[test]
     fn every_job_of_an_all_https_batch_is_answered() {
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(bodies[2], b"body 2");
     }
 
-    /// A content-coded body is refused before any of it reaches the sink, and the
+    /// A content-coded body is refused before any of it gets to the sink, and the
     /// request that drew it asked for the resource's own bytes.
     #[test]
     fn a_content_coded_body_is_refused_rather_than_written() {

@@ -63,7 +63,7 @@ const RECIPE_ONLY_AXES: &[(&str, &str)] = &[
 ///
 /// A green `resolve` reads as "this point is buildable", and for these axes it is
 /// not: `build` reads them from the config its lock was resolved against, so the way
-/// to build the point is to write it down. The note names the file and the keys, which
+/// to build the point is to write it down. The note gives the file and the keys, which
 /// is the whole answer — without it the user has to discover from the docs that the
 /// flags they just used do not exist on `build`.
 ///

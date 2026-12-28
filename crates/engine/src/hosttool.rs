@@ -94,7 +94,7 @@ pub(crate) fn require(tools: &[&str]) -> bool {
 /// packaging root needs unprivileged namespaces *and* a reachable mirror, and the only
 /// way to ask is to try — so the attempt itself becomes the gate, and this keeps its
 /// failure under the same rule: a dev host may skip, a CI job that claims the
-/// capability may not. `what` names the prerequisite in both messages.
+/// capability may not. `what` is the prerequisite in both messages.
 #[cfg(test)]
 pub(crate) fn require_ok<T, E: std::fmt::Display>(what: &str, outcome: Result<T, E>) -> Option<T> {
     match outcome {

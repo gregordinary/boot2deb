@@ -38,7 +38,7 @@ pub struct Package {
     /// `Depends` and `Pre-Depends` joined. Both are hard requirements, and neither can
     /// be unsatisfied in a usable root, so they are checked identically.
     pub depends: String,
-    /// The `Provides` field verbatim. These are the virtual names a dependency can use
+    /// The `Provides` field verbatim. A dependency can use these virtual names
     /// instead.
     pub provides: String,
 }
@@ -137,7 +137,7 @@ fn satisfied(
     }
 }
 
-/// Whether `have <rel> want` holds under dpkg version ordering.
+/// Whether `have <rel> want` is true under dpkg version ordering.
 ///
 /// An unrecognised relation is treated as unsatisfiable rather than as true: a
 /// dependency this cannot read is a dependency it must not silently pass.

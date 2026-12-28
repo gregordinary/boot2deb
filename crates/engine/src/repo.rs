@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn a_relative_repo_dir_still_yields_an_absolute_mirror_url() {
         // The work dir is whatever the caller passed `--work-dir`, and a relative one
-        // is ordinary for a build run from its own tree. A `file://` URL names an
+        // is ordinary for a build run from its own tree. A `file://` URL takes an
         // absolute path, so a relative repo dir has to be resolved before it can be
         // handed to the provisioner — otherwise the base is `file://build/…` and the
         // fetcher opens a path relative to whatever directory it happens to run in.

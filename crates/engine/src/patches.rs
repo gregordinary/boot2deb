@@ -300,7 +300,7 @@ mod tests {
         git_in(repo, &["commit", "-q", "-a", "-m", "change"]);
         git_in(repo, &["format-patch", "-1", "-o", out.to_str().unwrap()]);
         git_in(repo, &["reset", "--hard", &base]);
-        // format-patch names it 0001-change.patch.
+        // format-patch calls it 0001-change.patch.
         out.join("0001-change.patch")
     }
 

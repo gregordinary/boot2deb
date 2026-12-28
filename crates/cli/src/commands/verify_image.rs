@@ -12,9 +12,9 @@
 //! newest build did not write.
 //!
 //! The image is the one in the point's artifact inventory
-//! ([`boot2deb_core::inventory`]). That is the image stage's entry for the current lock, in the layout that stage
-//! laid out. The artifact is the one for the role that contains the rootfs: the whole disk,
-//! or a split build's rootfs image. Then it asks:
+//! ([`boot2deb_core::inventory`]). That is the image stage's entry for the current lock,
+//! in the layout that stage laid out. The artifact is the one for the role that contains
+//! the rootfs: the whole disk, or a split build's rootfs image. Then it asks:
 //!
 //!  1. **The artifact is the bytes the build recorded.** A file changed since ends the
 //!     report there, since everything below reads it. An image formatted from
@@ -45,8 +45,9 @@
 //!     removable-media path, and the DTB under the name u-boot loads it by.
 //! 10. A fitted `image_size` left the slack it asked for, by the superblock's count.
 //! 11. Under `rockchip-rkbin`, **the boot region contains the payloads the image stage
-//!     placed**. Each is read at its offset and compared with the digest the stage recorded for
-//!     the file it consumed. A split build's boot image is checked against the same record.
+//!     placed**. Each is read at its offset and compared with the digest the stage
+//!     recorded for the file it consumed. A split build's boot image is checked against
+//!     the same record.
 //! 12. **The rootfs contains exactly the files its manifest lists.** The rootfs partition
 //!     is walked where it sits and compared with the `<stem>.rootfs.uapi16` the build
 //!     wrote from the same filesystem, every field of every path.
@@ -87,7 +88,7 @@ struct Check {
     /// What was found — printed either way, because a passing check's *value* is what
     /// makes the report worth reading.
     detail: String,
-    /// Whether the invariant holds.
+    /// Whether the invariant is met.
     ok: bool,
 }
 
@@ -226,7 +227,8 @@ fn verify_point(
     let mut checks = vec![record_check];
 
     // The image, as the inventory records it: the image stage's entry for this lock, in
-    // the layout that stage laid out, and the artifact for the role that holds the rootfs.
+    // the layout that stage laid out, and the artifact for the role that contains the
+    // rootfs.
     let inventory = crate::inventory::load(&dir, &stem)?;
     let lock_sha256 = crate::inventory::lock_digest(root, reference.as_str())?;
     let entry = crate::inventory::current(
@@ -490,8 +492,9 @@ fn verify_point(
     //    only partitions marked bootable once any is marked, and only partition 1 when
     //    none is, and partition 1 is the seed. Nothing about a filesystem's contents says
     //    whether the bootloader will ever open it, so the attribute is its own check.
-    //    With a boot volume, the volume is found by its PARTUUID, held to the type the
-    //    firmware selects it by, and read back with what the firmware loads from it.
+    //    With a boot volume, the volume is found by its PARTUUID, checked against the
+    //    type the firmware selects it by, and read back with what the firmware loads from
+    //    it.
     match ib.boot_volume() {
         None => checks.push(Check {
             what: "rootfs bootable",
@@ -593,7 +596,7 @@ fn verify_point(
         });
     }
 
-    // 11. The boot region holds the bootloader the image stage placed, byte for byte:
+    // 11. The boot region contains the bootloader the image stage placed, byte for byte:
     //     each payload, at its offset, against the digest the stage recorded for the
     //     file it consumed. A split build's boot image is checked against the same record.
     if let Some(boot) = build.rkbin_boot() {
@@ -637,7 +640,7 @@ fn verify_point(
         }
     }
 
-    // 12. The files the rootfs holds are the files its manifest lists, down to every
+    // 12. The files in the rootfs are the files its manifest lists, down to every
     //     field. The manifest was written from this filesystem before it was placed, so
     //     any difference is a defect in the placement or the record, and nothing is set
     //     aside.
@@ -711,9 +714,9 @@ fn verify_point(
         checks.push(committed_check(&committed, host, &found));
     }
 
-    // 14. Every package the rootfs stage took into its local repository holds to the
-    //     package rules: the same check that admitted it, run again on the bytes that
-    //     are there now, each held first to the digest the rootfs stage recorded. A
+    // 14. Every package the rootfs stage took into its local repository follows the
+    //     package rules: the same check that accepted it, run again on the bytes that
+    //     are there now, each compared first with the digest the rootfs stage recorded. A
     //     build that compiles nothing took no package, and its every package came from
     //     the mirror.
     if build.compiles_from_source() {
@@ -734,7 +737,7 @@ fn verify_point(
 }
 
 /// The package check: every package the rootfs stage recorded among its inputs is the
-/// recorded bytes and holds to the package rules for `arch`. A rootfs that recorded no
+/// recorded bytes and follows the package rules for `arch`. A rootfs that recorded no
 /// package, in a build that compiles, fails it: a compiled kernel or bootloader that
 /// never reached the image's repository is what the check exists to catch.
 fn packages_check(
@@ -786,7 +789,7 @@ fn packages_check(
 }
 
 /// The boot-region check of one medium: each payload the image stage consumed, read at
-/// its offset for its recorded length, holds the recorded digest. `medium` names a split
+/// its offset for its recorded length, has the recorded digest. `medium` is a split
 /// build's boot image; `None` is the image itself.
 fn boot_region_check(
     raw: &RawImage,
@@ -942,7 +945,7 @@ fn found_outputs(
 ///
 /// Passes when the record has no entry for `host_arch`, with a detail that says so,
 /// because a record from one host says nothing about another's bytes. Otherwise it fails
-/// on any output that differs or is missing, and names the first few.
+/// on any output that differs or is missing, and lists the first few.
 fn committed_check(
     committed: &boot2deb_core::outputs::CommittedOutputs,
     host_arch: &str,

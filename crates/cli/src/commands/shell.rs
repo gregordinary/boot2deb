@@ -135,7 +135,7 @@ pub(crate) fn run(
     )?;
     // An ffmpeg session's layer resolves the userspace packages the ffmpeg stage
     // compiles against, so it takes the same set: the ones the userspace stage
-    // published for this lock, each held to its recorded digest.
+    // published for this lock, each checked against its recorded digest.
     let userspace_debs: Vec<PathBuf> = if stage == ShellStage::Ffmpeg {
         published_packages(
             &out_dir,
@@ -164,7 +164,7 @@ pub(crate) fn run(
             userspace: &userspace,
             // The cross root emits the target's objects → the compile is passed a
             // prefix; it *is* the target's architecture → there is none to pass. The
-            // same question `build` answers, answered the same way.
+            // same decision `build` makes, made the same way.
             cross_compile: (host_deb_arch != resolved.arch.debian_arch())
                 .then_some(resolved.cross_compile.as_str()),
         },
@@ -285,8 +285,8 @@ mod tests {
         assert!(ensure_build_has(&tfa, ShellStage::Tfa, "r").is_ok());
     }
 
-    /// Every value of the flag names a distinct engine stage, so no two `--stage`
-    /// choices land in one root by a mapping slip.
+    /// Every value of the flag is a distinct engine stage, so no two `--stage`
+    /// choices share one root by a mapping slip.
     #[test]
     fn every_stage_flag_names_a_distinct_root() {
         let stages = [

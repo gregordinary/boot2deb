@@ -14,7 +14,7 @@ use boot2deb_engine::sources;
 use serde_json::json;
 
 /// The rkbin commit a Rockchip bootloader's blobs are fetched at, as an axis to probe
-/// against the upstream its SoC layer names. Present only where the boot method
+/// against the upstream its SoC layer sets. Present only where the boot method
 /// consumes rkbin.
 ///
 /// It is probed here and nowhere else, which is why it is not one of the

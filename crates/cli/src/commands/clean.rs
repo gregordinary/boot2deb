@@ -120,7 +120,7 @@ fn pinned_commits(
 /// predicts them ([`predict`]), once for every selection
 /// of the SoC's optional userspace trees, since naming one moves every userspace key.
 /// Pinned mode only: a `--patches-path` co-dev build keys on a live checkout no lock
-/// names, so what it stored is reachable from no lock.
+/// pins, so what it stored is reachable from no lock.
 ///
 /// Returns the keys and how many locks were read for them, for the same reason
 /// [`pinned_commits`] reports its count.
@@ -231,8 +231,8 @@ fn unpinned_checkouts(store: &Path, pinned: &BTreeSet<String>) -> Vec<PathBuf> {
 /// The publication lock a provisioned rootfs at `path` has — `<path>.lock`, beside
 /// the tree rather than inside it.
 ///
-/// Named here because [`boot2deb_engine::sandbox::reclaim_tree`] removes it with the
-/// tree it belongs to, so a run that also names it as a target of its own has to know
+/// Listed here because [`boot2deb_engine::sandbox::reclaim_tree`] removes it with the
+/// tree it belongs to, so a run that also has it as a target of its own has to know
 /// it is already gone rather than never present.
 fn publication_lock(path: &Path) -> Option<PathBuf> {
     let mut name = path.file_name()?.to_os_string();
@@ -282,13 +282,13 @@ pub(crate) fn run(
             if args.sandbox {
                 targets.push((work_dir.join("sandbox"), PublicationLock::Keep));
             }
-            // Enumerated by the module that names these trees rather than reconstructed
+            // Enumerated by the module that creates these trees rather than reconstructed
             // here, so what is swept and what is spared cannot drift from how they are
-            // named. It answers with the trees that exist, which is why this extends
+            // named. It returns the trees that exist, which is why this extends
             // rather than pushes.
             //
             // The one selector whose targets are published rootfs trees, so the one
-            // that takes the lock beside each: it names those locks as targets of its
+            // that takes the lock beside each: it makes those locks targets of its
             // own too, which is what the `taken` bookkeeping below is for.
             if args.build_roots {
                 targets.extend(
@@ -300,9 +300,10 @@ pub(crate) fn run(
         }
     }
 
-    // Every root-scoped store holds published trees rather than being one — the kconfig
-    // cache holds a work dir with a provisioned cross root under it, the checkout caches
-    // hold git trees — so none of their `.lock` siblings is this removal's to take.
+    // Every root-scoped store contains published trees rather than being one — the
+    // kconfig cache has a work dir with a provisioned cross root under it, the checkout
+    // caches have git trees — so none of their `.lock` siblings is this removal's to
+    // take.
     if args.all_caches {
         targets.push((cache_dir(root), PublicationLock::Keep));
     }
@@ -354,7 +355,7 @@ pub(crate) fn run(
     let mut removed_any = false;
     // Every path an earlier removal in this run already took. A `PublicationLock::Take`
     // removal takes the `<tree>.lock` a published rootfs has, along with the tree —
-    // and `--build-roots`, the one selector that asks for that, names each such lock as
+    // and `--build-roots`, the one selector that asks for that, makes each such lock
     // a target in its own right. Reporting it "absent" would read as a target that was
     // never there, and would contradict the `--dry-run` line that listed it.
     let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
@@ -372,7 +373,7 @@ pub(crate) fn run(
         if args.dry_run {
             println!("  would remove {} ({size})", target.display());
         } else {
-            // `--build-roots` names the `.lock` and `.pkgs` files beside each tree as
+            // `--build-roots` lists the `.lock` and `.pkgs` files beside each tree as
             // well as the trees, and a base is only reusable with its manifest — so
             // leaving the files would leave a base that re-provisions anyway, having
             // spared nothing.
@@ -382,7 +383,8 @@ pub(crate) fn run(
             // leaves under every layer. `sweep_provisioned` reclaims the first through
             // the id-map whose uids own it; `reclaim_tree` then removes what is left by the
             // same route, which is what makes `clean` proof against both. The kconfig
-            // scratch needs exactly this: each work dir holds a provisioned cross root.
+            // scratch needs exactly this: each work dir contains a provisioned cross
+            // root.
             boot2deb_engine::rootfs::sweep_provisioned(target);
             boot2deb_engine::sandbox::reclaim_tree(target, *lock)
                 .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
@@ -707,7 +709,7 @@ mod tests {
     #[test]
     fn verify_trees_reads_past_the_solved_package_manifests() {
         // A `<recipe>.pkgs.lock` sits beside the lock it belongs to and shares the
-        // extension, but holds `name version arch sha256` lines rather than TOML. Read
+        // extension, but contains `name version arch sha256` lines rather than TOML. Read
         // as a lock it is a parse error, which under the abort rule would make the
         // sweep a no-op on every real config tree.
         let pinned = "a".repeat(40);
@@ -871,7 +873,7 @@ mod tests {
             publication_lock(Path::new("/w/sandbox/build-arm64-forky-abc")),
             Some(PathBuf::from("/w/sandbox/build-arm64-forky-abc.lock"))
         );
-        // A path with no final component names no tree, so it has no lock.
+        // A path with no final component is no tree, so it has no lock.
         assert_eq!(publication_lock(Path::new("/")), None);
     }
 

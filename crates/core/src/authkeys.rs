@@ -86,8 +86,8 @@ pub fn check_authorized_key(entry: &str) -> Result<(), &'static str> {
         return Err("expected '<type> <base64-key> [comment]'");
     }
     if !KEY_TYPES.contains(&key_type) {
-        // An options prefix with a key after it reaches this branch, since the first field is
-        // then the options rather than a type.
+        // An options prefix with a key after it gets to this branch, since the first
+        // field is then the options rather than a type.
         return Err(
             "unknown key type — expected one of ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521, \
              or their sk- security-key forms (an options prefix is not accepted)",
@@ -102,7 +102,7 @@ pub fn check_authorized_key(entry: &str) -> Result<(), &'static str> {
             Err("key blob does not match its type name — the value looks truncated or re-wrapped")
         }
         Some(_) => match comment {
-            // The comment reaches no shell (the build writes the file with a quoted
+            // The comment is passed to no shell (the build writes the file with a quoted
             // heredoc), so it only has to be printable and single-line.
             Some(c) if c.chars().any(|ch| ch.is_control()) => {
                 Err("comment contains a control character")
@@ -123,7 +123,7 @@ fn embedded_type(decoded: &[u8]) -> Option<&[u8]> {
     let (len, rest) = decoded.split_at_checked(4)?;
     let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
     // The longest name in KEY_TYPES is 34 bytes; a length beyond that is not one of
-    // ours regardless of what the rest of the buffer holds.
+    // ours regardless of what the rest of the buffer contains.
     if len == 0 || len > 64 {
         return None;
     }
@@ -206,7 +206,7 @@ mod tests {
         let why = check_authorized_key(&format!("restrict {ED25519}"))
             .expect_err("options prefixes are refused");
         assert!(why.contains("options prefix"), "got: {why}");
-        // A one-field options line names the same cause.
+        // A one-field options line gives the same cause.
         let why = check_authorized_key("command=\"/bin/true\"").expect_err("refused");
         assert!(why.contains("options prefix"), "got: {why}");
     }

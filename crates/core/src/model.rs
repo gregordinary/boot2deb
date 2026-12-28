@@ -4304,7 +4304,7 @@ impl std::fmt::Display for Caveat {
     /// `(recipe) …`.
     ///
     /// The prefix is the whole reason the scope is recorded: "the chip cannot" and
-    /// "this board does not" are different answers to "would another board do it",
+    /// "this board does not" are different replies to "would another board do it",
     /// and a bare list of sentences makes the reader guess which they are reading.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "({}) {}", self.scope.as_str(), self.text)

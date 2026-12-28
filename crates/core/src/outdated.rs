@@ -188,7 +188,7 @@ fn compare_tag(reference: &str, tags: &BTreeMap<String, String>) -> Upgrade {
     };
     let shape = TagShape::of(reference);
     // A release pin is never offered a prerelease: an `-rc` is not an upgrade, it is
-    // a different question. A pin that is *itself* a prerelease has already answered
+    // a different question. A pin that is *itself* a prerelease has already decided
     // that question, so its own line stays comparable.
     let want_pre = !pinned.pre.is_empty();
     let newer: Vec<Candidate<Version>> = tags
@@ -213,7 +213,7 @@ fn compare_tag(reference: &str, tags: &BTreeMap<String, String>) -> Upgrade {
 struct Candidate<K> {
     /// What orders it against the other candidates.
     key: K,
-    /// How upstream spells it.
+    /// How upstream writes it.
     name: String,
     /// The commit it resolves to, where upstream is a git repository.
     commit: Option<String>,
@@ -331,7 +331,7 @@ impl Ord for DebVersion {
 }
 
 /// The `(package, version, architecture)` a pool file name `<package>_<version>_<arch>.deb`
-/// spells, with any percent-encoding a directory index applied undone.
+/// contains, with any percent-encoding a directory index applied undone.
 fn split_deb_name(name: &str) -> Option<(String, String, String)> {
     let name = percent_decode(name);
     let stem = name.strip_suffix(".deb")?;
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_stable_pin_reports_its_own_line_and_the_newest_release() {
-        // The two answers an operator wants are different: the conservative bump
+        // The two results an operator wants are different: the conservative bump
         // stays in 7.1.y, and the newest upstream release is a line change that
         // needs the patch series re-checked. Reporting only one of them either
         // hides the safe move or hides the real state of upstream.
@@ -619,8 +619,8 @@ mod tests {
 
     #[test]
     fn an_ffmpeg_pin_reports_its_point_release_line() {
-        // FFmpeg spells releases `nX.Y.Z`, has `-dev` tags on master, and keeps
-        // the request-API fork's branches in other repos. The line answer is the
+        // FFmpeg writes releases `nX.Y.Z`, has `-dev` tags on master, and keeps
+        // the request-API fork's branches in other repos. The in-line result is the
         // point release a graft written against 8.1 can take; the newest release
         // is a generation change it cannot take unreviewed.
         let refs = vec![
@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(latest.count, 1, "neither lts- nor -rc tags are candidates");
 
         // An LTS pin is never offered a feature release, the reverse of the rule
-        // above. Its `lts-` spelling names no version the survey orders, so it says
+        // above. Its `lts-` spelling contains no version the survey orders, so it says
         // so rather than guess.
         assert!(matches!(
             compare("lts-v2.14.14", &sha('d'), &advert(&refs)),

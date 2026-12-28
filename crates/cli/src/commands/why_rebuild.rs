@@ -38,7 +38,7 @@ pub(crate) struct PredictOptions {
 ///
 /// The one place a prediction is assembled. `why-rebuild` explains its answer, and
 /// `clean --artifacts` reads the store keys off it to decide which entries some lock
-/// still reaches. Both therefore ask exactly the question a `build` asks, under the
+/// still uses. Both therefore ask exactly the question a `build` asks, under the
 /// same environment it composes.
 ///
 /// # Errors
@@ -108,10 +108,10 @@ pub(crate) fn predict(
 /// Every root's identity is *derived* from the arch, suite and mirror list rather
 /// than probed, so the prediction needs nothing provisioned and stays offline. The
 /// only probe left is the `qemu-user` interpreter, which is a read of the kernel's
-/// binfmt registration and a digest of the file it names — no network.
+/// binfmt registration and a digest of the file it points to — no network.
 fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
     let pf = boot2deb_engine::preflight(build.arch);
-    // An unmodelled host arch names no root, so it derives no identity; the prediction
+    // An unmodelled host arch has no root, so it derives no identity; the prediction
     // then reports rebuilds it cannot rule out, which is the fail-safe direction, and
     // the build itself refuses such a host outright.
     let host_deb_arch = pf.host.debian_arch();

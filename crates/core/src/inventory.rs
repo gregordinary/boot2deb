@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(kept.containers(ArtifactRole::Combined).count(), 1);
     }
 
-    /// An entry is current for the lock it names and no other, and the refusal names
+    /// An entry is current for the lock it records and no other, and the refusal gives
     /// the stage to run again.
     #[test]
     fn an_entry_belongs_to_the_lock_it_was_built_under() {

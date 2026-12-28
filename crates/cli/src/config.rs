@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Every lookup here fails with a message for the operator, not a type the caller
 /// matches on — a missing fragment or an unvendored keyring is a config mistake to
 /// print, not a variant to branch on. Shadows the prelude `Result`; [`resolve`], which
-/// returns a [`ConfigError`](boot2deb_core::ConfigError) callers do inspect, spells out
+/// returns a [`ConfigError`](boot2deb_core::ConfigError) callers do inspect, writes out
 /// `std::result::Result`.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -46,7 +46,7 @@ pub(crate) fn ensure_config_root(root: &ConfigRoot) -> Result<()> {
 }
 
 /// Fold a positional recipe argument and any `--feature` flags into one
-/// [`BuildPoint`], whose [reference](BuildPoint::reference) names every path the
+/// [`BuildPoint`], whose [reference](BuildPoint::reference) is in every path the
 /// build derives.
 ///
 /// The two spellings are equivalent — `build turing-rk1/forky --feature jellyfin` and
@@ -80,7 +80,7 @@ pub(crate) fn resolve(
 ) -> std::result::Result<ResolvedBuild, boot2deb_core::ConfigError> {
     let is_recipe = root.list_recipes()?.iter().any(|n| n == target);
     // A `/` is unambiguously a recipe reference — devices are flat — so route a
-    // slashed target to recipe resolution even when it names no recipe: a "recipe not
+    // slashed target to recipe resolution even when it matches no recipe: a "recipe not
     // found" error reads better than device validation rejecting the separator.
     if is_recipe || target.contains('/') {
         // A bare name that is both a recipe and a device resolves as the recipe;
@@ -275,7 +275,7 @@ pub(crate) fn lock_files(root: &ConfigRoot) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-/// Make every config lookup a `build` of `reference` makes, discarding the answers.
+/// Make every config lookup a `build` of `reference` makes, discarding the results.
 ///
 /// Run between [`ConfigRoot::record_probes`] and [`ConfigRoot::take_probes`], this is
 /// what yields the files and directories that build reads from the config tree, and so
@@ -311,7 +311,7 @@ pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
         format!("blobs/keyrings/{}", build.host_distro.keyring),
         false,
     )?;
-    // The rootfs stage's lookups, which a bootloader-only build never reaches.
+    // The rootfs stage's lookups, which a bootloader-only build never makes.
     if build.produces_image() {
         overlay_dirs(root, &build, OverlayStage::PreInstall);
         overlay_dirs(root, &build, OverlayStage::Customize);
@@ -447,7 +447,7 @@ pub(crate) fn kmod_local_patches(
 /// describes, and the one it points an operator at cannot drift apart.
 const KEYRING_DIR: &str = "blobs/keyrings";
 
-/// Resolve one apt source's `signed_by` to the vendored keyring it names, or `None`
+/// Resolve one apt source's `signed_by` to the vendored keyring it refers to, or `None`
 /// if no root along the config search path ships it.
 ///
 /// The value is a bare file name by construction — resolution rejects a separator or
@@ -492,8 +492,8 @@ pub(crate) fn apt_source_keyring(root: &ConfigRoot, signed_by: &str) -> Result<O
 /// directory ([`apt_source_keyring`]), or does not match its fingerprint manifest:
 /// the repo is verified during the rootfs solve, not trusted blindly, so its key is a
 /// build-host prerequisite like the Debian archive keyring — and the key itself is
-/// held to the fingerprints a human vetted, so a swapped blob cannot quietly become a
-/// trust anchor. Called from [`preflight_config`] as the early gate and from the
+/// checked against the fingerprints a human vetted, so a swapped blob cannot quietly
+/// become a trust anchor. Called from [`preflight_config`] as the early gate and from the
 /// rootfs stage for the paths it actually mounts.
 pub(crate) fn apt_source_keyrings<'a>(
     root: &ConfigRoot,
@@ -676,7 +676,7 @@ pub(crate) fn patches_cache(root: &ConfigRoot) -> PathBuf {
 }
 
 /// `verify-config`'s scratch tree (`<root>/cache/kconfig`), one work dir per recipe
-/// slug. Pure scratch — each holds a provisioned cross root and an out-of-tree kbuild
+/// slug. Pure scratch — each contains a provisioned cross root and an out-of-tree kbuild
 /// output dir, both re-created on the next run — which is why `clean --kconfig`
 /// removes the whole tree rather than pruning within it.
 ///
@@ -710,7 +710,7 @@ pub(crate) fn fetch_verify_tree(
 /// build-host cache under the config root, shared by `update` (which fills it) and
 /// `build` (which reads it). It sits outside any recipe work dir, so cleaning one leaves
 /// it intact — the build no longer depends on the source staying put. `clean
-/// --all-caches` is the only selector that reaches it.
+/// --all-caches` is the only selector that removes it.
 pub(crate) fn extra_debs_store(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("extra-debs")
 }
@@ -836,7 +836,7 @@ pub(crate) fn source_axes<'a>(
         });
     }
     // The GPU firmware a Raspberry Pi boots from, pinned at a release tag of the
-    // repository its SoC layer names.
+    // repository its SoC layer sets.
     if let (Some(boot), Some(pin)) = (build.boot.rpi_firmware(), &lock.gpu_firmware) {
         axes.push(SourceAxis {
             name: GPU_FIRMWARE_AXIS.into(),
@@ -963,7 +963,7 @@ mod tests {
 
     /// Every committed lock is exactly what `update` writes for its pins, and so is
     /// every app's NuGet sidecar beside one. Both files say "do not hand-edit", and this
-    /// is what holds them to that: a hand edit, or a file left in a shape the format no
+    /// is what enforces that: a hand edit, or a file left in a shape the format no
     /// longer has, fails here rather than at the next build.
     #[test]
     fn every_committed_lock_is_in_the_form_update_writes() {
@@ -1010,7 +1010,7 @@ mod tests {
     /// Every committed lock that compiles a kernel records the configuration its recipe
     /// has now. `build` refuses a lock that does not, so a fragment or board DT source
     /// edited without re-running `update` fails here, in the change that made it,
-    /// rather than at the next build of each recipe it reaches.
+    /// rather than at the next build of each recipe it affects.
     #[test]
     fn every_kernel_lock_records_its_recipes_kernel_configuration() {
         let root = repo_root();
@@ -1167,7 +1167,7 @@ mod tests {
         );
     }
 
-    /// Resolution holds `signed_by` to a bare file name, so the string cannot aim the
+    /// Resolution limits `signed_by` to a bare file name, so the string cannot aim the
     /// lookup out of `blobs/keyrings/`. A symlink can, and that is the half checked
     /// here: a link inside the keyring directory pointing at a host file is refused
     /// rather than silently becoming the trust anchor a third-party repo is verified
@@ -1301,7 +1301,7 @@ mod tests {
         let sink = |_: boot2deb_engine::Event| {};
 
         // Both URLs are local paths that do not exist, so the clone fails without
-        // touching the network — and names the URL it tried.
+        // touching the network — and gives the URL it tried.
         let pinned = tmp.path().join("pinned-repo.git");
         let pin = patches_pin(&pinned.display().to_string());
         let err = resolve_patches_source(None, None, &pin, &root, &sink)
@@ -1399,7 +1399,7 @@ mod tests {
     }
 
     /// A Raspberry Pi's GPU firmware is an axis at the release and commit its lock
-    /// pins, against the repository its SoC layer names. No other boot method has one.
+    /// pins, against the repository its SoC layer sets. No other boot method has one.
     #[test]
     fn the_gpu_firmware_is_a_source_axis_of_an_rpi_firmware_build() {
         let root = repo_root();
@@ -1452,7 +1452,7 @@ mod tests {
 
     /// The distro's tree is the tree of the distribution the suite resolved to, and it
     /// stacks between the base and the hardware. Debian's dhcpcd needs a resolv.conf
-    /// that Ubuntu's systemd-resolved owns as a symlink, so either tree on the other
+    /// that Ubuntu's systemd-resolved manages as a symlink, so either tree on the other
     /// distribution would break its name resolution.
     #[test]
     fn the_suite_picks_the_distro_overlay_tree() {
@@ -1475,7 +1475,7 @@ mod tests {
         assert!(!dirs.iter().any(|d| d.ends_with("distros/ubuntu/overlay")));
 
         // An Ubuntu suite takes Ubuntu's tree instead. A variant board serves resolute
-        // here, so the assertion reaches the shipped tree through real resolution.
+        // here, so the assertion gets to the shipped tree through real resolution.
         let overlay = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(overlay.path().join("devices")).unwrap();
         std::fs::write(
@@ -1572,7 +1572,7 @@ mod tests {
         );
 
         // Both halves, because either alone is inert: the drop-in only orders a file
-        // that has to exist, and the file is only read because the drop-in names it.
+        // that has to exist, and the file is only read because the drop-in points to it.
         let dropin = tree.join("etc/systemd/system/jellyfin.service.d/no-bundled-ffmpeg.conf");
         let env = tree.join("etc/default/jellyfin-encoder");
         let dropin_text = std::fs::read_to_string(&dropin).expect("the drop-in is a real file");
@@ -1873,7 +1873,7 @@ mod tests {
     #[test]
     fn a_variant_reference_resolves_the_recipes_axes_with_its_own_features() {
         // The point of the whole mechanism: everything but the feature list comes from
-        // the recipe, so a variant cannot drift from the board it names.
+        // the recipe, so a variant cannot drift from the board it is for.
         let root = repo_root();
         let recipe = resolve_recipe(&root, "h96-max-m9/forky", &Overrides::default()).unwrap();
         let variant = resolve_recipe(
@@ -1893,7 +1893,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["media-accel-v4l2"]
         );
-        // And the feature reaches the kernel, which is what makes a variant more than
+        // And the feature changes the kernel, which is what makes a variant more than
         // a package list — the RGA series is on the variant and not on the recipe.
         fn series(b: &ResolvedBuild) -> Vec<&str> {
             image_of(b)
@@ -1996,7 +1996,7 @@ mod tests {
             out,
             vec![("display".to_string(), ">=2026.01, <2027.01".to_string())]
         );
-        // The same series against a kernel tag answers the kernel question instead.
+        // The same series against a kernel tag is about the kernel instead.
         let out = series_outside_envelope(dir.path(), &names, Scope::Kernel, "v7.3").unwrap();
         assert_eq!(
             out,

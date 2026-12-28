@@ -134,7 +134,7 @@ mod tests {
     fn leap_years_and_the_epoch_land_on_the_right_day() {
         assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
         // 2000-02-29: a leap year by the 400-rule, the case a naive conversion gets
-        // wrong and a test that only checks a recent date never reaches.
+        // wrong and a test that only checks a recent date never covers.
         assert_eq!(format_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         // 2100 is *not* a leap year by the 100-rule.
         assert_eq!(format_rfc3339(4_107_542_400), "2100-03-01T00:00:00Z");

@@ -223,7 +223,7 @@ impl TreeRekey {
                 ));
             }
             Some(Loader::Efi) => {
-                // update-grub names the root partition on each boot entry's command line
+                // update-grub writes the root partition on each boot entry's command line
                 // and the root filesystem in the search that finds /boot, so both
                 // identifiers move, every time either appears.
                 let roots = rewrite_text(entries, GRUB_CFG, &old, &new, Occurrences::AtLeastOnce)?;
@@ -689,7 +689,7 @@ mod tests {
             ),
         ];
         assert!(rekey.apply(&mut no_esp).is_err());
-        // The check names a leftover ESP PARTUUID like any other identifier.
+        // The check reports a leftover ESP PARTUUID like any other identifier.
         let left = vec![file(
             "/etc/site.conf",
             &hyphenated(built.boot_volume_partuuid),

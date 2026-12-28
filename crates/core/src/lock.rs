@@ -1353,7 +1353,7 @@ mod tests {
             carried(&|l| l.kernel.as_mut().unwrap().id = "other".into()),
             1
         );
-        // A lock that compiles no kernel has no revision to carry.
+        // A lock that compiles no kernel has no revision to keep.
         let mut none = base_lock();
         none.kernel = None;
         none.carry_kernel_revision(&prev);
@@ -1508,7 +1508,7 @@ mod tests {
             1
         );
 
-        // A lock that builds no u-boot has no revision to carry, and a lock that gains
+        // A lock that builds no u-boot has no revision to keep, and a lock that gains
         // a u-boot starts it at 1.
         let mut none = rkbin.clone();
         none.uboot = None;

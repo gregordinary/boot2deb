@@ -33,8 +33,9 @@ pub(crate) struct Cli {
     /// Machine-readable output. `list-*`, `resolve`, `doctor`, the `verify-*` commands,
     /// `diff`, `size`, `outdated`, `affected` and `why-rebuild` print a JSON document.
     /// `build` and `reproduce` stream NDJSON events (one JSON object per line, tagged by
-    /// its `event` field, artifacts included) instead of the human rendering. A command with no machine form rejects the flag rather than ignoring
-    /// it. Errors still go to stderr as text.
+    /// its `event` field, artifacts included) instead of the human rendering. A command
+    /// with no machine form rejects the flag rather than ignoring it. Errors still go to
+    /// stderr as text.
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
@@ -261,8 +262,8 @@ pub(crate) enum Command {
         /// Report only these sections (repeatable). Default: all of them.
         #[arg(long = "section", value_enum)]
         sections: Vec<commands::diff::SectionArg>,
-        /// `patches` checkout to resolve a moved patches commit into the files that changed.
-        /// Default: the config root's sibling `../patches`.
+        /// `patches` checkout to resolve a moved patches commit into the files that
+        /// changed. Default: the config root's sibling `../patches`.
         #[arg(long)]
         patches_path: Option<PathBuf>,
     },
@@ -662,8 +663,8 @@ pub(crate) struct BuildArgs {
     pub(crate) save_manifest: bool,
     /// After a whole build, record the sha256 of every output it wrote as this lock's
     /// committed outputs, `recipes/<recipe>.outputs`, under this build host's
-    /// architecture. `verify-image` then compares a later build of the lock with those bytes.
-    /// Outputs that contain the per-image password are left out.
+    /// architecture. `verify-image` then compares a later build of the lock with those
+    /// bytes. Outputs that contain the per-image password are left out.
     #[arg(long)]
     pub(crate) save_outputs: bool,
     /// Downgrade a solved-manifest drift from the committed pin to a warning instead

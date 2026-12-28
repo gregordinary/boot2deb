@@ -45,7 +45,7 @@ impl Timeline {
     /// manifest records them.
     ///
     /// The durations stay out: a wall clock is not reproducible, which is why nothing
-    /// else here reaches that document. *Where a step's outputs came from* is not a
+    /// else here goes into that document. *Where a step's outputs came from* is not a
     /// timing fact at all — it is what this run did or did not build, and no other
     /// record contains it.
     pub(crate) fn restored_nodes(&self) -> Vec<boot2deb_core::provenance::RestoredNode> {

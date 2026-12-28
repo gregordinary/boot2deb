@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn the_same_name_at_two_architectures_is_two_packages() {
-        // A multi-arch set holds both at once, so matching on the name alone would
+        // A multi-arch set contains both at once, so matching on the name alone would
         // report a spurious move between them.
         let before = [
             pkg("libc6", "1.0", "arm64", "aaaa"),

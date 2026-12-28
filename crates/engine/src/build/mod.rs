@@ -618,8 +618,8 @@ fn fetch_commit_inner(
     run(init, "git", &format!("init {}", dir.display()), step)?;
 
     // Fetch the *exact* locked commit first: a shallow fetch of the reference only
-    // gets its current tip, so once upstream moves past the pin the ref no longer
-    // reaches the locked commit. A shallow fetch-by-sha works for a local
+    // gets its current tip, so once upstream moves past the pin the ref's history no longer
+    // includes the locked commit. A shallow fetch-by-sha works for a local
     // source, an advertised ref tip, or a server honoring SHA1-in-want.
     if try_fetch_commit(dir, &resolved, commit) {
         let mut checkout = crate::git::command(None);
@@ -984,8 +984,8 @@ fn clone_pinned_inner(spec: &ClonePinned, step: &Step) -> Result<usize, EngineEr
             // The build reads only the lock: a clone that resolves to a different
             // commit is a hard error, not a silently different tree. Normalize
             // the expected side like the `Fetch` arm does, so both arms accept
-            // the same pin spellings (an uppercase-hex hand edit names the same
-            // object git prints in lowercase).
+            // the same pin spellings (an uppercase-hex hand edit is the same
+            // object that git prints in lowercase).
             let head = git::rev_parse_head(spec.tree)?;
             let expected = boot2deb_core::sources::normalize_ref(spec.commit);
             if head != expected {
@@ -1440,8 +1440,8 @@ fn stage_artifact(out_dir: &Path, src: &Path) -> Result<PathBuf, EngineError> {
 /// Copy `src` into `out_dir` (created if needed) as `file_name`, returning the
 /// destination path.
 ///
-/// The published name is separate from the source's because the two answer different
-/// questions: a build tree names a file for what it *is* (`idbloader.img`), while the
+/// The published name is separate from the source's because the two serve different
+/// purposes: a build tree calls a file by what it *is* (`idbloader.img`), while the
 /// output dir calls it by the build point it belongs to
 /// ([`BuildPoint::artifact_stem`](boot2deb_core::buildpoint::BuildPoint::artifact_stem)),
 /// so several recipes can share one `--out-dir` without overwriting each other. The
@@ -1627,7 +1627,7 @@ pub(crate) fn normalize_data_tree(root: &Path) -> Result<(), EngineError> {
 /// `.deb`, in [`natural_version_cmp`] order. Pure, so the artifact selection is testable
 /// without a build.
 ///
-/// The names it chooses among hold **one** version per prefix: a stage directory, which
+/// The names it chooses among have **one** version per prefix: a stage directory, which
 /// [`purge_stage_debs`] clears of the prefix before the compile writes into it, or the
 /// packages one stage published. So the ordering breaks a tie that should not arise
 /// rather than choosing between real candidates. That matters
@@ -1866,7 +1866,7 @@ mod tests {
         // fallback fetches every ref but still cannot reach it, and the reachability
         // probe turns that into a clear CommitUnreachable rather than a cryptic
         // "reference is not a tree" from checkout. Modelled with a real repo the
-        // fetch reaches but that lacks the requested (bogus) commit.
+        // fetch can read but that lacks the requested (bogus) commit.
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
@@ -2195,7 +2195,7 @@ mod tests {
     fn shallow_clone_accepts_an_uppercase_hex_pin() {
         // Both clone arms must accept the same pin spellings: the Fetch arm
         // normalizes the expected commit before comparing, so the Shallow arm's
-        // check has to as well — an uppercase-hex hand edit names the same object.
+        // check has to as well — an uppercase-hex hand edit is the same object.
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
         std::fs::create_dir_all(&origin).unwrap();
@@ -2298,8 +2298,8 @@ mod tests {
         // Matching pin on a clean tree: OK.
         verify_patches_pin(repo, &head, false, &step).unwrap();
 
-        // A pin the checkout does not hold hard-errors, naming the expectation;
-        // the relationship is undeterminable, so the remedy spells out both paths.
+        // A pin the checkout does not contain hard-errors, giving the expectation;
+        // the relationship is undeterminable, so the remedy describes both paths.
         let other = "0000000000000000000000000000000000000000";
         let err = verify_patches_pin(repo, other, false, &step).unwrap_err();
         match &err {

@@ -91,7 +91,7 @@ impl NugetPackage {
     }
 
     /// Why this entry cannot be a pin, or `None` when it can. The id and version
-    /// become path components and URL segments, so they are held to the characters
+    /// become path components and URL segments, so they are limited to the characters
     /// NuGet itself allows, lowercase.
     fn defect(&self) -> Option<String> {
         let id_ok = self

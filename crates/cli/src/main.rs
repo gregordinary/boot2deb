@@ -28,8 +28,9 @@
 //!
 //! This module is the entry point only. It parses the argument tree
 //! ([`crate::args`]), composes the config root, and dispatches to the handler in
-//! [`crate::commands`] that implements each subcommand. Every error surfaces here once, as the process's exit code —
-//! with one exception, `shell`, whose result is a command's own exit status.
+//! [`crate::commands`] that implements each subcommand. Every error surfaces here once,
+//! as the process's exit code — with one exception, `shell`, whose result is a command's
+//! own exit status.
 
 mod args;
 mod artifacts;
@@ -56,7 +57,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     // Before anything creates a file: the umask is a process attribute, so it is the
-    // one build-host setting that reaches the image through no environment variable at
+    // one build-host setting that affects the image through no environment variable at
     // all. Declared here rather than inherited.
     boot2deb_engine::build::declare_umask();
     let cli = Cli::parse();
@@ -116,9 +117,9 @@ fn run(
     // structural check up front replaces that cascade. `patch import` is exempt
     // because it does not read the config root: it operates on the patches repo, and
     // its recipe hint degrades gracefully, and `cli-reference`/`completions`/`man`
-    // render the command tree, which is compiled in. A bare `doctor` is *not* exempt — it verifies the
-    // vendored trust anchors, so a missing root is a real answer it cannot give
-    // rather than a check it can skip.
+    // render the command tree, which is compiled in. A bare `doctor` is *not* exempt — it
+    // verifies the vendored trust anchors, so a missing root is a real answer it cannot
+    // give rather than a check it can skip.
     if !matches!(
         command,
         Command::Patch { .. }

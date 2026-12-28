@@ -100,7 +100,7 @@ pub fn restore_cache_tree(
         "{what}: cached checkout at {} was left unclean by an earlier run — restoring it",
         short(commit)
     ));
-    // Ignore the abort's result: it also answers "false" when there was nothing to
+    // Ignore the abort's result: it also returns "false" when there was nothing to
     // abort, so the cleanliness check below is the real verdict.
     crate::git::am_abort(tree);
     crate::git::reset_hard(tree, commit)?;

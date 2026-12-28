@@ -250,8 +250,8 @@ mod tests {
         assert_eq!(identity, format!("sha256:{}", qemu.sha256));
         assert_eq!(qemu.sha256.len(), 64, "lowercase hex sha256");
         assert!(qemu.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-        // The recorded path is the one the kernel holds — the wrapper, on the common
-        // Debian layout — and the digest is of the file `open` reaches through it.
+        // The recorded path is the one the kernel has — the wrapper, on the common
+        // Debian layout — and the digest is of the file `open` gets through it.
         let registered = Path::new(&qemu.interpreter);
         assert!(registered.is_absolute(), "{}", qemu.interpreter);
         assert_eq!(

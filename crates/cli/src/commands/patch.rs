@@ -12,9 +12,9 @@
 //!
 //! A successful import is deliberately inert. Builds read the series at the lock's
 //! pinned commit. The patch therefore gets into a build only after a commit in the
-//! patches repo and a `boot2deb update` re-pin. The success output prints that exact loop (naming
-//! the recipes whose locks the import invalidates) rather than leaving it to surface
-//! as a build-time pin mismatch.
+//! patches repo and a `boot2deb update` re-pin. The success output prints that exact loop
+//! (naming the recipes whose locks the import invalidates) rather than leaving it to
+//! surface as a build-time pin mismatch.
 
 use crate::args::PatchImportArgs;
 use crate::config::default_patches_checkout;
@@ -181,7 +181,7 @@ pub(crate) fn import(
         scope_list.len() + 1
     );
 
-    // The two follow-ups without which the import never reaches a build: the
+    // The two follow-ups without which the import never gets into a build: the
     // series is read at the lock's pinned patches commit, so an uncommitted or
     // unpinned import surfaces later as a build-time pin mismatch.
     let patches = patches_path.display();
@@ -284,7 +284,7 @@ mod tests {
     fn recipes_using_series_finds_the_locks_an_import_invalidates() {
         // Every shipped RK1 recipe — base, media-accel, and jellyfin — resolves to the
         // rk3588-accel series, because the patch series lives on the shared kernel
-        // axis. A `patch import` into it names each recipe's update command; an unknown
+        // axis. A `patch import` into it lists each recipe's update command; an unknown
         // series (or an unusable root) degrades to the generic hint.
         let root = repo_root();
         let recipes = recipes_using_series(&root, "rk3588-accel");
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn recipes_using_series_also_scans_the_uboot_axis() {
-        // A u-boot series is named by a device's `default_uboot_series`, never by a
+        // A u-boot series is set by a device's `default_uboot_series`, never by a
         // kernel — and `rk3576-generic/loader` has no kernel at all. Scanning only the
         // kernel axis left `patch import --scope uboot` naming no recipe, so the one
         // operator who most needs the `boot2deb update` lines got the generic hint.

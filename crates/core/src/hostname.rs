@@ -132,7 +132,7 @@ mod tests {
     }
 
     /// Every valid host name is also a bare identifier, which is what lets a device
-    /// slug be held to this rule alone: the tighter shape already implies the
+    /// slug be checked against this rule alone: the tighter shape already implies the
     /// filesystem-safety one the other config layers are checked against.
     #[test]
     fn a_valid_host_name_is_always_a_bare_identifier() {

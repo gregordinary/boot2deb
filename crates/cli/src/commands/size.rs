@@ -52,8 +52,8 @@ pub(crate) fn run(
 ) -> Result<()> {
     let path = locate(root, target, features)?;
     let weights = boot2deb_engine::rootfs::read_plan_weights(&path)?;
-    // A repository is named by the mirror that served it. The build's own pool has no
-    // URL in the record — it is a per-run path on the build host — so it is named by
+    // A repository is shown as the mirror that served it. The build's own pool has no
+    // URL in the record — it is a per-run path on the build host — so it is shown as
     // what it *is*, which is also what a reader wants to see against a row: the
     // difference that matters is Debian's packages against this build's own.
     let labels: Vec<String> = weights

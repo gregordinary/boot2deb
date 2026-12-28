@@ -77,7 +77,7 @@ pub struct WrittenImage {
 
 /// A reader that counts and hashes what has been consumed: the count for progress
 /// against the compressed input's length, the hash for the artifact's own digest. Both
-/// live behind shared `Rc`s so they stay readable while the decoder owns the reader.
+/// live behind shared `Rc`s so they stay readable while the decoder has the reader.
 struct TapReader<R> {
     inner: R,
     consumed: std::rc::Rc<std::cell::Cell<u64>>,
@@ -142,7 +142,7 @@ pub fn stream_image(
         written += n as u64;
 
         // Progress from the compressed side: it advances at the rate the input is
-        // actually consumed, and holds 100 back for the completed stream. Clamped
+        // actually consumed, and keeps 100 back for the completed stream. Clamped
         // because a file growing under the read could push consumed past the
         // length measured at open.
         if let Some(pct) = (consumed.get().min(compressed_len) * 100).checked_div(compressed_len) {
@@ -192,7 +192,7 @@ pub fn stream_image(
 /// than `len` returns what there is.
 pub fn decompressed_prefix(artifact: &Path, len: usize) -> Result<Vec<u8>, EngineError> {
     // Grown as bytes arrive rather than allocated at `len` up front, so a prefix longer
-    // than the artifact costs what the artifact holds, not what was asked for.
+    // than the artifact costs what the artifact contains, not what was asked for.
     let mut out = Vec::new();
     open_decoded(artifact)?
         .take(len as u64)

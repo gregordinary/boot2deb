@@ -107,7 +107,7 @@ pub fn resolve_device(
         // the root that archives it has to be provisioned for some suite. The board's
         // own declared default is that suite: it is the one this board's image builds
         // resolve, so they share a packaging root rather than provisioning two. Resolved
-        // to its distro like any suite that reaches the archive — `supported_suites` is
+        // to its distro like any suite used with the archive — `supported_suites` is
         // not consulted, since that list constrains which suites this board is *imaged*
         // for, and nothing here is imaged.
         let (distro_name, distro) = root.distro_for_suite(&device.default_suite, soc.arch)?;
@@ -261,8 +261,8 @@ pub fn resolve_device(
         }
     }
     let build_media_accel = needs_media_accel.is_some();
-    // Every tree the stack compiles publishes the packages it names, and the userspace
-    // stage collects exactly those. A tree that names none would compile into nothing
+    // Every tree the stack compiles publishes the packages it lists, and the userspace
+    // stage collects exactly those. A tree that lists none would compile into nothing
     // the image can install, and leave the stage with no package to publish.
     if build_media_accel {
         if let Some(tree) = soc.userspace.iter().find(|t| t.debs.is_empty()) {
@@ -591,7 +591,7 @@ pub fn resolve_device(
             loader: loader.map(|(resolved, _)| resolved),
             image_size,
             hostname: device.hostname,
-            // Filled in by `resolve_recipe`: a direct device build names no recipe and
+            // Filled in by `resolve_recipe`: a direct device build has no recipe and
             // so declares no volumes.
             data_volumes: Vec::new(),
             rootfs_packages,
@@ -635,7 +635,7 @@ pub fn resolve_device(
 /// Groups are per layer, not flattened, because the layer is both the unit of authorship
 /// and the unit a failure has to name: the rootfs stage writes each group as its own
 /// `/etc/boot2deb/selftest.d/<scope>-<name>.checks` file, so a check that fails on the
-/// board names the layer whose contract it is.
+/// board shows the layer whose contract it is.
 ///
 /// All this does is drop the layers that declare nothing — a group with an empty list
 /// would compile to an empty file, which says "this layer expects nothing" where the
@@ -652,7 +652,7 @@ fn declared_expectations(
 
 /// What a loader resolves against beyond its layer and the boot method's.
 struct LoaderPoint<'a> {
-    /// The device being resolved, which names it in every error.
+    /// The device being resolved, for every error.
     device_name: &'a str,
     /// The DTB name the board's u-boot loads by: its `uboot_fdtfile`, else its
     /// `kernel_dtb`. Read under the `efi` loader alone.
@@ -763,7 +763,7 @@ fn validate_esp_dtb(dtb: &str) -> Result<&str, ConfigError> {
 /// `&str`/`Option<&str>`-shaped: a swapped pair would resolve a build naming the wrong
 /// board profile or the wrong u-boot series, and would compile.
 struct BootPoint<'a> {
-    /// The device being resolved. Names the board in every error this raises; not a
+    /// The device being resolved. Every error this raises includes it; not a
     /// field of [`DeviceLayer`], which is keyed by its file name.
     device_name: &'a str,
     /// The resolved layout. Depthcharge refuses `split`: the firmware finds its kernel
@@ -1285,10 +1285,10 @@ fn validate_device_dts(
     Ok(())
 }
 
-/// Load and validate each kmod a device named, in declared order.
+/// Load and validate each kmod a device lists, in declared order.
 ///
 /// The name list is the device's; everything else comes from `kmods/<name>.toml`, so a
-/// second board having the same chip names it instead of copying its declaration. A
+/// second board having the same chip lists it instead of copying its declaration. A
 /// repeat in the list is rejected: one kmod is one build node, one deb, and one lock pin.
 ///
 /// An empty list imposes no constraint — the board has no out-of-tree module.
@@ -1489,7 +1489,7 @@ fn resolve_rkbin(
 
 /// Refuse a blob repository the build could not fetch from: a non-empty `git` and `ref`,
 /// neither option-like, and a `dir` relative to the repository root that never steps
-/// through `.` or `..`. `table` names the TOML table in the error.
+/// through `.` or `..`. `table` is the TOML table in the error.
 fn validate_blob_upstream(
     upstream: &BlobUpstream,
     table: &'static str,
@@ -1526,8 +1526,8 @@ fn validate_blob_upstream(
 /// Refused here: a `split` layout (the boot ROM reads the firmware from the same card
 /// the rootfs is on, so there is no second medium), a BL31 selection (there is no
 /// trusted firmware to choose), a boot volume or offset that is not a whole number of
-/// MiB, a `config.txt` line [`validate_config_txt_line`] refuses, and a SoC that names
-/// no GPU firmware or names it badly.
+/// MiB, a `config.txt` line [`validate_config_txt_line`] refuses, and a SoC that lists
+/// no GPU firmware or lists it badly.
 fn resolve_rpi_boot(
     l: &RpiFirmwareLayer,
     device: &DeviceLayer,
@@ -1838,7 +1838,7 @@ fn merge_extra_debs(
 /// ffmpeg links, which is a different question.
 ///
 /// De-duplicated by the flag rather than by the whole entry, because the flag is what
-/// reaches `./configure` and passing one twice is not a second library.
+/// is passed to `./configure` and passing one twice is not a second library.
 fn merge_ffmpeg_libs(
     features: &[(String, crate::feature::Feature)],
 ) -> Vec<crate::model::FfmpegLib> {
@@ -1862,7 +1862,7 @@ fn merge_ffmpeg_libs(
 /// that asked for one app at two different refs would get one of them with nothing
 /// said. That is the same reasoning as the `extra_debs` sha256 de-duplication, applied
 /// to a pin rather than to bytes. The comparison is made after normalization, so a
-/// declaration that spells out the default patches ref agrees with one that omits it.
+/// declaration that states the default patches ref agrees with one that omits it.
 fn merge_apps(
     features: &[(String, crate::feature::Feature)],
     arch: Arch,
@@ -1891,7 +1891,7 @@ fn merge_apps(
 /// cleared when none are, so nothing downstream considers a ref without a series.
 ///
 /// The name becomes a work directory, an artifact-cache node and a lock key, so it is
-/// held to a bare identifier for the same reason [`UserspaceTree::name`] is. The deb
+/// limited to a bare identifier for the same reason [`UserspaceTree::name`] is. The deb
 /// name has to satisfy dpkg. Every other field the stage turns into a path, a URL or a
 /// cache key is checked here, so a typo fails at `resolve` rather than mid-build.
 fn check_app(
@@ -2048,7 +2048,7 @@ fn apt_line_token(v: &str) -> bool {
 
 /// A portable file-name stem: non-empty, drawn from `[A-Za-z0-9._-]`, and not a
 /// directory reference. The character set excludes every path separator, so a value
-/// that passes is a *basename* — it names a file inside whichever directory the
+/// that passes is a *basename* — it is a file inside whichever directory the
 /// consumer joins it onto and cannot climb out of one.
 fn apt_file_stem(v: &str) -> bool {
     !v.is_empty()
@@ -2063,7 +2063,7 @@ fn apt_file_stem(v: &str) -> bool {
 /// transport would sidestep the mirror trust model), and at least one component
 /// unless the suite is an exact path (ends in `/`).
 ///
-/// `name` and `signed_by` are held to the stricter [`apt_file_stem`] instead,
+/// `name` and `signed_by` follow the stricter [`apt_file_stem`] instead,
 /// because each becomes a *file name* rather than a line field:
 ///
 ///  - `name` is the dedup key here and the `sources.list.d/<name>.list` and
@@ -2113,7 +2113,7 @@ fn validate_apt_source(feature: &str, src: &AptSource) -> Result<(), ConfigError
 /// [`ConfigError::ConflictingAptSource`], since the bootstrap solve could not tell
 /// which repo to activate. Order follows first appearance across the feature list.
 ///
-/// Keying on the raw `name` is sound because validation already holds it to the
+/// Keying on the raw `name` is sound because validation already limits it to the
 /// portable file-name stem the rootfs writes it as: the dedup key here and the
 /// `sources.list.d` entry there are the same string, so two names that merge into one
 /// file cannot pass as distinct repositories.
@@ -2328,7 +2328,7 @@ fn feature_caveats(
 /// order.
 ///
 /// Silicon first because it constrains the most: a reader meets the limitation that
-/// holds for every board on the part before the one that holds for this board alone.
+/// is true of every board on the part before the one that is true of this board alone.
 /// First-appearance de-duplication is what makes that ordering matter — a board
 /// restating a SoC caveat keeps the SoC's tag, which is the wider and so the truer
 /// of the two.
@@ -2389,7 +2389,7 @@ struct PackageFilter<'a> {
 /// written as two entries over disjoint suites: on any one build exactly one of them
 /// applies, and the other never occupies the slot.
 ///
-/// `layer` names the file an entry came from, for the failure a malformed one raises.
+/// `layer` is the file an entry came from, for the failure a malformed one raises.
 fn extend_unique(
     acc: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
@@ -2427,12 +2427,12 @@ fn join<T: std::fmt::Display>(items: &[T]) -> String {
         .join(", ")
 }
 
-/// Reject any override that names an axis a u-boot-only deliverable does not have.
+/// Reject any override that sets an axis a u-boot-only deliverable does not have.
 ///
 /// The bootloader is the whole artifact: no kernel is compiled, no suite is
 /// bootstrapped, no image is assembled. So the kernel, rootfs, and image axes have
 /// nothing to act on, and accepting one would be indistinguishable from acting on it.
-/// The axes that *do* survive — `layout`, `boot_method`, `uboot_series` — reach
+/// The axes that *do* survive — `layout`, `boot_method`, `uboot_series` — are passed to
 /// [`resolve_boot`] and are validated there like any other build's.
 ///
 /// **Why the type split does not remove this.** [`ResolvedImage`] makes the *result*
@@ -2500,7 +2500,7 @@ fn reject_rootfs_overrides(device_name: &str, overrides: &Overrides) -> Result<(
 ///
 /// The list is validated on the way through rather than at load time, because a
 /// contradictory list only matters for a build that resolves a suite: a
-/// `deliverable = "uboot"` recipe never reaches here, and refusing to *load* the
+/// `deliverable = "uboot"` recipe never gets here, and refusing to *load* the
 /// device would take its bootloader recipes down with it.
 ///
 /// Pure, so it is unit-testable.
@@ -2677,12 +2677,12 @@ fn resolve_account(
     })
 }
 
-/// Resolve the first-boot password: the source the selector names, with the one input
+/// Resolve the first-boot password: the source the selector picks, with the one input
 /// that source reads, and the expiry.
 ///
 /// A generated source reads the length and checks its range. A supplied one reads the
-/// hash and checks its shape; a length named for it is refused, since nothing is drawn.
-/// Each source ignores the other's input, so a hash an overlay supplies never reaches a
+/// hash and checks its shape; a length set for it is refused, since nothing is drawn.
+/// Each source ignores the other's input, so a hash an overlay supplies never gets to a
 /// point that returns to `generated`, and the base layer's default length never stands in
 /// the way of a supplied hash.
 fn resolve_first_boot_password(
@@ -2733,7 +2733,7 @@ fn resolve_first_boot_password(
 /// The modules the initramfs must contain: the SoC layer's list, then the device's, in
 /// authored order.
 ///
-/// The device list already holds its whole `extends` lineage, accumulated base-most
+/// The device list already contains its whole `extends` lineage, accumulated base-most
 /// first by the loader. Each name is checked by
 /// [`check_module_name`](crate::initramfs::check_module_name), and a name a later
 /// layer restates, in either spelling of `-` and `_`, keeps its first position and
@@ -2877,12 +2877,12 @@ fn validate_timezone(tz: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Resolve the NTP servers the image prefers: the override when a recipe or flag names
+/// Resolve the NTP servers the image prefers: the override when a recipe or flag gives
 /// one, otherwise the base-layer list.
 ///
 /// Base-layer rather than device-layer because which time source a board should ask is
 /// a property of the network it is deployed on, not of the hardware — the same board on
-/// two networks wants two answers, and no board wants a different answer than its
+/// two networks wants two values, and no board wants a different value than its
 /// neighbour on the same network.
 ///
 /// An empty result is the normal one and means "write no configuration", leaving the
@@ -3074,7 +3074,7 @@ mod tests {
         ConfigRoot::new(dir)
     }
 
-    /// A SoC-shaped rkbin layer: the named files plus the upstream they come from.
+    /// A SoC-shaped rkbin layer: the listed files plus the upstream they come from.
     fn layer(atf: Option<&str>, tpl: Option<&str>, bl32: Option<&str>) -> RkbinLayer {
         RkbinLayer {
             atf: atf.map(Into::into),
@@ -3254,7 +3254,7 @@ mod tests {
         let blank = layer(Some(" "), None, None);
         let r = resolve_bl31(&bl31_inputs(&soc, &blank, None, &[], None), "dev", None).unwrap();
         assert_eq!(r.rkbin_file(), Some("soc-bl31.elf"));
-        // No layer names one: a typed error naming the field.
+        // No layer sets one: a typed error with the field.
         let bare = layer(None, Some("ddr.bin"), None);
         let none = RkbinLayer::default();
         match resolve_bl31(&bl31_inputs(&bare, &none, None, &[], None), "h96", None).unwrap_err() {
@@ -3387,7 +3387,7 @@ mod tests {
             Some(crate::model::DEFAULT_PATCHES_REF)
         );
 
-        // A kernel applying no series pins nothing, so it names neither.
+        // A kernel applying no series pins nothing, so it has neither.
         let unpatched = resolve_recipe(&root, "asus-c201/forky", &Overrides::default()).unwrap();
         let uk = &image_of(&unpatched).kernel;
         assert!(uk.patch_series().is_empty());
@@ -3395,7 +3395,7 @@ mod tests {
     }
 
     /// A depthcharge board's firmware is its own, so it packs no BL31 and a selection
-    /// of one is refused rather than ignored, whichever provider it names.
+    /// of one is refused rather than ignored, whichever provider it is for.
     #[test]
     fn a_depthcharge_board_refuses_a_bl31_selection() {
         let root = repo_root();
@@ -3451,7 +3451,7 @@ mod tests {
              no rootfs"
         );
         assert!(!b.produces_image());
-        // It still produces a `.deb`, so it still names the suite that archives it —
+        // It still produces a `.deb`, so it still has the suite that archives it —
         // the device's own default, which is what this board's image builds resolve.
         // Sharing that answer is what lets the two share a provisioned packaging root.
         assert_eq!(
@@ -3681,7 +3681,7 @@ mod tests {
         ];
         assert!(validate_device_dts(&with_dtsi, "rockchip/rk3576-h96-max-m9.dtb", "h96").is_ok());
 
-        // A typo'd `kernel_dtb` names a DTB no source builds -> typed error, not a bad boot.
+        // A typo'd `kernel_dtb` is a DTB no source builds -> typed error, not a bad boot.
         let err = validate_device_dts(&dts, "rockchip/rk3576-h96-max-m9s.dtb", "h96").unwrap_err();
         match err {
             ConfigError::KernelDtbNotInDeviceDts {
@@ -3755,7 +3755,7 @@ mod tests {
             }
         }
 
-        // The wildcard admits anything well-formed, and is the whole list or none.
+        // The wildcard accepts anything well-formed, and is the whole list or none.
         let any = [ANY_SUITE.to_string()];
         for s in ["forky", "bookworm", "sid"] {
             assert!(check_suite_supported("dev", &any, s).is_ok());
@@ -3818,8 +3818,8 @@ mod tests {
 
     #[test]
     fn the_system_locale_is_always_generated() {
-        // The invariant: LANG can never name a locale the image does not contain. It
-        // holds even when the locale is one the config never listed, and even when it
+        // The invariant: LANG can never be a locale the image does not contain. It
+        // is true even when the locale is one the config never listed, and even when it
         // is C.UTF-8 — which glibc builds in and *would* work ungenerated, but which
         // must still appear in /etc/locale.gen, because that file is where the `locales`
         // package builds the choice list `dpkg-reconfigure locales` offers.
@@ -3927,7 +3927,7 @@ mod tests {
 
         // The shipped default: a prompting sudo, a 12-character generated password,
         // and nobody authorized by key — an image a stock build hands out authorizes
-        // whoever holds the password it printed, and no one else.
+        // whoever has the password it printed, and no one else.
         let b = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
         assert_eq!(image_of(&b).sudo, SudoPolicy::Password);
         assert_eq!(
@@ -3973,7 +3973,7 @@ mod tests {
     /// The initramfs list is the SoC family's, then the board's. The libreboot C201 adds
     /// its display stack after the family's root-device drivers, and the stock C201,
     /// whose 16 MiB payload has no room for it, has the family's list alone. A board
-    /// on a SoC that names none leaves the choice to `initramfs-tools`.
+    /// on a SoC that lists none leaves the choice to `initramfs-tools`.
     #[test]
     fn the_initramfs_list_is_the_socs_then_the_boards() {
         let root = repo_root();
@@ -4178,7 +4178,7 @@ mod tests {
         (overlay, root)
     }
 
-    /// A userspace tree that names no package is refused when a feature builds the
+    /// A userspace tree that lists no package is refused when a feature builds the
     /// stack, and is not consulted when none does.
     #[test]
     fn a_userspace_tree_naming_no_package_is_refused_for_a_media_accel_build() {
@@ -4241,7 +4241,7 @@ mod tests {
         assert!(resolve_recipe(&root, "h96-max-m9/forky", &Overrides::default()).is_ok());
     }
 
-    /// The case a private overlay exists for: its `base.toml` selects `supplied` and names
+    /// The case a private overlay exists for: its `base.toml` selects `supplied` and sets
     /// the hash, and every point under it resolves to that hash.
     #[test]
     fn an_overlay_supplies_the_first_boot_password_hash() {
@@ -4291,7 +4291,7 @@ mod tests {
     /// and a recipe can return to `generated` beneath an overlay that supplies one.
     #[test]
     fn a_generated_point_drops_an_inherited_hash() {
-        // An overlay that names a hash but leaves the selector alone.
+        // An overlay that sets a hash but leaves the selector alone.
         let (_keep, root) = overlaid(&format!("first_boot_password_hash = \"{SUPPLIED_HASH}\"\n"));
         let b = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
         assert_eq!(
@@ -4373,7 +4373,7 @@ mod tests {
     }
 
     /// boot2deb's own tree never ships a static password: no layer it contains selects
-    /// `supplied` or names a hash. An operator does that in a private overlay.
+    /// `supplied` or sets a hash. An operator does that in a private overlay.
     #[test]
     fn the_shipped_tree_never_supplies_a_first_boot_password() {
         let primary = repo_root().path().to_path_buf();
@@ -4435,8 +4435,8 @@ mod tests {
         };
         assert!(with_keys(vec![TEST_KEY.to_string()]).is_ok());
 
-        // The offending entry is named by its position in the authored list — the only
-        // name it has.
+        // The offending entry is identified by its position in the authored list — the only
+        // identity it has.
         let err = with_keys(vec![TEST_KEY.to_string(), "ssh-ed25519 nope".to_string()])
             .expect_err("a malformed key fails resolution");
         match err {
@@ -4975,7 +4975,7 @@ mod tests {
         // Composed last: after the kernel's own series, then the device's, then the
         // feature's — the same low-to-high order the fragments follow. The feature
         // contributes two: the RGA driver's series and the ffmpeg-scope one, in the
-        // order it names them.
+        // order it lists them.
         assert_eq!(
             k.patch_series,
             vec![
@@ -5748,7 +5748,7 @@ mod tests {
 
     #[test]
     fn a_board_missing_its_boot_methods_required_field_is_a_typed_error() {
-        // The error names the method that wants the field, not "every device needs
+        // The error gives the method that wants the field, not "every device needs
         // this" — because it does not.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
@@ -5897,7 +5897,7 @@ mod tests {
 
     #[test]
     fn validate_kmod_rejects_malformed_layers() {
-        // Each mutation trips exactly one rule; the error names the offending kmod file.
+        // Each mutation trips exactly one rule; the error gives the offending kmod file.
         let escaping_subdir = KmodLayer {
             subdir: "../evil".into(),
             ..valid_kmod()
@@ -6189,8 +6189,8 @@ mod tests {
     fn apt_sources_reject_line_structure_injection() {
         // The rendered `deb [signed-by=…] <uri> <suite> <components…>` line is
         // positional, so whitespace / brackets / newlines in a line field — or a
-        // non-http(s) transport — must fail at resolve time, naming the field. The
-        // two fields that become *file names* are held to a tighter rule still; see
+        // non-http(s) transport — must fail at resolve time, with the field. The
+        // two fields that become *file names* follow a tighter rule still; see
         // `apt_sources_reject_names_that_are_not_portable_file_stems`.
         let with = |mutate: &dyn Fn(&mut AptSource)| {
             let mut s = src("vendor", "repo");
@@ -6223,10 +6223,10 @@ mod tests {
         assert_eq!(merge_apt_sources(&[feat]).unwrap().len(), 1);
     }
 
-    /// `name` and `signed_by` become file names, so both are held to the portable
+    /// `name` and `signed_by` become file names, so both are limited to the portable
     /// stem set rather than only to the line grammar: a separator or dot segment in
     /// either would place a `sources.list.d` entry, or read a trust anchor, outside
-    /// the directory that holds it.
+    /// the directory that contains it.
     #[test]
     fn apt_sources_reject_names_that_are_not_portable_file_stems() {
         let with = |mutate: &dyn Fn(&mut AptSource)| {
@@ -6266,7 +6266,7 @@ mod tests {
         }
     }
 
-    /// With `name` held to the stem set, two sources that a sanitizing map would
+    /// With `name` limited to the stem set, two sources that a sanitizing map would
     /// collapse onto one file cannot both resolve — the one that is not a stem is
     /// rejected where it is authored, so the dedup key and the file it is written as
     /// stay the same string.
@@ -6830,7 +6830,7 @@ mod fixture_tests {
     }
 
     /// Under efi the DTB goes where the board's u-boot looks: its `uboot_fdtfile` where
-    /// the device names one, which is refused when it is not a plain relative `.dtb` path.
+    /// the device sets one, which is refused when it is not a plain relative `.dtb` path.
     #[test]
     fn the_esp_dtb_takes_the_name_u_boot_loads_by() {
         let efi = Overrides {
@@ -6848,7 +6848,7 @@ mod fixture_tests {
             panic!("efi was selected");
         };
         assert_eq!(e.dtb, "rockchip/generic.dtb");
-        // The extlinux loader names the kernel's DTB to u-boot itself, so the key
+        // The extlinux loader gives the kernel's DTB to u-boot itself, so the key
         // changes nothing there.
         let b = resolve_device(&root, "dev", &Overrides::default()).unwrap();
         assert_eq!(image_of(&b).loader, Some(ResolvedLoader::Extlinux));
@@ -7357,8 +7357,8 @@ mod fixture_tests {
 
     #[test]
     fn ffmpeg_libs_union_across_features_and_dedup_by_flag() {
-        // Two features naming the same library contribute one flag: the flag is what
-        // reaches ./configure, and passing it twice is not a second library.
+        // Two features listing the same library contribute one flag: the flag is what
+        // is passed to ./configure, and passing it twice is not a second library.
         let tree = Tree {
             features: vec![
                 Feat {
@@ -7538,7 +7538,7 @@ mod fixture_tests {
     }
 
     /// The default patches ref is filled in at resolution, so a declaration that
-    /// spells it out and one that omits it are the same app rather than a conflict.
+    /// states it and one that omits it are the same app rather than a conflict.
     #[test]
     fn the_default_patches_ref_is_filled_before_apps_are_compared() {
         let spelled = dotnet_app_toml(|f| {
@@ -8288,7 +8288,7 @@ time_client = "systemd-timesyncd"
             .contains(&"initramfs-tools".to_string()));
     }
 
-    /// A distro condition holds for every suite of its distribution, and one naming a
+    /// A distro condition applies to every suite of its distribution, and one with a
     /// layer the tree does not have is a typo that would otherwise drop the package
     /// from every image without a word.
     #[test]

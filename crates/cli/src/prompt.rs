@@ -133,8 +133,8 @@ mod tests {
         let got = ask_choice("SoC", Some("rk3576"), &socs, false, show, parse).unwrap();
         assert_eq!(got, Soc::Rk3576);
 
-        // A parseable variant that is not in the offered set names the valid ones —
-        // the closed enum is wider than what a given config root actually ships.
+        // A parseable variant that is not in the offered set gets a list of the valid
+        // ones — the closed enum is wider than what a given config root actually ships.
         let err = ask_choice("SoC", Some("rk3566"), &socs, false, show, parse)
             .unwrap_err()
             .to_string();

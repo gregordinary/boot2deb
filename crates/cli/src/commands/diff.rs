@@ -54,8 +54,8 @@ pub(crate) enum SectionArg {
     ExtraDebs,
     /// What built each side, and the archive state it resolved against.
     Builder,
-    /// Every file each image's rootfs holds, from the file manifests two provenance
-    /// manifests name.
+    /// Every file each image's rootfs contains, from the file manifests two provenance
+    /// manifests point to.
     Files,
 }
 
@@ -63,7 +63,7 @@ pub(crate) enum SectionArg {
 ///
 /// Each side is a recipe name, a path to a `.lock`, or a path to a
 /// `.provenance.toml`. A recipe name resolves to both its lock *and* its resolved
-/// kernel fragments, which is why it answers the kconfig delta and a bare lock path
+/// kernel fragments, which is why it gives the kconfig delta and a bare lock path
 /// does not.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -153,14 +153,14 @@ fn read_side(root: &ConfigRoot, spec: &str) -> Result<Side> {
 
 /// Read a side from a `.lock` or a `.provenance.toml` on disk.
 ///
-/// The solved manifest is looked for beside the named file. A lock's is committed beside
+/// The solved manifest is looked for beside the given file. A lock's is committed beside
 /// it in `recipes/`, under the name its `manifest` key gives. A build publishes its own
 /// beside the provenance, named for the artifact stem as the provenance is. The name
 /// the provenance's `manifest` key gives is the committed one, which is not in the
 /// artifact directory. A manifest that is not there leaves the packages section
 /// unavailable rather than failing the whole comparison.
 ///
-/// A document names no fragments, so a side read this way never answers the kconfig
+/// A document lists no fragments, so a side read this way never gives the kconfig
 /// delta. That is what the recipe form is for: a fragment set is a property of the
 /// config tree, not of anything a build writes out.
 fn read_document(path: &Path) -> Result<Side> {

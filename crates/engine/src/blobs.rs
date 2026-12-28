@@ -185,7 +185,7 @@ mod tests {
         let stage = tmp.path().join("stage");
         let good = pin("blob.bin", b"payload");
         let staged = verify_to(tmp.path(), &good, &stage).unwrap();
-        // The staged copy exists, holds the verified bytes, and lives in stage_dir.
+        // The staged copy exists, has the verified bytes, and lives in stage_dir.
         assert_eq!(staged, stage.join("blob.bin"));
         assert_eq!(std::fs::read(&staged).unwrap(), b"payload");
         // A mismatch stages nothing.

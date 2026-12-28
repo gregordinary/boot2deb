@@ -30,9 +30,9 @@
 //! Each output the original's provenance manifest recorded then gets a [`Verdict`] from
 //! [`boot2deb_core::outputs::judge`]. An image contains its first-boot password, so it is
 //! judged through its file manifest and the disk around it. The disk is the partition
-//! table, the filesystem record, and the disk's size. The password's own file is checked against
-//! what the two builds' passwords allow. It is set aside for generated ones and compared
-//! for the same supplied hash, and a changed password is reported as one.
+//! table, the filesystem record, and the disk's size. The password's own file is checked
+//! against what the two builds' passwords allow. It is set aside for generated ones and
+//! compared for the same supplied hash, and a changed password is reported as one.
 //!
 //! A difference or a missing output exits non-zero.
 
@@ -264,7 +264,7 @@ fn disk_differences(
 /// otherwise. Printed whatever the result, since an identical output is as much the
 /// answer as a different one.
 ///
-/// A verdict names the first few paths an image differs in. When an image differs, the
+/// A verdict lists the first few paths an image differs in. When an image differs, the
 /// table ends with the `diff` command that lists every one.
 fn report(
     judged: &boot2deb_core::outputs::Reproduction,
@@ -318,7 +318,7 @@ fn report(
 /// the config tree and the provisioning library where each can answer for itself.
 ///
 /// Advisory in both directions. A match is worth stating because it is the case that
-/// needs no action; a mismatch names the checkout to step back to without claiming the
+/// needs no action; a mismatch gives the checkout to step back to without claiming the
 /// replay will fail, because a stamp is the commit at which the build *worked* and never
 /// the commit past which it breaks — that change is in the future and unknowable at
 /// build time.
@@ -438,7 +438,7 @@ fn builder_advice(stamp: &BuiltWithProvenance) -> String {
 /// Read the builder stamp from a provenance manifest, or `None` when there is no
 /// manifest to read.
 ///
-/// A manifest that exists and cannot be parsed *is* an error: it names the file the
+/// A manifest that exists and cannot be parsed *is* an error: it is the file the
 /// operator pointed at, and silently treating a corrupt record as an absent one would
 /// report "no builder comparison" for a document that has one.
 fn builder_stamp(path: &Path) -> Result<Option<BuiltWithProvenance>, Box<dyn std::error::Error>> {
@@ -503,7 +503,7 @@ mod tests {
         assert!(!line.contains("  "), "no double spaces: {line}");
     }
 
-    /// A stamp that also names the config tree it resolved from.
+    /// A stamp that also records the config tree it resolved from.
     fn with_config(mut s: BuiltWithProvenance, commit: &str, dirty: bool) -> BuiltWithProvenance {
         s.config_commit = Some(commit.to_string());
         s.config_dirty = dirty;
@@ -521,7 +521,7 @@ mod tests {
         );
     }
 
-    /// The mismatch case is the one an operator acts on, so it names the commit and
+    /// The mismatch case is the one an operator acts on, so it gives the commit and
     /// frames it as advice rather than as a requirement.
     #[test]
     fn a_differing_commit_names_it_and_stays_advisory() {

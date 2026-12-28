@@ -280,8 +280,8 @@ pub fn build_userspace(
     for (i, pkg) in packages.iter().enumerate() {
         let restored = if cached[i] {
             let store = store.as_ref().expect("cached implies a store");
-            // The restore is written beside whatever the shared stage dir already
-            // holds, and `collect` copies *every* matching name — sweep the
+            // The restore is written beside whatever is already in the shared stage
+            // dir, and `collect` copies *every* matching name — sweep the
             // package's stale-version `.deb`s first so a leftover from a build
             // at different pins cannot ride along with the restored set.
             build::purge_stage_debs(&stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
@@ -1091,13 +1091,13 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let base = sig(&mpp(&p1), "forky", "arm64");
         // Stable under identical inputs.
         assert_eq!(base, sig(&mpp(&p1), "forky", "arm64"));
-        // A source-pin bump reaches the output signature through the fetch dependency.
+        // A source-pin bump changes the output signature through the fetch dependency.
         let p2 = pin_at("mpp", "c2");
         assert_ne!(base, sig(&mpp(&p2), "forky", "arm64"));
         // Suite (the sandbox toolchain proxy) and arch each split the key.
         assert_ne!(base, sig(&mpp(&p1), "sid", "arm64"));
         assert_ne!(base, sig(&mpp(&p1), "forky", "armhf"));
-        // A patch series reaches the output signature through the tree dependency.
+        // A patch series changes the output signature through the tree dependency.
         let pc1 = boot2deb_core::lock::PatchesPin {
             series: vec!["rk3588-accel".into()],
             source: "https://example.invalid/patches.git".into(),

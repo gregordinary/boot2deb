@@ -133,7 +133,7 @@ pub const ROOTFS_FS_KIND: &str = "ext4";
 /// that file is placed, so the bytes in memory are one mebibyte however large the rootfs
 /// or its largest file. The entries hold the archive open until they are dropped, so
 /// `tarball` must not be rewritten in place while they live — the rootfs node finishes
-/// writing it before the image node runs, so nothing holds it open for writing here.
+/// writing it before the image node runs, so nothing has it open for writing here.
 pub(crate) fn read_tree(
     tarball: &Path,
     press: Option<PressTree<'_>>,
@@ -209,7 +209,7 @@ pub(crate) fn build_rootfs_ext4(
     //    The plan is taken before the destination is touched, so a rootfs that cannot be
     //    written at all leaves the previous image file intact rather than truncated. A
     //    fitted plan additionally *decides* the size here, by placing the source into
-    //    candidate geometries until it holds the smallest one that leaves the slack —
+    //    candidate geometries until it finds the smallest one that leaves the slack —
     //    the same placement a format performs, so the size it returns is one that
     //    formats. The model it built is kept, so the write walks the source once.
     let options = format_options(uuid, label, &entries);
@@ -260,7 +260,7 @@ pub(crate) fn build_rootfs_ext4(
 ///
 /// The two are the same format performed in a different order. [`Exact`](Self::Exact) is
 /// the partition an authored `image_size` already laid out; [`Fit`](Self::Fit) searches
-/// for the smallest filesystem that holds the rootfs with the stated room left free, and
+/// for the smallest filesystem that fits the rootfs with the stated room left free, and
 /// the disk is then laid out around what it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootfsSize {
@@ -360,8 +360,8 @@ fn format_options(uuid: Uuid, label: &str, entries: &[SourceEntry]) -> FormatOpt
 /// the UUID, extents, `64bit`, `dir_index`, `has_journal` — and `orphan_file` off.
 ///
 /// It is expressed as [`FeatureSet::DEFAULT`] minus one feature. `DEFAULT` is the
-/// formatter's *fixed* set — it names one exact set of words and sizes and keeps naming
-/// them across releases, which is what makes it safe to base an on-disk contract on.
+/// formatter's *fixed* set — it is one exact set of words and sizes and stays the
+/// same across releases, which is what makes it safe to base an on-disk contract on.
 /// (Its counterpart `LATEST` tracks whatever `mke2fs` currently writes and may move in
 /// any release; an image's layout must not, so it is not used here.)
 ///
@@ -385,7 +385,7 @@ fn feature_set() -> FeatureSet {
 /// actually contains — including a feature that arrived from the formatter's baseline
 /// rather than from anything in this file. The geometry comes from the format itself.
 ///
-/// The pins are taken whole rather than re-spelled field by field, and that is the point.
+/// The pins are taken whole rather than rewritten field by field, and that is the point.
 /// The formatter builds each by destructuring its own options exhaustively, so a field it
 /// gains is included here with no change to this function. A record assembled here would
 /// keep compiling and silently stop covering it — which is exactly what a feature set
@@ -510,8 +510,8 @@ fn splice_first_boot_password(
 /// What a press re-assembly changes in the tree it formats.
 ///
 /// The identity rewrite runs first, on the build's own files. The additions merge next,
-/// so a file the operator named wins over the build's. The rewrite's check runs last,
-/// over the merged tree, so an added file that names the build's identity is caught too.
+/// so a file the operator adds wins over the build's. The rewrite's check runs last,
+/// over the merged tree, so an added file that contains the build's identity is caught too.
 #[derive(Clone, Copy)]
 pub(crate) struct PressTree<'a> {
     /// The files the press adds, and the `[pressed]` marker every re-assembly stamps.
@@ -901,7 +901,7 @@ mod tests {
     /// and pass the scan `build_rootfs_ext4` runs over it.
     ///
     /// Read back through the formatter's own reader rather than by indexing superblock
-    /// offsets by hand. Each field is then named by the format rather than located by
+    /// offsets by hand. Each field is then identified by the format rather than located by
     /// this test's arithmetic, so an assertion cannot quietly pass by reading the wrong
     /// two bytes — and the feature words are checked as a feature set rather than as bit
     /// masks this file would have to keep in step with the format's own.
@@ -925,7 +925,7 @@ mod tests {
         // `s_errors = 2` is remount-ro. A literal because the format's own spelling of
         // the policy is not readable back as the typed value that set it.
         assert_eq!(sb.errors, 2, "errors must be remount-ro");
-        // The online-resize headroom reaches the format maximum — 1024 GDT blocks
+        // The online-resize headroom is the format maximum — 1024 GDT blocks
         // (8 TiB) under this feature set, one of which this filesystem already uses, so
         // at least 1023 are reserved. This is what lets a small image grow onto a large
         // disk at first boot without relocating its descriptor table.
@@ -1021,7 +1021,7 @@ mod tests {
 
     /// A read of the image that fails is the host's fault rather than the formatter's,
     /// and the gate still fails on it: a scan that did not see part of the image has no
-    /// verdict on that part. The source answers until the scan starts and fails every read
+    /// verdict on that part. The source can be read until the scan starts and fails every read
     /// after, which is a disk returning errors under a finished image.
     #[test]
     fn the_scan_gate_fails_a_scan_whose_reads_failed_and_blames_the_host() {
@@ -1213,10 +1213,10 @@ mod tests {
     /// predicate above still passes. This is the assertion that fails instead.
     ///
     /// It is byte-exact against the whole document, which is what makes it complete. The
-    /// document names every feature word twice over — as bits and as names, which
+    /// document has every feature word twice over — as bits and as names, so these
     /// therefore cannot drift apart — plus the two sizes that are not features, plus the
     /// seven options outside the feature set entirely. `errors remount_read_only` is the
-    /// one that is *only* here: the error behavior reaches neither a feature word nor
+    /// one that is *only* here: the error behavior is in neither a feature word nor
     /// the geometry, so no other record in the tree would notice it changing. And because
     /// the formatter builds the document by destructuring its own options exhaustively, a
     /// *field* it gains appears in this string too, where a projection written here would

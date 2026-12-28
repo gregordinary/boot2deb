@@ -200,7 +200,7 @@ pub struct Step<'a> {
     started: Instant,
     /// Whether any output was restored from the artifact cache, and whether any was
     /// produced by this run — together, the [`StepOutcome`] reported at
-    /// [`finish`](Step::finish). `Cell` because a stage holds the step by shared
+    /// [`finish`](Step::finish). `Cell` because a stage has the step by shared
     /// reference while it works.
     restored: Cell<bool>,
     compiled: Cell<bool>,
@@ -335,7 +335,7 @@ mod tests {
         // Round-trips, for the consumer side of the same enum.
         let back: Event = serde_json::from_str(&artifact).unwrap();
         assert!(matches!(back, Event::Artifact { .. }));
-        // A credential names the document for a generated password and the fingerprint
+        // A credential gives the document for a generated password and the fingerprint
         // for a supplied one, and leaves the other key out rather than writing a null.
         let generated = serde_json::to_string(&Event::Credential {
             step: "image".into(),
@@ -429,7 +429,7 @@ mod tests {
 
     /// The outcome is what makes a duration readable, so each of the three states has
     /// to come out of the calls a stage actually makes: nothing said (the step did its
-    /// own work), a restore alone (the artifact cache answered), and a restore beside a
+    /// own work), a restore alone (the artifact cache had everything), and a restore beside a
     /// compile (the userspace stage, whose `.deb`s cache one at a time).
     #[test]
     fn the_outcome_reports_what_the_step_says_it_did() {

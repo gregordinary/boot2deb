@@ -161,7 +161,7 @@ pub fn build_rootfs(
     //
     //    The pool sits beside the download cache rather than in `work`, so it is placed
     //    on the volume sized for build artifacts instead of `TMPDIR`, and on a
-    //    filesystem that can share extents with the build tree it holds each `.deb`
+    //    filesystem that can share extents with the build tree it keeps each `.deb`
     //    as a reflink rather than a second copy. It is named per-build because
     //    [`LocalDistsRepo::assemble`] clears the directory first: two builds sharing
     //    one cache directory would otherwise wipe each other's pool, which is a
@@ -519,7 +519,7 @@ impl Drop for ProvisionedRoot {
 }
 
 /// Where a transient provisioned tree goes: under `scratch_dir`, named for the node
-/// that asked (`label`) and the process that owns it.
+/// that asked (`label`) and the process that made it.
 ///
 /// Per-pid so two concurrent builds of one recipe do not collide, and under the
 /// [`PROVISIONED_PREFIX`] so [`sweep_provisioned`] reclaims whichever node left one
@@ -1080,7 +1080,7 @@ fn customize_env(image: &ResolvedImage, inputs: &CustomizeInputs) -> Vec<(String
             image.ssh_authorized_keys.join("\n"),
         ),
         // Comma-separated, which is the form `usermod -aG` takes. Resolution
-        // guarantees no entry holds a comma, so the join is unambiguous; empty when
+        // guarantees no entry contains a comma, so the join is unambiguous; empty when
         // the account is to get its login group and nothing else.
         ("B2D_GROUPS".into(), image.groups.join(",")),
         // One absolute path per line, each a constant of this crate's.
@@ -1100,7 +1100,7 @@ fn customize_env(image: &ResolvedImage, inputs: &CustomizeInputs) -> Vec<(String
         ),
         ("B2D_CLOCK_WAIT_PROGRAM".into(), wait.program.to_string()),
         // A flag, not the list: the script only asks whether `locale-gen` was given
-        // anything to do, and the list itself reaches the image through
+        // anything to do, and the list itself gets into the image through
         // `/etc/locale.gen` in the pre-install overlay.
         (
             "B2D_LOCALES_GENERATED".into(),
@@ -1278,7 +1278,7 @@ fn export_rootfs_tar(
     // Everything under /dev is left out of the archive: the kernel mounts devtmpfs over
     // /dev at boot, so an image needs the mount point and nothing inside it. The rule
     // lives here rather than in the image formatter because it is a statement about what
-    // this artifact holds, and the export is where the tree is read.
+    // this artifact contains, and the export is where the tree is read.
     //
     // The path an entry is offered under is absolute inside the tree -- `/dev`, not
     // `./dev` -- and comparing it as a `Path` matches whole components, so `/devices` is
@@ -1587,7 +1587,7 @@ mod tests {
             "the build-host path reached the shipped document:\n{document}"
         );
 
-        // The plan the node installs from is untouched, and the package still names
+        // The plan the node installs from is untouched, and the package still identifies
         // its archive by the index the repository list is sliced with.
         assert!(plan.archives[1].mirror.contains("provisioner-pool-4242"));
         assert_eq!(published.packages[0].archive, 1);
@@ -1748,7 +1748,7 @@ mod tests {
         };
         let base = record(&source);
 
-        // Every field of the source's identity reaches the tree's sources entry, so
+        // Every field of the source's identity is in the tree's sources entry, so
         // each one moves the record.
         for changed in [
             AptSource {
@@ -1896,7 +1896,7 @@ mod tests {
         assert!(!CUSTOMIZE.contains("chpasswd"));
         assert!(!CUSTOMIZE.contains("passwd -e"));
         assert!(CUSTOMIZE.contains(r#"useradd -m -s /bin/bash "$B2D_USER""#));
-        // The groups are resolved config, so the script names the variable and never
+        // The groups are resolved config, so the script uses the variable and never
         // a group: a build that wants `audio` must be able to get it without this
         // constant changing.
         assert!(CUSTOMIZE.contains(r#"usermod -aG "$B2D_GROUPS" "$B2D_USER""#));
@@ -1943,7 +1943,7 @@ mod tests {
             filter(include_str!("testdata/lsinitrd-resolute.txt")),
             include_str!("testdata/lsinitrd-resolute.paths")
         );
-        // A device node's size column is a `major, minor` pair. That initrd holds none,
+        // A device node's size column is a `major, minor` pair. That initrd has none,
         // so this line is written for the purpose, in the listing's own columns.
         assert_eq!(
             filter("crw-r--r--   1 root     root       5,   1 Nov  1  2025 dev/console\n"),
@@ -2069,7 +2069,7 @@ mod tests {
         let env = customize_env(image_of(&build), &inputs(None));
         // `nopasswd` writes the no-prompt spec.
         assert_eq!(env_of(&env, "B2D_SUDOERS"), "NOPASSWD: ALL");
-        // Both keys, one per line, in the order the config named them.
+        // Both keys, one per line, in the order the config lists them.
         assert_eq!(
             env_of(&env, "B2D_AUTHORIZED_KEYS"),
             format!("{ED25519}\n{RSA}")

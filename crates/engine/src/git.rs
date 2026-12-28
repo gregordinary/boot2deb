@@ -407,7 +407,7 @@ pub(crate) fn am_3way(repo: &Path, patch: &Path) -> Result<Output, EngineError> 
 ///
 /// Best-effort by design — callers invoke it while already holding the error that
 /// matters, and a failed abort must not displace it. The return value lets a caller
-/// that *owns* the checkout (a commit-addressed cache tree) escalate to a harder
+/// responsible for the checkout (a commit-addressed cache tree) escalate to a harder
 /// cleanup instead of leaving the tree wedged.
 /// A `false` return also covers "there was nothing to abort", which is the ordinary
 /// answer on a clean tree — so it means "the tree may still be mid-apply", not "the
@@ -703,8 +703,8 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
 
     /// The in-progress check has to survive a linked worktree, where `.git` is a file
     /// pointing at the real gitdir rather than a directory. Under the naive
-    /// `<repo>/.git/rebase-apply` join it silently answers "clean" there, which is the
-    /// one answer this check exists to prevent.
+    /// `<repo>/.git/rebase-apply` join it silently reports "clean" there, which is the
+    /// one result this check exists to prevent.
     #[test]
     fn an_in_progress_am_is_seen_in_a_linked_worktree() {
         let tmp = tempfile::tempdir().unwrap();
@@ -752,8 +752,8 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
         // child's environment rather than inferred from a run: a host that sets
         // `GIT_CONFIG_COUNT` (honored regardless of `GIT_CONFIG_NOSYSTEM` and
         // `GIT_CONFIG_GLOBAL`) or `GIT_CONFIG_PARAMETERS` can otherwise inject the very
-        // `url.<base>.insteadOf` that redirects a pinned fetch away from the remote the
-        // lock names — and a localized host turns every transient clone failure into a
+        // `url.<base>.insteadOf` that redirects a pinned fetch away from the lock's
+        // own remote — and a localized host turns every transient clone failure into a
         // hard one, since the retry classifier matches English stderr.
         let cmd = command(None);
         let env: Vec<_> = cmd.get_envs().collect();

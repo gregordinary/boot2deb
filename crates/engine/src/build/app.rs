@@ -48,9 +48,10 @@ const OUTPUT_STAGE_VERSION: u32 = 1;
 /// MSBuild targets that make a publish independent of when and where it ran. They
 /// stamp the static web assets the SDK compresses with `SOURCE_DATE_EPOCH`, so the
 /// endpoint manifest a publish ships records the same `Last-Modified` on every build.
-/// They map the build's root directory to a fixed path for the compiler, which names
-/// a source generator's file-local types after a hash of their path. Imported into
-/// every project through `CustomAfterMicrosoftCommonTargets`. The file itself says how.
+/// They map the build's root directory to a fixed path for the compiler, which builds
+/// the name of a source generator's file-local types from a hash of their path.
+/// Imported into every project through `CustomAfterMicrosoftCommonTargets`. The file
+/// itself says how.
 const REPRODUCIBLE_TARGETS: &str = include_str!("app-reproducible.targets");
 
 /// What the targets file is called in the stage directory, which the build sandbox
@@ -271,11 +272,11 @@ fn prepare_tree_inner(src: &TreeSource, tree: &Path, step: &Step) -> Result<u64,
     )?;
     // The packaging tree is patched before the app's tree is laid inside it. `git am`
     // refuses a tree with uncommitted changes, and the app's tree sits where the
-    // packaging names a submodule, which reads as a modification once it is there.
+    // packaging has a submodule, which reads as a modification once it is there.
     let target = format!("{} @ {}", src.name, src.app.reference);
     apply_app_scope(src, tree, PatchScope::AppPackaging, &target, step)?;
     let app_dir = tree.join(src.source_dir);
-    // The packaging tree names the app's tree as a submodule, so its checkout leaves
+    // The packaging tree has the app's tree as a submodule, so its checkout leaves
     // an empty directory where the app's tree goes.
     if app_dir.exists() {
         std::fs::remove_dir_all(&app_dir).map_err(|s| EngineError::io(&app_dir, s))?;
@@ -540,7 +541,7 @@ pub fn build_app(
     build_env.push(("RestoreSources".into(), feed.display().to_string()));
     build_env.push(("SOURCE_DATE_EPOCH".into(), epoch.to_string()));
     // Also an MSBuild property from the environment: Microsoft.Common.targets imports
-    // the file it names into every project, after the SDK's own targets.
+    // the file it points to into every project, after the SDK's own targets.
     let targets = stage.join(REPRODUCIBLE_TARGETS_FILE);
     std::fs::write(&targets, REPRODUCIBLE_TARGETS).map_err(|s| EngineError::io(&targets, s))?;
     build_env.push((
@@ -562,7 +563,7 @@ pub fn build_app(
         // this build takes from the archive.
         "-B",
         // Build dependencies are the layer above, not the packaging's declared set,
-        // which names the web client's Node.js toolchain as well.
+        // which includes the web client's Node.js toolchain as well.
         "-d",
     ]
     .iter()

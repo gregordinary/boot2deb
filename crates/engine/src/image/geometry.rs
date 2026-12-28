@@ -388,7 +388,7 @@ impl BootRegion {
     }
 
     /// The rootfs partition's entry number. GRUB's core image finds the rootfs as this
-    /// partition of the disk it was loaded from, and an MBR names the partition by it.
+    /// partition of the disk it was loaded from, and an MBR identifies the partition by it.
     pub(crate) fn rootfs_index(&self) -> u32 {
         self.index_of(PartRole::Rootfs)
             .expect("every image has a rootfs partition")
@@ -635,7 +635,7 @@ impl Geometry {
         let partition_bytes = (available_bytes / EXT4_BLOCK) * EXT4_BLOCK;
         // The minimum belongs to this direction only: it catches a *mis-authored* number
         // before any work happens. See [`around_rootfs`](Self::around_rootfs) for why a
-        // measured size is not held to it.
+        // measured size is not checked against it.
         if partition_bytes < MIN_ROOTFS_BYTES {
             return Err(geom(format!(
                 "usable rootfs area ({available_bytes} bytes) is smaller than the {MIN_ROOTFS_BYTES}-byte minimum"
@@ -651,7 +651,7 @@ impl Geometry {
     /// and the rootfs fills what is left, here the fitted filesystem fixes the partition
     /// and the disk is sized to contain it plus the table's end reservation.
     /// `rootfs_bytes` is what the format reported, so the partition is exactly the
-    /// filesystem — there is no slack between them to floor away.
+    /// filesystem — there is no slack between them to round away.
     ///
     /// [`MIN_ROOTFS_BYTES`] deliberately does **not** apply here. That minimum exists to
     /// catch a *mis-authored* number before work happens; a fitted size is a measurement
@@ -689,7 +689,7 @@ impl Geometry {
     /// The one place a [`Geometry`] is built, whichever direction it was resolved from,
     /// and where the invariants both directions owe the writers are checked.
     ///
-    /// Each direction reaches this having decided a different half — [`resolve`](Self::resolve)
+    /// Each direction gets here having decided a different half — [`resolve`](Self::resolve)
     /// the disk, [`around_rootfs`](Self::around_rootfs) the filesystem — so neither is in a
     /// position to check the *relationship* between them against the other's arithmetic.
     /// Here both are in hand, so the table consistency the writers rely on is stated once
@@ -780,7 +780,7 @@ const MAX_SLACK_BYTES: u64 = 64 << 30;
 /// time as well as at build time: a `fit+95%` that the formatter would refuse must fail
 /// before a rootfs is built, not after.
 ///
-/// `image_size` is the authored string, passed only so the message names what the
+/// `image_size` is the authored string, passed only so the message shows what the
 /// recipe wrote rather than a number the reader has to map back.
 ///
 /// # Errors
@@ -1052,7 +1052,7 @@ mod tests {
         assert_eq!(g.rootfs_first_lba, fixed.rootfs_first_lba);
 
         // The partition is the filesystem exactly — under a fit there is no slack
-        // between them to floor away.
+        // between them to round away.
         assert_eq!(g.rootfs_bytes, rootfs_bytes);
         assert_eq!(g.rootfs_bytes, g.rootfs_length_lba * SECTOR);
 
@@ -1142,7 +1142,7 @@ mod tests {
         let EngineError::ImageGeometry { detail } = err else {
             panic!("expected an image-geometry error");
         };
-        // The message names what the recipe wrote and what the limit is, so the fix
+        // The message shows what the recipe wrote and what the limit is, so the fix
         // does not require mapping a number back to the authored string.
         assert!(detail.contains("fit+95%"), "{detail}");
         assert!(detail.contains("90%"), "{detail}");

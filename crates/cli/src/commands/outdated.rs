@@ -53,7 +53,7 @@ const LISTING_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// How long an HTTP listing probe waits.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where one pin's upstream lists what it holds, and so how the pin is surveyed.
+/// Where one pin's upstream lists what it has, and so how the pin is surveyed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     /// A git ref, compared against the refs the remote advertises.
@@ -73,7 +73,7 @@ enum Source {
         url: String,
         /// The branch whose head is listed.
         reference: String,
-        /// The directory in it that holds the blobs.
+        /// The directory in it that contains the blobs.
         dir: String,
         /// The pinned file name.
         file: String,
@@ -109,7 +109,7 @@ impl Source {
         }
     }
 
-    /// What the lock pins, as a row names it: a ref, a file name, or a version.
+    /// What the lock pins, as a row shows it: a ref, a file name, or a version.
     fn pinned(&self) -> String {
         match self {
             Source::Git { reference, .. } => reference.clone(),
@@ -163,7 +163,7 @@ enum Listing {
     Releases(String),
 }
 
-/// What a fetched [`Listing`] holds.
+/// What a fetched [`Listing`] contains.
 enum Fetched {
     /// The advertised refs.
     Refs(Vec<LsRef>),
@@ -256,7 +256,7 @@ fn judge(source: &Source, fetched: Option<&std::result::Result<Fetched, String>>
 }
 
 /// One pin to survey: which recipe and axis it belongs to, and where its upstream
-/// lists what it holds.
+/// lists what it has.
 ///
 /// Owned rather than borrowed from the resolved builds, so the whole survey is
 /// gathered — and its cost stated — before the first network call.
@@ -270,7 +270,7 @@ struct Pin {
     source: Source,
 }
 
-/// A surveyed pin: what it pins, and what upstream holds beyond it.
+/// A surveyed pin: what it pins, and what upstream has beyond it.
 struct Row {
     /// The pin this row reports on.
     pin: Pin,
@@ -458,7 +458,7 @@ fn print_table(rows: &[Row], single: bool) {
     println!();
 }
 
-/// The detail cell: what the pin is at, and what the remote holds beyond it.
+/// The detail cell: what the pin is at, and what the remote has beyond it.
 fn detail(row: &Row) -> String {
     match &row.upgrade {
         // Naming the ref it is current *at* is the point of the row — "current" alone
@@ -513,7 +513,7 @@ fn detail(row: &Row) -> String {
 
 /// The closing summary: the counts, and — for each kind of pin that is behind — how
 /// that kind moves. A git pin re-pins through `update`; the others move by editing the
-/// config that names them, which `update` then pins.
+/// config that sets them, which `update` then pins.
 fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
     for (recipe, why) in unreadable {
         eprintln!("  skipped {recipe}: {why}");
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// A Raspberry Pi's GPU firmware is a git pin at a release tag, surveyed against
-    /// the repository its SoC layer names, with the release and commit its lock pins.
+    /// the repository its SoC layer sets, with the release and commit its lock pins.
     #[test]
     fn the_gpu_firmware_is_collected_as_a_release_tag_pin() {
         let root = crate::testsupport::repo_root();

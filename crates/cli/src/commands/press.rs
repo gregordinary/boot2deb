@@ -185,7 +185,7 @@ pub(crate) fn run(
         sources.check_password()?;
     }
     // Who besides the presser reads the credential documents this press writes,
-    // settled before anything is written.
+    // decided before anything is written.
     let credentials_group = credentials_group(args.credentials_group.as_deref(), &plan, generated)?;
     let protected = protected_inputs(&sources, &stem, &args, embedded.as_deref())?;
     preflight(&plan, &protected, args.overwrite)?;
@@ -250,7 +250,8 @@ pub(crate) fn run(
     Ok(())
 }
 
-/// Where a press reads from: the point's artifact inventory, held to the current lock.
+/// Where a press reads from: the point's artifact inventory, checked against the current
+/// lock.
 struct Sources<'a> {
     /// The point's inventory.
     inventory: &'a Inventory,
@@ -348,8 +349,8 @@ impl Sources<'_> {
         })
     }
 
-    /// `row`'s path, once it holds what the inventory records: hashed for a press, sized
-    /// for a dry run.
+    /// `row`'s path, once it matches what the inventory records: hashed for a press,
+    /// sized for a dry run.
     fn take(&self, row: &InventoryFile) -> Result<PathBuf> {
         if self.hash {
             crate::inventory::verified(self.out_dir, row)
@@ -471,8 +472,8 @@ fn stream(
         dest.sync_all()?;
         written
     };
-    // Held to what the build recorded, not to what this press read: the file as stored,
-    // and the disk it decompressed to.
+    // Checked against what the build recorded, not to what this press read: the file as
+    // stored, and the disk it decompressed to.
     if written.source_bytes != row.size || written.source_sha256 != row.sha256 {
         return Err(format!(
             "{} is not the file its build recorded (sha256 {}, recorded {}) — it was \
@@ -545,8 +546,8 @@ fn stream(
     Ok(())
 }
 
-/// The group `--credentials-group` names (`group`), resolved and held to the presser's
-/// own groups, or `None` without the flag.
+/// The group `--credentials-group` gives (`group`), resolved and checked against the
+/// presser's own groups, or `None` without the flag.
 ///
 /// Only a re-assembled image with a generated password gets a credential document; a
 /// streamed one's password is in the build's. A press whose `plan` writes no document
@@ -635,7 +636,7 @@ fn reassemble(
     };
 
     // A re-assembly rebuilds a rootfs into a new image, so it needs the image axis; a
-    // u-boot deliverable never reaches here — `roles` gives it the boot role alone, and
+    // u-boot deliverable never gets here — `roles` gives it the boot role alone, and
     // this path is only entered for a role that contains a rootfs.
     let image = resolved.as_image().ok_or(
         "a u-boot deliverable has no rootfs to re-assemble; press streams its boot artifact",
@@ -688,7 +689,7 @@ fn reassemble(
     }
     step.finish();
     // A generated password is the pressed file's own and exists nowhere else, so it goes
-    // to its own private file, and the event names the file rather than the secret. A
+    // to its own private file, and the event gives the file rather than the secret. A
     // supplied hash is the recipe's, spliced as the build splices it.
     let password = image.image.first_boot_password.record();
     let written = match &pressed.password {
@@ -715,7 +716,7 @@ fn reassemble(
     Ok(())
 }
 
-/// Something a press reads or the build owns, which no output may be or link to.
+/// Something a press reads or a file of the build's, which no output may be or link to.
 enum Protected {
     /// One file, held by path and by inode.
     File {
@@ -739,7 +740,7 @@ enum Protected {
     },
 }
 
-/// What the press reads and the build owns: every file the inventory lists, the build's
+/// What a press may not write to: every file the inventory lists, the build's
 /// own names in its artifact directory, the embedded artifact, and every `--copy`,
 /// `--deb` and `--copy-tree` source.
 fn protected_inputs(
@@ -890,8 +891,8 @@ fn collides(
 
 /// `dest`'s canonical path: its nearest existing ancestor resolved through every link,
 /// with the components below it appended. What the file will be once it exists, for
-/// comparing two destinations, or a destination with an input, by what they name rather
-/// than how they are spelled.
+/// comparing two destinations, or a destination with an input, by the file they lead to
+/// rather than how they are written.
 fn canonical_destination(dest: &Path) -> Result<PathBuf> {
     let mut tail = Vec::new();
     let mut base = dest.to_path_buf();
@@ -1049,7 +1050,7 @@ impl Drop for Staged {
     }
 }
 
-/// Bind each resolved role to the output path that names it: the positional for
+/// Bind each resolved role to its output path: the positional for
 /// a single-artifact build, `--boot-out` + `--rootfs-out` for a split build —
 /// refusing the mixed forms so a half-specified press fails whole.
 fn bind_outputs(
@@ -1321,7 +1322,7 @@ mod tests {
     }
 
     /// A press never writes onto the build's image, a compressed copy of it, a name the
-    /// build owns, or, through its listing, the build's file manifest. A path of its own,
+    /// build uses, or, through its listing, the build's file manifest. A path of its own,
     /// even in the same directory, is fine.
     #[test]
     fn a_press_output_never_overwrites_the_builds_artifacts() {
@@ -1351,8 +1352,8 @@ mod tests {
         assert!(press(ArtifactRole::Combined, &tmp.path().join("board-forky.img")).is_ok());
     }
 
-    /// An alias of a protected input is caught by what it names, not how it is spelled:
-    /// a symlinked directory leading to the input, and a hard link to it.
+    /// An alias of a protected input is caught by the file it leads to, not how it is
+    /// written: a symlinked directory leading to the input, and a hard link to it.
     #[test]
     fn an_alias_of_an_input_is_refused() {
         let tmp = tempfile::tempdir().unwrap();

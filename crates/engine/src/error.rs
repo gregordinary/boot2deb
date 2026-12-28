@@ -676,7 +676,7 @@ pub enum EngineError {
     InitramfsModulesMissing {
         /// The kernel release the initrd was built for.
         kernel: String,
-        /// The listed names the initrd does not cover, in list order.
+        /// The listed modules the initrd does not cover, in list order.
         modules: Vec<String>,
     },
 

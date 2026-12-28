@@ -27,7 +27,7 @@ pub(crate) fn completions(shell: Shell) -> Result<(), Box<dyn std::error::Error>
 ///
 /// The top-level page only. Each subcommand's own page would be a separate file, and a
 /// tool writing several files to stdout has to invent a delimiter for them; `boot2deb
-/// <command> --help` already answers the per-command question.
+/// <command> --help` already covers one command.
 pub(crate) fn man() -> Result<(), Box<dyn std::error::Error>> {
     clap_mangen::Man::new(crate::args::Cli::command()).render(&mut std::io::stdout())?;
     Ok(())

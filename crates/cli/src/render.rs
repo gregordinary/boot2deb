@@ -68,7 +68,7 @@ impl Verbosity {
 
 /// Render one build [`Event`] to the terminal: step boundaries as `==>` headers,
 /// log lines indented (stderr to stderr), progress and errors called out — showing
-/// only what `verbosity` admits.
+/// only what `verbosity` allows.
 pub(crate) fn print_event_at(verbosity: Verbosity, event: &Event) {
     if !verbosity.shows(event) {
         return;
@@ -484,7 +484,7 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
         println!("image size   : {}", i.image_size);
         // Printed only when the build declares one: a line reading "none" on every
         // other board would imply an axis most images have no opinion about. Each
-        // entry names the disk it looks for, so the operator can see what first boot
+        // entry shows the disk it looks for, so the operator can see what first boot
         // will and will not touch before flashing.
         for v in &i.data_volumes {
             let source = match &v.match_ {
@@ -639,7 +639,7 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
         }
     }
     // The modules the initramfs must contain, SoC first and then the board's. A build
-    // that names none leaves the choice to initramfs-tools, and prints nothing here.
+    // that lists none leaves the choice to initramfs-tools, and prints nothing here.
     if let Some(i) = image.filter(|i| !i.initramfs_modules.is_empty()) {
         println!(
             "initramfs    : {} module(s): {}",
@@ -780,7 +780,7 @@ mod tests {
         assert_eq!(LABEL_WIDTH, "packaging-manifest".len());
     }
 
-    /// The credential line names the document for a generated password and the
+    /// The credential line gives the document for a generated password and the
     /// fingerprint for a supplied one, says what the first login does, and passes at
     /// every verbosity like an artifact.
     #[test]
@@ -831,7 +831,7 @@ mod tests {
         assert!(describe_credential(&Event::StepStarted { step: "x".into() }).is_none());
     }
 
-    /// `resolve`'s access line names the generated length, or the supplied hash's scheme
+    /// `resolve`'s access line gives the generated length, or the supplied hash's scheme
     /// and fingerprint, never the hash.
     #[test]
     fn the_access_line_describes_the_password_without_its_hash() {
@@ -866,7 +866,7 @@ mod tests {
         assert_eq!(Verbosity::from_flags(false, false), Verbosity::Normal);
         assert_eq!(Verbosity::from_flags(true, false), Verbosity::Quiet);
         assert_eq!(Verbosity::from_flags(false, true), Verbosity::Verbose);
-        // clap rejects both, so this pairing never reaches here; resolving it to the
+        // clap rejects both, so this pairing never gets here; resolving it to the
         // quieter level keeps the function total rather than panicking.
         assert_eq!(Verbosity::from_flags(true, true), Verbosity::Quiet);
     }

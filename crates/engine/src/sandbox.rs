@@ -718,7 +718,7 @@ impl SandboxBase {
             // this process and has not left memory. Every `.deb` is still verified
             // against the digest it records.
             //
-            // A fresh builder because a plan names every package, so the `include`
+            // A fresh builder because a plan lists every package, so the `include`
             // selectors that would shape a resolution contradict it and are refused at
             // `build()`. This is the two-mode shape [`crate::rootfs`] already uses.
             debian = self
@@ -959,8 +959,8 @@ impl BuildSandbox for RootlessSandbox {
     }
 
     fn build_root(&self, spec: &BuildRootSpec, step: &Step) -> Result<BuildRoot, EngineError> {
-        // The stage owns a directory, and the upper sits inside it. The overlay's work
-        // area is a sibling of the upper (`.<name>.work`), so one directory holds both
+        // The stage has a directory, and the upper sits inside it. The overlay's work
+        // area is a sibling of the upper (`.<name>.work`), so one directory contains both
         // and a single removal reclaims the pair — the library's own naming is then not
         // something this side has to reproduce.
         let stage_dir = self.uppers_dir.join(spec.stage);
@@ -1461,7 +1461,7 @@ fn profile() -> ferroday_cage::CageBuilder {
         // untouched: `run_with` supplies pipes, so it was never the operator's terminal.
         .stdin(Stdio::Null)
         // The cost of the session above, paid back: outside the caller's session a `^C`
-        // no longer reaches the command, so the sandbox's lifetime is tied to boot2deb's
+        // no longer gets to the command, so the sandbox's lifetime is tied to boot2deb's
         // through a held descriptor instead. `^C` kills boot2deb, which is still in the
         // foreground process group, and the supervisor tears the sandbox down. Without
         // it an abandoned sandbox runs its compile to completion with nobody waiting.
@@ -2526,7 +2526,7 @@ mod tests {
     #[test]
     fn the_projection_decides_every_resolved_key() {
         const DECIDED: &[&str] = &[
-            // Null: the profile names no cgroup parent or limit.
+            // Null: the profile sets no cgroup parent or limit.
             "cgroup",
             "env",
             "hardening",
@@ -2664,7 +2664,7 @@ mod tests {
         // only it can express.
         assert_ne!(base, name(&deps, BASE_STAGE_VERSION - 1));
 
-        // And the separators are required: a package set cannot be spelled as part
+        // And the separators are required: a package set cannot be written as part
         // of the archive's identity.
         assert_ne!(
             name(&["a", "b"], 1),
@@ -3135,7 +3135,7 @@ mod tests {
         );
         // Independent of the work dir: the same root on two machines is the same root.
         assert_eq!(id, crate::build::packaging_identity("amd64", &live));
-        // And it moves with every ingredient that changes what the root holds.
+        // And it moves with every ingredient that changes what the root contains.
         assert_ne!(id, crate::build::packaging_identity("arm64", &live));
         let (sid, _) = crate::bootstrap::test_archive("sid");
         assert_ne!(id, crate::build::packaging_identity("amd64", &sid));

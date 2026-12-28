@@ -2,7 +2,7 @@
 // build script and `src/builder.rs`. One list and one rule serve the compile-time dirty
 // stamp and the run-time freshness check, so the two cannot disagree about which changes
 // alter what the binary does. Each side runs its own two `git` reads, since a build
-// script cannot link the engine, and hands the answers to [`SourceState::of`].
+// script cannot link the engine, and hands the results to [`SourceState::of`].
 
 /// Paths whose content decides what the compiled binary does, relative to the workspace
 /// root. A change anywhere else in the repo — a device `.toml`, a `.dts`, a doc page — is
@@ -48,7 +48,7 @@ impl SourceState {
     /// does not reach the rule, because `target/` sits at the workspace root, outside the
     /// source paths.
     ///
-    /// A read that proves the tree dirty settles the answer even when the other read
+    /// A read that proves the tree dirty decides the answer even when the other read
     /// failed. Otherwise any failed read leaves the state `Unknown`.
     pub(crate) fn of(tracked: Option<bool>, untracked: Option<&[String]>) -> Self {
         let untracked = untracked.map(|files| {
@@ -63,7 +63,7 @@ impl SourceState {
         }
     }
 
-    /// The value `BOOT2DEB_GIT_DIRTY` holds for this state: `false`, `true` or `unknown`.
+    /// The value `BOOT2DEB_GIT_DIRTY` has for this state: `false`, `true` or `unknown`.
     pub(crate) fn stamp(self) -> &'static str {
         match self {
             Self::Clean => "false",

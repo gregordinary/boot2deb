@@ -94,7 +94,7 @@ pub enum BlobSource<'a> {
     /// durable, commit-addressed cache ([`blobrepo::ensure_files`](crate::blobrepo::ensure_files)).
     Fetch(&'a Path),
     /// Read them from this local directory (`--blobs-dir`), for an offline build or a
-    /// blob under test. The files have the names the lock gives them.
+    /// blob under test. The files have the same names as in the lock.
     Dir(&'a Path),
 }
 
@@ -243,9 +243,9 @@ pub fn build_uboot(
     // signature folds the blob hashes, so a hit implies the same verified blobs.
     //
     // Restored into a private staging dir rather than straight into `out_dir`: the
-    // store holds the payloads under the canonical names the build tree produces (so
-    // one entry serves every build point whose inputs match), while `out_dir` names
-    // them for this point. Staging also keeps [`maskrom_in`]'s discovery honest — it
+    // store has the payloads under the canonical names from the build tree (so
+    // one entry serves every build point whose inputs match), while `out_dir` has
+    // names for this point. Staging also keeps [`maskrom_in`]'s discovery honest — it
     // sees only what this signature restored, never a leftover from another build.
     let out_man = output_manifest(build, boot, lock, env, patches)?;
     // Emptied before the probe and dropped after it, hit or miss, so a partial restore
@@ -816,7 +816,7 @@ fn rk_chip_code(tree: &Path) -> Option<[u8; 4]> {
 ///
 /// Read from the Tier-2 restore's private staging dir, which contains exactly the
 /// artifacts one signature stored — so "this entry has no maskrom images" cannot be
-/// answered by another build's leftovers.
+/// decided by another build's leftovers.
 fn maskrom_in(dir: &Path) -> Option<MaskromImages> {
     let usb471 = dir.join(MASKROM_USB471);
     let usb472 = dir.join(MASKROM_USB472);
@@ -872,7 +872,7 @@ fn package_name(device: &str) -> String {
 /// The two blobs a u-boot build produces, as one value.
 ///
 /// They travel together everywhere: both are written into the deb's payload directory,
-/// both are named by `install.conf`, and both are placed at their own raw-gap offset.
+/// both are listed in `install.conf`, and both are placed at their own raw-gap offset.
 /// A struct because they are two `&Path`s of the same shape — a swapped pair would
 /// write each blob at the other's offset and produce an image that does not boot.
 struct Payloads<'a> {
@@ -1065,7 +1065,7 @@ fn write_file(path: &Path, contents: &str) -> Result<(), EngineError> {
 ///
 /// The lock rather than the resolved build is what it is read from, so `update`, which
 /// moves the revision, and this stage, which writes it into the package, read one
-/// version. A lock that reaches here pins its u-boot and its BL31, both of which the
+/// version. A lock that gets here pins its u-boot and its BL31, both of which the
 /// stage has already read. The BL31 pin is the one the error reports, since a lock with
 /// no u-boot pin fails on that first.
 fn deb_version(lock: &Lock) -> Result<String, EngineError> {
@@ -1178,7 +1178,7 @@ fn control_text(pkg: &str, version: &str, arch: &str, description: &str, soc: &s
 
 /// The `install.conf` recording the payloads' raw byte offsets and the BL31
 /// provider, so an on-device updater can read where each payload is written and
-/// which firmware it carries. Pure/testable.
+/// which firmware it contains. Pure/testable.
 fn install_conf_text(
     device: &str,
     boot_method: &str,
@@ -1311,7 +1311,7 @@ mod tests {
         })
     }
 
-    // The `patches_commit` names the *u-boot* patch pin, since that is what the u-boot
+    // The `patches_commit` is the *u-boot* patch pin, since that is what the u-boot
     // tree signature tracks. The kernel `[patches]` pin is held fixed so the tests can
     // also assert the u-boot signature is independent of it.
     fn lock_with(uboot_commit: &str, patches_commit: &str) -> Lock {
@@ -1486,7 +1486,7 @@ mod tests {
                 SeriesIdentity::Pinned
             )
         );
-        // A u-boot pin bump reaches the output signature through the tree dependency.
+        // A u-boot pin bump changes the output signature through the tree dependency.
         assert_ne!(
             base,
             man(
@@ -1579,7 +1579,7 @@ mod tests {
         };
         // The same u-boot with the other BL31 is a different output.
         assert_ne!(rkbin_sig, tfa_sig("e"));
-        // A TF-A re-pin reaches u-boot's key through the TF-A node's input signature.
+        // A TF-A re-pin changes u-boot's key through the TF-A node's input signature.
         assert_eq!(tfa_sig("e"), tfa_sig("e"));
         assert_ne!(tfa_sig("e"), tfa_sig("f"));
         // A `tfa` point whose lock still pins the rkbin BL31 (no `[tfa]`) is refused
@@ -1810,7 +1810,7 @@ mod tests {
         let dummy = tmp.path().join("dummy");
 
         // Two independent packagings of the same inputs at the same epoch. `dpkg-deb`
-        // clamps the staged files' build-clock mtimes to it, so no wall clock reaches
+        // clamps the staged files' build-clock mtimes to it, so no wall clock gets into
         // the archive and the two runs must agree byte for byte — no sleep needed,
         // since both stage far newer than the 2020 epoch and both clamp to it.
         let package = |tag: &str| -> PathBuf {

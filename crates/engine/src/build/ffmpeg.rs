@@ -109,7 +109,7 @@ const FFMPEG_DEPS: &[&str] = &[
     // Build-root only: headers and loader stub for `--enable-vulkan` in
     // [`BASE_CONFIGURE_FLAGS`]. `libvulkan-dev` is the largest entry in this list by
     // an order of magnitude (~37 MB, nearly all of it the registry XML and the
-    // validation headers) and none of it reaches an image.
+    // validation headers) and none of it is in an image.
     "libvulkan-dev",
     // The shader compiler FFmpeg's build runs. Every Vulkan filter's shaders are
     // compiled to SPIR-V when FFmpeg is built, and `./configure` builds none of those
@@ -123,10 +123,10 @@ const FFMPEG_DEPS: &[&str] = &[
 /// A library the build links only on the suites that ship a version `./configure`
 /// accepts, with the flag that asks for it and the build-root package it needs.
 ///
-/// The suites are enumerated rather than given as a version floor, as a
+/// The suites are enumerated rather than given as a minimum version, as a
 /// suite-conditional package's are: whether an archive ships a new enough library
-/// is a fact about that archive, so naming the suite restates the claim whenever one
-/// is added, and boot2deb owns no ordering of releases. A suite that is not named
+/// is a fact about that archive, so listing the suite restates the claim whenever one
+/// is added, and boot2deb keeps no ordering of releases. A suite that is not listed
 /// builds without the library, which is a smaller FFmpeg rather than a failed
 /// configure.
 struct SuiteLib {
@@ -289,7 +289,7 @@ fn required_runtime_depends<'a>(trees: &'a [UserspaceTree], libs: &'a [FfmpegLib
 ///
 /// `dpkg-shlibdeps` maps each `NEEDED` soname to the package whose `shlibs` claims it.
 /// When that package is absent from the build root it **does not fail** — with
-/// `--ignore-missing-info` it warns, and for a soname no package owns it errors, but a
+/// `--ignore-missing-info` it warns, and for a soname that is in no package it errors, but a
 /// package present without usable `shlibs` metadata simply contributes nothing. The
 /// result is an `ffmpeg-rk` deb with no `Depends: librga2` that installs cleanly and
 /// breaks at runtime on the board, which no exit status reports.
@@ -398,7 +398,7 @@ const NONFREE_CONFIGURE_FLAGS: &[&str] = &["--enable-nonfree", "--enable-libfdk-
 /// shadowing [`INSTALL_PREFIX`] exists to prevent; a per-object `RUNPATH` keeps the
 /// resolution local to these binaries and leaves the system FFmpeg alone.
 ///
-/// It is spelled as an explicit linker flag rather than configure's `--enable-rpath`
+/// It is written as an explicit linker flag rather than configure's `--enable-rpath`
 /// so the emitted tag does not depend on how a given tree writes that option.
 /// [`assert_runpath`] then proves it was emitted, rather than trusting that it was.
 fn rpath_ldflag() -> String {
@@ -1222,13 +1222,13 @@ fn objects_missing_runpath(found: &[(String, Option<String>)], libdir: &str) -> 
 /// Stage a `/usr/bin/<name>-rk` symlink for each program under the install prefix, so
 /// the build is reachable without typing an absolute path.
 ///
-/// The `-rk` suffix is not decoration. Debian's own `ffmpeg` package owns
+/// The `-rk` suffix is not decoration. Debian's own `ffmpeg` package contains
 /// `/usr/bin/ffmpeg`, so claiming that path would be a dpkg file conflict *and* would
 /// put this build in front of the distro's for every caller on the box — the same
 /// shadowing [`rpath_ldflag`] keeps out of the loader. A distinct name coexists.
 ///
 /// The links are staged into the `.deb` rather than shipped in a feature overlay so
-/// that dpkg owns them: an overlay file belongs to no package and would outlive a
+/// that dpkg tracks them: an overlay file belongs to no package and would outlive a
 /// purge of `ffmpeg-rk` as a dangling link.
 fn stage_path_symlinks(pkg_stage: &Path, step: &Step) -> Result<(), EngineError> {
     let bin_dir = pkg_stage.join(&INSTALL_PREFIX[1..]).join("bin");
@@ -1389,7 +1389,7 @@ fn control_text(arch: &str, version: &str, depends: &str, flags: &[String]) -> S
         caps.push("* the libplacebo renderer");
     }
 
-    // The synopsis names the hardware paths the flags actually delivered. An ffmpeg
+    // The synopsis lists the hardware paths the flags actually delivered. An ffmpeg
     // with neither is still a complete FFmpeg, so it says so rather than claiming an
     // acceleration it does not have.
     let synopsis = match (has("--enable-v4l2-request"), has("--enable-rkmpp")) {
@@ -1460,7 +1460,7 @@ mod tests {
     const TEST_SUITE: &str = "forky";
 
     /// A tree that ffmpeg links, with its runtime library and its `-dev`. The package
-    /// names are the shipped ones: several assertions below are about the *exact* names
+    /// names are the shipped ones: several assertions below are about the *exact* names that
     /// the build root layers and the deb depends on.
     fn tree(name: &str, lib: &str, dev: &str, flag: &str, requires: &[&str]) -> UserspaceTree {
         UserspaceTree {
@@ -1796,7 +1796,7 @@ mod tests {
         assert!(userspace_layer_packages(&rga_only()).is_empty());
         assert!(userspace_layer_packages(&no_trees()).is_empty());
         // The build-root layer and the runtime `Depends` name the same trees, so the
-        // two cannot disagree about what a build root holds.
+        // two cannot disagree about what a build root contains.
         assert_eq!(
             userspace_layer_packages(&all_trees()).len(),
             userspace_dep_prefixes(&all_trees()).len()
@@ -1823,7 +1823,7 @@ mod tests {
         let good = "libass9 (>= 1:0.15.0), libc6 (>= 2.38), librga2, librockchip-mpp1, \
                     libx265-216 (>= 4.2)";
         assert!(assert_userspace_depends(good, &all_trees(), NO_LIBS).is_ok());
-        // Order is irrelevant, and a version relation still names its package.
+        // Order is irrelevant, and a version relation still gives its package.
         assert!(assert_userspace_depends(
             "librockchip-mpp1 (>= 1.5.0), libc6, librga2 (>= 2.2.0)",
             &all_trees(),
@@ -2008,12 +2008,12 @@ mod tests {
         let base = sig(&lock_with("bc1", "pc1"), "arm64");
         // Stable under identical inputs.
         assert_eq!(base, sig(&lock_with("bc1", "pc1"), "arm64"));
-        // A base/patch pin bump reaches the output signature through the tree dep.
+        // A base/patch pin bump changes the output signature through the tree dep.
         assert_ne!(base, sig(&lock_with("bc2", "pc1"), "arm64"));
         assert_ne!(base, sig(&lock_with("bc1", "pc2"), "arm64"));
         // Arch splits the key (a hit must not restore a foreign-arch deb).
         assert_ne!(base, sig(&lock_with("bc1", "pc1"), "armhf"));
-        // The suite names the sandbox's userland, so it splits the key...
+        // The suite decides the sandbox's userland, so it splits the key...
         let mut sid = lock_with("bc1", "pc1");
         sid.rootfs.as_mut().unwrap().suite = "sid".into();
         assert_ne!(base, sig(&sid, "arm64"));
@@ -2337,7 +2337,7 @@ mod tests {
             EngineError::ArtifactMissing { what, .. } => assert!(what.contains("-dev")),
             other => panic!("expected ArtifactMissing, got {other:?}"),
         }
-        // Nothing published at all names the first dependency it lacks.
+        // With nothing published at all, the error gives the first missing dependency.
         assert!(matches!(
             required_userspace_debs(&[], &all_trees()).unwrap_err(),
             EngineError::ArtifactMissing { .. }

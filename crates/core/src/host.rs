@@ -150,7 +150,7 @@ mod tests {
             ("x86_64", Arch::Armv6, true, true),
             ("x86_64", Arch::Riscv64, true, true),
             ("aarch64", Arch::Arm64, false, false),
-            // The case the two answers come apart on: an aarch64 gcc cannot emit
+            // The case where the two results differ: an aarch64 gcc cannot emit
             // armhf, but an arm64 kernel with CONFIG_COMPAT=y runs armhf binaries.
             ("aarch64", Arch::Armv7, true, false),
             // ARMv6 userspace needs CP15 barriers AArch32 does not execute unaided.

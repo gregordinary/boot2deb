@@ -139,7 +139,7 @@ fn clone_at_commit_inner(
     // installation config, and `url.<base>.insteadOf` there would rewrite `url` —
     // fetching the pinned commit from a remote the lock does not name. The shell-git
     // path neutralizes the same config ([`crate::git::command`]); this is the other
-    // clone path, held to the same rule.
+    // clone path, under the same rule.
     let mut prepare = gix::clone::PrepareFetch::new(
         url,
         dir,

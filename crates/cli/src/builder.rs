@@ -181,10 +181,10 @@ impl Freshness {
 /// The applicability test is deliberately narrow: a config root only raises the
 /// question when it is *also* the source tree this binary could have been built from,
 /// which is the co-located layout boot2deb is developed in. An out-of-tree config tree
-/// or an installed binary answers [`Freshness::Unknown`] and is left alone, because
+/// or an installed binary returns [`Freshness::Unknown`] and is left alone, because
 /// there is no expectation there for a stale binary to violate.
 ///
-/// Once that holds, a failed `git` read is
+/// Once that is true, a failed `git` read is
 /// [`CheckoutUnreadable`](Freshness::CheckoutUnreadable) and never
 /// [`Current`](Freshness::Current): the comparison is owed, and a read that failed has
 /// not made it.
@@ -240,7 +240,7 @@ fn current_state(path: &Path) -> SourceState {
 
 /// The config tree's own identity: its `HEAD`, and whether the tree still matches it.
 ///
-/// The build reads it once, when it is admitted, so an edit made mid-build cannot change
+/// The build reads it once, when it is accepted, so an edit made mid-build cannot change
 /// what the image claims it was built from. `reproduce` reads it again to compare the
 /// tree a replay resolves from with the one the image recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +256,7 @@ pub(crate) struct ConfigStamp {
 
 impl ConfigStamp {
     /// Combine the two `git` reads by the rule [`SourceState::of`] states for the
-    /// binary's sources: a read that proves the tree dirty settles it, both reads clean
+    /// binary's sources: a read that proves the tree dirty decides it, both reads clean
     /// make it clean, and anything else is unknown.
     ///
     /// `tracked` is whether tracked content differs from `HEAD`, and `untracked` whether
@@ -412,7 +412,7 @@ mod tests {
         // It must not tell the operator their binary is behind: that is unknown here,
         // and naming it would send them to rebuild something that may be current.
         assert!(!note.contains("checkout is at"), "{note}");
-        // It names every path the flag covers, so an edit to Cargo.lock alone is not
+        // It lists every path the flag covers, so an edit to Cargo.lock alone is not
         // reported as an edit under crates/.
         for path in SOURCE_PATHS {
             assert!(note.contains(path), "{note}");
@@ -441,7 +441,7 @@ mod tests {
 
     /// The compiled stamp asks the run-time check's question, by the one rule both
     /// include, of [`SOURCE_PATHS`] and not of the whole repo. This test binary was
-    /// compiled from this checkout, so the two answers agree unless the build script got
+    /// compiled from this checkout, so the two results agree unless the build script got
     /// it wrong. That happens in two ways. It reads a path outside the source paths, such
     /// as a recipe or a doc page. Or a rebuild compiles a change under crates/ without
     /// re-running the script.
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(compiled_state(Some("")), SourceState::Unknown);
     }
 
-    /// A read that proves the tree dirty settles it. Otherwise a failed read is unknown,
+    /// A read that proves the tree dirty decides it. Otherwise a failed read is unknown,
     /// never clean.
     #[test]
     fn a_failed_git_read_is_unknown_and_never_clean() {
@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(config_stamp(&root).unwrap().changes, Some(true));
     }
 
-    /// A read that proves the tree dirty settles it. Otherwise a failed read is unknown,
+    /// A read that proves the tree dirty decides it. Otherwise a failed read is unknown,
     /// never clean.
     #[test]
     fn a_config_read_that_failed_is_unknown_unless_the_other_proves_dirty() {

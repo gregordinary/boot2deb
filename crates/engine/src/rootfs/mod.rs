@@ -380,7 +380,7 @@ fn normalize_overlay_modes(root: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Whether the copy into the rootfs carries the extended attribute `name`: it lays every
+/// Whether the copy into the rootfs keeps the extended attribute `name`: it lays every
 /// attribute the rootfs's root can set, which is `user.` attributes, the two POSIX access
 /// control lists, and a file's capabilities.
 fn carried_attribute(name: &[u8]) -> bool {
@@ -391,7 +391,7 @@ fn carried_attribute(name: &[u8]) -> bool {
 }
 
 /// Remove from a staged overlay tree every extended attribute the copy into the rootfs
-/// would carry, so the build host's attributes cannot reach the rootfs any more than its
+/// would keep, so the build host's attributes cannot get into the rootfs any more than its
 /// umask or its checkout times can ([`normalize_overlay_modes`],
 /// [`normalize_overlay_times`]).
 ///
@@ -406,7 +406,7 @@ fn carried_attribute(name: &[u8]) -> bool {
 ///
 /// Runs before [`normalize_overlay_modes`]: removing an access list leaves the mode's
 /// group bits at the list's mask, which the mode pass then restates. An attribute the copy
-/// does not carry, such as an SELinux label, is left to the host. A symlink is read and
+/// does not keep, such as an SELinux label, is left to the host. A symlink is read and
 /// stripped as itself and never followed.
 fn strip_overlay_attributes(root: &Path) -> Result<(), EngineError> {
     let names = attribute_names(root)?;
@@ -635,8 +635,8 @@ fn stage_preinstall_overlay(
         )?;
     }
 
-    // Only a build that names modules writes the list. With none, the generator
-    // selects modules on its own and the build holds it to nothing.
+    // Only a build that lists modules writes the list. With none, the generator
+    // selects modules on its own and the build checks it against nothing.
     let generator = image.initramfs_generator;
     if !image.initramfs_modules.is_empty() {
         write_staged(
@@ -995,7 +995,7 @@ fn place_staged(staging: &Path, rel: &str, entry: StagedEntry) -> Result<(), Eng
             None => rustix::fs::mkdirat(&dir, *ancestor, Mode::from_raw_mode(0o755))
                 .map_err(|errno| failed(&prefix, errno))?,
         }
-        // `O_NOFOLLOW` is what holds the line; the check above names the conflict.
+        // `O_NOFOLLOW` is what enforces this; the check above reports the conflict.
         dir = rustix::fs::openat(&dir, *ancestor, dir_flags, Mode::empty())
             .map_err(|errno| failed(&prefix, errno))?;
     }
@@ -1079,7 +1079,7 @@ pub(crate) const INITRAMFS_STUB_LOG: &str = "/var/lib/boot2deb/initramfs-stub.lo
 /// ([`ResolvedImage::initramfs_modules`]) for `generator`, in the form
 /// [`config::initramfs_modules`] renders.
 ///
-/// Both are files no package owns, so dpkg has no conffile to prompt about, and both
+/// Both are files in no package, so dpkg has no conffile to prompt about, and both
 /// ship in the image, so an on-device kernel upgrade regenerates the initrd from the
 /// same list:
 ///
@@ -1119,8 +1119,8 @@ pub(crate) fn initramfs_conf_path(generator: InitramfsGenerator) -> &'static str
 /// regulator. `initramfs-tools` installs these files itself (`add_builtin_firmware`),
 /// so an image it builds the initrd for needs nothing.
 ///
-/// In the distribution's `modules.d` beside dracut's own modules. No package owns the
-/// file, and it ships in the image, so an on-device kernel upgrade builds the next
+/// In the distribution's `modules.d` beside dracut's own modules. The file is in no
+/// package, and it ships in the image, so an on-device kernel upgrade builds the next
 /// initrd with it.
 pub(crate) const DRACUT_BUILTIN_FIRMWARE_MODULE: &str =
     "usr/lib/dracut/modules.d/90boot2deb-builtin-firmware/module-setup.sh";
@@ -1543,8 +1543,8 @@ mod config {
     /// ([`localversion`](crate::build::kernel)), or a distro package's flavor.
     fn kernel_flavor(identity: &boot2deb_core::provenance::SystemIdentity) -> Option<String> {
         match identity.kernel.package.as_deref() {
-            // `linux-image-armmp` → `armmp`; a package spelled without the
-            // conventional prefix names no derivable flavor.
+            // `linux-image-armmp` → `armmp`; a package written without the
+            // conventional prefix has no derivable flavor.
             Some(package) => package.strip_prefix("linux-image-").map(str::to_string),
             // Compiled: `LOCALVERSION=-<rev>-<arch>` makes the arch the suffix.
             None => Some(identity.image.arch.clone()),
@@ -2037,7 +2037,7 @@ mod tests {
         );
     }
 
-    /// A staged overlay has no extended attribute the copy into the rootfs would carry,
+    /// A staged overlay has no extended attribute the copy into the rootfs would keep,
     /// whatever the build host stamped on the checkout, and the pass changes nothing
     /// outside the tree.
     ///
@@ -2231,7 +2231,7 @@ mod tests {
         // rootfs stage merges: base, then distro, soc, boot method, loader, device,
         // feature. This list must stay in step with the CLI's `overlay_dirs` — a kind
         // missing here is not a failing test but a *vacuous* one, silently exempting
-        // whatever it holds.
+        // whatever is in it.
         let layer_dirs = std::iter::once(root.join("base")).chain(
             [
                 "distros",
@@ -2503,7 +2503,7 @@ mod tests {
         );
     }
 
-    /// The GPU firmware lands at the boot volume's root under its mount point, at the
+    /// The GPU firmware goes in the boot volume's root under its mount point, at the
     /// staged tree's file mode, and only as the exact set the SoC lists.
     #[test]
     fn the_gpu_firmware_is_staged_onto_the_boot_volume_as_named() {
@@ -2967,7 +2967,7 @@ mod tests {
         for (reference, want, unamer) in [
             // A `.0` release: upstream drops the patch component, the kernel does not.
             ("v7.2", "7.2.0", "7.2.0-1-arm64"),
-            // A point release already spells all three.
+            // A point release already has all three.
             ("v7.1.6", "7.1.6", "7.1.6-1-arm64"),
             // Linux-libre: namespaced tag, and `-gnu` goes into the release suffix.
             ("sources/v7.1.6-gnu", "7.1.6", "7.1.6-gnu-1-arm64"),
@@ -3229,7 +3229,7 @@ mod tests {
         let checks = config::selftest_identity(pair_of(&build), &identity);
         assert!(checks.contains("kernel-release    7.1.6\n"), "{checks}");
 
-        // A bare commit pins the tree but names no version to compare uname against.
+        // A bare commit pins the tree but gives no version to compare uname against.
         lock.kernel.as_mut().unwrap().reference = "95a6c488".into();
         let identity = boot2deb_core::provenance::system_identity(pair_of(&build), &lock);
         let checks = config::selftest_identity(pair_of(&build), &identity);

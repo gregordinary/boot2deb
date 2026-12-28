@@ -164,9 +164,9 @@ pub enum Expectation {
 /// The authored shape of one `[[expect]]` table, before kind dispatch.
 ///
 /// A flat optional-field struct rather than a serde enum so `deny_unknown_fields`
-/// holds (an internally tagged enum would forfeit it) and so the conversion can
+/// applies (an internally tagged enum would forfeit it) and so the conversion can
 /// say *which* field a kind is missing or refusing — serde's own "did not match
-/// any variant" names neither.
+/// any variant" says neither.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExpectRaw {
@@ -300,7 +300,7 @@ impl Expectation {
         render_line(self.kind(), &self.args())
     }
 
-    /// Shape rules per kind, enforced at parse so no malformed argument reaches
+    /// Shape rules per kind, enforced at parse so no malformed argument gets into
     /// the flat `.checks` grammar (which has no quoting to hide in).
     fn validate(&self) -> Result<(), String> {
         match self {
@@ -344,7 +344,7 @@ pub fn render_line(kind: &str, args: &str) -> String {
 }
 
 /// An absolute single-token path: rooted, one word, no `..` segment. Globs are
-/// admitted — the runner expands them — but whitespace is not, because the
+/// accepted — the runner expands them — but whitespace is not, because the
 /// grammar splits on it.
 fn absolute_path(kind: &str, path: &str) -> Result<(), String> {
     if !path.starts_with('/') {

@@ -393,7 +393,7 @@ impl ConfigRoot {
             let rel = format!("devices/{current}.toml");
             let (mut value, path) = self.merge_value("device", &current, &rel)?;
             // `extends` is read here, before deserialization, so the chain can be
-            // walked at all; a non-string is named against the file that holds it
+            // walked at all; a non-string is reported against the file that contains it
             // rather than surfacing as a type error on a merged value.
             let parent = match value.get("extends") {
                 None => None,
@@ -657,7 +657,7 @@ impl ConfigRoot {
                 path: path.display().to_string(),
                 // Recipes, not locks: a lock is derived from a recipe, so a name that
                 // has no lock is either a typo for a recipe or a recipe awaiting
-                // `update`, and both are answered by the recipe inventory.
+                // `update`, and both are reported by the recipe inventory.
                 similar: crate::error::similar_names(
                     name,
                     &self.list_recipes().unwrap_or_default(),
@@ -859,9 +859,9 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
 ///
 /// These describe or supply it. A variant is the same hardware with a delta, so it is
 /// bound by everything its parent said about that hardware: a caveat cannot be un-said,
-/// a runtime check that held on the parent holds here, a radio that needed firmware
+/// a runtime check that applied to the parent applies here, a radio that needed firmware
 /// still needs it, a board package the parent installs is one this board wants too, and
-/// a module the parent's initramfs needed to reach its root is one this board's needs.
+/// a module the parent's initramfs needed to mount its root is one this board's needs.
 ///
 /// A key is a dotted path into the device table. `initramfs.modules` is the array
 /// inside the `[initramfs]` table, which merges key-by-key like any other table.
@@ -872,7 +872,7 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
 /// Everything else selects. `device_kmods` and `device_patch_series` choose which
 /// drivers and series a kernel is built with, `extra_debs` pins exact bytes (two pins of
 /// one package would be a conflict, not a sum), and every `supported_*`/`default_*` list
-/// names the alternatives a build may pick from. A variant makes its own selection, so
+/// lists the alternatives a build may pick from. A variant makes its own selection, so
 /// those replace.
 const ACCUMULATED: [&str; 6] = [
     "caveats",
@@ -885,7 +885,7 @@ const ACCUMULATED: [&str; 6] = [
 
 /// The value at a dotted [`ACCUMULATED`] key in one level's device table, or `None`
 /// where any segment is absent or an intermediate value is not a table. A malformed
-/// intermediate reaches the deserializer through the merge and is refused there.
+/// intermediate gets to the deserializer through the merge and is refused there.
 fn at_key<'a>(value: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
     key.split('.').try_fold(value, |v, segment| v.get(segment))
 }
@@ -921,7 +921,7 @@ fn set_key(table: &mut toml::Table, key: &str, entries: Vec<toml::Value>) {
 /// and the error would never be reported at all.
 ///
 /// Entries are compared as authored values rather than as strings, so a non-string
-/// element reaches the deserializer and is rejected there against its own type.
+/// element gets to the deserializer and is rejected there against its own type.
 fn accumulated_arrays(
     chain: &[(toml::Value, PathBuf)],
 ) -> Result<Vec<(&'static str, Vec<toml::Value>)>, ConfigError> {
@@ -992,7 +992,7 @@ fn is_bare_name(s: &str) -> bool {
 /// Reject any name that is not a single bare identifier before it joins into a
 /// filesystem path — so a config cross-reference or CLI argument can never traverse
 /// out of the config root. Used for the strictly-flat layers (socs, arches,
-/// boot-methods, kernels, features) and for a manifest *filename*; devices are held to
+/// boot-methods, kernels, features) and for a manifest *filename*; devices follow
 /// the tighter [`validate_device_name`], and recipe references go through
 /// [`validate_recipe_ref`].
 fn validate_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
@@ -1018,7 +1018,7 @@ fn validate_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
 ///
 /// This is strictly tighter than [`validate_name`], not a different axis: every valid
 /// host name is already a bare identifier, so the filesystem-safety property that rule
-/// exists for still holds. What it removes is the gap — `_`, a leading or trailing `-`,
+/// exists for still applies. What it removes is the gap — `_`, a leading or trailing `-`,
 /// a doubled or trailing `.`, an over-long name — where a legal slug made an illegal
 /// host name.
 fn validate_device_name(name: &str) -> Result<(), ConfigError> {
@@ -1031,7 +1031,7 @@ fn validate_device_name(name: &str) -> Result<(), ConfigError> {
 /// Reject any recipe reference that is not `<device>/<leaf>` (or a bare `<leaf>`)
 /// before it joins into a filesystem path. Recipes are the one config layer that
 /// nests one level under a device folder, so a reference may contain a *single*
-/// interior `/` separating two [bare identifiers](is_bare_name); each half is held to
+/// interior `/` separating two [bare identifiers](is_bare_name); each half follows
 /// the same rule [`validate_name`] enforces. Because each segment must be bare and
 /// non-empty, this rejects a leading/trailing/absolute/doubled slash, more than one
 /// slash, and any `.` or `..` segment — so the reference can never traverse out of
@@ -1140,7 +1140,7 @@ packages = [
     }
 
     /// The names of a package list, for an assertion that is about which packages a
-    /// layer contributes rather than about how each entry was spelled.
+    /// layer contributes rather than about how each entry was written.
     fn names(entries: &[crate::model::PackageEntry]) -> Vec<&str> {
         entries.iter().map(|e| e.name()).collect()
     }
@@ -1182,7 +1182,7 @@ packages = [
         }
     }
 
-    /// A device slug is held to the host-name shape, not just the bare-identifier one,
+    /// A device slug is limited to the host-name shape, not just the bare-identifier one,
     /// because it *is* the image's default host name. The gap between the two rules is
     /// what this pins: `_`, an edge `-`, a doubled or trailing `.`, an over-long name —
     /// each a legal name for every other layer and an illegal one here.
@@ -1593,7 +1593,7 @@ packages = [
         let (mid, _) = root.device_with_lineage("mid").unwrap();
         assert_eq!(mid.initramfs.modules, ["i2c-rk3x", "ext4"]);
         // A *selecting* array still replaces, so the two rules are both live and the
-        // difference is which question the key answers.
+        // difference is what kind of question the key is for.
         assert_eq!(d.device_kmods, ["z"]);
 
         // A parent with none of its own still contributes nothing and breaks nothing.
@@ -1602,10 +1602,10 @@ packages = [
         assert_eq!(base.expect.len(), 1);
     }
 
-    /// A malformed accumulating key is named against the file that holds it — including
-    /// when an *ancestor* holds it and the child overrides the key. The merge is
-    /// last-wins, so that case deserializes cleanly: reporting it requires reading each
-    /// level before the merge, which is what `accumulated_arrays` does.
+    /// A malformed accumulating key is reported against the file that contains it —
+    /// including when an *ancestor* contains it and the child overrides the key. The
+    /// merge is last-wins, so that case deserializes cleanly: reporting it requires
+    /// reading each level before the merge, which is what `accumulated_arrays` does.
     #[test]
     fn a_malformed_accumulating_key_names_its_own_file_even_in_an_ancestor() {
         // Directly on the device.
@@ -1640,7 +1640,7 @@ packages = [
         let (_tmp, root) = device_root(&[("badpkgs", device_toml("badpkgs", "packages = 7\n"))]);
         let err = root.device_with_lineage("badpkgs").unwrap_err().to_string();
         assert!(err.contains("packages must be an array"), "{err}");
-        // A nested one is named by its dotted path.
+        // A nested one is reported by its dotted path.
         let (_tmp, root) = device_root(&[(
             "badinitrd",
             device_toml("badinitrd", "[initramfs]\nmodules = \"ext4\"\n"),
@@ -1695,8 +1695,8 @@ packages = [
 
     #[test]
     fn a_bad_extends_value_or_missing_parent_is_a_named_error() {
-        // Not a device name: caught while walking, so the message names the file that
-        // holds the value rather than a field on a merged value.
+        // Not a device name: caught while walking, so the message gives the file that
+        // contains the value rather than a field on a merged value.
         let (_tmp, root) = device_root(&[("n", device_toml("n", "extends = 3\n"))]);
         match root.device_with_lineage("n").unwrap_err() {
             ConfigError::InvalidDeviceExtends { device, found } => {
@@ -1996,7 +1996,7 @@ packages = [
         assert_eq!(merged.git_ref, "my-fork");
         assert_eq!(merged.modules, ["a"], "unstated keys survive the merge");
 
-        // A missing kmod names the kmod, not the device that asked for it...
+        // A missing kmod is reported as the kmod, not the device that asked for it...
         match shipped.kmod("absent").unwrap_err() {
             ConfigError::NotFound { kind, name, .. } => {
                 assert_eq!(kind, "kmod");
@@ -2004,7 +2004,7 @@ packages = [
             }
             other => panic!("expected NotFound, got {other:?}"),
         }
-        // ...and a traversing name never reaches a path join.
+        // ...and a traversing name never gets to a path join.
         assert!(matches!(
             shipped.kmod("../devices/h96-max-m9"),
             Err(ConfigError::InvalidName { kind: "kmod", .. })
@@ -2055,7 +2055,7 @@ impl ConfigRoot {
             if let Some(suite) = &recipe.suite {
                 built.insert(suite.clone());
             } else if let Ok(device) = self.device(&recipe.device) {
-                // A recipe that names no suite takes the device's default, which is the
+                // A recipe that sets no suite takes the device's default, which is the
                 // suite that recipe builds just as much as an explicit one is.
                 built.insert(device.default_suite.clone());
             }
@@ -2066,7 +2066,7 @@ impl ConfigRoot {
         // Debian's symbolic suite names are permanent fixtures of the archive, so naming
         // one is never a typo however the tree's recipes are written. `sid` in
         // particular is the codename of unstable and, alone among codenames, never
-        // becomes a release — a layer that names it is stating what a future unstable
+        // becomes a release — a layer that uses it is stating what a future unstable
         // build should get, which is a correct thing to say before such a recipe exists.
         const ALWAYS: [&str; 5] = ["sid", "unstable", "testing", "stable", "oldstable"];
         let mut check = |layer: &str,

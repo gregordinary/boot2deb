@@ -50,7 +50,7 @@ pub struct AvailabilityReport {
     /// wrong either way. What this adds is that apt has a choice here. A name with
     /// providers can be satisfied by something other than the package of that name.
     pub provided: Vec<(String, Vec<String>)>,
-    /// Names the archives do not offer at all, sorted — the answer the query is for.
+    /// Packages the archives do not offer at all, sorted: what the query is for.
     pub missing: Vec<String>,
 }
 

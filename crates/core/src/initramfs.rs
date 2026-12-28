@@ -88,7 +88,7 @@ fn strip_compression(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// The [`module_key`] of a module file's path, or `None` when the path names no
+/// The [`module_key`] of a module file's path, or `None` when the path is not a
 /// module file.
 ///
 /// A module file is a `.ko`, optionally compressed. `lsinitramfs` and
@@ -113,7 +113,7 @@ fn in_module_tree(path: &str) -> bool {
 ///
 /// The name is the one a driver requests. The kernel's loader looks for a request in
 /// `updates/<release>/`, `updates/`, `<release>/` and then the firmware root, so an
-/// entry in one of the first three directories answers the name without that
+/// entry in one of the first three directories satisfies the request without that
 /// directory. `release` is the kernel the initrd belongs to.
 fn firmware_file<'a>(path: &'a str, release: &str) -> Option<&'a str> {
     let rel = path.trim_start_matches("./").trim_start_matches('/');
@@ -159,11 +159,11 @@ fn firmware_matches(pattern: &str, name: &str) -> bool {
 /// | line | meaning |
 /// |---|---|
 /// | `kernel <release>` | the kernel release the initrd was built for, exactly once |
-/// | `initrd <path>` | one path the initrd holds, as `lsinitramfs` lists it |
+/// | `initrd <path>` | one path in the initrd, as `lsinitramfs` lists it |
 /// | `builtin <path>` | one line of that kernel's `modules.builtin` |
 /// | `firmware <module path> <file>` | one firmware file a module in the initrd declares |
 /// | `builtin-firmware <module> <file>` | one firmware file a built-in driver declares |
-/// | `image-firmware <file>` | one `builtin-firmware` file the image holds |
+/// | `image-firmware <file>` | one `builtin-firmware` file the image contains |
 ///
 /// Tagged lines rather than a structured document, because the program is POSIX `sh`
 /// running on the target. A line is what `sed` can prefix without quoting.
@@ -234,7 +234,7 @@ impl InitrdReport {
         Ok(report)
     }
 
-    /// The [`module_key`] of every module file the initrd holds.
+    /// The [`module_key`] of every module file in the initrd.
     fn initrd_modules(&self) -> BTreeSet<String> {
         self.initrd
             .iter()
@@ -251,7 +251,7 @@ impl InitrdReport {
             .collect()
     }
 
-    /// Every firmware file the initrd holds, by the name a driver requests it under.
+    /// Every firmware file in the initrd, by the name a driver requests it under.
     fn initrd_firmware(&self) -> BTreeSet<&str> {
         self.initrd
             .iter()
@@ -408,7 +408,7 @@ mod tests {
     }
 
     /// A kernel that builds the driver in has no `.ko` to copy, and the boot path still
-    /// reaches it. `modules.builtin` is what says so.
+    /// uses it. `modules.builtin` is what says so.
     #[test]
     fn a_built_in_module_is_covered_without_a_ko() {
         let r = report(&[], &["kernel/drivers/mmc/core/mmc_block.ko"], &[]);
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(coverage(&names(&["ext4"]), &r).missing, ["ext4"]);
     }
 
-    /// The match is exact by basename. `fsck.ext4` holds `ext4` as a substring, and a
+    /// The match is exact by basename. `fsck.ext4` contains `ext4` as a substring, and a
     /// `.ko` outside the module tree is not a module the kernel loads, so neither
     /// covers a listed name.
     #[test]
@@ -550,7 +550,7 @@ mod tests {
     const CSF: &str = "arm/mali/arch10.8/mali_csffw.bin";
 
     /// A report from the RK1's kernel, whose panthor and rockchipdrm are built in: the
-    /// initrd's paths, then each driver's declarations and the ones the image holds.
+    /// initrd's paths, then each driver's declarations and the ones the image contains.
     fn builtin_report(initrd: &[&str], image: &[&str]) -> InitrdReport {
         let mut text = format!("kernel {RK1}\n");
         for p in initrd {
@@ -569,8 +569,8 @@ mod tests {
         InitrdReport::parse(&text).expect("the fixture parses")
     }
 
-    /// The failure this check exists for: the image holds panthor's CSF firmware and the
-    /// initrd does not. A declaration the image does not hold is not counted, since a
+    /// The failure this check exists for: the image has panthor's CSF firmware and the
+    /// initrd does not. A declaration the image does not have is not counted, since a
     /// driver declares one file per GPU it supports.
     #[test]
     fn built_in_firmware_the_image_holds_must_be_in_the_initrd() {
@@ -595,11 +595,11 @@ mod tests {
         );
         assert!(missing_builtin_firmware(&shipped).is_empty());
 
-        // An image that holds none of a driver's firmware owes the initrd none of it.
+        // An image that contains none of a driver's firmware owes the initrd none of it.
         assert!(missing_builtin_firmware(&builtin_report(&[], &[])).is_empty());
     }
 
-    /// The kernel's loader answers a request from `updates/<release>/`, `updates/` and
+    /// The kernel's loader serves a request from `updates/<release>/`, `updates/` and
     /// `<release>/` before the firmware root, and both generators install a file where
     /// they found it. Each of those places, in either `/usr` spelling, is the file.
     #[test]
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(missing_builtin_firmware(&other).len(), 1);
     }
 
-    /// The names a drop-in can contain: what `modules.order` spells, and nothing a word
+    /// The names a drop-in can contain: what `modules.order` writes, and nothing a word
     /// reader could split or a basename match could never meet.
     #[test]
     fn a_module_name_is_what_modules_order_spells() {

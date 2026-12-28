@@ -655,7 +655,7 @@ mod tests {
             ["forky", "forky-updates", "forky-security"]
         );
         // A pocket without its own archive is served by the release pocket's, and the
-        // security pocket by the archive it names.
+        // security pocket by its own archive.
         assert_eq!(p[1].mirror, "http://deb.debian.org/debian");
         assert_eq!(p[2].mirror, "http://deb.debian.org/debian-security");
         assert_eq!(
@@ -690,7 +690,7 @@ mod tests {
     }
 
     /// The table is keyed by the Debian architecture name, so 32-bit Arm is found under
-    /// `armhf` rather than its ISA spelling. An architecture the layer names nothing for
+    /// `armhf` rather than its ISA spelling. An architecture the layer lists nothing for
     /// has no fixture kernel.
     #[test]
     fn the_virt_kernel_is_looked_up_by_debian_architecture() {
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(Arch::Armv6.debian_arch(), Arch::Armv7.debian_arch());
     }
 
-    /// A layer that names no architecture would serve no board, and one with no
+    /// A layer that lists no architecture would serve no board, and one with no
     /// `arches` key would serve every board by omission: both are refused, the second
     /// by the parse.
     #[test]

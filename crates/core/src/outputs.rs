@@ -594,7 +594,7 @@ mod tests {
     }
 
     /// Recording keeps the byte-compared outputs sorted and drops the per-image ones, and
-    /// checking a build against the record names the output that moved.
+    /// checking a build against the record reports the output that moved.
     #[test]
     fn a_committed_record_holds_a_later_build_to_its_bytes() {
         let mut boot_img = out("board-boot.img", 'b', false);

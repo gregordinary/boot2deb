@@ -572,7 +572,7 @@ pub fn build_image(
     let step = Step::start(sink, "image");
     let size = parse_image_size(&image.image_size)?;
     // The head of the disk resolves first and on its own, because under a fitted size the
-    // rest of the layout answers to the filesystem rather than the other way round: the
+    // rest of the layout follows from the filesystem rather than the other way round: the
     // format decides how large the rootfs is, and the disk is then sized to contain it. The
     // boot region is the half that is the same either way, and it is the half the payload
     // check below asks about. The boot volume is in it: its size is the loader's or the
@@ -607,7 +607,7 @@ pub fn build_image(
     let payloads = boot_payloads(&opts.boot, kpart.as_deref())?;
     region.check_payload_fit(&payloads)?;
 
-    // The first-boot password: settled here so the shared, cacheable rootfs tarball
+    // The first-boot password: decided here so the shared, cacheable rootfs tarball
     // stays password-free (the account is locked in it) and each built image gets its
     // own generated credential, or the operator's supplied hash. It is spliced into the
     // staged `/etc/shadow` before formatting, not surgically into the tar.
@@ -655,7 +655,7 @@ pub fn build_image(
         rootfs_fs.time_secs,
         &step,
     )?;
-    // The listing of what the formatted filesystem holds, read back from it once the scan
+    // The listing of what the formatted filesystem contains, read back from it once the scan
     // has passed it: the partition's own account of its files, beside the image.
     let files_manifest = opts.out_dir.join(files::manifest_name(opts.stem));
     files::write_manifest(&ext4, &files_manifest, &step)?;
@@ -724,7 +724,7 @@ pub fn build_image(
             };
             // Rootfs image: GPT + rootfs partition, empty raw gap (bootloader-agnostic).
             // The seed belongs with the rootfs — it is the OS that reads it — and so does
-            // the ESP, which the firmware finds on whichever medium holds it.
+            // the ESP, which the firmware finds on whichever medium it is on.
             let rootfs = opts.out_dir.join(format!("{}-rootfs.img", opts.stem));
             assemble_disk(
                 &rootfs,
@@ -1069,7 +1069,7 @@ pub fn press_image(
     let secret = crate::secret::first_boot_secret(&image.first_boot_password)?;
 
     // The pressed tree, rekeyed and with the additions merged, before anything is split
-    // off it: an addition under the boot volume's mount point lands on the partition, and
+    // off it: an addition under the boot volume's mount point goes on the partition, and
     // the rekey's check has seen every file the firmware will read.
     let mut tree = ext4::read_tree(
         opts.rootfs_tar,
@@ -1302,7 +1302,7 @@ fn assemble_disk(
                     why: "the signed kernel partition was not extracted from the rootfs",
                 })?;
                 // Only the first slot. The spares are left as the zeroes the sparse
-                // image file already holds — an empty slot at priority 0, which the
+                // image file already contains — an empty slot at priority 0, which the
                 // firmware will not boot and the first on-device kernel upgrade will
                 // fill. Writing a copy of the payload into them instead would give the
                 // upgrade nothing to fall back *to*: both slots would then hold the
@@ -2015,7 +2015,7 @@ mod tests {
         assert_eq!(&bytes[32 * 1024..32 * 1024 + 17], b"IDBLOADER-PAYLOAD");
 
         // Walk both filesystems into path -> (mode, uid, content) maps, each read
-        // from its own GPT entry and held to that partition's extent.
+        // from its own GPT entry and limited to that partition's extent.
         type Snapshot = BTreeMap<Vec<u8>, (u16, u32, Option<Vec<u8>>)>;
         let walk = |path: &Path| -> Snapshot {
             let raw = inspect::RawImage::open(path, tmp.path()).unwrap();
@@ -2079,7 +2079,7 @@ mod tests {
             assert!(info.lines().any(|l| l == line), "{line} missing:\n{info}");
         }
 
-        // The marker names the source and everything added, by kind.
+        // The marker lists the source and everything added, by kind.
         let marker = press_map[b"/etc/boot2deb/image.toml".as_slice()]
             .2
             .clone()
@@ -2349,7 +2349,7 @@ mod tests {
         }
         const SIGNED: &[u8] = include_bytes!("testdata/vboot/signed.kpart");
         const DATA_KEY: &[u8] = include_bytes!("testdata/vboot/kernel_data_key.vbprivk");
-        // The fixture kernel was signed for this root, so the build's identity names it.
+        // The fixture kernel was signed for this root, so the build's identity records it.
         let mut built = ImageIdentity::derive("asus-c201/forky", "asus-c201");
         built.rootfs_partuuid = Uuid::parse_str("0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f").unwrap();
         let fresh = ImageIdentity::derive("a fresh seed", "asus-c201");
@@ -2536,7 +2536,7 @@ mod tests {
         assert_eq!(&bytes[510..512], &[0x55, 0xAA]);
 
         // The formatted filesystem must not claim more blocks than its GPT
-        // partition holds — a filesystem larger than its device is "bad geometry:
+        // partition has — a filesystem larger than its device is "bad geometry:
         // block count N exceeds size of device" and will not mount. The geometry
         // sizes the filesystem to exactly the partition; assert the on-disk
         // superblock agrees.
@@ -2683,7 +2683,7 @@ mod tests {
         assert_eq!(table[2].first_lba, 144 * 1024 * 1024 / 512);
         assert_eq!(table[2].flags, 0);
 
-        // The ESP holds the tree's /boot/efi, read back through the FAT reader.
+        // The ESP contains the tree's /boot/efi, read back through the FAT reader.
         let bytes = std::fs::read(image).unwrap();
         let esp_bytes = &bytes[16 << 20..144 << 20];
         let mut fat = ferrosys::fat::Reader::open(std::io::Cursor::new(esp_bytes)).unwrap();
@@ -2712,7 +2712,7 @@ mod tests {
         );
         assert!(!paths.iter().any(|p| p.starts_with(b"/boot/efi/")));
 
-        // The gate's read-back agrees, and names what a volume lacks.
+        // The gate's read-back agrees, and reports what a volume lacks.
         let raw = inspect::RawImage::open(image, tmp.path()).unwrap();
         let read = inspect::read_table(&raw).unwrap();
         assert_eq!(read.kind, boot2deb_core::model::PartitionTable::Gpt);
@@ -2742,7 +2742,7 @@ mod tests {
             ]
         );
         assert!(report.missing.is_empty(), "{report:?}");
-        // A build that names a DTB the volume does not hold is told which.
+        // A build that asks for a DTB the volume does not contain is told which.
         let Some(boot2deb_core::model::ResolvedLoader::Efi(efi)) =
             build.image.as_mut().unwrap().loader.as_mut()
         else {

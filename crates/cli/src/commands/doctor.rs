@@ -39,7 +39,7 @@ pub(crate) fn run(
             "matches_checkout": freshness.note().is_none(),
             // The library every sandboxed command and every provisioned root goes
             // through. Reported beside the builder because it is the same question —
-            // which code is about to run — and it answers to a different version.
+            // which code is about to run — and it depends on a different version.
             "ferroday_cage": boot2deb_engine::CAGE_VERSION,
         },
     });
@@ -99,7 +99,7 @@ pub(crate) fn run(
     });
     if !json {
         println!("target    : {target} (arch {})", build.arch);
-        // Two lines, not one, because the two answers come apart: an arm64 host building
+        // Two lines, not one, because the two results come apart: an arm64 host building
         // armhf provisions a cross root and needs no qemu at all (CONFIG_COMPAT=y runs
         // those binaries natively). Reporting them as one "cross: yes" told that host to
         // install an interpreter its build never invokes.
@@ -118,9 +118,9 @@ pub(crate) fn run(
                 format!("native — the build root compiles {} directly", build.arch)
             }
         );
-        // Three answers, not two, because "can this host run the target's binaries" and
+        // Three results, not two, because "can this host run the target's binaries" and
         // "does this build ask it to" are different questions and a bootloader-only
-        // deliverable answers no to the second whatever the first says: it compiles in a
+        // deliverable is a no to the second whatever the first says: it compiles in a
         // host-arch cross root and archives in a host-arch packaging root, so nothing
         // foreign is ever executed. Saying "emulated" there would name a requirement
         // this build does not have.

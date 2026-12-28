@@ -38,7 +38,7 @@ const CLONE_STAGE_VERSION: u32 = 1;
 /// part of what this version stands for.
 const OUTPUT_STAGE_VERSION: u32 = 1;
 
-/// How many hex digits of the commit the embedded version string carries.
+/// How many hex digits of the commit the embedded version string contains.
 const BUILD_STRING_ABBREV: usize = 12;
 
 /// The TF-A source tree this stage clones and reuses under `work_dir`

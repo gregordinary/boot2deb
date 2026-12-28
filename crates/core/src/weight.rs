@@ -273,7 +273,7 @@ mod tests {
         let report = WeightReport::build(&sample(), Grouping::Source, &[]);
         // `systemd` states no `Source` of its own, which Debian's encoding of "the
         // source has this name" — so it must land in the same row as `libsystemd0`,
-        // which names it explicitly.
+        // which gives it explicitly.
         let systemd = report
             .rows
             .iter()

@@ -213,7 +213,7 @@ fn invalid(input: &str) -> ConfigError {
 }
 
 /// Build the [`ConfigError::InvalidImageSize`] for `input`, likewise — the variant that
-/// names the measured forms, for the one field that accepts them.
+/// shows the measured forms, for the one field that accepts them.
 fn invalid_image(input: &str) -> ConfigError {
     ConfigError::InvalidImageSize {
         value: input.to_string(),
@@ -284,7 +284,7 @@ mod tests {
             ImageSize::Fit(Slack::Bytes(512 << 20))
         );
 
-        // A bare `fit` names no slack, which would build an image with nothing free.
+        // A bare `fit` sets no slack, which would build an image with nothing free.
         assert!(parse_image_size("fit").is_err());
         // A third fraction digit is refused rather than rounded away.
         assert!(parse_image_size("fit+1.234%").is_err());

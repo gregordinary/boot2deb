@@ -214,14 +214,14 @@ pub fn gpu_firmware(
 /// target as `.<file>.<random>.partial`, and renames it over the target. The rename
 /// replaces atomically, so a reader finds no file or a whole one, never a mix of two
 /// writers' bytes. Both writers publish the same verified bytes, so the rename that
-/// lands second changes nothing. A rename that fails while the target already hashes
+/// happens second changes nothing. A rename that fails while the target already hashes
 /// to `expected` is a concurrent build's publication, and counts as success.
 ///
 /// The temp is fsynced before the rename and the directory is not. After a crash the
 /// name is therefore either absent, a miss the next build fills, or a complete file. A
 /// cache owes no more durability than that. A writer killed mid-stage leaves its temp,
 /// which [`sweep_stale_temps`](crate::gc::sweep_stale_temps) removes once it is stale.
-/// The sweep's age floor keeps it from removing a live writer's temp. Any failure here
+/// The sweep's minimum age keeps it from removing a live writer's temp. Any failure here
 /// removes the temp.
 ///
 /// # Errors
@@ -255,7 +255,7 @@ fn publish(dir: &Path, file: &str, expected: &str, bytes: &[u8]) -> Result<(), E
         .map_err(|s| EngineError::io(tmp.path(), s))?;
     match tmp.persist(&target) {
         Ok(_) => Ok(()),
-        // The error holds the temp, and dropping it removes the file.
+        // The error contains the temp, and dropping it removes the file.
         Err(_) if cached(&target, expected) => Ok(()),
         Err(e) => Err(EngineError::io(&target, e.error)),
     }
@@ -537,7 +537,7 @@ mod tests {
         let sink = |_e: Event| {};
         let pin = lock_pin(&up, &first, "ddr.bin", b"ddr");
 
-        // A historical commit, fetched by id; only the named file is materialized.
+        // A historical commit, fetched by id; only the requested file is materialized.
         let dir = ensure_files(
             "rkbin",
             &pin.commit,

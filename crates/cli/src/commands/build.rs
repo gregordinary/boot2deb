@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 /// Run `build <recipe>...`: each point in order, through [`run`].
 ///
-/// One point is an ordinary build. Several share every flag, so a flag that names one
+/// One point is an ordinary build. Several share every flag, so a flag that sets one
 /// point's own paths or sources is refused with them, as is `--json`, whose stream
 /// contains no field saying which point an event belongs to. A failure stops the run
 /// unless `keep_going`. Either way each point's outcome is in its build record, and a
@@ -126,7 +126,7 @@ pub(crate) fn run_many(
 /// the two commands share one pipeline rather than one of them being a second
 /// implementation of it. `None` is an ordinary build.
 ///
-/// Once the point's lock has been read, the build is *admitted*, and its outcome is
+/// Once the point's lock has been read, the build is *accepted*, and its outcome is
 /// recorded beside its artifacts ([`boot2deb_core::buildrecord`]): `running` at
 /// admission, then `succeeded` or `failed` with the error it ended on. An invocation
 /// refused before that, for a point with no lock, touches no artifact directory.
@@ -166,7 +166,7 @@ pub(crate) fn run(
     }
 }
 
-/// The build record of one admitted build, and where it is written.
+/// The build record of one accepted build, and where it is written.
 struct RecordFile {
     /// `<out_dir>/<stem>.build.toml`.
     path: PathBuf,
@@ -232,8 +232,8 @@ fn now_rfc3339() -> String {
     boot2deb_core::datetime::format_rfc3339(secs)
 }
 
-/// The group `--credentials-group` names, resolved and held to the builder's own groups,
-/// or `None` without the flag.
+/// The group `--credentials-group` gives, resolved and checked against the builder's own
+/// groups, or `None` without the flag.
 ///
 /// Refused where the run writes no credential document: a point that builds no image,
 /// one whose first-boot password is a supplied hash, or a `--stage` that does not run
@@ -280,11 +280,11 @@ fn credentials_group(
 }
 
 /// Publish the `.deb`s a compile stage produced as `stage`'s inventory entry under the
-/// lock whose digest is `lock_sha256`, once every one of them holds to the package rules
+/// lock whose digest is `lock_sha256`, once every one of them follows the package rules
 /// for `arch`.
 ///
 /// All or nothing: one package the rules refuse leaves the stage with no entry, so none
-/// of its packages reaches the local repository. Each package sits directly in
+/// of its packages gets into the local repository. Each package sits directly in
 /// `out_dir`, where the rootfs stage reads it back by its recorded name and digest.
 fn publish_packages(
     out_dir: &Path,
@@ -325,7 +325,7 @@ fn publish_packages(
     )
 }
 
-/// One build point's pipeline. `record` is set once the build is admitted, which is
+/// One build point's pipeline. `record` is set once the build is accepted, which is
 /// what lets [`run`] end it however this returns.
 fn run_point(
     root: &ConfigRoot,
@@ -341,7 +341,7 @@ fn run_point(
     // overridable here — the lock pins no image geometry. The source-pinning axes
     // (kernel/suite/features/boot-method) would mismatch the lock, so re-pinning
     // those is `update`'s job, not a build-time override.
-    // A `--feature` selection names a *variant* of the recipe, which `update` must
+    // A `--feature` selection is a *variant* of the recipe, which `update` must
     // already have pinned: `build` reads a lock, it never resolves one. Every derived
     // path — lock, work dir, image identity, provenance — keys off the reference, so a
     // variant build cannot land on the recipe's artifacts.
@@ -375,7 +375,7 @@ fn run_point(
                 err.into()
             }
         })?;
-    // Admitted: the point exists and has a lock. From here every way this run ends is
+    // Accepted: the point exists and has a lock. From here every way this run ends is
     // recorded beside the artifacts, a refusal below included, so a check of the
     // directory never mistakes the previous build's image for this one's.
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
@@ -428,7 +428,7 @@ fn run_point(
         eprintln!("warning: {line}");
     }
     // Read once, here, so the manifest records the tree as it was when the build was
-    // admitted rather than as it is tens of minutes later — an edit mid-build must not
+    // accepted rather than as it is tens of minutes later — an edit mid-build must not
     // retroactively change what the image claims it was built from.
     let config_stamp = crate::builder::config_stamp(root);
     if let Some(line) = config_stamp.as_ref().and_then(|stamp| stamp.note()) {
@@ -446,7 +446,7 @@ fn run_point(
     boot2deb_engine::pins::check_lock_consistency(&lock, &resolved)?;
     // The kernel's configuration inputs live in the config tree rather than in a pin,
     // so they are compared by digest: a changed fragment under the same revision would
-    // build a kernel apt could not tell from the one the lock names.
+    // build a kernel apt could not tell from the one the lock pins.
     boot2deb_engine::pins::check_kernel_config(
         &lock,
         crate::config::kernel_config_sha256(root, &resolved)?.as_deref(),
@@ -461,7 +461,7 @@ fn run_point(
     // and apt-keyring existence) up front, so a bad layout or a missing file fails
     // before any stage runs rather than deep in the pipeline.
     preflight_config(root, &resolved)?;
-    // Who besides the builder reads the credential document, settled before any stage
+    // Who besides the builder reads the credential document, decided before any stage
     // runs: a group the builder cannot give a file would otherwise fail after the image
     // is assembled.
     let credentials_group = credentials_group(&args, &resolved, recipe)?;
@@ -629,17 +629,17 @@ fn run_point(
     );
     let build_env = BuildEnv {
         // What compiles the kernel, u-boot and the out-of-tree modules: the cross root's
-        // own identity, derived from the same function that names its tree. Not a probe
-        // of a host binary — there is none to probe, and the root's manifest
+        // own identity, derived from the same function that gives its tree its name. Not
+        // a probe of a host binary — there is none to probe, and the root's manifest
         // states its compiler sha256-pinned.
         toolchain_id: boot2deb_engine::build::cross_identity(
             host_deb_arch,
             resolved.arch.debian_arch(),
             &archive,
         ),
-        // What the sandbox's own compiler is: the base it is provisioned as, named by
-        // the same function that names its tree, plus the interpreter that runs it.
-        // Empty where the build resolves no suite and so stands up no sandbox — the
+        // What the sandbox's own compiler is: the base it is provisioned as, from
+        // the same function that gives its tree its name, plus the interpreter that runs
+        // it. Empty where the build resolves no suite and so stands up no sandbox — the
         // nodes that read this never run on such a build.
         sandbox_id: image.map_or_else(String::new, |_| {
             boot2deb_engine::build::sandbox_identity(
@@ -649,8 +649,8 @@ fn run_point(
             )
         }),
         // What archives the u-boot and kmod `.deb`s: the packaging root's own identity,
-        // derived from the same function that names its tree so the key and the tree
-        // cannot disagree.
+        // derived from the same function that gives its tree its name so the key and the
+        // tree cannot disagree.
         packaging_id: boot2deb_engine::build::packaging_identity(host_deb_arch, &archive),
         cross_compile,
         jobs: args.jobs,
@@ -702,7 +702,7 @@ fn run_point(
     )?;
 
     // The three roots this build compiles, cross-compiles and archives in. Which of them
-    // a run actually provisions is decided by the stages it reaches: each is bootstrapped
+    // a run actually provisions is decided by the stages it runs: each is bootstrapped
     // lazily, on the first `ensure_ready`, so a build whose artifacts all restore from
     // the cache stands up none of them.
     //
@@ -733,7 +733,7 @@ fn run_point(
     );
 
     // Resolve the patches source only when there is a series to apply: the lock pins
-    // one (its kernel names a patch series) *and* this run includes a stage that
+    // one (its kernel has a patch series) *and* this run includes a stage that
     // applies it (kernel/u-boot/userspace/ffmpeg — the userspace stage applies the MPP
     // CMA fix). A rootfs/image-only build, or any build of a no-patch kernel, never
     // reads or fetches the `patches` repo.
@@ -1408,7 +1408,7 @@ fn run_point(
         None => None,
     };
     // Only the record above reads the stages' outputs as a whole; what is left is the
-    // two lock updates and the closing summary, each of which names its own field.
+    // two lock updates and the closing summary, each of which sets its own field.
     let BuildState {
         rootfs_manifest,
         flashables,
@@ -1567,7 +1567,7 @@ struct Provenance<'a> {
     stem: &'a str,
     /// The recipe's lock.
     lock: &'a boot2deb_core::lock::Lock,
-    /// The lock file's digest, which the rootfs stage's inventory entry must carry for
+    /// The lock file's digest, which the rootfs stage's inventory entry must contain for
     /// its manifest and plan to describe this image.
     lock_sha256: &'a str,
     /// The build point's reference, for the remedy an error names.
@@ -1624,7 +1624,7 @@ fn write_provenance(
     // assembled: from this run's own rootfs stage, else from the rootfs stage's inventory
     // entry the image stage took its tar from, since one rootfs run publishes all three.
     // Taken through the entry for the reason the tar is: a file named like one may be
-    // another generation's. An explicit `--rootfs-tar` names a tree from outside this
+    // another generation's. An explicit `--rootfs-tar` is a tree from outside this
     // directory, whose manifest is not knowable here.
     let (image_manifest, image_plan) = match (&r.state.rootfs_manifest, &r.state.rootfs_plan) {
         (Some(manifest), Some(plan)) => (Some(manifest.clone()), Some(plan.clone())),
@@ -1721,9 +1721,9 @@ fn write_provenance(
         // archived artifacts all came back from the artifact cache. A `None` here is
         // therefore "nothing of this kind was produced", never "not recorded".
         //
-        // Each root answers for the run and not for the directory. A work dir can hold
-        // a published tree an earlier command stood up, and a record naming a root this
-        // build never entered would claim a provenance it does not have — so
+        // Each root is recorded for the run and not for the directory. A work dir can
+        // hold a published tree an earlier command stood up, and a record listing a root
+        // this build never entered would claim a provenance it does not have — so
         // `base_manifest` reports only a base this run's own `ensure_ready` published.
         let build_sandbox = match (
             Some(&r.ib.image.suite),
@@ -1886,12 +1886,12 @@ struct BuildState {
     /// tool being present. Recorded in the provenance manifest.
     rootfs_verified_with: Vec<String>,
     /// The on-disk contract that stage formatted the rootfs to, likewise reported rather
-    /// than re-derived: its geometry answers to the image's size, so nothing outside the
-    /// format itself knows it. `None` until the image stage runs — which is also when
+    /// than re-derived: its geometry follows from the image's size, so nothing outside
+    /// the format itself knows it. `None` until the image stage runs — which is also when
     /// the provenance manifest becomes writable at all.
     rootfs_filesystem: Option<boot2deb_core::provenance::FilesystemProvenance>,
     /// The whole-disk size that stage laid out. Reported by it rather than re-parsed
-    /// from the recipe, because a fitted `image_size` names a rule and not a number —
+    /// from the recipe, because a fitted `image_size` is a rule and not a number —
     /// the format decides how large the rootfs is and the disk is sized around it.
     image_bytes: Option<u64>,
     /// What this run left to write, for the closing hint: the image files themselves,
@@ -1912,7 +1912,7 @@ struct BuildState {
 /// error type.
 type StageRun<'a> = Box<dyn FnOnce(&mut BuildState) -> Result<(), Box<dyn std::error::Error>> + 'a>;
 
-/// One build node: what `--stage` names it, whether this build has it, what to say when
+/// One build node: what `--stage` calls it, whether this build has it, what to say when
 /// it is asked for and does not, and how to run it.
 ///
 /// **The list of these is the build graph**, in order. One value per node rather than an
@@ -2073,13 +2073,13 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
     // /etc/fstab, so the partition has to be named before the filesystem exists.
     let identity = image_identity(s.recipe, s.resolved);
     // The local apt repo is seeded from what the compile stages published in the
-    // inventory under this lock, each file held to its recorded digest, never from a
-    // scan of out_dir: a stray, or a package an earlier build of another version left
-    // there, never becomes trusted apt input. Each stage's entry holds only its last
-    // run's packages, so the by-name installs below have one version to land on.
+    // inventory under this lock, each file checked against its recorded digest, never
+    // from a scan of out_dir: a stray, or a package an earlier build of another version
+    // left there, never becomes trusted apt input. Each stage's entry contains only its
+    // last run's packages, so the by-name installs below have one version to install.
     //
     // A build that compiles nothing asks for no stage. Its local repo is empty (or
-    // holds only `extra_debs`), and every package, kernel included, comes from the
+    // contains only `extra_debs`), and every package, kernel included, comes from the
     // mirror.
     let packages = published_packages(
         s.out_dir,
@@ -2103,8 +2103,8 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
         s.sink,
     )?);
     // The kernel image and the out-of-tree modules are build artifacts whose package
-    // names embed the kernel release, which the static config cannot name, so they are
-    // installed by the names their published `.deb`s carry, on top of the resolved set.
+    // names embed the kernel release, which the static config cannot know, so they are
+    // installed by the names their published `.deb`s have, on top of the resolved set.
     let extra_packages = installed_by_name(&packages)?;
     // Published under the point's stem, not the lock's `manifest` name: that name
     // is a bare leaf, correct beside the lock in its device folder and ambiguous in
@@ -2207,8 +2207,8 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
             external_rootfs: false,
             first_boot_password: None,
             // The packages its local repository held, as it took them, so the rootfs
-            // names the exact bytes it was built from and `verify-image` can hold them
-            // to the rules again.
+            // records the exact bytes it was built from and `verify-image` can check them
+            // against the rules again.
             inputs: packages.into_iter().map(|p| p.row).collect(),
             artifacts: vec![
                 crate::inventory::hashed(&artifacts.tar, role::ROOTFS_TAR)?,
@@ -2235,7 +2235,7 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
     let inventory = crate::inventory::load(s.out_dir, s.stem)?;
     // What the image is assembled from, as it was consumed, for the stage's entry: the
     // recorded payload digests are what a check of the finished image's boot region
-    // holds its bytes to.
+    // compares its bytes with.
     let mut inputs = Vec::new();
     // The rootfs tree: an explicit `--rootfs-tar`, taken as given and marked external;
     // otherwise the rootfs stage's tar, published under this lock and still holding the
@@ -2358,8 +2358,8 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
 
     // The first-boot password. A generated one, unique per build, goes to one private
     // file beside the image and nowhere else, since this stream, the provenance manifest
-    // and the inventory are records made to be shared. The event names the file, not the
-    // secret. A supplied one has no file, since the operator holds the password. A
+    // and the inventory are records made to be shared. The event gives the file, not the
+    // secret. A supplied one has no file, since the operator has the password. A
     // document an earlier generated build left under the same name would sit beside an
     // image it does not open, so it goes before the stage publishes.
     let password = s.ib.image.first_boot_password.record();
@@ -2406,7 +2406,7 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
     emit_credential(s.sink, "image", &s.ib.image.user, &password, written);
 
     // The stage's inventory entry, written last: the images by role, each container with
-    // the disk it holds, and the listing.
+    // the disk it contains, and the listing.
     let roles: Vec<(&std::path::Path, ArtifactRole)> = match &artifacts.output {
         ImageOutput::Combined { image } => vec![(image.as_path(), ArtifactRole::Combined)],
         ImageOutput::Split { bootloader, rootfs } => vec![
@@ -2575,7 +2575,7 @@ mod tests {
 
     #[test]
     fn a_flag_naming_one_points_paths_is_refused_with_several_points() {
-        // Refused before any point is admitted, so nothing is built and no record is
+        // Refused before any point is accepted, so nothing is built and no record is
         // written: the root here is the shipped tree and must stay untouched.
         let (points, args, keep_going) = build_args(&[
             "build",

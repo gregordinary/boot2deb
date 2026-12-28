@@ -1461,7 +1461,7 @@ mod tests {
         }
     }
 
-    /// The section that answers "why did the image grow" and "what did the snapshot
+    /// The section that explains "why did the image grow" and "what did the snapshot
     /// move" — including the case a name-and-version comparison misses, where the
     /// version held still and the bytes did not.
     #[test]
@@ -1575,7 +1575,7 @@ mod tests {
         assert!(matches!(changes.kconfig, Section::Unavailable { .. }));
     }
 
-    /// The kconfig delta names the fragment behind each symbol, which is what a diff
+    /// The kconfig delta gives the fragment behind each symbol, which is what a diff
     /// of two generated `.config` files cannot do.
     #[test]
     fn the_kconfig_delta_attributes_each_symbol_to_its_fragment() {
@@ -1733,7 +1733,7 @@ mod tests {
 
     /// An app's build pins more than its tree, and each input is its own axis: a new
     /// SDK and the NuGet set it re-resolved read as two changes while the app's commit
-    /// holds. Its patches are a patch axis of their own, apart from the kernel's.
+    /// stays put. Its patches are a patch axis of their own, apart from the kernel's.
     #[test]
     fn each_input_of_an_app_build_is_its_own_axis() {
         let app = |sdk: &str, nuget: char| crate::lock::AppPin {
@@ -1935,8 +1935,8 @@ mod tests {
         assert_eq!(merged.gpu_firmware.as_deref(), Some(pin.files.as_slice()));
     }
 
-    /// Merging the two documents for one build gives a side that answers everything
-    /// either of them does — the lock's clone URLs and patches ref, the manifest's
+    /// Merging the two documents for one build gives a side that has everything
+    /// either of them has — the lock's clone URLs and patches ref, the manifest's
     /// flavor and builder.
     #[test]
     fn a_side_merged_from_both_documents_answers_more_than_either() {

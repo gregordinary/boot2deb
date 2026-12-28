@@ -52,7 +52,7 @@ pub fn manifest_of_image(
     walk(super::inspect::open_ext4(image, part)?, image.artifact())
 }
 
-/// Walk an open reader's tree into a manifest. `source` names the image in errors.
+/// Walk an open reader's tree into a manifest. `source` identifies the image in errors.
 fn walk<R: Read + Seek>(mut reader: Reader<R>, source: &Path) -> Result<FileManifest, EngineError> {
     let root_inode = reader
         .inode(ferrosys::ext::model::ROOT_INO)

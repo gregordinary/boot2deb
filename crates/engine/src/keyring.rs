@@ -556,7 +556,7 @@ mod tests {
         let body = v4_key_body(&ED25519_A);
         let swapped = v4_key_body(&ED25519_B);
         let expected = v4_fingerprint(&body);
-        // The keyring holds a *different* key than the manifest names.
+        // The keyring contains a *different* key than the manifest lists.
         let (_tmp, keyring) = fixture(
             &old_packet(TAG_PUBLIC_KEY, &swapped),
             &format!("{expected}  Test Key\n"),

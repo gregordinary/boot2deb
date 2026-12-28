@@ -435,7 +435,7 @@ impl FileManifest {
 
 /// The manifest order of two names: by path component, each compared by its bytes. A
 /// directory therefore sorts directly before everything under it, which a plain byte sort
-/// does not do when a sibling's name holds a byte below `/`.
+/// does not do when a sibling's name contains a byte below `/`.
 fn order(a: &str, b: &str) -> std::cmp::Ordering {
     components(a).cmp(&components(b))
 }
@@ -1114,7 +1114,7 @@ mod tests {
         assert_eq!(back.to_bytes(), bytes);
     }
 
-    /// The reader holds boot2deb's output to every rule it was written under.
+    /// The reader checks boot2deb's output against every rule it was written under.
     #[test]
     fn the_reader_refuses_what_the_writer_never_emits() {
         let good = String::from_utf8(sample().to_bytes()).unwrap();
@@ -1268,7 +1268,7 @@ mod tests {
     }
 
     /// Hard links compare by group. A new link group earlier in the tree renumbers every
-    /// token after it, and that alone is not a change to the names it renumbers.
+    /// token after it, and that alone is not a change to the files it renumbers.
     #[test]
     fn hard_links_compare_by_group_not_by_token() {
         let a = sample();

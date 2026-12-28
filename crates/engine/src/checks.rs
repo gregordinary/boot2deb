@@ -290,7 +290,7 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     let pm = PkgManager::detect(&host);
     let mut checks = Vec::new();
 
-    // The one host binary a compile still reaches for. Everything else it needs — the
+    // The one host binary a compile still uses. Everything else it needs — the
     // toolchain, `make`, the kernel's and u-boot's build-deps — is resolved into a
     // provisioned root from the build's own mirror list, so it is pinned by the lock
     // rather than installed on the machine. `git` is not, and cannot be: it fetches the
@@ -385,7 +385,7 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     ));
 
     // The system emulator `boot2deb try` boots the finished image under.
-    // Fallback-only: no build stage invokes it, and `try` itself names the
+    // Fallback-only: no build stage invokes it, and `try` itself gives the
     // package when it is missing — this line is where an operator planning to
     // use `try` learns about it ahead of time.
     if needs.assembles_image {
@@ -580,7 +580,7 @@ pub fn overlay_check(uppers: &Path) -> Check {
         )),
         Some(dir) => match ferroday_cage::host::overlay_blocker(&dir) {
             None => CheckStatus::Present(format!("upper on {} works", dir.display())),
-            // The blocker names its own remedy; the probed directory is what tells the
+            // The blocker states its own remedy; the probed directory is what tells the
             // operator which filesystem to move or upgrade.
             Some(blocker) => CheckStatus::Missing(format!("{blocker} (probed {})", dir.display())),
         },
@@ -692,14 +692,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let uppers = tmp.path().join("sandbox").join("layers");
 
-        // Nothing below the scratch root exists, so the scratch root answers for it:
+        // Nothing below the scratch root exists, so the scratch root is probed for it:
         // overlay capability belongs to the filesystem, which the ancestor shares.
         assert_eq!(nearest_existing(&uppers).as_deref(), Some(tmp.path()));
         // Once the directory itself exists it is its own answer.
         std::fs::create_dir_all(&uppers).unwrap();
         assert_eq!(nearest_existing(&uppers).as_deref(), Some(uppers.as_path()));
 
-        // Either verdict names the probed directory. Which verdict it is depends on the
+        // Either verdict shows the probed directory. Which verdict it is depends on the
         // host, which is the point of the check — so the assertion is on the report.
         let check = overlay_check(&uppers);
         assert!(
@@ -745,7 +745,7 @@ mod tests {
             PkgManager::Brew.remedy(Pkg::E2fsprogs),
             "brew install e2fsprogs"
         );
-        // The one entry that is not spelled the same everywhere.
+        // The one entry that is not written the same everywhere.
         assert_eq!(
             PkgManager::Apt.remedy(Pkg::QemuUser),
             "sudo apt install qemu-user-static"
@@ -838,7 +838,7 @@ mod tests {
 
     /// An x86_64 host, which executes neither arm64 nor armhf binaries — so every
     /// interpreter-gated check is emitted and the fixtures differ only in what they
-    /// build. Fixed rather than detected, because a native-arm64 host answers
+    /// build. Fixed rather than detected, because a native-arm64 host reports
     /// differently and the assertions below are about the *needs*, not about the machine
     /// running the test.
     const X86: HostInfo = HostInfo {
@@ -894,8 +894,8 @@ mod tests {
         );
     }
 
-    /// Whether `name` names `tool` as a whole word: `libssl-dev` names `libssl`, and
-    /// `seccomp filter` does not name `cc`.
+    /// Whether `name` contains `tool` as a whole word: `libssl-dev` contains `libssl`, and
+    /// `seccomp filter` does not contain `cc`.
     fn names_tool(name: &str, tool: &str) -> bool {
         name.match_indices(tool).any(|(at, _)| {
             let before = name[..at].chars().next_back();
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn an_interpreter_is_a_requirement_of_the_image_path_alone() {
-        // qemu-user answers two questions at once, and both have to hold. *Can* the host
+        // The qemu-user check asks two questions at once, and both have to be true. *Can* the host
         // execute the target's binaries, and *does* this build ask it to — which only
         // the image path does: the OS rootfs runs the target's maintainer scripts and
         // the media-accel `.deb`s compile in a target-arch sandbox. The cross root and

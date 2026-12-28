@@ -360,7 +360,7 @@ impl Sbom {
         }
         // Force the two high bits of the variant octet to `10`, which leaves that
         // nibble as one of `8`, `9`, `a`, `b` — the RFC 9562 variant every validator's
-        // pattern admits.
+        // pattern accepts.
         let nibble = hex.as_bytes()[16] as char;
         let value = nibble.to_digit(16).unwrap_or(0) as u8;
         let variant = std::char::from_digit(((value & 0x3) | 0x8) as u32, 16).unwrap_or('8');
@@ -530,7 +530,7 @@ fn tool_identity(manifest: &ProvenanceManifest) -> Tool {
 /// `&upstream=<source>` where the source package is named separately.
 ///
 /// `upstream` is the qualifier Debian-aware scanners read for that relationship, and it
-/// is emitted only where the source name differs — absence is how the ecosystem spells
+/// is emitted only where the source name differs — absence is how the ecosystem writes
 /// "the source has this package's own name", so writing the redundant case would
 /// make the qualifier's absence ambiguous rather than informative.
 ///
@@ -651,7 +651,7 @@ pub(crate) mod tests {
     }
 
     /// The source attribution a published plan supplies, covering one of the two
-    /// packages above and not the other — which is the real shape, since Debian names a
+    /// packages above and not the other — which is the real shape, since Debian gives a
     /// `Source` only where it differs from the binary package's own name.
     pub(crate) fn sources() -> BTreeMap<String, String> {
         [("libstdc++6".to_string(), "gcc-14".to_string())]
@@ -763,10 +763,10 @@ pub(crate) mod tests {
         assert_eq!(plain.description, None);
     }
 
-    /// A Raspberry Pi's GPU firmware files are blobs like the rkbin ones: each named by
-    /// its file, identified by its sha256, and downloaded from the firmware repository
-    /// at the pinned commit. The image's boot volume holds them, so the image contains
-    /// them.
+    /// A Raspberry Pi's GPU firmware files are blobs like the rkbin ones: each
+    /// listed by its file name, identified by its sha256, and downloaded from the
+    /// firmware repository at the pinned commit. The image's boot volume has them, so
+    /// the image contains them.
     #[test]
     fn gpu_firmware_files_are_blob_components() {
         let mut m = manifest();

@@ -640,8 +640,8 @@ fn render_caveats(matrix: &Matrix) -> String {
         seen_device.push(&r.device);
         s.push_str(&format!("\n### `{}`\n\n", r.device));
         for c in hardware {
-            // The scope is named because "the chip cannot" and "this board does not"
-            // are different answers to "would another board do it".
+            // The scope is shown because "the chip cannot" and "this board does not"
+            // are different replies to "would another board do it".
             s.push_str(&format!("- *({})* {}\n", c.scope.as_str(), c.text));
         }
     }
@@ -824,7 +824,7 @@ mod tests {
         // A distro kernel's qualifier is prose, not a value: setting "(from the
         // suite)" in a code span would read as something to copy into a config.
         assert!(page.contains("| `debian-armmp` (from the suite) | none |"));
-        // Every status the enum admits is documented in the legend, so a new
+        // Every status the enum has is documented in the legend, so a new
         // variant cannot ship into the table undescribed.
         for status in SupportStatus::all() {
             assert!(
@@ -867,7 +867,7 @@ source_date_epoch = 1790347034
         // routine `update` that re-resolves to the same commits.
         assert!(pin_changes(&lock(BASE), &lock(BASE)).is_empty());
 
-        // A kernel bump names the axis and both sides of the move, so a reader can
+        // A kernel bump shows the axis and both sides of the move, so a reader can
         // see what the claim used to rest on.
         let bumped = BASE.replace("v7.1.1", "v7.1.4").replace(
             "c9acdc466e9aa96352f658b9276aa8a45b8e817d",
@@ -902,7 +902,7 @@ source_date_epoch = 1790347034
     }
 
     /// A lock's per-item pins — one per out-of-tree module, one per pre-built `.deb` —
-    /// are part of its identity too: each names a `.ko` or a package the image ships,
+    /// are part of its identity too: each is a `.ko` or a package the image ships,
     /// so moving one under a `validated` claim leaves the claim describing different
     /// bytes. Keyed by the item's own name, so a board's modules move independently.
     #[test]
@@ -1003,7 +1003,7 @@ manifest_sha256 = \"{nuget}\"
             ["app jellyfin v12.1 (444444444444) -> v12.2 (555555555555)"]
         );
         // Each other input the app's build pins moves on its own axis, so a new SDK
-        // or a re-resolved NuGet set is reported even when the app's commit holds.
+        // or a re-resolved NuGet set is reported even when the app's commit stays put.
         let rebuilt = with_app
             .replace("10.0.401", "10.0.402")
             .replace(&"7".repeat(64), &"8".repeat(64));

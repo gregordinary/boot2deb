@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 /// One stored artifact: the role its producing node assigns it (e.g. `image_deb`,
 /// `idbloader`, `deb`) and the file name it is stored and restored under. The role
 /// lets a node reconstruct its typed artifact struct on restore. The file name is
-/// the artifact's on-disk name (preserved so downstream stages see the same names a
+/// the artifact's on-disk name (preserved so downstream stages see the names that a
 /// fresh build produces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredArtifact {

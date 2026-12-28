@@ -232,7 +232,7 @@ pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engin
 /// `update` fail on a machine with no `patches` clone.
 pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock, EngineError> {
     // Every patch axis — the kernel's, u-boot's and each app's — is pinned at the same
-    // local `patches` checkout's HEAD. Establish it once when any names a series (a
+    // local `patches` checkout's HEAD. Establish it once when any has a series (a
     // missing checkout gets the tailored setup error, not a raw git failure: this is
     // the one command that *requires* a local clone, where `build` would auto-fetch),
     // then pin each axis against it. A build with neither series never reads it.
@@ -351,7 +351,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         }
         None => (None, None, None),
     };
-    // The GPU firmware, for the boot method whose boot volume holds it.
+    // The GPU firmware, for the boot method whose boot volume contains it.
     let gpu_firmware = build
         .boot
         .rpi_firmware()
@@ -573,7 +573,7 @@ fn assemble_lock(
             suite: image.suite.clone(),
             manifest: opts.rootfs_manifest.to_string(),
             // Set once the solved manifest is committed beside the lock; a bare
-            // `update` names the manifest but has not produced it yet.
+            // `update` records the manifest's name but has not produced it yet.
             manifest_sha256: None,
             source_date_epoch: opts.source_date_epoch,
         }),
@@ -663,8 +663,8 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
         build.image.as_ref().and_then(|i| i.kernel.compiled()),
     ) {
         diff(&mut axes, "kernel id", &pin.id, &kernel.id);
-        // The kernel URL is derived from the definition's source; an unknown named
-        // tree cannot resolve to a comparable URL here, and the build fails on it
+        // The kernel URL is derived from the definition's source; a tree of unknown
+        // name cannot resolve to a comparable URL here, and the build fails on it
         // moments later with the precise error, so it is skipped rather than doubled.
         if let Ok(url) = kernel_source_url(&kernel.source) {
             diff(&mut axes, "kernel source", &pin.source, &url);
@@ -752,7 +752,7 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
         build.rkbin_boot().is_some(),
     );
     // The GPU firmware: the repository, the ref and the file list are config, so a
-    // layer that names another release or another file must re-pin.
+    // layer that sets another release or another file must re-pin.
     let rpi = build.boot.rpi_firmware();
     presence(
         &mut axes,
@@ -1943,7 +1943,7 @@ mod tests {
             drift.iter().any(|a| a.starts_with("atf blob:")),
             "{drift:?}"
         );
-        // A TF-A lock for the TF-A point passes, and its source is held to the SoC's.
+        // A TF-A lock for the TF-A point passes, and its source is checked against the SoC's.
         let src = tfa.rkbin_boot().unwrap().bl31.tfa().unwrap();
         let mut tfa_lock = matching_lock(&tfa);
         tfa_lock.blobs.as_mut().unwrap().atf = None;

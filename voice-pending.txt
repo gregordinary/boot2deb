@@ -60,7 +60,6 @@ crates/core/src/debcheck.rs history 1
 crates/core/src/debcheck.rs inverted 2
 crates/core/src/debdep.rs characters 2
 crates/core/src/debdep.rs heading 2
-crates/core/src/debdep.rs house_word 1
 crates/core/src/debdep.rs inverted 1
 crates/core/src/debdep.rs self_assessment 3
 crates/core/src/diff.rs chain 2
@@ -203,14 +202,12 @@ crates/core/src/weight.rs inverted 1
 crates/core/src/wifi.rs restatement 6
 crates/engine/src/archfetch.rs chain 1
 crates/engine/src/archive.rs chain 4
-crates/engine/src/archive.rs characters 3
+crates/engine/src/archive.rs characters 2
 crates/engine/src/archive.rs contrast_and 1
-crates/engine/src/archive.rs house_word 1
 crates/engine/src/archive.rs inverted 1
 crates/engine/src/archive.rs restatement 1
 crates/engine/src/artstore.rs chain 4
 crates/engine/src/artstore.rs characters 3
-crates/engine/src/artstore.rs house_word 1
 crates/engine/src/blobrepo.rs restatement 1
 crates/engine/src/bootstrap.rs inverted 1
 crates/engine/src/build/app.rs characters 5
@@ -248,7 +245,6 @@ crates/engine/src/build/rkboot.rs characters 1
 crates/engine/src/build/tfa.rs restatement 4
 crates/engine/src/build/uboot.rs chain 1
 crates/engine/src/build/uboot.rs characters 4
-crates/engine/src/build/uboot.rs house_word 1
 crates/engine/src/build/uboot.rs inverted 1
 crates/engine/src/build/uboot.rs restatement 15
 crates/engine/src/build/userspace.rs chain 2
@@ -349,7 +345,6 @@ crates/engine/src/press/seed.rs characters 7
 crates/engine/src/press/seed.rs inverted 1
 crates/engine/src/press/template.rs chain 1
 crates/engine/src/press/template.rs characters 5
-crates/engine/src/press/template.rs house_word 1
 crates/engine/src/press/template.rs inverted 1
 crates/engine/src/press/template.rs restatement 1
 crates/engine/src/press/verify.rs chain 1

@@ -9,7 +9,7 @@ use crate::fsutil::absolutize;
 use boot2deb_core::ConfigRoot;
 use std::path::{Path, PathBuf};
 
-/// The scratch tree a build of `recipe` uses: `explicit` when `--work-dir` names one,
+/// The scratch tree a build of `recipe` uses: `explicit` when `--work-dir` gives one,
 /// else `<root>/build/<recipe>`.
 ///
 /// The default is anchored to the config root, not the process CWD, so every durable

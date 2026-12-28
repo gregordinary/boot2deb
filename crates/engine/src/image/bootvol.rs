@@ -37,9 +37,9 @@ pub(crate) const ESP_PARTLABEL: &str = "esp";
 /// raised to it, as the seed partition's is.
 const FAT_EPOCH_MIN: i64 = 315_532_800;
 
-/// The directory under the ESP's root that holds the board DTB, where u-boot's UEFI
+/// The directory under the ESP's root that contains the board DTB, where u-boot's UEFI
 /// boot looks first (`/dtb/<fdtfile>`). The DTB's own path below it is the device's
-/// `kernel_dtb`, which is what u-boot's `fdtfile` names for every board this builds.
+/// `kernel_dtb`, which is what u-boot's `fdtfile` is for every board this builds.
 pub(crate) const ESP_DTB_DIR: &str = "dtb";
 
 /// The firmware volume's configuration file, which the GPU firmware reads first.
@@ -76,9 +76,9 @@ pub(crate) fn volume(ib: ImageBuild) -> Result<Option<(BootVolume, u64)>, Engine
         .transpose()
 }
 
-/// Check that `bytes` holds a conformant FAT32 volume, without writing anything.
+/// Check that `bytes` is a conformant FAT32 volume, without writing anything.
 ///
-/// FAT32 rather than whatever the size reaches: the UEFI specification requires it of a
+/// FAT32 rather than whatever suits the size: the UEFI specification requires it of a
 /// system partition on fixed media, edk2's FAT driver and u-boot's both read it, and the
 /// Raspberry Pi boot ROM and GPU firmware read it. A size below FAT32's cluster minimum
 /// (about 33 MiB at one sector per cluster) is refused here, at resolution, rather than
@@ -198,10 +198,10 @@ fn required(
 /// and the board DTB under [`ESP_DTB_DIR`], at the name the board's u-boot loads by
 /// ([`ResolvedEfi::dtb`](boot2deb_core::model::ResolvedEfi::dtb)).
 ///
-/// On a firmware volume: each GPU firmware file the SoC names, [`CONFIG_TXT`],
+/// On a firmware volume: each GPU firmware file the SoC lists, [`CONFIG_TXT`],
 /// [`CMDLINE_TXT`], and every file `config`, the volume's `config.txt`, loads: its
 /// `kernel=`, `device_tree=` and `initramfs` directives. Those are the kernel hook's
-/// lines, so this holds the hook's output to what it says it wrote.
+/// lines, so this checks the hook's output against what it says it wrote.
 pub(crate) fn required_files(
     ib: ImageBuild,
     kind: BootVolume,
@@ -286,12 +286,12 @@ fn file_content(volume: &[SourceEntry], path: &str) -> Option<Vec<u8>> {
 ///
 /// `volume_id` is the serial the boot sector records, from the partition's PARTUUID;
 /// `time_secs` stamps the volume label entry, and is the rootfs's own format time so
-/// every timestamp on the image answers to one clock. `offset_lba` is the partition's
+/// every timestamp on the image follows one clock. `offset_lba` is the partition's
 /// first sector, recorded as the volume's hidden sectors.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageGeometry`] when the volume cannot be planned or the tree holds
+/// [`EngineError::ImageGeometry`] when the volume cannot be planned or the tree contains
 /// something FAT would lose; I/O errors naming `dest`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format(
@@ -415,12 +415,12 @@ mod tests {
         .unwrap()
     }
 
-    /// The RK1 under the efi loader, whose ESP holds GRUB and the board DTB.
+    /// The RK1 under the efi loader, whose ESP contains GRUB and the board DTB.
     fn efi_build() -> ResolvedBuild {
         resolved("turing-rk1/forky", Some(Loader::Efi))
     }
 
-    /// The Raspberry Pi Zero W, whose firmware volume holds the GPU firmware and the
+    /// The Raspberry Pi Zero W, whose firmware volume contains the GPU firmware and the
     /// kernel hook's output.
     fn rpi_build() -> ResolvedBuild {
         resolved("raspberrypi-zero-w/forky", None)
@@ -557,7 +557,7 @@ mod tests {
     }
 
     /// The firmware volume moves out from under `/boot/firmware`, and every file the GPU
-    /// firmware and `config.txt` name is held to being there.
+    /// firmware and `config.txt` refer to has to be there.
     #[test]
     fn a_firmware_volume_holds_what_config_txt_loads() {
         let sink = step_sink();

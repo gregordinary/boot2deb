@@ -416,7 +416,7 @@ pub fn ensure_capabilities_satisfied(
 #[cfg(test)]
 mod tests {
     /// The names of a package list, for an assertion that is about which packages a
-    /// layer contributes rather than about how each entry was spelled.
+    /// layer contributes rather than about how each entry was written.
     fn names(entries: &[crate::model::PackageEntry]) -> Vec<&str> {
         entries.iter().map(|e| e.name()).collect()
     }

@@ -508,8 +508,8 @@ mod tests {
             toml.contains("[rkbin]"),
             "must emit an explicit rkbin block"
         );
-        // Parses as a DeviceLayer even with the placeholder blob set, and names the
-        // repository to fetch from, since the SoC names none either.
+        // Parses as a DeviceLayer even with the placeholder blob set, and has the
+        // repository to fetch from, since the SoC has none either.
         let parsed: crate::model::DeviceLayer = toml::from_str(&toml).unwrap();
         let up = parsed
             .rkbin

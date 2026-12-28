@@ -81,7 +81,7 @@ mod tests {
         write(r, "usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin", "");
         // The builtin list covers the initramfs-module pass case without
         // depending on a host lsinitramfs; note the `-`/`_` normalization
-        // (the check asks for dw_mmc-rockchip, the list spells it the same
+        // (the check asks for dw_mmc-rockchip, the list writes it the same
         // way the kernel tree does).
         write(
             r,

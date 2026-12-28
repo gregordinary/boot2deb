@@ -37,11 +37,11 @@ use std::ops::Range;
 const MAGIC: &[u8] = b"CHROMEOS";
 
 /// The command-line area's size, `CROS_CONFIG_SIZE` in `futility`. The line is
-/// NUL-terminated inside it, so it holds one byte less than this.
+/// NUL-terminated inside it, so it has room for one byte less than this.
 const CONFIG_BYTES: usize = 4096;
 
 /// The parameters area between the command line and the bootloader stub,
-/// `CROS_PARAMS_SIZE` in `futility`. It holds x86 boot parameters and is zero on ARM.
+/// `CROS_PARAMS_SIZE` in `futility`. It contains x86 boot parameters and is zero on ARM.
 const PARAMS_BYTES: usize = 4096;
 
 /// The public exponent of every vboot key. A packed key stores only the modulus and two
@@ -291,7 +291,7 @@ impl KernelPartition {
     /// # Errors
     ///
     /// [`EngineError::KpartResign`] when `key` is not the key the partition was signed
-    /// with, or when `cmdline` holds a NUL or does not fit the command-line area with its
+    /// with, or when `cmdline` contains a NUL or does not fit the command-line area with its
     /// terminator.
     pub(crate) fn resign(&mut self, cmdline: &str, key: &SigningKey) -> Result<(), EngineError> {
         if key.algorithm != self.algorithm {

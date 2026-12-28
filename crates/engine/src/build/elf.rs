@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn an_object_with_neither_tag_has_no_runpath() {
         // DT_SONAME (14) occupies the slot instead, so the dynamic segment is present
-        // and well-formed but names no search path.
+        // and well-formed but has no search path.
         let b = synth(true, true, 14, "libavcodec.so.62");
         assert_eq!(runpath(&b), None);
     }

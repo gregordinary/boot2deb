@@ -1,12 +1,12 @@
-//! The packages the compile stages publish for the rootfs, the rules they are checked against,
-//! and the record of every artifact a build emitted.
+//! The packages the compile stages publish for the rootfs, the rules they are checked
+//! against, and the record of every artifact a build emitted.
 //!
 //! The rootfs stage stands up a `[trusted=yes]` local apt repo from the `.deb`s the
 //! compile stages produced. Its input set is what those stages published in the point's
 //! artifact inventory ([`boot2deb_core::inventory`]) under the current lock, each file
-//! checked against its recorded digest. It is never a scan of the output directory. A stray, a
-//! half-written `.deb`, or one an earlier build left behind therefore cannot become
-//! trusted apt input.
+//! checked against its recorded digest. It is never a scan of the output directory. A
+//! stray, a half-written `.deb`, or one an earlier build left behind therefore cannot
+//! become trusted apt input.
 
 use crate::inventory;
 use boot2deb_core::inventory::{role, InventoryFile, Stage};
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// Hold every package in `debs` to the package rules
 /// ([`boot2deb_core::debcheck`]) for a build targeting `arch`.
 ///
-/// Reads them all before deciding, so one failure names every finding in every
+/// Reads them all before deciding, so one failure reports every finding in every
 /// package rather than the first.
 ///
 /// # Errors
@@ -81,7 +81,8 @@ pub(crate) struct StagedPackage {
 /// entry listing at least one package. Every compile stage produces one, so an entry
 /// with none is a record nothing should have written. A stage that is absent, or whose
 /// entry belongs to another lock, is an error naming the stage to run, never a smaller
-/// repository. Each file is held to its recorded digest before anything trusts it.
+/// repository. Each file is checked against its recorded digest before anything trusts
+/// it.
 ///
 /// # Errors
 ///
@@ -126,7 +127,7 @@ pub(crate) fn published_packages(
 /// Each name embeds a version the static config cannot name, the kernel release, so it
 /// is taken from the built `.deb`. The kernel's headers package is in the repository and
 /// is not installed. Which version a bare name resolves to is not a question here,
-/// because each stage's entry holds only its last run's packages.
+/// because each stage's entry contains only its last run's packages.
 ///
 /// # Errors
 ///
@@ -195,10 +196,11 @@ impl EmittedArtifacts {
     }
 
     /// The artifacts recorded so far as `[[outputs]]` rows, sized and hashed, sorted by
-    /// file name. A file announced twice is one row, as its last announcement names it.
+    /// file name. A file announced twice is one row, as its last announcement gives it.
     ///
-    /// `per_image` holds the paths that contain the image's first-boot password, which the
-    /// image stage names ([`Output::per_image`](boot2deb_core::outputs::Output::per_image)).
+    /// `per_image` has the paths that contain the image's first-boot password, which the
+    /// image stage reports
+    /// ([`Output::per_image`](boot2deb_core::outputs::Output::per_image)).
     pub(crate) fn rows(
         &self,
         per_image: &[PathBuf],
@@ -329,7 +331,7 @@ mod tests {
             .is_empty());
     }
 
-    /// Each refusal names what to run: a stage with no entry, an entry of another lock,
+    /// Each refusal says what to run: a stage with no entry, an entry of another lock,
     /// an entry that lists no package, and a package whose bytes changed.
     #[test]
     fn a_missing_stale_empty_or_changed_entry_is_refused() {

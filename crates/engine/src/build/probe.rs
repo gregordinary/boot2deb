@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(&wrapped[wrapped.len() - 2..], &original[..]);
         assert_eq!(wrapped[0], "/bin/sh");
         assert_eq!(wrapped[1], "-c");
-        // `$0` inside the script, so a shell diagnostic names the probe rather than
+        // `$0` inside the script, so a shell diagnostic shows the probe rather than
         // `sh`.
         assert_eq!(wrapped[3], "boot2deb-probe");
     }
@@ -267,8 +267,8 @@ mod tests {
     fn the_two_streams_stay_separate_through_the_capture() {
         // The caller keeps the last lines of *stderr* as a failed build's one-line
         // summary, so a `2>&1` merge before the pipe would empty it on exactly the two
-        // stages whose configure surfaces are the most brittle. Both streams reach the
-        // log the scan reads; neither reaches the other.
+        // stages whose configure surfaces are the most brittle. Both streams go to the
+        // log the scan reads; neither goes to the other.
         let script = script_for(&["make"]);
         assert!(
             script.contains(
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn every_verdict_is_stated_by_name() {
-        // Each verdict names a different fault, and a reader greps for the token, so
+        // Each verdict is for a different fault, and a reader greps for the token, so
         // every one of them is a literal in the script.
         let script = script_for(&["make"]);
         for verdict in [

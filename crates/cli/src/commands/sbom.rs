@@ -242,8 +242,8 @@ fn locate(root: &ConfigRoot, target: &str, features: Vec<String>) -> Result<Path
     Ok(path)
 }
 
-/// The artifact stem a published document is named for: `turing-rk1-forky` out of
-/// `turing-rk1-forky.provenance.toml`. It is what names every other file of that
+/// The artifact stem a published document's name starts with: `turing-rk1-forky` out of
+/// `turing-rk1-forky.provenance.toml`. It is the start of every other file name of that
 /// build, which is how the solved manifest beside it is found.
 fn artifact_stem(path: &Path) -> Result<String> {
     let name = path
@@ -320,7 +320,7 @@ mod tests {
         );
         let err = created_from(Some("not-a-number")).unwrap_err().to_string();
         assert!(err.contains("SOURCE_DATE_EPOCH"), "{err}");
-        // With none set the wall clock answers, and it still parses as the shape both
+        // With none set the wall clock is used, and it still parses as the shape both
         // formats require.
         let now = created_from(None).unwrap();
         assert!(now.ends_with('Z') && now.len() == 20, "{now}");

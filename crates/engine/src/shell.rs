@@ -501,7 +501,7 @@ fn layer_packages(
 ///
 /// Assembled into the session's own directory rather than reusing the ffmpeg stage's,
 /// for the reason the session stages its layer under its own name: a build running
-/// beside it owns that one. `None` for the release date, so the pool takes the publish
+/// beside it is using that one. `None` for the release date, so the pool takes the publish
 /// time — the repository is trusted-unsigned and resolved by digest, so nothing reads
 /// it, and a session is not an artifact anything reproduces.
 fn ffmpeg_pool(
@@ -514,7 +514,7 @@ fn ffmpeg_pool(
         return Ok(None);
     }
     // Read for its error: a session in the ffmpeg root is only meaningful over a lock
-    // that pins the userspace `.deb`s the pool holds.
+    // that pins the userspace `.deb`s in the pool.
     userspace_pins(lock)?;
     let debs = ffmpeg::required_userspace_debs(opts.userspace_debs, opts.userspace)?;
     if debs.is_empty() {
@@ -582,8 +582,8 @@ fn relay(cage: &ferroday_cage::Cage, context: &str) -> Result<u8, EngineError> {
     install_panic_restore();
     let tty = rustix::stdio::stdin();
     // A dimension this terminal cannot report is left at the library's stated default
-    // rather than propagated: zero is what a terminal answers when its size is
-    // *unknown*, and passing it on leaves the sandbox with a terminal that answers "no
+    // rather than propagated: zero is what a terminal reports when its size is
+    // *unknown*, and passing it on leaves the sandbox with a terminal that reports "no
     // size" to everything that asks.
     let (rows, cols) = window_size(tty).unwrap_or((0, 0));
     let (mut running, pty) = cage
@@ -894,9 +894,9 @@ mod tests {
             let o = opts(stage, tmp.path(), &[], &[]);
             assert!(ffmpeg_pool(&build, &lock, &o, &step).unwrap().is_none());
         }
-        // ffmpeg with no built userspace `.deb`s to resolve names the stage to run
+        // ffmpeg with no built userspace `.deb`s to resolve says which stage to run
         // first rather than assembling an empty pool. The session has to be told which
-        // trees the build compiled, since that is what decides the names it looks for.
+        // trees the build compiled, since that is what decides the files it looks for.
         let trees = rk1_trees(&build);
         let o = opts(ShellStage::Ffmpeg, tmp.path(), &[], &trees);
         assert!(matches!(

@@ -33,7 +33,7 @@ use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 
-/// GPT entry labels for the kernel slots, in on-disk order. ChromeOS names its kernel
+/// GPT entry labels for the kernel slots, in on-disk order. ChromeOS calls its kernel
 /// partitions `KERN-A`, `KERN-B`, ... and every tool and guide on these boards speaks
 /// that language, so the table says so too.
 ///
@@ -49,11 +49,11 @@ const KPART_NAMES: [&str; MAX_KPART_SLOTS as usize] = ["KERN-A", "KERN-B", "KERN
 /// `bootcmd` on every board this builds, considers **only** partitions having
 /// this bit, and when no partition on the medium has it falls back to
 /// scanning partition 1 alone. Partition 1 is the seed, so an unmarked table is
-/// a board that reaches its prompt and finds no bootflow.
+/// a board that gets to its prompt and finds no bootflow.
 ///
 /// Set on the one partition holding what the scan must find. Under the `efi` loader
 /// that is the EFI system partition, where u-boot's EFI boot method finds the loader
-/// at the removable-media path. Otherwise it is the rootfs, which holds
+/// at the removable-media path. Otherwise it is the rootfs, which contains
 /// `/boot/extlinux/extlinux.conf`. The rootfs keeps it through the first-boot grow
 /// (`sfdisk -N` leaves fields the descriptor does not name alone), and depthcharge
 /// firmware ignores it: there the selection is the type GUID plus the ChromeOS
@@ -81,7 +81,7 @@ struct PartitionSpec<'a> {
 }
 
 /// Write a protective MBR and the image's partitions into the existing, full-size
-/// `image` file. `rootfs_label` names the rootfs GPT entry.
+/// `image` file. `rootfs_label` labels the rootfs GPT entry.
 ///
 /// The rootfs partition spans `[rootfs_first_lba, rootfs_first_lba +
 /// rootfs_length_lba)` — the exact range the ext4 filesystem is spliced into —
@@ -149,7 +149,7 @@ pub(crate) fn write_table(
             PartRole::BootVolume => {
                 let volume = region.volume.expect("the entry list has a volume");
                 // The firmware volume is read by a boot ROM that reads an MBR; the
-                // boot method that has one writes an MBR, so a GPT never holds it.
+                // boot method that has one writes an MBR, so a GPT never contains it.
                 if volume.kind != BootVolume::Esp {
                     return Err(gpt_err(
                         "add boot volume",
@@ -435,8 +435,8 @@ mod tests {
     /// the backup table, so its last partition LBA is the last usable LBA and there is no
     /// spare sector anywhere to absorb an off-by-one.
     ///
-    /// [`Geometry::resolve`] cannot catch that: it starts from a disk size and floors the
-    /// partition into what is left, so it always ends at or below the limit however the
+    /// [`Geometry::resolve`] cannot catch that: it starts from a disk size and rounds the
+    /// partition down into what is left, so it always ends at or below the limit however the
     /// reservation is counted. Only the inverse direction puts the arithmetic against the
     /// real GPT writer, which is the one that decides whether the range is legal.
     ///
@@ -583,7 +583,7 @@ mod tests {
     /// Under the efi loader the ESP sits between the seed and the rootfs, typed as an
     /// EFI system partition and having the derived GUID, and it is the one partition
     /// marked bootable: u-boot's scan then opens it and finds the loader, and never
-    /// opens the rootfs, which holds no extlinux menu.
+    /// opens the rootfs, which has no extlinux menu.
     #[test]
     fn under_the_efi_loader_the_esp_is_the_bootable_partition() {
         let tmp = tempfile::tempdir().unwrap();

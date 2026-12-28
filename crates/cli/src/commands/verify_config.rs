@@ -58,8 +58,8 @@ pub(crate) fn run(
     // gate validates the config the build actually ships (cross-toolchain-probed
     // symbols included), not a host-probed variant. That means the same *root* a build
     // would compile in, not merely the same `CROSS_COMPILE` string: `cc-option` probes
-    // are answered by whichever compiler is on the path, and here that is a package of
-    // the cross root rather than anything the host installed.
+    // get their result from whichever compiler is on the path, and here that is a package
+    // of the cross root rather than anything the host installed.
     let pf = boot2deb_engine::preflight(build.arch);
     let host_deb_arch = pf.host.debian_arch().ok_or_else(|| {
         format!(
@@ -117,7 +117,7 @@ pub(crate) fn run(
                         &sink,
                     )?;
                     // The `.config` this gate judges is generated from the series as the
-                    // checkout holds it, so a drifted checkout means the verdict is about
+                    // checkout has it, so a drifted checkout means the verdict is about
                     // a kernel other than the locked one. Warn rather than refuse: the
                     // point of reading the working tree is co-development.
                     if let Some(drift) = pins::patches_drift(&patches_root, &pin.commit)? {
@@ -140,7 +140,8 @@ pub(crate) fn run(
                 None => None,
             };
             // `--kernel-src` overrides the configured upstream for the fetch (a local
-            // ../linux is near-instant); the tree is still checked out at the locked commit.
+            // ../linux is near-instant); the tree is still checked out at the locked
+            // commit.
             let url = match args.kernel_src {
                 Some(s) => s,
                 None => pins::kernel_source_url(&kernel.source)?,
@@ -197,7 +198,7 @@ pub(crate) fn run(
         .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
 
     // The root kbuild runs in, provisioned exactly as a build would provision it —
-    // same role, same host arch, same archive — so the gate answers
+    // same role, same host arch, same archive — so the gate runs
     // `cc-option` probes with the compiler the build will use. Bootstrapped here rather
     // than lazily because every path below this point runs `make`.
     let cross_role = SandboxRole::Cross {

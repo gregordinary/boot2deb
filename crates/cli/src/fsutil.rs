@@ -29,7 +29,7 @@ pub(crate) fn absolutize(path: PathBuf) -> PathBuf {
 /// component before it, without touching the filesystem.
 ///
 /// For paths built by joining onto `--root` (whose default is the literal `.`), the
-/// unnormalized form is correct but unreadable — `<cwd>/./../patches` names the right
+/// unnormalized form is correct but unreadable — `<cwd>/./../patches` is the right
 /// directory and tells an operator nothing. Every such path is shown in an error
 /// message or a next-step hint, so it is normalized before it is used.
 ///

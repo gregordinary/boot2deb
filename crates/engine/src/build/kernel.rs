@@ -387,7 +387,7 @@ pub fn build_dtb(
     configure(build, kernel, opts, env, &cr, &tree, &step)?;
 
     // `kernel_dtb` is already `<dt_dir>/<board>.dtb`, which is exactly how kbuild's
-    // `%.dtb` rule names a DTB (relative to `arch/<arch>/boot/dts`).
+    // `%.dtb` rule refers to a DTB (relative to `arch/<arch>/boot/dts`).
     build::reject_unsafe_make_target("kernel_dtb", &build.kernel_dtb)?;
     let argv = vec![
         "make".to_string(),
@@ -808,12 +808,12 @@ fn compile(
         format!("KBUILD_IMAGE={}", build.kbuild_image),
         format!("LOCALVERSION={}", localversion(build, revision)),
     ];
-    // `dpkg-checkbuilddeps` asks a question this build answers elsewhere, and better.
+    // `dpkg-checkbuilddeps` checks something this build checks elsewhere, and better.
     // Its oracle is a *dpkg database*, and the database it reads is the
-    // cross root's — while what the root holds is decided by [`BUILD_DEPS`], resolved and
+    // cross root's — while what the root contains is decided by [`BUILD_DEPS`], resolved and
     // installed before `make` starts. So the gate can only disagree with the declaration,
     // and the declaration is the stronger statement: a missing build-dependency fails at
-    // layer-staging time with the package named, rather than here.
+    // layer-staging time with the package given, rather than here.
     //
     // The disagreement is not hypothetical. The generated `debian/control`
     // build-depends on `libssl-dev` unqualified — which resolves to the *target*
@@ -945,7 +945,7 @@ pub fn kbuild_env(
         env.push(("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()));
         // kbuild dates the version string (`uname -v`), the built-in initramfs and the
         // `kheaders` archive from its own variable, and falls back to the wall clock
-        // without it. `SOURCE_DATE_EPOCH` alone reaches none of the three.
+        // without it. `SOURCE_DATE_EPOCH` alone affects none of the three.
         env.push((
             "KBUILD_BUILD_TIMESTAMP".to_string(),
             boot2deb_core::datetime::format_date_c(epoch),
@@ -1110,7 +1110,7 @@ mod tests {
                 .signature
         );
 
-        // Including a board `.dts` at all distinguishes the tree (it now holds an extra
+        // Including a board `.dts` at all distinguishes the tree (it then has an extra
         // source and a Makefile rule).
         let v1 = vec!["board.dts=aaa".to_string()];
         assert_ne!(upstream, sig(&v1));
@@ -1370,7 +1370,7 @@ mod tests {
         assert_eq!(base, sig(&lock, &env("gcc-1")));
         // A different toolchain must not restore another compiler's .debs.
         assert_ne!(base, sig(&lock, &env("gcc-2")));
-        // A pin bump reaches the output signature through the tree dependency.
+        // A pin bump changes the output signature through the tree dependency.
         assert_ne!(base, sig(&lock_with("kc2", "pc1"), &env("gcc-1")));
         // A fragment's *content* changing (same path) changes the .config → rebuild.
         std::fs::write(&f1, "CONFIG_A=n\n").unwrap();
@@ -1426,8 +1426,8 @@ mod tests {
                          * Custom built Linux kernel.\n\n \
                          -- boot2deb <boot2deb@boot2deb>  Sat, 26 Sep 2026 17:19:34 +0000\n";
         std::fs::write(tree.join("debian/changelog"), generated).unwrap();
-        // `dpkg_flags` names the hook as the init hook runs it, in the tree. The makefile
-        // word-splits the flags, so the hook's flag must be one word.
+        // `dpkg_flags` gives the hook's path in the tree, as the init hook runs it. The
+        // makefile word-splits the flags, so the hook's flag must be one word.
         let flags = dpkg_flags(Some(1_790_347_034));
         let command = flags.strip_prefix("-d --hook-init=").unwrap();
         assert!(!command.contains(char::is_whitespace), "{flags}");

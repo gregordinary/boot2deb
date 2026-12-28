@@ -268,7 +268,7 @@ mod tests {
         let rc = parse_tag("v7.2-rc1").unwrap();
         assert!(!rc.pre.is_empty());
         assert!(rc < Version::new(7, 2, 0));
-        // FFmpeg spells its releases with an `n`, and its development tags have a
+        // FFmpeg writes its releases with an `n`, and its development tags have a
         // `-dev` suffix that stays a prerelease.
         assert_eq!(parse_tag("n8.1.3").unwrap(), Version::new(8, 1, 3));
         assert_eq!(parse_tag("n8.1").unwrap(), Version::new(8, 1, 0));

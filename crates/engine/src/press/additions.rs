@@ -966,7 +966,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains(".deb"), "{err}");
 
-        // A destination the image holds a directory at.
+        // A destination where the image has a directory.
         let mut dir_hit = additions("s");
         dir_hit.copy(&src, "/etc/boot2deb").unwrap();
         let err = dir_hit.apply(&mut tree()).unwrap_err();

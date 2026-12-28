@@ -194,7 +194,7 @@ pub(crate) fn run(
     // the lock and failing at the next build.
     preflight_config(root, &build)?;
     // An omitted per-tree ref flag takes the *config's* declared ref, so editing a
-    // constraint in `boot-methods/` or `socs/` reaches every already-locked recipe on
+    // constraint in `boot-methods/` or `socs/` applies to every already-locked recipe on
     // the next `update` rather than moving only the boards that have no lock yet. A
     // lock pinned to a bare commit sha is the exception and is left alone — see
     // [`boot2deb_core::repin`] for the whole rule. Flags still override.
@@ -234,7 +234,7 @@ pub(crate) fn run(
     };
     // Likewise u-boot: only the boot method that compiles one has a ref. The *boot
     // method* declares it, not the device, so bumping that one constraint is a
-    // statement about every board on the method and reaches all of them here.
+    // statement about every board on the method and applies to all of them here.
     let uboot_ref = take(
         &mut bumps,
         "u-boot",
@@ -245,7 +245,8 @@ pub(crate) fn run(
         build.rkbin_boot().map(|b| b.uboot_ref.as_str()),
     );
     // TF-A, likewise: only a build whose BL31 provider is `tfa` has a ref, and the SoC
-    // declares it, so a constraint bump reaches every board on the SoC that selects it.
+    // declares it, so a constraint bump applies to every board on the SoC that selects
+    // it.
     let tfa_ref = take(
         &mut bumps,
         "tf-a",
@@ -306,7 +307,7 @@ pub(crate) fn run(
             .map(|s| s.git_ref.as_str()),
     );
     // Out-of-tree module refs follow the same rule, keyed by name. There is no
-    // per-module `--*-ref` flag — a `device_kmods` entry names its own ref, so the
+    // per-module `--*-ref` flag — a `device_kmods` entry has its own ref, so the
     // kmod layer's `ref` is the only constraint there is to follow.
     let prev_kmods = prev.as_ref().map(|l| l.kmods.as_slice()).unwrap_or(&[]);
     let kmod_refs: Vec<(String, String)> = build
@@ -370,7 +371,7 @@ pub(crate) fn run(
     // re-resolves to the same pins keeps the epoch it had, so it neither changes the
     // times a rebuild stamps nor invalidates the rootfs cache.
     // The kernel and u-boot package revisions follow the lock this replaces: kept while
-    // each is built from the same inputs, moved on when anything that reaches it moved
+    // each is built from the same inputs, moved on when any of its inputs moved
     // under the same upstream version.
     if let Some(prev) = &prev {
         lock.keep_source_date_epoch(prev);
@@ -391,8 +392,8 @@ pub(crate) fn run(
     pins::write_lock(&path, &lock)?;
 
     println!("wrote {}", path.display());
-    // Name every pin that moved because a config constraint moved, not because the
-    // caller named it. Without this the ref change is indistinguishable from a no-op
+    // List every pin that moved because a config constraint moved, not because the
+    // caller asked for it. Without this the ref change is indistinguishable from a no-op
     // re-pin until someone reads the lock diff, which is exactly when a bump that
     // should have been noticed has already been committed.
     for bump in &bumps {
@@ -558,7 +559,7 @@ pub(crate) fn run(
 
     // Prerequisite check: does every composed series even *claim* the kernel just
     // pinned? Pure metadata — the manifests are already on disk — so it costs nothing
-    // and answers at pin time what would otherwise surface only after the build had
+    // and shows at pin time what would otherwise surface only after the build had
     // cloned the kernel. Bumping onto a kernel the series predates is exactly the
     // routine move that hits this, and finding out then is late.
     //

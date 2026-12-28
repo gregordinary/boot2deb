@@ -10,11 +10,11 @@
 //!
 //! All three are POSIX sh that runs on the device, where no boot2deb Rust code runs.
 //! Each has a harness beside it that stubs the system tools the script calls and
-//! asserts on what the script does with their answers. Running the harnesses here holds
-//! the scripts to the same `cargo test` gate as the Rust code.
+//! asserts on what the script does with their output. Running the harnesses here puts
+//! the scripts under the same `cargo test` gate as the Rust code.
 //!
 //! The seed hook also repeats the press-time value checks in sh, and a test here
-//! holds that copy to the Rust checks in `boot2deb_core` value by value, so the two
+//! compares that copy with the Rust checks in `boot2deb_core` value by value, so the two
 //! cannot drift apart.
 //!
 //! Each harness touches nothing outside its own temporary directory and runs from the
@@ -55,7 +55,7 @@ fn run_harness(rel: &str) {
     );
 }
 
-/// The data-volume ladder never reaches `sfdisk` or `mkfs` without positive evidence
+/// The data-volume ladder never runs `sfdisk` or `mkfs` without positive evidence
 /// that the disk is blank, writable, whole and not under root.
 #[test]
 fn data_volume_hook_writes_only_a_proven_blank_disk() {
@@ -104,9 +104,9 @@ fn sh_accepts(checks: &str, func: &str, value: &str) -> bool {
         .success()
 }
 
-/// A `seed.txt` edited by hand reaches the board without passing through `press`,
+/// A `seed.txt` edited by hand gets to the board without passing through `press`,
 /// so the hook repeats press's checks in sh. Every value here must get the same
-/// verdict from both copies. The set holds each core module's own test vectors and
+/// verdict from both copies. The set contains each core module's own test vectors and
 /// the boundaries a shell reimplementation gets wrong: leading zeros, byte versus
 /// character lengths, C1 controls, Unicode whitespace at an edge. Invalid UTF-8,
 /// which no Rust string can hold, is `base/test-seed.sh`'s to cover.

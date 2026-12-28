@@ -1972,9 +1972,9 @@ fn source_durability(source: &str, reference: &str, commit: &str) -> SourceDurab
 
 /// The `[built_with]` section of a serialized manifest, read back out of it.
 ///
-/// Named as its own document so only that section is deserialized. The rest of a
-/// manifest holds the image's first-boot credential, and a reader after the builder
-/// coordinate has no business parsing — let alone holding — the secret beside it.
+/// A document of its own so only that section is deserialized. The rest of a
+/// manifest contains the image's first-boot credential, and a reader after the builder
+/// coordinate has no business parsing — let alone keeping — the secret beside it.
 /// Sections this struct does not name are ignored, which is also what lets it read a
 /// manifest a builder recording more than this one wrote.
 #[derive(Deserialize)]
@@ -2429,7 +2429,7 @@ pub(crate) mod tests {
     }
 
     /// The scoped reader returns the `[credentials]` table and validates nothing else in
-    /// the manifest, and the table it returns holds no password.
+    /// the manifest, and the table it returns contains no password.
     #[test]
     fn manifest_credentials_reads_one_table_and_only_its_shape() {
         // A full manifest, rendered and read back through the scoped reader:
@@ -2547,7 +2547,7 @@ pub(crate) mod tests {
     }
 
     /// The manifest is made to be shared, so the generated password is in neither its
-    /// text nor its parsed form: no key in `[credentials]` holds it, and the note says
+    /// text nor its parsed form: no key in `[credentials]` contains it, and the note says
     /// where it is instead.
     #[test]
     fn the_manifest_contains_no_password() {
@@ -2635,7 +2635,7 @@ pub(crate) mod tests {
         assert_eq!(parsed["image"]["device"].as_str(), Some("asus-c201"));
         assert_eq!(parsed["image"]["layout"].as_str(), Some("combined"));
 
-        // A distro kernel names its package and pins no commit; that pairing is what
+        // A distro kernel gives its package and pins no commit; that pairing is what
         // tells a reader an upgrade arrives via apt rather than a hand-placed .deb.
         assert_eq!(parsed["kernel"]["flavor"].as_str(), Some("distro-package"));
         assert_eq!(
@@ -2649,7 +2649,7 @@ pub(crate) mod tests {
     }
 
     /// `[rootfs]` pins which package bytes shipped; `[[archives]]` says what they were
-    /// selected from, which no other section answers. Both halves of that record are
+    /// selected from, which no other section records. Both halves of that record are
     /// checked here: the external mirror keeps its URL and its signer, and the build's
     /// own pool keeps neither — its URL is a path on the build host, and it is trusted
     /// unsigned, which the empty list states rather than omits.
@@ -2766,7 +2766,7 @@ pub(crate) mod tests {
     }
 
     /// The builder stamp is the one section a *later* run reads back, so the write and
-    /// the read are held to agree here rather than in two places that can drift.
+    /// the read are checked to agree here rather than in two places that can drift.
     #[test]
     fn the_builder_stamp_reads_back_out_of_a_rendered_manifest() {
         let archives = sample_archives();
@@ -2805,8 +2805,9 @@ pub(crate) mod tests {
         assert_eq!(stamp.commit.as_deref(), Some("deadbeef1234"));
         assert!(!stamp.dirty);
 
-        // A document that is not a manifest names the file it was read from, so the
-        // operator learns which path was wrong rather than only that a parse failed.
+        // A document that is not a manifest is reported with the file it was read from,
+        // so the operator learns which path was wrong rather than only that a parse
+        // failed.
         let err = builder_stamp("[image]\ndevice = \"x\"\n", "elsewhere.toml").unwrap_err();
         assert!(err.to_string().contains("elsewhere.toml"), "{err}");
     }
@@ -2949,8 +2950,9 @@ pub(crate) mod tests {
             bare
         );
 
-        // A document that is not a manifest names the file it was read from, so the
-        // operator learns which path was wrong rather than only that a parse failed.
+        // A document that is not a manifest is reported with the file it was read from,
+        // so the operator learns which path was wrong rather than only that a parse
+        // failed.
         let err =
             ProvenanceManifest::from_toml_str("device = \"x\"\n", "elsewhere.toml").unwrap_err();
         assert!(err.to_string().contains("elsewhere.toml"), "{err}");
@@ -3661,7 +3663,7 @@ pub(crate) mod tests {
         assert_eq!(mounts[1]["target"].as_str(), Some("/dev"));
         assert_eq!(mounts[1]["flags"].as_str(), Some("0x00000002"));
         assert_eq!(mounts[1]["options"].as_str(), Some("mode=0755"));
-        // A bind names its host source and its read-only posture; a symlink names what
+        // A bind records its host source and its read-only posture; a symlink records what
         // it points at and has no posture at all.
         assert_eq!(mounts[2]["source"].as_str(), Some("/dev/null"));
         assert_eq!(mounts[2]["read_only"].as_bool(), Some(false));
@@ -3846,7 +3848,7 @@ pub(crate) mod tests {
         toml::from_str::<toml::Value>(&neither).expect("still valid TOML with both absent");
     }
 
-    /// `[cross_sandbox]` names the root that compiled the kernel, and does so on its own
+    /// `[cross_sandbox]` records the root that compiled the kernel, and does so on its own
     /// terms — present or absent independently of the other two.
     ///
     /// The case worth asserting is the asymmetric one, because it is the common one: a

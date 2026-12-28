@@ -164,7 +164,7 @@ pub fn classify_refs(refs: &[LsRef], reference: &str, commit: &str) -> RefVerdic
         }
     }
 
-    // Not advertised: note whether the pin's own reference still names a branch, to
+    // Not advertised: note whether the pin's own reference is still a branch, to
     // phrase the post-ancestry result (a deleted branch is the orphaned signal).
     let ref_branch = refs
         .iter()
@@ -511,7 +511,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Bounded {
     use std::os::unix::process::CommandExt;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     // New process group led by the child (pgid == child pid), so a group kill on
-    // timeout reaches git's transport helpers too.
+    // timeout stops git's transport helpers too.
     command.process_group(0);
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -672,7 +672,7 @@ abc1230000000000000000000000000000000000\trefs/heads/master\n";
     fn unadvertised_commit_notes_whether_its_branch_survives() {
         let commit = "dead0000000000000000000000000000000000ff";
         // The mpp anti-pattern: pinned by bare commit, its branch deleted → no branch
-        // named by the reference remains, and the commit is not a tip.
+        // of the reference remains, and the commit is not a tip.
         let refs = vec![r(
             "aaaa000000000000000000000000000000000000",
             "refs/heads/develop",
@@ -682,7 +682,7 @@ abc1230000000000000000000000000000000000\trefs/heads/master\n";
             RefVerdict::NotAdvertised { ref_branch: None }
         );
         // A historical commit whose branch still exists (tip moved on): the reference
-        // still names a live branch.
+        // is still a live branch.
         assert_eq!(
             classify_refs(&refs, "develop", commit),
             RefVerdict::NotAdvertised {

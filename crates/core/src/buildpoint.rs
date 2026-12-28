@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn a_reference_cannot_traverse_out_of_recipes() {
         // The reference is joined into `recipes/<ref>.lock` and `build/<ref>`, so
-        // every segment is held to the bare-identifier rule the recipe reference
+        // every segment is checked against the bare-identifier rule the reference
         // already enforced — the feature suffix does not open a new path.
         for bad in [
             "d/r+../escape",

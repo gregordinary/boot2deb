@@ -649,7 +649,7 @@ fn parse_req(series: &str, range: &str) -> Result<VersionReq, ConfigError> {
     })
 }
 
-/// The half-open version span a [`VersionReq`] admits, used to decide whether two
+/// The half-open version span a [`VersionReq`] accepts, used to decide whether two
 /// ranges can share a version.
 ///
 /// Only the bounding operators (`=`, `>`, `>=`, `<`, `<=`) over release versions are
@@ -667,11 +667,11 @@ struct Interval {
 impl Interval {
     /// Derive the interval, or `None` if any comparator is one this does not model.
     ///
-    /// A partial comparator constrains only the components it names, so the span it
-    /// admits is bounded by the **omitted** one: `=7.1` is every 7.1.x, not 7.1.0
-    /// alone, and `<=7.1` reaches to the end of 7.1 rather than stopping at 7.1.1.
+    /// A partial comparator constrains only the components it states, so the span it
+    /// accepts is bounded by the **omitted** one: `=7.1` is every 7.1.x, not 7.1.0
+    /// alone, and `<=7.1` extends to the end of 7.1 rather than stopping at 7.1.1.
     /// [`bumped`](Self::bumped) supplies that bound — the first version past
-    /// everything the comparator names — so `>`/`<=`/`=` all widen by whichever
+    /// everything the comparator covers — so `>`/`<=`/`=` all widen by whichever
     /// component was left off, exactly as `semver` evaluates them. Getting this wrong
     /// in the narrow direction would report a live entry as dead, which is the one
     /// answer the lint must never give.
@@ -708,12 +708,12 @@ impl Interval {
         Some(Interval { lo, hi })
     }
 
-    /// The first version above everything `c` names — its least-significant *stated*
+    /// The first version above everything `c` covers — its least-significant *stated*
     /// component incremented, the rest zeroed: `7.1.5` → `7.1.6`, `7.1` → `7.2.0`,
     /// `7` → `8.0.0`.
     ///
     /// `patch` without `minor` is unrepresentable in a parsed comparator, so an absent
-    /// minor bumps the major whatever the patch holds.
+    /// minor bumps the major whatever the patch is.
     fn bumped(c: &semver::Comparator) -> Version {
         match (c.minor, c.patch) {
             (Some(minor), Some(patch)) => Version::new(c.major, minor, patch + 1),
@@ -967,7 +967,7 @@ mod tests {
     fn a_partial_comparator_spans_the_component_it_omits() {
         // The whole point of the lint is that it never calls a live entry dead, and a
         // partial comparator is where that is easiest to get wrong: `=7.1` selects
-        // every 7.1.x, `<=7.1` reaches to the end of 7.1, and `=7`/`<=7` to the end of
+        // every 7.1.x, `<=7.1` extends to the end of 7.1, and `=7`/`<=7` to the end of
         // 7 — so each of these overlaps an envelope opening at 7.1.5 and none is dead.
         for range in ["=7.1", "<=7.1", "=7", "<=7", ">7.0"] {
             let p = PatchSeries {
@@ -981,7 +981,7 @@ mod tests {
                 userspace: vec![],
                 uboot: vec![],
             };
-            // The series selects the entry at a kernel the envelope admits...
+            // The series selects the entry at a kernel the envelope accepts...
             assert!(
                 p.series_for(Scope::Kernel, "t", "v7.1.5", RangeMatch::Release)
                     .unwrap()
@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn a_partial_envelope_bounds_by_its_omitted_component_too() {
         // The envelope goes through the same modelling, so a series declaring `=7.1`
-        // admits all of 7.1.x: an entry pinned into 7.1 is live, one capped below it
+        // accepts all of 7.1.x: an entry pinned into 7.1 is live, one capped below it
         // is dead.
         let p = PatchSeries {
             applies_to_app: None,
@@ -1162,7 +1162,7 @@ mod tests {
     #[test]
     fn the_uboot_envelope_gates_the_uboot_version_and_ignores_the_kernel_one() {
         // The gate the u-boot node runs. It has to read `applies_to_uboot` and nothing
-        // else: the kernel envelope here admits neither version, and letting it leak in
+        // else: the kernel envelope here accepts neither version, and letting it leak in
         // would refuse a u-boot the series does claim.
         let mut p = series();
         assert_eq!(p.applies_to_kernel.as_deref(), Some(">=7.0, <7.2"));
@@ -1199,7 +1199,8 @@ mod tests {
             userspace: vec![],
             uboot: vec![
                 always("rk3576/loader/0001-live.patch"),
-                // Capped below the envelope's lower bound: nothing the series admits selects it.
+                // Capped below the envelope's lower bound: nothing the series accepts
+                // selects it.
                 ranged("rk3576/loader/0002-dead.patch", "<2025.01"),
             ],
         };
@@ -1267,7 +1268,7 @@ mod tests {
     #[test]
     fn a_version_that_is_not_semver_is_a_typed_error_naming_no_axis() {
         // Raised for either axis, so the message must not claim the value was a kernel
-        // version — a u-boot tag reaches the same parser.
+        // version — a u-boot tag goes through the same parser.
         let mut p = series();
         p.applies_to_uboot = Some(">=2026.01".into());
         let err = p.ensure_applies_uboot("t", "not-a-version").unwrap_err();

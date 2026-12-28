@@ -104,7 +104,7 @@ pub(crate) fn run(
     )?;
     // This gate reads the series off the checkout as it stands, which is what patch
     // co-development needs — but it makes a green ambiguous, because it is then a
-    // verdict on the working tree rather than on the series the lock names. Say which
+    // verdict on the working tree rather than on the series the lock pins. Say which
     // one was measured whenever the two can differ. Silent in the ordinary case: an
     // auto-fetched checkout is a detached tree at the pin, so it never drifts.
     if let Some(drift) = pins::patches_drift(&patches_root, &checkout_pin.commit)? {
@@ -112,10 +112,10 @@ pub(crate) fn run(
     }
     let cache_root = verify_trees_cache(root);
 
-    // Unreachable entries across every series either axis names — a warning rather
+    // Unreachable entries across every series either axis selects — a warning rather
     // than an error, because a dead entry breaks nothing; it is only clutter, and a
     // ledger that only grows becomes unreadable. Retiring one is safe: an old lock
-    // names an old `patches` commit whose tree still holds the manifest line and the
+    // pins an old `patches` commit whose tree still has the manifest line and the
     // file.
     let named: Vec<&String> = lock
         .patches
@@ -253,7 +253,7 @@ fn kernel_axis(
 ) -> Result<Vec<ResolvedTree>> {
     let Some(pin) = lock.patches.as_ref() else {
         // A candidate kernel is meaningless without a kernel series to measure, and
-        // silently ignoring it would report a green that answers a different question.
+        // silently ignoring it would report a green about a different question.
         if let Some(reference) = args.kernel.as_deref() {
             return Err(format!(
                 "--kernel {reference} has nothing to measure: this recipe pins no kernel \
@@ -277,7 +277,7 @@ fn kernel_axis(
     };
     let series = load_all(patches_root, &pin.series)?;
 
-    // A candidate kernel answers "would this series survive X?" without mutating the
+    // A candidate kernel shows whether the series would survive it, without mutating the
     // lock. It also relaxes the match: a release candidate is read as its base
     // release, because an RC tree is exactly what the question is about, whereas the
     // locked path stays release-strict (the envelope claims released kernels).
@@ -305,9 +305,9 @@ fn kernel_axis(
     let kernel_tree = match args.kernel_path.clone() {
         Some(p) => p,
         None if candidate.is_some() => {
-            // A candidate names a ref the lock does not pin, so there is no commit to
+            // A candidate is a ref the lock does not pin, so there is no commit to
             // fetch it by. Requiring an explicit tree keeps this from silently
-            // verifying against the locked kernel and reporting a green that answers
+            // verifying against the locked kernel and reporting a green about
             // a different question.
             return Err(format!(
                 "--kernel {reference} needs a tree holding it: pass --kernel-path \
@@ -595,7 +595,7 @@ struct VerifySource<'a> {
     source: &'a str,
     /// The lock's human-readable ref, for the progress line.
     reference: &'a str,
-    /// The exact commit to check out — what the verify actually holds the patches to.
+    /// The exact commit to check out — what the verify actually applies the patches to.
     commit: &'a str,
     /// What this tree is, for the cache path and the step's log ("kernel", "ffmpeg", …).
     what: &'a str,
@@ -654,7 +654,7 @@ enum Envelope {
 /// ([`ensure_applies_uboot`](boot2deb_core::PatchSeries::ensure_applies_uboot))
 /// always refuses.
 ///
-/// Pure, so which envelope verdict a given axis reaches is unit-testable.
+/// Pure, so which envelope verdict a given axis gets is unit-testable.
 fn outside_envelope(candidate: bool, reference: &str, series: &str, declared: &str) -> Envelope {
     if candidate {
         Envelope::Measure(format!(
@@ -772,7 +772,7 @@ mod tests {
     fn a_candidate_kernel_is_refused_where_there_is_no_kernel_series_to_measure() {
         // `--kernel` asks "would this series survive X?". On a recipe with no kernel
         // series there is nothing to measure, and silently ignoring the flag would
-        // report a green that answers a different question.
+        // report a green about a different question.
         let root = repo_root();
         let build = resolve_recipe(&root, "rk3576-generic/loader", &Overrides::default()).unwrap();
         let lock = root.lock("rk3576-generic/loader").unwrap();

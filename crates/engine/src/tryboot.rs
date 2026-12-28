@@ -355,7 +355,7 @@ fn unwrap_fixture_kernel(path: &Path, arch: Arch, step: &Step) -> Result<(), Eng
     if loadable == bytes {
         return Ok(());
     }
-    // An arm64 kernel unwraps to the raw `Image`, whose header names it at 0x38.
+    // An arm64 kernel unwraps to the raw `Image`, whose header identifies it at 0x38.
     if arch == Arch::Arm64 && loadable.get(0x38..0x3c) != Some(b"ARM\x64") {
         return Err(fail(
             "it unwrapped to something that is not an arm64 Image".into(),
@@ -2014,7 +2014,7 @@ mod tests {
     /// its filesystem driver is a module the image cannot provide that kernel.
     #[test]
     fn an_efi_image_boots_its_userland_with_the_esp_mount_masked() {
-        // The unit systemd names the mount point's mount after.
+        // The unit name systemd gives the mount point's mount.
         assert_eq!(
             ESP_MOUNT_UNIT,
             format!(
@@ -2275,7 +2275,7 @@ mod tests {
                 }
                 active = new1;
             }
-            // `sudo -S` answers to the password in force now, not the generated one.
+            // `sudo -S` accepts the password in force now, not the generated one.
             let sudo_selftest = selftest_command(SudoPolicy::Password, &active);
             send("Linux testhost 6.12.0 aarch64\r\ndebian@testhost:~$ ");
             // The shell: echo each command line, answer the sentinel probes.

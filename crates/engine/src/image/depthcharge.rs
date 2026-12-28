@@ -29,7 +29,7 @@ const KPART_GLOB: &str = "./boot/depthcharge/*.img";
 const KPART_DIR: &str = "/boot/depthcharge";
 
 /// The directories `depthcharge-tools` takes its signing keys from, in its own search
-/// order. It signs with the first one that holds any of [`KEY_FILES`], which on a
+/// order. It signs with the first one that contains any of [`KEY_FILES`], which on a
 /// boot2deb image is the vboot developer key directory.
 const KEY_DIRS: [&str; 3] = [
     "etc/depthcharge-tools",
@@ -124,7 +124,7 @@ pub(crate) fn extract_kpart(
 ///
 ///  - **The vboot magic.** Proves the firmware will recognize the payload at all.
 ///  - **`root=PARTUUID=<rootfs>`.** `depthchargectl` derives root from the image's
-///    `/etc/fstab`; this asserts the fstab it read names the partition this image
+///    `/etc/fstab`; this asserts the fstab it read points to the partition this image
 ///    actually writes. A mismatch is an image that boots its kernel and then cannot
 ///    find its own disk.
 ///  - **`kern_guid=%U`.** The firmware substitutes the booted kernel partition's
@@ -132,7 +132,7 @@ pub(crate) fn extract_kpart(
 ///    which partition to re-sign on a kernel upgrade. Without it, on-device upgrades
 ///    have no target.
 ///  - **No `PARTNROFF`.** A regression guard. `root=PARTUUID=%U/PARTNROFF=1` is the
-///    idiom every Veyron guide reaches for, and it cannot work on a Debian initramfs:
+///    idiom every Veyron guide uses, and it cannot work on a Debian initramfs:
 ///    initramfs-tools has no PARTNROFF support at all, so root never resolves.
 pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), EngineError> {
     let bytes = std::fs::read(kpart).map_err(|s| EngineError::io(kpart, s))?;
@@ -183,7 +183,7 @@ pub(crate) fn tree_path(kpart: &Path) -> Vec<u8> {
 }
 
 /// Re-sign the extracted kernel partition at `kpart` in place, so its command line roots
-/// on `to` instead of `from`. The caller holds the result to [`verify_kpart`] for `to`,
+/// on `to` instead of `from`. The caller checks the result with [`verify_kpart`] for `to`,
 /// as it does an unchanged one.
 ///
 /// The signing key is the one the board itself would use, read out of `rootfs_tar` by
@@ -230,7 +230,7 @@ pub(crate) fn resign_kpart(
 }
 
 /// Extract the private kernel data key `depthcharge-tools` would sign with, from the
-/// first directory in [`KEY_DIRS`] that holds any of [`KEY_FILES`].
+/// first directory in [`KEY_DIRS`] that contains any of [`KEY_FILES`].
 ///
 /// Returns the directory it came from, for the log, and the key. The extracted copy is
 /// removed once read, so the press leaves no key file in its work directory.

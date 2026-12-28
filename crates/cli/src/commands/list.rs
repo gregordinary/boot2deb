@@ -118,7 +118,7 @@ pub(crate) fn kernels(root: &ConfigRoot, json: bool) -> Result {
                     .collect::<Vec<_>>()
                     .join(",");
                 // The version setting is labelled for what it *is*: a compiled kernel
-                // tracks an upstream version, a distro kernel names a package and lets
+                // tracks an upstream version, a distro kernel gives a package and lets
                 // the suite decide the version.
                 let version = match &k {
                     boot2deb_core::model::KernelDef::Compiled(_) => {
@@ -182,7 +182,7 @@ fn kernel_fields(k: &boot2deb_core::model::KernelDef) -> (String, Option<String>
 ///
 /// The relations cell folds `conflicts=`, `provides=` and `needs=` into one column so
 /// the table keeps its shape. `provides` is the discovery path a rejected composition
-/// sends a user down — the error names the providers, and this is where they see what
+/// sends a user down — the error lists the providers, and this is where they see what
 /// else each one includes.
 pub(crate) fn features(root: &ConfigRoot, json: bool) -> Result {
     let mut broken = Vec::new();
