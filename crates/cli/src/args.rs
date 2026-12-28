@@ -249,18 +249,20 @@ pub(crate) enum Command {
     },
     /// Compare two build points on the packages, the kernel pin and its requested
     /// config, and the patch series and the patch files behind them. It also compares
-    /// every other source pin, the rkbin blobs, the GPU firmware, and what built each
-    /// side. Two images compare file by file. Each side is a recipe name, a `.lock`,
-    /// or a `.provenance.toml`. Mixing is allowed, and a section only one side can
-    /// answer is reported unavailable rather than as a change. Offline — reads
-    /// documents the build already wrote.
+    /// every other source pin, the rkbin blobs, the GPU firmware, the rootfs inputs and
+    /// what built each side. Two images compare file by file. Each side is a recipe
+    /// name, a `.lock`, or a `.provenance.toml`. Mixing is allowed. A section or a value
+    /// that only one side records is reported as not compared, never as a change.
+    ///
+    /// Offline: it reads documents the build already wrote.
     Diff {
         /// The left side: a recipe (e.g. turing-rk1/forky), or a path to a `.lock`
         /// or `.provenance.toml`.
         left: String,
         /// The right side, in any of the same forms.
         right: String,
-        /// Report only these sections (repeatable). Default: all of them.
+        /// Report only these sections (repeatable), in the text and in `--json`.
+        /// Default: all of them.
         #[arg(long = "section", value_enum)]
         sections: Vec<commands::diff::SectionArg>,
         /// `patches` checkout to resolve a moved patches commit into the files that

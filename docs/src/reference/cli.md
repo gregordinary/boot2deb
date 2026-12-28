@@ -696,7 +696,7 @@ boot2deb diff /tmp/old.lock turing-rk1/forky
 boot2deb diff a/turing-rk1-forky.provenance.toml b/turing-rk1-forky.provenance.toml
 ```
 
-`diff` works offline. Its report has nine sections, and `--section` limits it to the ones you
+`diff` works offline. Its report has ten sections, and `--section` limits it to the ones you
 name:
 
 | Section | What it compares |
@@ -708,11 +708,16 @@ name:
 | `blobs` | The Rockchip firmware files |
 | `gpu-firmware` | The Raspberry Pi firmware files |
 | `extra-debs` | Packages from outside the distribution |
+| `rootfs` | The release, the timestamp of the files, and the checksum of the package list |
 | `builder` | The boot2deb version, the host, and the state of the archives |
 | `files` | Every file in the two root filesystems |
 
 If a file does not contain what a section needs, the report says `not compared` and why. It
-does not mean that nothing changed. These sections need particular inputs:
+does not mean that nothing changed. The same line appears under a section when one side does
+not record some of its values. For example, a `.provenance.toml` file does not record package
+revisions. `--json` lists those values as `unstated`, and `--section` limits the JSON too.
+
+These sections need particular inputs:
 
 - **Kernel config.** Both sides must be recipes. The report also says which fragment set each
   symbol. A recipe that installs Debian's kernel has no fragments to compare.

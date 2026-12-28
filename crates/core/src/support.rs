@@ -12,8 +12,11 @@
 //! One thing no lock can know is whether a human booted the result, and when. That is
 //! the recipe's [`Support`] claim, which is the only hand-written input here.
 
-use crate::lock::Lock;
-use crate::model::{Caveat, CaveatScope, Support, SupportStatus};
+use crate::lock::{
+    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
+    NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
+};
+use crate::model::{Caveat, CaveatScope, DotnetSdk, ExtraDeb, Support, SupportStatus};
 use crate::{ConfigError, ConfigRoot};
 
 /// Characters of a commit id shown in the matrix — the project's display
@@ -308,143 +311,302 @@ impl MatrixRow {
     }
 }
 
-/// The pinned identity of one source axis, as a label and the `ref (commit)` pair
-/// that identifies it. [`None`] where the lock records no pin for that axis.
+/// One value a claim rests on: a label, and the pin that identifies it.
 ///
-/// The label is owned rather than static because the per-item axes — one per
-/// out-of-tree module, one per pre-built `.deb` — name the item they pin, and that
-/// name is what makes two locks' axes comparable.
-type AxisPin = (String, Option<String>);
+/// The label is owned rather than static because the per-item axes (one per out-of-tree
+/// module, one per pre-built `.deb`) name the item they pin, and that name is what makes
+/// two locks' axes comparable.
+struct AxisPin {
+    label: String,
+    /// [`None`] where the lock records no pin for the axis.
+    value: Option<String>,
+    /// Whether this is a property of another axis, such as the kernel's revision. It is
+    /// compared only between two locks that both have it: where the axis itself is gained
+    /// or lost, that move is reported once and not once per property.
+    detail: bool,
+}
 
-/// Every source axis a lock can pin, in report order, as `ref (short commit)`.
+/// The axes of one lock, in report order.
+#[derive(Default)]
+struct Axes(Vec<AxisPin>);
+
+impl Axes {
+    fn pin(&mut self, label: impl Into<String>, value: Option<String>) {
+        self.0.push(AxisPin {
+            label: label.into(),
+            value,
+            detail: false,
+        });
+    }
+
+    fn detail(&mut self, label: impl Into<String>, value: impl Into<String>) {
+        self.0.push(AxisPin {
+            label: label.into(),
+            value: Some(value.into()),
+            detail: true,
+        });
+    }
+
+    /// A patches pin: its ref and commit under `label`, and the ordered series list.
+    ///
+    /// The list is an axis of its own because it can change under an unchanged commit,
+    /// which already contains every series.
+    fn patches(&mut self, label: String, pin: Option<&PatchesPin>) {
+        self.pin(
+            label.clone(),
+            pin.map(|p| {
+                let PatchesPin {
+                    series: _,
+                    source: _,
+                    reference,
+                    commit,
+                } = p;
+                git_pin(reference, commit)
+            }),
+        );
+        if let Some(p) = pin {
+            self.detail(format!("{label} series"), p.series.join(", "));
+        }
+    }
+}
+
+/// The first characters of a commit or a digest, as an axis shows them.
+fn short_hex(hex: &str) -> String {
+    hex.chars().take(SHORT_COMMIT).collect()
+}
+
+/// A source pin as an axis shows it, `ref (short commit)`.
+fn git_pin(reference: &str, commit: &str) -> String {
+    format!("{reference} ({})", short_hex(commit))
+}
+
+/// Every value a lock pins that decides what a build produces, in report order.
 ///
 /// Ordered kernel-first because that is the axis a re-pin usually moves and the one
 /// a reader checks first.
 ///
-/// **Every pin in the lock appears here.** The set is the lock's whole identity, not a
-/// selection from it: an axis left out is one a re-pin can move under a
+/// **Every pin in the lock is here, or is dropped by name with the reason.** An axis
+/// left out silently is one a re-pin can move under a
 /// [`Validated`](SupportStatus::Validated) claim with nobody told, which is exactly the
-/// failure [`pin_changes`] exists to prevent. A new pin in [`Lock`] therefore belongs
-/// in this list as well.
+/// failure [`pin_changes`] exists to prevent. The lock and each of its tables are
+/// therefore taken apart field by field, and a pin added to one does not compile until it
+/// is placed.
+///
+/// No clone URL is an axis. A commit id identifies the tree whichever repository serves
+/// it, so a repository that moved leaves the claim standing.
 fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
-    let git =
-        |r: &str, c: &str| format!("{r} ({})", c.chars().take(SHORT_COMMIT).collect::<String>());
-    let mut v: Vec<AxisPin> = vec![
-        (
-            "kernel".into(),
-            lock.kernel.as_ref().map(|k| git(&k.reference, &k.commit)),
-        ),
-        (
-            "patches".into(),
-            lock.patches.as_ref().map(|p| git(&p.reference, &p.commit)),
-        ),
-        (
-            "u-boot".into(),
-            lock.uboot.as_ref().map(|u| git(&u.reference, &u.commit)),
-        ),
-        (
-            "u-boot patches".into(),
-            lock.uboot_patches
-                .as_ref()
-                .map(|p| git(&p.reference, &p.commit)),
-        ),
-        // The TF-A tree, on its own axis rather than folded into the blob pins: moving
-        // between providers shows as this axis and `blob atf` trading places.
-        (
-            "tf-a".into(),
-            lock.tfa.as_ref().map(|t| git(&t.reference, &t.commit)),
-        ),
-        (
-            "suite".into(),
-            lock.rootfs.as_ref().map(|r| r.suite.clone()),
-        ),
-    ];
+    let Lock {
+        kernel,
+        patches,
+        uboot,
+        uboot_patches,
+        tfa,
+        userspace,
+        ffmpeg,
+        kmods,
+        apps,
+        rootfs,
+        blobs,
+        gpu_firmware,
+        extra_debs,
+        // A capture of a build and not an input of one. `update` reports dropping it.
+        snapshot: _,
+    } = lock;
+    let mut v = Axes::default();
+    v.pin(
+        "kernel",
+        kernel.as_ref().map(|k| git_pin(&k.reference, &k.commit)),
+    );
+    if let Some(KernelPin {
+        id,
+        source: _,
+        reference: _,
+        commit: _,
+        revision,
+        config_sha256,
+    }) = kernel
+    {
+        v.detail("kernel definition", id);
+        v.detail("kernel revision", revision.to_string());
+        v.detail("kernel config", short_hex(config_sha256));
+    }
+    v.patches("patches".into(), patches.as_ref());
+    v.pin(
+        "u-boot",
+        uboot.as_ref().map(|u| git_pin(&u.reference, &u.commit)),
+    );
+    if let Some(UbootPin {
+        source: _,
+        reference: _,
+        commit: _,
+        revision,
+        config_sha256,
+    }) = uboot
+    {
+        v.detail("u-boot revision", revision.to_string());
+        v.detail("u-boot config", short_hex(config_sha256));
+    }
+    v.patches("u-boot patches".into(), uboot_patches.as_ref());
+    // The TF-A tree, on its own axis rather than folded into the blob pins: moving
+    // between providers shows as this axis and `blob atf` trading places.
+    v.pin(
+        "tf-a",
+        tfa.as_ref().map(|t| {
+            let TfaPin {
+                source: _,
+                reference,
+                commit,
+            } = t;
+            git_pin(reference, commit)
+        }),
+    );
+    v.pin("suite", rootfs.as_ref().map(|r| r.suite.clone()));
+    if let Some(RootfsPin {
+        distro,
+        suite: _,
+        // The name and the digest of what a build solved, not an input of one. The
+        // release's packages move under every claim, and `update` reports dropping them.
+        manifest: _,
+        manifest_sha256: _,
+        // Follows from this comparison: the epoch moves when an axis does.
+        source_date_epoch: _,
+    }) = rootfs
+    {
+        v.detail("distro", distro);
+    }
     // A tree the SoC does not declare has no row at all, rather than a row reading
     // "none": these axes exist only for a build whose SoC has that hardware.
-    {
-        for pin in &lock.userspace {
-            {
-                let p = pin;
-                v.push((pin.name.clone(), Some(git(&p.reference, &p.commit))));
-            }
-        }
+    for pin in userspace {
+        let UserspacePin {
+            name,
+            source: _,
+            reference,
+            commit,
+        } = pin;
+        v.pin(name, Some(git_pin(reference, commit)));
     }
-    if let Some(ff) = &lock.ffmpeg {
-        v.push((
-            "ffmpeg".into(),
-            Some(git(&ff.base.reference, &ff.base.commit)),
-        ));
-        if let Some(rk) = &ff.rockchip {
-            v.push(("ffmpeg-rk".into(), Some(git(&rk.reference, &rk.commit))));
+    if let Some(FfmpegPins { base, rockchip }) = ffmpeg {
+        for (label, pin) in [("ffmpeg", Some(base)), ("ffmpeg-rk", rockchip.as_ref())] {
+            if let Some(GitPin {
+                source: _,
+                reference,
+                commit,
+            }) = pin
+            {
+                v.pin(label, Some(git_pin(reference, commit)));
+            }
         }
     }
     // One axis per out-of-tree module, keyed by the module's own name: a board's kmods
     // move independently, and moving one changes a `.ko` the image ships. Adding or
     // dropping a module shows up as the label appearing or disappearing, which
     // `pin_changes` already reports as a move to/from `none`.
-    for k in &lock.kmods {
-        v.push((
-            format!("kmod {}", k.name),
-            Some(git(&k.reference, &k.commit)),
-        ));
+    for pin in kmods {
+        let KmodPin {
+            name,
+            source: _,
+            reference,
+            commit,
+        } = pin;
+        v.pin(format!("kmod {name}"), Some(git_pin(reference, commit)));
     }
     // One axis per compiled application, keyed by its name, for the same reason: an
     // app's commit decides a binary the image ships. So does every other input its
     // build pins, each on an axis of its own: the app's patches, its packaging tree,
     // the SDK that compiles it, and the NuGet packages it restores (whose sidecar
     // digest stands for the whole set).
-    let short = |h: &str| h.chars().take(SHORT_COMMIT).collect::<String>();
-    for a in &lock.apps {
-        v.push((
-            format!("app {}", a.name),
-            Some(git(&a.reference, &a.commit)),
-        ));
-        if let Some(p) = &a.patches {
-            v.push((
-                format!("app {} patches", a.name),
-                Some(git(&p.reference, &p.commit)),
-            ));
+    for app in apps {
+        let AppPin {
+            name,
+            source: _,
+            reference,
+            commit,
+            patches,
+            dotnet,
+        } = app;
+        v.pin(format!("app {name}"), Some(git_pin(reference, commit)));
+        if patches.is_some() {
+            v.patches(format!("app {name} patches"), patches.as_ref());
         }
-        if let Some(d) = &a.dotnet {
-            v.push((
-                format!("app {} packaging", a.name),
-                Some(git(&d.packaging.reference, &d.packaging.commit)),
-            ));
-            v.push((format!("app {} sdk", a.name), Some(d.sdk.version.clone())));
-            v.push((
-                format!("app {} nuget", a.name),
-                Some(short(&d.nuget.manifest_sha256)),
-            ));
+        if let Some(DotnetPins {
+            packaging:
+                GitPin {
+                    source: _,
+                    reference,
+                    commit,
+                },
+            sdk,
+            nuget:
+                NugetPin {
+                    manifest: _,
+                    manifest_sha256,
+                },
+        }) = dotnet
+        {
+            v.pin(
+                format!("app {name} packaging"),
+                Some(git_pin(reference, commit)),
+            );
+            let DotnetSdk { version, sha512 } = sdk;
+            v.pin(format!("app {name} sdk"), Some(version.clone()));
+            for (arch, sha) in sha512 {
+                v.detail(format!("app {name} sdk {arch} tarball"), short_hex(sha));
+            }
+            v.pin(
+                format!("app {name} nuget"),
+                Some(short_hex(manifest_sha256)),
+            );
         }
     }
     // Pre-built `.deb`s are content pins, so the sha256 *is* the axis — a changed hash
     // is changed shipped bytes with no ref or commit standing between. Keyed by
     // locator, the only stable name they have.
-    for d in &lock.extra_debs {
-        let locator = d.url.as_deref().or(d.path.as_deref()).unwrap_or("?");
-        v.push((
-            format!("extra deb {locator}"),
-            Some(d.sha256.chars().take(SHORT_COMMIT).collect()),
-        ));
+    for deb in extra_debs {
+        let locator = crate::diff::deb_location(deb);
+        let ExtraDeb {
+            url: _,
+            path: _,
+            sha256,
+            targets: _,
+        } = deb;
+        v.pin(format!("extra deb {locator}"), Some(short_hex(sha256)));
+        v.detail(
+            format!("extra deb {locator} targets"),
+            crate::diff::deb_targets(deb),
+        );
     }
     // The blobs are content pins too. The rkbin commit is where they are fetched from,
     // not what ships: a commit that moved with every hash unchanged ships the same
     // bytes, so it is not an axis here.
-    if let Some(b) = &lock.blobs {
-        v.push(("blob atf".into(), b.atf.clone()));
-        v.push(("blob tpl".into(), Some(b.tpl.clone())));
-        v.push(("blob bl32".into(), b.bl32.clone()));
+    if let Some(BlobsPin {
+        source: _,
+        reference: _,
+        commit: _,
+        atf,
+        tpl,
+        bl32,
+    }) = blobs
+    {
+        v.pin("blob atf", atf.clone());
+        v.pin("blob tpl", Some(tpl.clone()));
+        v.pin("blob bl32", bl32.clone());
     }
     // The GPU firmware likewise, one axis per file, keyed by its name.
-    if let Some(g) = &lock.gpu_firmware {
-        for pin in &g.files {
-            v.push((
+    if let Some(GpuFirmwarePin {
+        source: _,
+        reference: _,
+        commit: _,
+        files,
+    }) = gpu_firmware
+    {
+        for pin in files {
+            v.pin(
                 format!("gpu firmware {}", crate::lock::blob_pin_file(pin)),
                 Some(pin.clone()),
-            ));
+            );
         }
     }
-    v
+    v.0
 }
 
 /// Describe what moved between two locks, one line per changed axis.
@@ -460,6 +622,10 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
 /// An axis absent from one lock and present in the other is a change. Gaining or
 /// losing a patch series or a bootloader is exactly the kind of move that invalidates
 /// a boot claim.
+///
+/// Both locks have their final revisions when this compares them, so a caller that
+/// replaces a lock carries the revisions over first
+/// ([`Lock::follow`](crate::lock::Lock::follow)).
 pub fn pin_changes(prev: &Lock, next: &Lock) -> Vec<String> {
     let (before, after) = (axis_pins(prev), axis_pins(next));
     let mut out = Vec::new();
@@ -470,7 +636,7 @@ pub fn pin_changes(prev: &Lock, next: &Lock) -> Vec<String> {
     let labels: Vec<&str> = before
         .iter()
         .chain(after.iter())
-        .map(|(l, _)| l.as_str())
+        .map(|p| p.label.as_str())
         .fold(Vec::new(), |mut acc, l| {
             if !acc.contains(&l) {
                 acc.push(l);
@@ -478,12 +644,17 @@ pub fn pin_changes(prev: &Lock, next: &Lock) -> Vec<String> {
             acc
         });
     for label in labels {
-        let find = |v: &[AxisPin]| {
-            v.iter()
-                .find(|(l, _)| l == label)
-                .and_then(|(_, p)| p.clone())
-        };
-        let (was, now) = (find(&before), find(&after));
+        let find = |v: &'_ [AxisPin]| v.iter().position(|p| p.label == label);
+        let (was, now) = (
+            find(&before).map(|i| &before[i]),
+            find(&after).map(|i| &after[i]),
+        );
+        let one_sided = was.is_none() || now.is_none();
+        if one_sided && was.or(now).is_some_and(|p| p.detail) {
+            continue;
+        }
+        let value = |p: Option<&AxisPin>| p.and_then(|p| p.value.clone());
+        let (was, now) = (value(was), value(now));
         if was != now {
             let show = |p: Option<String>| p.unwrap_or_else(|| "none".to_string());
             out.push(format!("{label} {} -> {}", show(was), show(now)));
@@ -899,6 +1070,96 @@ source_date_epoch = 1790347034
                 "suite forky -> trixie",
             ]
         );
+    }
+
+    /// The pins that move without a ref or a commit moving. Each is part of what was
+    /// booted: a series taken out of the list, a fragment edited under an unchanged
+    /// kernel, another definition at the same tag, a revision. A re-pin that moves one
+    /// moves the claim's basis.
+    #[test]
+    fn a_pin_that_moves_under_an_unchanged_commit_is_a_reported_move() {
+        type Edit = fn(&mut Lock);
+        let edits: [(Edit, &str); 14] = [
+            (
+                |l| l.patches.as_mut().unwrap().series.push("rocket".into()),
+                "patches series rk3588-accel -> rk3588-accel, rocket",
+            ),
+            (
+                |l| l.uboot_patches.as_mut().unwrap().series.reverse(),
+                "u-boot patches series rk3588-uboot-fixes, turing-rk1-uboot -> \
+                 turing-rk1-uboot, rk3588-uboot-fixes",
+            ),
+            (
+                |l| l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64),
+                "kernel config dddddddddddd -> 000000000000",
+            ),
+            (
+                |l| l.uboot.as_mut().unwrap().config_sha256 = "0".repeat(64),
+                "u-boot config 999999999999 -> 000000000000",
+            ),
+            (
+                |l| l.kernel.as_mut().unwrap().id = "other".into(),
+                "kernel definition rk3588-mainline-7.4 -> other",
+            ),
+            (
+                |l| l.kernel.as_mut().unwrap().revision = 2,
+                "kernel revision 1 -> 2",
+            ),
+            (
+                |l| l.uboot.as_mut().unwrap().revision = 2,
+                "u-boot revision 1 -> 2",
+            ),
+            (
+                |l| l.rootfs.as_mut().unwrap().distro = "ubuntu".into(),
+                "distro debian -> ubuntu",
+            ),
+            (
+                |l| l.extra_debs[0].targets = vec![crate::model::ExtraDebTarget::Ffmpeg],
+                "extra deb https://vendor.example/foo_1.2_arm64.deb targets image -> ffmpeg",
+            ),
+            (
+                |l| l.apps[0].patches.as_mut().unwrap().series.clear(),
+                "app jellyfin patches series jellyfin -> ",
+            ),
+            (
+                |l| {
+                    let sdk = &mut l.apps[0].dotnet.as_mut().unwrap().sdk;
+                    sdk.sha512.insert("amd64".into(), "b".repeat(128));
+                },
+                "app jellyfin sdk amd64 tarball aaaaaaaaaaaa -> bbbbbbbbbbbb",
+            ),
+            (
+                |l| l.tfa.as_mut().unwrap().commit = "other".into(),
+                "tf-a v2.16.0 (tc) -> v2.16.0 (other)",
+            ),
+            (
+                |l| l.blobs.as_mut().unwrap().tpl = "tpl@sha256:2".into(),
+                "blob tpl tpl@sha256:1 -> tpl@sha256:2",
+            ),
+            (
+                |l| l.gpu_firmware.as_mut().unwrap().files = vec!["start.elf@sha256:3".into()],
+                "gpu firmware start.elf start.elf@sha256:2 -> start.elf@sha256:3",
+            ),
+        ];
+        let base = crate::provenance::tests::full_lock();
+        for (edit, expected) in edits {
+            let mut next = base.clone();
+            edit(&mut next);
+            assert_eq!(pin_changes(&base, &next), [expected]);
+        }
+    }
+
+    /// What a claim does not rest on: where a tree is cloned from, since the commit
+    /// identifies it, and what an earlier build captured.
+    #[test]
+    fn a_moved_url_or_a_dropped_capture_is_not_a_moved_pin() {
+        let base = crate::provenance::tests::full_lock();
+        let mut next = base.clone();
+        next.kernel.as_mut().unwrap().source = "https://mirror.invalid/linux.git".into();
+        next.blobs.as_mut().unwrap().commit = "0".repeat(40);
+        next.rootfs.as_mut().unwrap().manifest_sha256 = None;
+        next.snapshot = None;
+        assert!(pin_changes(&base, &next).is_empty());
     }
 
     /// A lock's per-item pins — one per out-of-tree module, one per pre-built `.deb` —

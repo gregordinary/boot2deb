@@ -20,7 +20,7 @@ use crate::config::{default_patches_checkout, fragment_paths};
 use crate::render::{print_columns, short};
 use boot2deb_core::diff::{
     compare, ArchiveChange, BuilderChanges, Change, ExtraDebChange, KernelChanges, PackageChanges,
-    PatchAxisChange, Report, Section, Side, SourceChange,
+    PatchAxisChange, Report, RootfsChanges, Section, Side, SourceChange, Unstated,
 };
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
@@ -52,11 +52,31 @@ pub(crate) enum SectionArg {
     GpuFirmware,
     /// Pre-built `.deb`s from outside the suite's archive, by URL or path.
     ExtraDebs,
+    /// The release, the package list's digest and the timestamp of the rootfs.
+    Rootfs,
     /// What built each side, and the archive state it resolved against.
     Builder,
     /// Every file each image's rootfs contains, from the file manifests two provenance
     /// manifests point to.
     Files,
+}
+
+impl SectionArg {
+    /// The key this section has in the `--json` report.
+    fn json_key(self) -> &'static str {
+        match self {
+            SectionArg::Packages => "packages",
+            SectionArg::Kernel => "kernel",
+            SectionArg::Patches => "patches",
+            SectionArg::Sources => "sources",
+            SectionArg::Blobs => "blobs",
+            SectionArg::GpuFirmware => "gpu_firmware",
+            SectionArg::ExtraDebs => "extra_debs",
+            SectionArg::Rootfs => "rootfs",
+            SectionArg::Builder => "builder",
+            SectionArg::Files => "files",
+        }
+    }
 }
 
 /// Run `diff <a> <b>`.
@@ -87,53 +107,115 @@ pub(crate) fn run(
     };
 
     if json_out {
-        let mut doc = serde_json::to_value(&report)?;
-        if wanted(SectionArg::Patches) {
-            doc["patch_files"] =
-                serde_json::to_value(deltas.iter().map(delta_json).collect::<Vec<_>>())?;
-        }
+        let doc = json_report(&report, &deltas, wanted)?;
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
 
     println!("{}  ->  {}\n", report.left, report.right);
-    let mut quiet = true;
+    let mut verdict = Verdict::default();
     if wanted(SectionArg::Packages) {
-        quiet &= section("packages", &report.packages, print_packages);
+        verdict.add(section("packages", &report.packages, print_packages));
     }
     if wanted(SectionArg::Kernel) {
-        quiet &= section("kernel", &report.kernel, print_kernel);
+        verdict.add(section("kernel", &report.kernel, print_kernel));
     }
     if wanted(SectionArg::Patches) {
-        quiet &= section("patches", &report.patches, |changes| {
+        verdict.add(section("patches", &report.patches, |changes| {
             print_patches(changes, &deltas)
-        });
+        }));
     }
     if wanted(SectionArg::Sources) {
-        quiet &= section("sources", &report.sources, |c| print_sources(c));
+        verdict.add(section("sources", &report.sources, |c| print_sources(c)));
     }
     if wanted(SectionArg::Blobs) {
-        quiet &= section("blobs", &report.blobs, |c| print_blobs(c));
+        verdict.add(section("blobs", &report.blobs, |c| print_blobs(c)));
     }
     if wanted(SectionArg::GpuFirmware) {
-        quiet &= section("gpu firmware", &report.gpu_firmware, |c| print_blobs(c));
+        verdict.add(section("gpu firmware", &report.gpu_firmware, |c| {
+            print_blobs(c)
+        }));
     }
     if wanted(SectionArg::ExtraDebs) {
-        quiet &= section("extra debs", &report.extra_debs, |c| print_extra_debs(c));
+        verdict.add(section("extra debs", &report.extra_debs, |c| {
+            print_extra_debs(c)
+        }));
+    }
+    if wanted(SectionArg::Rootfs) {
+        verdict.add(section("rootfs", &report.rootfs, print_rootfs));
     }
     if wanted(SectionArg::Builder) {
-        quiet &= section("builder", &report.builder, print_builder);
+        verdict.add(section("builder", &report.builder, print_builder));
     }
     if wanted(SectionArg::Files) {
-        quiet &= section("files", &report.files, print_files);
+        verdict.add(section("files", &report.files, print_files));
     }
     // Over the sections that were *asked for*, not the whole report: under
     // `--section kernel` the claim has to be about the kernel alone, or it would
     // vouch for sections this run never printed.
-    if quiet {
-        println!("the two build points state the same thing in every section compared");
+    if let Some(line) = verdict.closing_line() {
+        println!("{line}");
     }
     Ok(())
+}
+
+/// What the printed sections add up to.
+#[derive(Default)]
+struct Verdict {
+    /// Sections both sides answered.
+    compared: usize,
+    /// Of those, the sections that found a difference.
+    differing: usize,
+}
+
+impl Verdict {
+    /// Count one section, given what [`section`] found: `None` where it was not compared.
+    fn add(&mut self, differs: Option<bool>) {
+        if let Some(differs) = differs {
+            self.compared += 1;
+            self.differing += usize::from(differs);
+        }
+    }
+
+    /// The line that closes the report, or `None` when the sections above show what
+    /// differs. Agreement is claimed only over sections that were compared: a report in
+    /// which none was found nothing out.
+    fn closing_line(&self) -> Option<&'static str> {
+        match self {
+            Verdict { compared: 0, .. } => {
+                Some("nothing was compared: no selected section is recorded by both sides")
+            }
+            Verdict { differing: 0, .. } => {
+                Some("the two build points state the same thing in every section compared")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The report as `--json` prints it: the two labels and the sections `wanted` selects,
+/// with the patch files beside the `patches` section.
+fn json_report(
+    report: &Report,
+    deltas: &[(String, SeriesDelta)],
+    wanted: impl Fn(SectionArg) -> bool,
+) -> Result<serde_json::Value> {
+    let mut doc = serde_json::to_value(report)?;
+    let map = doc
+        .as_object_mut()
+        .expect("a report serializes to an object");
+    for section in SectionArg::value_variants() {
+        if !wanted(*section) {
+            map.remove(section.json_key());
+        }
+    }
+    if wanted(SectionArg::Patches) {
+        map.insert(
+            "patch_files".into(),
+            deltas.iter().map(delta_json).collect(),
+        );
+    }
+    Ok(doc)
 }
 
 /// Read one side of the comparison.
@@ -238,12 +320,6 @@ fn read_fragments(
     )))
 }
 
-/// Read a solved package manifest, or `None` when it is not there.
-///
-/// A missing manifest is an absence, not an error: an old artifact directory may
-/// have been swept, and every other section still compares. A manifest that *is*
-/// there and does not parse is also `None` — the file is a content pin, so a
-/// partially-read one would understate the set and silently misreport the diff.
 /// The solved manifest a build published beside the provenance manifest at `path`,
 /// `<stem>.pkgs.lock` for `<stem>.provenance.toml`. `None` when `path` is not named as a
 /// published provenance manifest.
@@ -255,6 +331,12 @@ fn published_manifest(path: &Path) -> Option<std::path::PathBuf> {
     Some(path.with_file_name(boot2deb_core::manifest::manifest_name(stem)))
 }
 
+/// Read a solved package manifest, or `None` when it is not there.
+///
+/// A missing manifest is an absence, not an error: an old artifact directory may
+/// have been swept, and every other section still compares. A manifest that *is*
+/// there and does not parse is also `None` — the file is a content pin, so a
+/// partially-read one would understate the set and silently misreport the diff.
 fn read_manifest(path: &Path) -> Option<Vec<boot2deb_core::manifest::Package>> {
     let text = std::fs::read_to_string(path).ok()?;
     boot2deb_core::manifest::parse(&text, &path.display().to_string()).ok()
@@ -277,7 +359,7 @@ fn patch_file_deltas(
     left: &Side,
     right: &Side,
 ) -> Vec<(String, SeriesDelta)> {
-    let Section::Compared { changes } = &report.patches else {
+    let Section::Compared { changes, .. } = &report.patches else {
         return Vec::new();
     };
     let repo = patches_path
@@ -311,25 +393,47 @@ fn patch_file_deltas(
 }
 
 /// Print one section under its heading, or the reason it could not be compared.
-/// Returns whether it had nothing to report.
+/// Returns whether it found a difference, or `None` where it was not compared.
 ///
 /// A section that compared clean prints its heading and `unchanged`, so a reader can
-/// see it was asked — the difference between an answer and a silence.
-fn section<T: boot2deb_core::diff::IsEmpty>(
+/// see it was asked — the difference between an answer and a silence. The values one side
+/// does not state follow it, since `unchanged` says nothing about them.
+fn section<T: boot2deb_core::diff::IsEmpty + 'static>(
     name: &str,
     section: &Section<T>,
     print: impl FnOnce(&T),
-) -> bool {
-    match section {
-        Section::Unavailable { why } => println!("{name}: not compared — {why}\n"),
-        Section::Compared { changes } if changes.is_empty() => println!("{name}: unchanged\n"),
-        Section::Compared { changes } => {
-            println!("{name}:");
-            print(changes);
-            println!();
+) -> Option<bool> {
+    let Section::Compared { changes, unstated } = section else {
+        if let Section::Unavailable { why } = section {
+            println!("{name}: not compared — {why}\n");
         }
+        return None;
+    };
+    if changes.is_empty() {
+        println!("{name}: unchanged");
+    } else {
+        println!("{name}:");
+        print(changes);
     }
-    section.is_quiet()
+    for line in unstated_lines(unstated) {
+        println!("  {line}");
+    }
+    println!();
+    Some(!changes.is_empty())
+}
+
+/// One line per side that leaves values unstated, naming them.
+fn unstated_lines(unstated: &[Unstated]) -> Vec<String> {
+    unstated
+        .iter()
+        .map(|u| {
+            format!(
+                "not compared, not recorded in {}: {}",
+                u.side,
+                u.fields.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// The files section: each added, removed and changed path, with what changed.
@@ -397,6 +501,39 @@ fn print_packages(c: &PackageChanges) {
     );
 }
 
+/// A [`Change`] over digests that can each be several comma-separated `name:hex` pairs,
+/// with every hex shortened for display.
+fn digest_arrow(change: &Change) -> String {
+    let side = |v: &Option<String>| match v.as_deref() {
+        None => "-".to_string(),
+        Some(digests) => digests
+            .split(',')
+            .map(|d| match d.split_once(':') {
+                Some((name, hex)) => format!("{name}:{}", short(hex)),
+                None => short(d).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    format!("{} -> {}", side(&change.from), side(&change.to))
+}
+
+fn print_rootfs(c: &RootfsChanges) {
+    let mut rows = Vec::new();
+    for (label, change) in [
+        ("distro", c.distro.as_ref().map(arrow)),
+        ("suite", c.suite.as_ref().map(arrow)),
+        ("timestamp", c.source_date_epoch.as_ref().map(arrow)),
+        ("package list", c.manifest_sha256.as_ref().map(commit_arrow)),
+        ("snapshot", c.snapshot.as_ref().map(arrow)),
+    ] {
+        if let Some(change) = change {
+            rows.push(vec![label.to_string(), change]);
+        }
+    }
+    print_columns(&rows);
+}
+
 fn print_kernel(c: &KernelChanges) {
     let mut rows = Vec::new();
     for (label, change, is_commit) in [
@@ -406,6 +543,7 @@ fn print_kernel(c: &KernelChanges) {
         ("ref", &c.reference, false),
         ("commit", &c.commit, true),
         ("revision", &c.revision, false),
+        ("config digest", &c.config_sha256, true),
         ("package", &c.package, false),
     ] {
         if let Some(change) = change {
@@ -422,10 +560,10 @@ fn print_kernel(c: &KernelChanges) {
     print_columns(&rows);
     match &c.kconfig {
         Section::Unavailable { why } => println!("  kconfig: not compared — {why}"),
-        Section::Compared { changes } if changes.is_empty() => {
+        Section::Compared { changes, .. } if changes.is_empty() => {
             println!("  kconfig: unchanged")
         }
-        Section::Compared { changes } => {
+        Section::Compared { changes, .. } => {
             // The count first: two kernel definitions with different fragment sets
             // differ in thousands of symbols, and a reader wants the scale before
             // the list.
@@ -461,6 +599,12 @@ fn print_patches(changes: &[PatchAxisChange], deltas: &[(String, SeriesDelta)]) 
         }
         if !axis.series_removed.is_empty() {
             rows.push(vec!["    series -".into(), axis.series_removed.join(", ")]);
+        }
+        if let Some(o) = &axis.series_order {
+            rows.push(vec!["    series order".into(), arrow(o)]);
+        }
+        if let Some(s) = &axis.source {
+            rows.push(vec!["    source".into(), arrow(s)]);
         }
         if let Some(r) = &axis.reference {
             rows.push(vec!["    ref".into(), arrow(r)]);
@@ -512,14 +656,20 @@ fn print_sources(changes: &[SourceChange]) {
 ///
 /// Headed, unlike the sections whose first column is a field name: a source row is
 /// three arrows, and which of them is the ref and which the commit is not evident from
-/// an axis that pins a bare sha as its ref. A revision column follows only where a
-/// change has one, since the u-boot axis is the one that does.
+/// an axis that pins a bare sha as its ref. A revision, digest or source column follows
+/// only where a change has one, since few axes state them and fewer move them.
 fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
-    let revisions = changes.iter().any(|c| c.revision.is_some());
+    let optional: [(&str, fn(&SourceChange) -> Option<String>); 3] = [
+        ("revision", |c| c.revision.as_ref().map(arrow)),
+        ("digest", |c| c.digest.as_ref().map(digest_arrow)),
+        ("source", |c| c.source.as_ref().map(arrow)),
+    ];
+    let shown: Vec<_> = optional
+        .iter()
+        .filter(|(_, cell)| changes.iter().any(|c| cell(c).is_some()))
+        .collect();
     let mut header = vec!["axis".to_string(), "ref".to_string(), "commit".to_string()];
-    if revisions {
-        header.push("revision".to_string());
-    }
+    header.extend(shown.iter().map(|(name, _)| name.to_string()));
     let mut rows = vec![header];
     rows.extend(changes.iter().map(|c| {
         let mut row = vec![
@@ -527,9 +677,7 @@ fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
             c.reference.as_ref().map(arrow).unwrap_or_default(),
             c.commit.as_ref().map(commit_arrow).unwrap_or_default(),
         ];
-        if revisions {
-            row.push(c.revision.as_ref().map(arrow).unwrap_or_default());
-        }
+        row.extend(shown.iter().map(|(_, cell)| cell(c).unwrap_or_default()));
         row
     }));
     rows
@@ -579,11 +727,12 @@ fn print_builder(c: &BuilderChanges) {
     }
     for ArchiveChange {
         mirror,
+        suite,
         release_sha256,
     } in &c.archives
     {
         rows.push(vec![
-            format!("archive {mirror}"),
+            format!("archive {mirror} {suite}"),
             commit_arrow(release_sha256),
         ]);
     }
@@ -639,6 +788,8 @@ mod tests {
         };
         let librga = SourceChange {
             axis: "librga".into(),
+            source: None,
+            digest: None,
             reference: change("master", "multicore"),
             commit: None,
             revision: None,
@@ -649,6 +800,8 @@ mod tests {
 
         let uboot = SourceChange {
             axis: "uboot".into(),
+            source: None,
+            digest: None,
             reference: None,
             commit: None,
             revision: change("1", "2"),
@@ -657,6 +810,85 @@ mod tests {
         assert_eq!(rows[0], ["axis", "ref", "commit", "revision"]);
         assert_eq!(rows[1][3], "");
         assert_eq!(rows[2], ["uboot", "", "", "1 -> 2"]);
+    }
+
+    /// A digest column appears for the axis that moved one, with each architecture's
+    /// digest shortened under its name.
+    #[test]
+    fn the_source_table_shows_a_moved_digest_shortened() {
+        let sdk = SourceChange {
+            axis: "app:jellyfin:sdk".into(),
+            source: None,
+            reference: None,
+            commit: None,
+            revision: None,
+            digest: Some(Change {
+                from: Some(format!("amd64:{}", "a".repeat(128))),
+                to: Some(format!("amd64:{}", "b".repeat(128))),
+            }),
+        };
+        let rows = source_rows(&[sdk]);
+        assert_eq!(rows[0], ["axis", "ref", "commit", "digest"]);
+        assert_eq!(rows[1][3], "amd64:aaaaaaaaaaaa -> amd64:bbbbbbbbbbbb");
+    }
+
+    fn side(label: &str, epoch: u64) -> Side {
+        Side {
+            label: label.into(),
+            rootfs: Some(boot2deb_core::diff::RootfsFacts {
+                distro: "debian".into(),
+                suite: "forky".into(),
+                source_date_epoch: epoch,
+                manifest_sha256: None,
+                snapshot: None,
+            }),
+            ..Side::default()
+        }
+    }
+
+    /// Agreement is claimed over what was compared. A report that compared nothing says
+    /// that, and one that found a difference claims neither.
+    #[test]
+    fn the_closing_line_claims_agreement_only_where_something_was_compared() {
+        let report = compare(&side("a", 1), &side("b", 1));
+        let mut verdict = Verdict::default();
+        verdict.add(section("packages", &report.packages, |_| {}));
+        verdict.add(section("builder", &report.builder, |_| {}));
+        assert!(verdict.closing_line().unwrap().starts_with("nothing was"));
+        verdict.add(section("rootfs", &report.rootfs, |_| {}));
+        assert!(verdict.closing_line().unwrap().contains("the same thing"));
+
+        let moved = compare(&side("a", 1), &side("b", 2));
+        verdict.add(section("rootfs", &moved.rootfs, |_| {}));
+        assert_eq!(verdict.closing_line(), None);
+    }
+
+    /// `--json` prints the sections that were asked for and no others, and every section
+    /// of the report has a name that selects it.
+    #[test]
+    fn the_json_report_has_only_the_selected_sections() {
+        let report = compare(&side("a", 1), &side("b", 2));
+        let keys = |sections: &[SectionArg]| -> Vec<String> {
+            let doc = json_report(&report, &[], |s| {
+                sections.is_empty() || sections.contains(&s)
+            })
+            .unwrap();
+            let mut keys: Vec<String> = doc.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&[SectionArg::Rootfs]), ["left", "right", "rootfs"]);
+        assert_eq!(
+            keys(&[SectionArg::Patches]),
+            ["left", "patch_files", "patches", "right"]
+        );
+        let mut all: Vec<String> = SectionArg::value_variants()
+            .iter()
+            .map(|s| s.json_key().to_string())
+            .chain(["left", "right", "patch_files"].map(String::from))
+            .collect();
+        all.sort();
+        assert_eq!(keys(&[]), all);
     }
 
     #[test]

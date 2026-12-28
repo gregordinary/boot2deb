@@ -389,7 +389,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 
 ## diff
 
-Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one side can answer is reported unavailable rather than as a change. Offline — reads documents the build already wrote
+Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, the rootfs inputs and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed. A section or a value that only one side records is reported as not compared, never as a change
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -398,7 +398,7 @@ Compare two build points on the packages, the kernel pin and its requested confi
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable). Default: all of them |
+| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `rootfs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable), in the text and in `--json`. Default: all of them |
 | `--patches-path` | `<PATCHES_PATH>` | `patches` checkout to resolve a moved patches commit into the files that changed. Default: the config root's sibling `../patches` |
 
 

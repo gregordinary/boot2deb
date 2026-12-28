@@ -69,7 +69,7 @@ pub struct UpdateOptions<'a> {
     pub kernel_config_sha256: Option<&'a str>,
     /// The rootfs `SOURCE_DATE_EPOCH` this lock records, in Unix seconds: the time of
     /// this update. The caller keeps the previous lock's value instead when no pin moved
-    /// ([`Lock::keep_source_date_epoch`]).
+    /// ([`Lock::follow`]).
     pub source_date_epoch: u64,
     /// Produces each `dotnet-deb` app's NuGet pin from its pinned trees. Consulted once
     /// per such app, after its trees are pinned.
@@ -310,7 +310,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 reference: boot2deb_core::sources::normalize_ref(opts.kernel_ref),
                 commit,
                 // The first revision of this ref. The caller moves it on from the previous
-                // lock's with `Lock::carry_kernel_revision`.
+                // lock's with `Lock::follow`.
                 revision: 1,
                 config_sha256: opts
                     .kernel_config_sha256
@@ -330,7 +330,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 reference: boot2deb_core::sources::normalize_ref(opts.uboot_ref),
                 commit: git::resolve_ref(&boot.uboot_source, opts.uboot_ref)?,
                 // The first revision of this upstream version. The caller moves it on
-                // from the previous lock's with `Lock::carry_uboot_revision`.
+                // from the previous lock's with `Lock::follow`.
                 revision: 1,
                 config_sha256: uboot_config_digest(build)
                     .expect("a rockchip-rkbin boot compiles u-boot"),

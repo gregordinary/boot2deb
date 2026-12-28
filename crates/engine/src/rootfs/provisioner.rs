@@ -483,6 +483,9 @@ fn archive_records(plan: &Plan) -> Vec<boot2deb_core::provenance::ArchiveProvena
                 index,
                 local,
                 mirror: (!local).then(|| archive.mirror.clone()),
+                // The plan does not say who asked for a repository. The provenance join
+                // fills it in from the resolved build.
+                apt_source: None,
                 suite: archive.suite.clone(),
                 components: archive.components.clone(),
                 release_sha256: archive.release_sha256.hex().to_string(),

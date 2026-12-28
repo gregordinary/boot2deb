@@ -326,7 +326,7 @@ fn verify_point(
             return Err(format!("missing {} — run `boot2deb build {recipe}`", p.display()).into());
         }
     }
-    let prov: ProvenanceManifest = boot2deb_core::provenance::parse_manifest(
+    let prov = ProvenanceManifest::from_toml_str(
         &std::fs::read_to_string(&prov_path)?,
         &prov_path.display().to_string(),
     )?;

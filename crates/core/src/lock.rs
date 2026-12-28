@@ -344,15 +344,28 @@ impl Lock {
         }
     }
 
+    /// Take over from `prev`, the lock this one replaces: the two package revisions, then
+    /// the rootfs epoch.
+    ///
+    /// The order matters. The epoch is kept when no pin moved, and a revision is one of
+    /// the pins compared. A freshly resolved lock is at revision 1 until
+    /// [`carry_kernel_revision`](Self::carry_kernel_revision) and
+    /// [`carry_uboot_revision`](Self::carry_uboot_revision) run.
+    pub fn follow(&mut self, prev: &Lock) {
+        self.carry_kernel_revision(prev);
+        self.carry_uboot_revision(prev);
+        self.keep_source_date_epoch(prev);
+    }
+
     /// Keep `prev`'s rootfs [`source_date_epoch`](RootfsPin::source_date_epoch) when no
     /// pin moved between the two locks.
     ///
-    /// `update` stamps a new lock with the time it ran, and calls this with the lock it
-    /// replaces. An update that moves no pin, by the axes
+    /// `update` stamps a new lock with the time it ran, and [`follow`](Self::follow) calls
+    /// this with the lock it replaces. An update that moves no pin, by the axes
     /// [`pin_changes`](crate::support::pin_changes) compares, therefore keeps the epoch.
     /// The rootfs cache stays warm, and a rebuild stamps the same times. Where either
     /// lock contains no `[rootfs]`, there is no epoch to keep and this does nothing.
-    pub fn keep_source_date_epoch(&mut self, prev: &Lock) {
+    fn keep_source_date_epoch(&mut self, prev: &Lock) {
         if !crate::support::pin_changes(prev, self).is_empty() {
             return;
         }
@@ -1693,6 +1706,29 @@ mod tests {
 
     /// The epoch is required: a lock without it describes a rootfs whose times nothing
     /// fixes, so it is refused at parse rather than built.
+    /// A lock at revision 2 that is resolved again to the same pins stays at revision 2
+    /// and keeps its epoch. A fragment edit moves the revision and the epoch with it.
+    #[test]
+    fn a_lock_resolved_again_to_the_same_pins_is_the_same_lock() {
+        let mut prev = crate::provenance::tests::full_lock();
+        prev.kernel.as_mut().unwrap().revision = 2;
+        prev.uboot.as_mut().unwrap().revision = 3;
+        let mut next = crate::provenance::tests::full_lock();
+        next.rootfs.as_mut().unwrap().source_date_epoch += 60;
+        let resolved = next.clone();
+        next.follow(&prev);
+        assert_eq!(next, prev);
+
+        let mut edited = resolved.clone();
+        edited.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64);
+        edited.follow(&prev);
+        assert_eq!(edited.kernel.as_ref().unwrap().revision, 3);
+        assert_eq!(
+            edited.rootfs.as_ref().unwrap().source_date_epoch,
+            resolved.rootfs.as_ref().unwrap().source_date_epoch
+        );
+    }
+
     #[test]
     fn a_rootfs_pin_without_an_epoch_is_refused() {
         let text = base_lock().to_toml_string().unwrap();

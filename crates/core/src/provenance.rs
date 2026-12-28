@@ -509,9 +509,9 @@ pub struct SandboxMount {
 pub struct ProvenanceManifest {
     /// Resolved device / arch / suite / features build point.
     pub image: ImageProvenance,
-    /// Every pinned source ref + commit (kernel, patches, u-boot, ffmpeg). The
-    /// variable-count sources ride as their own arrays: [`userspace`](Self::userspace)
-    /// and [`apps`](Self::apps).
+    /// Every pinned source ref + commit (kernel, u-boot, the patch series of each,
+    /// ffmpeg). The variable-count sources ride as their own arrays:
+    /// [`kmods`](Self::kmods), [`userspace`](Self::userspace) and [`apps`](Self::apps).
     pub sources: SourcesProvenance,
     /// Rootfs suite + the content-pinned solved-manifest reference.
     pub rootfs: RootfsProvenance,
@@ -570,6 +570,11 @@ pub struct ProvenanceManifest {
     /// tar. Declared with the other arrays-of-tables. See [`ArchiveProvenance`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archives: Vec<ArchiveProvenance>,
+    /// One row per out-of-tree kernel module this image contains, in the order the lock
+    /// pins them. Empty for a board that declares none. Declared with the other
+    /// arrays-of-tables. See [`KmodSourceProvenance`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kmods: Vec<KmodSourceProvenance>,
     /// One row per media-accel userspace tree this image's build compiled, in the order
     /// the SoC declares them. Empty for an image that compiled none. A tree the part
     /// does not have has no row, and neither does an optional one this build did not ask
@@ -929,6 +934,13 @@ pub struct SourcesProvenance {
     /// did not have.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch_series: Vec<String>,
+    /// Clone URL of the `patches` repo those series come from. Absent, with the ref and
+    /// commit below, when the kernel applied none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches_source: Option<String>,
+    /// The ref the kernel's `patches` pin was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches_ref: Option<String>,
     /// `patches` repo commit the series is pinned at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patches_commit: Option<String>,
@@ -939,6 +951,20 @@ pub struct SourcesProvenance {
     /// u-boot commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uboot_commit: Option<String>,
+    /// u-boot patch series names, in order. Pinned apart from the kernel's, so the
+    /// commit below can differ from [`patches_commit`](Self::patches_commit). Empty,
+    /// with the three keys below absent, when u-boot ships pristine or is not built.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uboot_patch_series: Vec<String>,
+    /// Clone URL of the `patches` repo the u-boot series come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uboot_patches_source: Option<String>,
+    /// The ref the u-boot `patches` pin was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uboot_patches_ref: Option<String>,
+    /// `patches` repo commit the u-boot series are pinned at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uboot_patches_commit: Option<String>,
     /// Trusted Firmware-A ref. Absent, with [`tfa_commit`](Self::tfa_commit), unless
     /// the BL31 provider is `tfa`. The rkbin provider's BL31 is a blob, recorded in
     /// [`BlobsProvenance::atf`].
@@ -973,6 +999,23 @@ pub struct MediaAccelProvenance {
     /// ffmpeg Rockchip provenance-tree commit. Absent when no graft applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffmpeg_rockchip_commit: Option<String>,
+}
+
+/// One out-of-tree kernel module, as `name` + clone URL + `ref` + exact `commit`.
+///
+/// The image ships the module's `.ko`, and its firmware where the driver has any. Its tree
+/// is therefore as much a part of the image as the kernel's. Each module has a repository of
+/// its own, which is why the row states the URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmodSourceProvenance {
+    /// The module's name, as the board's `device_kmods` entry gives it.
+    pub name: String,
+    /// Clone URL the commit was fetched from.
+    pub source: String,
+    /// The human-readable ref the pin came from.
+    pub reference: String,
+    /// The exact commit that ref pointed at.
+    pub commit: String,
 }
 
 /// One compiled userspace tree, as `name` + `ref` + exact `commit`.
@@ -1097,6 +1140,11 @@ pub struct ArchiveProvenance {
     /// Always written, including `false`. A reader that saw the key only on the pool
     /// could not tell a plain archive from a document written before the key existed.
     pub local: bool,
+    /// The `[[apt_sources]]` name of a repository a feature adds (`jellyfin`). Absent
+    /// for the distribution's own archives and for the build's pool. It is what tells a
+    /// vendor's packages from the distribution's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apt_source: Option<String>,
     /// The suite as this repository requested it. Need not be the image's — a feature
     /// repository publishes under its vendor's own suite name.
     pub suite: String,
@@ -1686,31 +1734,31 @@ pub fn manifest_credentials(
         })
 }
 
-/// Read a whole provenance manifest back from its text.
-///
-/// The counterpart of [`ProvenanceManifest::to_toml_string`]. It exists here, beside the
-/// writer, for the reason [`manifest_credentials`] does. A reader that lives with the
-/// type cannot parse a field the writer moved. A consumer that hand-parsed the TOML
-/// would be a second, untested definition of the document.
-///
-/// The banner the writer prefixes is a comment, so it round-trips without stripping.
-///
-/// # Errors
-///
-/// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a well-formed
-/// manifest. `path` is the file to report in that error, and is not read from.
-pub fn parse_manifest(text: &str, path: &str) -> Result<ProvenanceManifest, crate::ConfigError> {
-    toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
-        path: path.to_string(),
-        source,
-    })
-}
-
 /// Join a resolved build, its lock, and the engine's build-time facts into a
 /// [`ProvenanceManifest`]. Pure — no I/O — so the join is unit-testable.
 pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceManifest {
+    // Exhaustive, so a pin the lock gains does not compile until this records it or says
+    // here why it does not.
+    let Lock {
+        kernel: kernel_pin,
+        patches,
+        uboot,
+        uboot_patches,
+        tfa,
+        userspace,
+        ffmpeg,
+        kmods,
+        apps,
+        rootfs,
+        blobs,
+        gpu_firmware,
+        extra_debs,
+        // A captured timestamp is not an input until a build activates it, and then the
+        // archives below say which mirror served each release.
+        snapshot: _,
+    } = lock;
     let kernel = &ib.image.kernel;
-    let rootfs = lock.rootfs.as_ref().expect(ROOTFS_PIN);
+    let rootfs = rootfs.as_ref().expect(ROOTFS_PIN);
     ProvenanceManifest {
         image: ImageProvenance {
             device: ib.build.device.clone(),
@@ -1740,25 +1788,33 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
             // even for a kernel the lock pins no commit for.
             kernel_id: kernel.id().to_string(),
             kernel_flavor: kernel.flavor().to_string(),
-            kernel_ref: lock.kernel.as_ref().map(|k| k.reference.clone()),
-            kernel_commit: lock.kernel.as_ref().map(|k| k.commit.clone()),
+            kernel_ref: kernel_pin.as_ref().map(|k| k.reference.clone()),
+            kernel_commit: kernel_pin.as_ref().map(|k| k.commit.clone()),
             kernel_package: match kernel {
                 crate::model::ResolvedKernel::Distro(k) => Some(k.package.clone()),
                 crate::model::ResolvedKernel::Compiled(_) => None,
             },
-            patch_series: lock
-                .patches
+            patch_series: patches
                 .as_ref()
                 .map(|p| p.series.clone())
                 .unwrap_or_default(),
-            patches_commit: lock.patches.as_ref().map(|p| p.commit.clone()),
-            uboot_ref: lock.uboot.as_ref().map(|u| u.reference.clone()),
-            uboot_commit: lock.uboot.as_ref().map(|u| u.commit.clone()),
-            tfa_ref: lock.tfa.as_ref().map(|t| t.reference.clone()),
-            tfa_commit: lock.tfa.as_ref().map(|t| t.commit.clone()),
-            // Present in lockstep: resolution pins userspace and ffmpeg together or
-            // not at all, so a single `zip` yields the whole block or `None`.
-            media_accel: lock.ffmpeg.as_ref().map(|ff| MediaAccelProvenance {
+            patches_source: patches.as_ref().map(|p| p.source.clone()),
+            patches_ref: patches.as_ref().map(|p| p.reference.clone()),
+            patches_commit: patches.as_ref().map(|p| p.commit.clone()),
+            uboot_ref: uboot.as_ref().map(|u| u.reference.clone()),
+            uboot_commit: uboot.as_ref().map(|u| u.commit.clone()),
+            uboot_patch_series: uboot_patches
+                .as_ref()
+                .map(|p| p.series.clone())
+                .unwrap_or_default(),
+            uboot_patches_source: uboot_patches.as_ref().map(|p| p.source.clone()),
+            uboot_patches_ref: uboot_patches.as_ref().map(|p| p.reference.clone()),
+            uboot_patches_commit: uboot_patches.as_ref().map(|p| p.commit.clone()),
+            tfa_ref: tfa.as_ref().map(|t| t.reference.clone()),
+            tfa_commit: tfa.as_ref().map(|t| t.commit.clone()),
+            // The ffmpeg trees alone. The userspace trees the build pins with them have
+            // rows of their own, in `[[userspace]]` below.
+            media_accel: ffmpeg.as_ref().map(|ff| MediaAccelProvenance {
                 ffmpeg_base_ref: ff.base.reference.clone(),
                 ffmpeg_base_commit: ff.base.commit.clone(),
                 ffmpeg_rockchip_ref: ff.rockchip.as_ref().map(|p| p.reference.clone()),
@@ -1781,7 +1837,7 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
         verification: VerificationProvenance {
             rootfs: facts.rootfs_verified_with.to_vec(),
         },
-        blobs: lock.blobs.as_ref().map(|b| BlobsProvenance {
+        blobs: blobs.as_ref().map(|b| BlobsProvenance {
             source: b.source.clone(),
             reference: b.reference.clone(),
             commit: b.commit.clone(),
@@ -1789,7 +1845,7 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
             tpl: b.tpl.clone(),
             bl32: b.bl32.clone(),
         }),
-        gpu_firmware: lock.gpu_firmware.as_ref().map(|g| GpuFirmwareProvenance {
+        gpu_firmware: gpu_firmware.as_ref().map(|g| GpuFirmwareProvenance {
             source: g.source.clone(),
             reference: g.reference.clone(),
             commit: g.commit.clone(),
@@ -1829,11 +1885,36 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
         // parts sit on opposite sides of the table/array-of-tables boundary.
         sandbox: facts.sandbox.posture.clone(),
         sandbox_env: facts.sandbox.env.clone(),
-        archives: facts.archives.to_vec(),
+        // The engine reports the archives as the resolve saw them. Which one a feature
+        // added is the resolved build's to say, and the URL is what the two share.
+        archives: facts
+            .archives
+            .iter()
+            .cloned()
+            .map(|mut archive| {
+                let url = |u: &str| u.trim_end_matches('/').to_string();
+                archive.apt_source = archive.mirror.as_deref().and_then(|mirror| {
+                    ib.image
+                        .apt_sources
+                        .iter()
+                        .find(|s| url(&s.uri) == url(mirror))
+                        .map(|s| s.name.clone())
+                });
+                archive
+            })
+            .collect(),
+        kmods: kmods
+            .iter()
+            .map(|k| KmodSourceProvenance {
+                name: k.name.clone(),
+                source: k.source.clone(),
+                reference: k.reference.clone(),
+                commit: k.commit.clone(),
+            })
+            .collect(),
         // The trees this build compiled, from the lock: one row per pin, in the SoC's
         // declared order.
-        userspace: lock
-            .userspace
+        userspace: userspace
             .iter()
             .map(|p| UserspaceSourceProvenance {
                 name: p.name.clone(),
@@ -1841,8 +1922,7 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
                 commit: p.commit.clone(),
             })
             .collect(),
-        apps: lock
-            .apps
+        apps: apps
             .iter()
             .map(|a| AppSourceProvenance {
                 name: a.name.clone(),
@@ -1861,7 +1941,7 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
                 nuget_manifest_sha256: a.dotnet.as_ref().map(|d| d.nuget.manifest_sha256.clone()),
             })
             .collect(),
-        extra_debs: lock.extra_debs.clone(),
+        extra_debs: extra_debs.clone(),
         // Every source axis the build actually *fetches*, classified offline by pin
         // form. A source the build never fetches has no re-fetch durability to report,
         // so it contributes no row: a distro-package kernel and a boot method with no
@@ -1913,7 +1993,7 @@ fn source_durability_rows(lock: &Lock) -> Vec<SourceDurability> {
     // local checkout's HEAD rather than a resolved remote ref, so they are the pins
     // likeliest to name something that exists nowhere else — a series committed
     // locally and never pushed pins fine and is unfetchable for everyone else. This
-    // manifest is the offline half of that story, shipped inside the image; omitting
+    // manifest is the offline half of that story, published beside the image; omitting
     // them would leave the half a reader cannot re-run silent about the riskiest pin.
     for (name, pin) in [
         ("patches", &lock.patches),
@@ -1972,11 +2052,9 @@ fn source_durability(source: &str, reference: &str, commit: &str) -> SourceDurab
 
 /// The `[built_with]` section of a serialized manifest, read back out of it.
 ///
-/// A document of its own so only that section is deserialized. The rest of a
-/// manifest contains the image's first-boot credential, and a reader after the builder
-/// coordinate has no business parsing — let alone keeping — the secret beside it.
-/// Sections this struct does not name are ignored, which is also what lets it read a
-/// manifest a builder recording more than this one wrote.
+/// A document of its own so only that section is deserialized. Every other section is
+/// ignored, whatever is in it. The builder can therefore be read out of a manifest whose
+/// other sections this version does not parse, which is when it matters most.
 #[derive(Deserialize)]
 struct StampedManifest {
     built_with: BuiltWithProvenance,
@@ -2008,8 +2086,8 @@ pub fn builder_stamp(
 }
 
 impl ProvenanceManifest {
-    /// Serialize to the canonical form: the sensitivity banner followed by the
-    /// TOML body.
+    /// Serialize to the canonical form: a banner that says what the document is and that
+    /// it contains no secret, followed by the TOML body.
     pub fn to_toml_string(&self) -> Result<String, crate::ConfigError> {
         let body = toml::to_string(self).map_err(|source| crate::ConfigError::Serialize {
             what: "provenance manifest",
@@ -2141,6 +2219,7 @@ pub(crate) mod tests {
                 index: 0,
                 mirror: Some("https://deb.debian.org/debian".into()),
                 local: false,
+                apt_source: None,
                 suite: "forky".into(),
                 components: vec!["main".into(), "non-free-firmware".into()],
                 release_sha256: "a".repeat(64),
@@ -2153,6 +2232,7 @@ pub(crate) mod tests {
                 index: 1,
                 mirror: None,
                 local: true,
+                apt_source: None,
                 suite: "forky".into(),
                 components: vec!["main".into()],
                 release_sha256: "b".repeat(64),
@@ -2364,9 +2444,78 @@ pub(crate) mod tests {
         ]
     }
 
+    /// A lock with every table a lock can contain, each with values of its own, so a pin
+    /// that a reader drops is a pin some assertion misses. The kernel is the one the
+    /// sample build resolves to.
+    pub(crate) fn full_lock() -> Lock {
+        use crate::lock::{AppPin, DotnetPins, GpuFirmwarePin, KmodPin, NugetPin, TfaPin};
+        let mut lock = sample_lock();
+        let build = sample_build();
+        lock.kernel.as_mut().unwrap().id = build.image.unwrap().kernel.id().to_string();
+        lock.uboot_patches = Some(PatchesPin {
+            series: vec!["rk3588-uboot-fixes".into(), "turing-rk1-uboot".into()],
+            source: "https://example.invalid/patches.git".into(),
+            reference: "uboot-ref".into(),
+            commit: "upc".into(),
+        });
+        lock.tfa = Some(TfaPin {
+            source: "https://example.invalid/tf-a.git".into(),
+            reference: "v2.16.0".into(),
+            commit: "tc".into(),
+        });
+        lock.kmods = vec![KmodPin {
+            name: "rga3".into(),
+            source: "https://example.invalid/rga3.git".into(),
+            reference: "main".into(),
+            commit: "kmc".into(),
+        }];
+        lock.apps = vec![AppPin {
+            name: "jellyfin".into(),
+            source: "https://example.invalid/jellyfin.git".into(),
+            reference: "v12.4".into(),
+            commit: "jc".into(),
+            patches: Some(PatchesPin {
+                series: vec!["jellyfin".into()],
+                source: "https://example.invalid/patches.git".into(),
+                reference: "main".into(),
+                commit: "jpc".into(),
+            }),
+            dotnet: Some(DotnetPins {
+                packaging: GitPin {
+                    source: "https://example.invalid/jellyfin-packaging.git".into(),
+                    reference: "v12.4-1".into(),
+                    commit: "jkc".into(),
+                },
+                sdk: crate::model::DotnetSdk {
+                    version: "10.0.401".into(),
+                    sha512: [("amd64".to_string(), "a".repeat(128))].into(),
+                },
+                nuget: NugetPin {
+                    manifest: "x.jellyfin.nuget.lock".into(),
+                    manifest_sha256: "e".repeat(64),
+                },
+            }),
+        }];
+        lock.gpu_firmware = Some(GpuFirmwarePin {
+            source: "https://example.invalid/firmware.git".into(),
+            reference: "1.20260915".into(),
+            commit: "gc".into(),
+            files: vec!["start.elf@sha256:2".into()],
+        });
+        lock.extra_debs = vec![crate::model::ExtraDeb {
+            url: Some("https://vendor.example/foo_1.2_arm64.deb".into()),
+            path: None,
+            sha256: "cc".repeat(32),
+            targets: vec![crate::model::ExtraDebTarget::Image],
+        }];
+        lock.snapshot = Some(crate::lock::SnapshotPin {
+            timestamp: "20260628T083000Z".into(),
+            mode: crate::lock::SnapshotMode::Off,
+        });
+        lock
+    }
+
     pub(crate) fn sample_manifest() -> ProvenanceManifest {
-        let archives = sample_archives();
-        let verified = sample_verified_with();
         let mut lock = sample_lock();
         lock.extra_debs = vec![crate::model::ExtraDeb {
             url: Some("https://vendor.example/foo_1.2_arm64.deb".into()),
@@ -2374,10 +2523,17 @@ pub(crate) mod tests {
             sha256: "cc".repeat(32),
             targets: vec![crate::model::ExtraDebTarget::Image],
         }];
+        manifest_of(&lock)
+    }
+
+    /// The manifest a build of `lock` writes.
+    pub(crate) fn manifest_of(lock: &Lock) -> ProvenanceManifest {
+        let archives = sample_archives();
+        let verified = sample_verified_with();
         let build = sample_build();
         assemble(
             build.as_image().expect("the fixture builds an image"),
-            &lock,
+            lock,
             &BuildFacts {
                 restored_nodes: &sample_restored_nodes(),
                 outputs: &[],
@@ -2406,6 +2562,111 @@ pub(crate) mod tests {
                 packaging_root: None,
             },
         )
+    }
+
+    /// Every tree an image is compiled from is in its manifest: the modules, each with the
+    /// repository it came from, and both patch pins, which are taken apart from each other.
+    /// The document reads back to the value that wrote it with all of them present.
+    #[test]
+    fn the_modules_and_both_patch_pins_are_recorded() {
+        let lock = full_lock();
+        let prov = manifest_of(&lock);
+        assert_eq!(
+            prov.kmods,
+            [KmodSourceProvenance {
+                name: "rga3".into(),
+                source: "https://example.invalid/rga3.git".into(),
+                reference: "main".into(),
+                commit: "kmc".into(),
+            }]
+        );
+        let s = &prov.sources;
+        assert_eq!(s.patches_ref.as_deref(), Some("main"));
+        assert_eq!(s.patches_commit.as_deref(), Some("pc"));
+        assert_eq!(
+            s.uboot_patch_series,
+            ["rk3588-uboot-fixes", "turing-rk1-uboot"]
+        );
+        assert_eq!(s.uboot_patches_ref.as_deref(), Some("uboot-ref"));
+        assert_eq!(s.uboot_patches_commit.as_deref(), Some("upc"));
+        for source in [&s.patches_source, &s.uboot_patches_source] {
+            assert_eq!(
+                source.as_deref(),
+                Some("https://example.invalid/patches.git")
+            );
+        }
+        let text = prov.to_toml_string().unwrap();
+        assert!(text.contains("[[kmods]]"), "{text}");
+        assert_eq!(
+            ProvenanceManifest::from_toml_str(&text, "full.provenance.toml").unwrap(),
+            prov
+        );
+
+        // A board with no module and a pristine u-boot records neither.
+        let text = manifest_of(&sample_lock()).to_toml_string().unwrap();
+        assert!(!text.contains("[[kmods]]"), "{text}");
+        assert!(!text.contains("uboot_patches"), "{text}");
+    }
+
+    /// An archive a feature adds is recorded under its `[[apt_sources]]` name, matched on
+    /// the URL the resolve and the config share. The distribution's own archive and the
+    /// build's pool have no such name.
+    #[test]
+    fn an_archive_a_feature_adds_is_recorded_under_its_name() {
+        let root = config_root();
+        let build = crate::resolve_recipe(
+            &root,
+            "turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-rockchip+vulkan+avs-decode",
+            &crate::Overrides::default(),
+        )
+        .unwrap();
+        let source = build.image.as_ref().unwrap().apt_sources[0].clone();
+        let mut archives = sample_archives();
+        archives.push(ArchiveProvenance {
+            mirror: Some(format!("{}/", source.uri.trim_end_matches('/'))),
+            ..archives[0].clone()
+        });
+        let lock = sample_lock();
+        let verified = sample_verified_with();
+        let nodes = sample_restored_nodes();
+        let prov = assembled(
+            build,
+            &lock,
+            &BuildFacts {
+                restored_nodes: &nodes,
+                outputs: &[],
+                host_arch: "x86_64",
+                cross: true,
+                manifest_sha256: "abc123",
+                package_count: 2,
+                plan: "sample.plan",
+                image_bytes: 2 << 30,
+                plan_sha256: "beef",
+                archives: &archives,
+                user: "debian",
+                builder_version: "0.1.0",
+                cage_version: "0.4.4",
+                builder_commit: None,
+                builder_dirty: false,
+                config_commit: None,
+                config_dirty: false,
+                filesystem: sample_filesystem(),
+                rootfs_verified_with: &verified,
+                qemu: None,
+                jobs: 8,
+                sandbox: sample_sandbox(),
+                build_sandbox: None,
+                cross_sandbox: None,
+                packaging_root: None,
+            },
+        );
+        assert_eq!(
+            prov.archives
+                .iter()
+                .map(|a| a.apt_source.as_deref())
+                .collect::<Vec<_>>(),
+            [None, None, Some(source.name.as_str())]
+        );
     }
 
     #[test]
@@ -3513,7 +3774,12 @@ pub(crate) mod tests {
         assert!(!text.contains("password ="), "{text}");
         assert!(text.contains("password_source = \"supplied\""), "{text}");
         assert!(text.contains(&fingerprint), "{text}");
-        assert_eq!(&parse_manifest(&text, "m.toml").unwrap().credentials, creds);
+        assert_eq!(
+            &ProvenanceManifest::from_toml_str(&text, "m.toml")
+                .unwrap()
+                .credentials,
+            creds
+        );
 
         let identity = identity_of(build, &sample_lock()).to_toml_string().unwrap();
         assert!(!identity.contains(HASH), "{identity}");

@@ -374,9 +374,7 @@ pub(crate) fn run(
     // each is built from the same inputs, moved on when any of its inputs moved
     // under the same upstream version.
     if let Some(prev) = &prev {
-        lock.keep_source_date_epoch(prev);
-        lock.carry_kernel_revision(prev);
-        lock.carry_uboot_revision(prev);
+        lock.follow(prev);
     }
     // Fetch + verify + store each pre-built extra_deb before committing the lock, so
     // a dead URL, a missing file, or a wrong hash fails now rather than at the next
@@ -610,7 +608,8 @@ pub(crate) fn run(
     }
 
     // A `validated` claim asserts that an image from *these* pins booted. Moving any
-    // of them retires that evidence, and this is the only moment both locks exist to
+    // of them retires that evidence, whether it is a commit, the series list, the kernel
+    // configuration or a revision. This is the only moment both locks exist to
     // compare — after the write the previous pins are gone. Advisory like the
     // durability checks above: re-validating is the caller's call, not the tool's,
     // and a lock write that already succeeded is not undone by a stale claim.
@@ -646,7 +645,7 @@ pub(crate) fn run(
         // only when they actually did: a no-op re-pin has nothing to regenerate.
         if !moved.is_empty() {
             eprintln!(
-                "  note: this re-pin changes the generated support matrix — regenerate it:\n    \
+                "  note: this re-pin can change the generated support matrix — regenerate it:\n    \
                  boot2deb support-matrix --markdown > docs/src/reference/support-matrix.md"
             );
         }
