@@ -92,8 +92,8 @@ pub(crate) fn ask_choice<T: Clone>(
 }
 
 /// Prompt for the recipe's features from the SoC/arch-compatible set: a
-/// comma-separated list of menu numbers (blank selects none). De-duplicates while
-/// preserving the entered order.
+/// comma-separated list of menu numbers (blank selects none). An answer with an entry
+/// the menu does not have is asked again.
 pub(crate) fn ask_features(compatible: &[String]) -> Vec<String> {
     if compatible.is_empty() {
         println!("features: (none compatible with this SoC/arch)");
@@ -103,23 +103,53 @@ pub(crate) fn ask_features(compatible: &[String]) -> Vec<String> {
     for (i, f) in compatible.iter().enumerate() {
         println!("  {}) {}", i + 1, f);
     }
-    print!("choose: ");
-    let _ = std::io::stdout().flush();
-    let mut chosen = Vec::new();
-    for tok in read_line().split(',') {
-        if let Ok(n) = tok.trim().parse::<usize>() {
-            if (1..=compatible.len()).contains(&n) && !chosen.contains(&compatible[n - 1]) {
-                chosen.push(compatible[n - 1].clone());
-            }
+    loop {
+        print!("choose: ");
+        let _ = std::io::stdout().flush();
+        match chosen_features(&read_line(), compatible) {
+            Ok(chosen) => return chosen,
+            Err(unknown) => println!(
+                "'{unknown}' is not in the list; enter numbers 1..{}, or nothing",
+                compatible.len()
+            ),
         }
     }
-    chosen
+}
+
+/// The features `answer` selects from the menu, without repeats and in the order entered,
+/// or the first entry that is not one of its numbers.
+fn chosen_features(answer: &str, compatible: &[String]) -> Result<Vec<String>, String> {
+    let mut chosen = Vec::new();
+    for entry in answer.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let feature = entry
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| compatible.get(n.checked_sub(1)?))
+            .ok_or_else(|| entry.to_string())?;
+        if !chosen.contains(feature) {
+            chosen.push(feature.clone());
+        }
+    }
+    Ok(chosen)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use boot2deb_core::model::Soc;
+
+    #[test]
+    fn a_feature_answer_outside_the_menu_is_reported_not_dropped() {
+        let menu = ["vulkan".to_string(), "jellyfin".to_string()];
+        assert_eq!(chosen_features("", &menu).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            chosen_features("2, 1,2,", &menu).unwrap(),
+            ["jellyfin", "vulkan"]
+        );
+        for (answer, unknown) in [("1,3", "3"), ("0", "0"), ("vulkan", "vulkan")] {
+            assert_eq!(chosen_features(answer, &menu).unwrap_err(), unknown);
+        }
+    }
 
     /// The non-interactive paths never touch stdin, so they are directly testable:
     /// a flag value must name an available option, and an omitted one defaults.
