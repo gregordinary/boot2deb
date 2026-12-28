@@ -4,7 +4,7 @@
 # Every Veyron laptop has this codec, which is why the hook is here rather than on
 # each of them. The Chromebit does not: rk3288-veyron-mickey.dts disables i2c2,
 # leaving no max98090 and no ts3a227e, and wires the sound card straight to the
-# HDMI codec instead (ALSA card ROCKCHIP-HDMI, not ROCKCHIP-MAX98090-HDMI). None
+# HDMI codec instead (ALSA card VEYRON-HDMI, not VEYRON-I2S). None
 # of the controls below exist there. The card probe further down finds nothing and
 # the hook exits without touching a mixer, which is the correct outcome: HDMI audio
 # needs no routing fixup.

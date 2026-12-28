@@ -70,8 +70,8 @@ timezone = "UTC"
 # at all, and worth setting for one that can: a time server on the LAN answers in about a
 # millisecond, which shortens the window after boot in which the clock is still wrong.
 #
-# None of the boards here ships a battery-backed RTC, so every one of them boots with a
-# stale clock until NTP corrects it. Images hold the maintenance timers behind
+# A board without a battery-backed clock boots with the wrong time until NTP corrects
+# it, and most small boards have none. Images hold the maintenance timers behind
 # time-sync.target until the clock is synchronized, for 45 seconds at most, so this
 # setting decides how long that wait is, not whether it happens.
 ntp_servers = []

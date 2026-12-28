@@ -25,11 +25,10 @@ default_uboot_series    = "turing-rk1-recovery"
 # SoC layer's [tfa] source. rkbin is the default this board is validated on.
 supported_bl31          = ["rkbin", "tfa"]
 default_bl31            = "rkbin"
-# forky is the validated suite; trixie and Ubuntu's resolute each build and ship as
-# their own recipe. Anything older predates the RK3588 support this board's kernel
+# trixie and Ubuntu's resolute each build and ship as their own recipe. Anything older predates the RK3588 support this board's kernel
 # and firmware assume.
 supported_suites        = ["forky", "trixie", "resolute"]
-default_suite           = "forky"                  # validated, supported suite for this board
+default_suite           = "forky"                  # the suite a recipe gets when it names none
 default_layout          = "combined"               # combined | split
 hostname                = "turing-rk1"
 image_size              = "2G"

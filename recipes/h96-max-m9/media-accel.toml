@@ -64,9 +64,9 @@ image_size = "3G"
 # board's device tree hands the NPU rail to that domain as its supply. In the media
 # path, the HEVC tile-count bound that image took from the series comes from the kernel,
 # which leaves the decode of a conforming stream as it was. None of the exercised paths
-# above has a reason to change. The claim is `experimental` because this board has not
-# run TF-A; it returns to `validated` when an image at these pins boots the board and
-# those paths pass.
+# above has a reason to change. The image boots
+# this board at these pins, on TF-A. The claim stays `experimental` until CPU frequency
+# scaling, suspend, reboot into maskrom and power-off have been checked there too.
 [support]
 status = "experimental"
 date   = "2026-12-21"

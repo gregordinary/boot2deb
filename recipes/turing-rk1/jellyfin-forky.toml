@@ -29,7 +29,7 @@ image_size = "3G"                        # Jellyfin + media-accel over the base
 # configuration the stock server this recipe installs decodes in software and encodes
 # on `hevc_rkmpp` or `h264_rkmpp`. A server including the `patches/jellyfin` series was
 # driven through Jellyfin on the board: it adds `-hwaccel v4l2request` decode in front
-# of the same encoders, declines 10-bit by design, and never fell back to libx264.
+# of the same encoders, and never fell back to libx264.
 # Re-assessed over 7.4: the encode path it uses is the VEPU580 out-of-tree driver, which
 # 7.4 does not touch, and its patch applies unchanged — mainline still has no Rockchip
 # video encoder. See turing-rk1/forky for the full delta.
@@ -50,6 +50,6 @@ date   = "2026-12-21"
 # not the shape the Jellyfin dashboard implies. The two limits underneath these ride
 # in from the `media-accel-rockchip` feature and print alongside them.
 caveats = [
-  "Transcoding is hardware-*encode* only. The seeded /etc/jellyfin/encoding.xml selects the `rkmpp` acceleration type with an empty hardware-decoding codec list, so video is decoded and scaled on the CPU and encoded on the VEPU580. Re-enabling any codec under Playback > Transcoding > \"Enable hardware decoding for\" makes Jellyfin emit `-hwaccel rkmpp`, whose decoder cannot open on a mainline kernel, and those streams fail outright rather than falling back to software.",
-  "Jellyfin's bundled FFmpeg is not installed — the recipe supplies /opt/ffmpeg-rk/bin/ffmpeg instead, which is the only build here that can reach the VEPU580. There is therefore no second encoder to fall back to. Jellyfin validates the path during startup and exits if the binary does not run. An `<EncoderAppPath>` in /etc/jellyfin/encoding.xml that names no working FFmpeg therefore stops the server rather than leaving it to transcode in software. The dashboard's \"FFmpeg path\" field only displays that path: change it by editing the file with the service stopped.",
+  "Hardware encoding only. The seeded /etc/jellyfin/encoding.xml selects the `rkmpp` acceleration type and lists no codecs for hardware decoding, so the CPU decodes and scales video and the VEPU580 encodes it. Turning a codec on under Playback > Transcoding > \"Enable hardware decoding for\" makes Jellyfin emit `-hwaccel rkmpp`. Its decoder can't open on a mainline kernel, so FFmpeg decodes in software without saying so. The transcode still works, and costs the CPU the same.",
+  "Jellyfin's bundled FFmpeg is not installed. The image has /opt/ffmpeg-rk/bin/ffmpeg instead, the only build here that can use the VEPU580. There is no second encoder to fall back to. Jellyfin checks the path when it starts and exits if the binary does not run. A wrong `<EncoderAppPath>` in /etc/jellyfin/encoding.xml therefore stops the server. The dashboard's \"FFmpeg path\" field only displays that path: to change it, stop the service and edit the file.",
 ]

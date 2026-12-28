@@ -82,11 +82,12 @@ image_size = "2G"
 # memory the device tree names, and brings its own DDR self-refresh code for system
 # suspend. rkbin pairs this DDR line with its BL31 v1.20 or later for the suspend entry
 # of the `ultra` blob variant, which this board does not use. A reboot into maskrom
-# survives the reset under TF-A; `reboot loader` and `reboot ums` boot normally, as they
-# do under rkbin's BL31. `cpuidle.off=1` stays until CPU idle is measured under TF-A. A
-# board that does not come up recovers through maskrom and the `h96-max-m9/util` tool,
-# which keeps rkbin's BL31. The DDR blob keeps v1.12's parameters (UART0 at 1500000, LPDDR4X at 2112 MHz) and fixes
-# how the high-temperature refresh derate reads MR4; its other fixes are for LPDDR5.
+# survives the reset under TF-A. The u-boot series enables preboot, which `reboot loader`
+# and `reboot ums` need, and neither has been run on this board. `cpuidle.off=1` stays until CPU idle is
+# measured under TF-A. A board that does not come up recovers through maskrom and the
+# `h96-max-m9/util` tool, which keeps rkbin's BL31. The DDR blob keeps v1.12's parameters
+# (UART0 at 1500000, LPDDR4X at 2112 MHz) and fixes how the high-temperature refresh
+# derate reads MR4. Its other fixes are for LPDDR5.
 # u-boot v2026.10 sizes the DRAM banks earlier in start-up, and the kernel's memory node
 # is built from that result, so `bdinfo` and `/proc/iomem` are the first thing to
 # compare on a new image. The `rk3576-display` series no longer includes the build
@@ -94,7 +95,8 @@ image_size = "2G"
 # driver, places its Kconfig and Makefile entries in upstream's sorted order, and its
 # driver source is the same.
 #
-# `experimental` until an image from this pin boots: this board has not run TF-A.
+# `experimental` until an image from this recipe boots at these pins. The board has booted
+# `h96-max-m9/media-accel` at the same kernel and bootloader pins, on TF-A.
 [support]
 status = "experimental"
 date   = "2026-12-21"

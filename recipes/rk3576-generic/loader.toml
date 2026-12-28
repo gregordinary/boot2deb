@@ -1,7 +1,7 @@
 # recipes/rk3576-generic/loader.toml — the minimal maskrom/rockusb bring-up
 # loader for any RK3576 board, as a u-boot-only deliverable. It is just DDR
-# init + SPL + a u-boot that enters rockusb (loader) mode immediately — no
-# display, no autoboot. Stream it into RAM over maskrom to bring up a blank
+# init + SPL + a u-boot with no display. It autoboots after 2 seconds, and enters
+# rockusb from its `rockusb` command or after `reboot loader`. Stream it into RAM over maskrom to bring up a blank
 # board, then flash it over USB. The deliverable is the maskrom USB boot images
 # from `--stage uboot`.
 #

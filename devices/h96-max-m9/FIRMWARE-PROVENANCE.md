@@ -1,39 +1,47 @@
-# H96 MAX M9 — AIC8800D80 firmware provenance
+# H96 MAX M9 Wi-Fi firmware
 
-The board's Wi-Fi firmware is **not vendored in this repository.** It is fetched at
-build time from the same pinned upstream as the driver — `radxa-pkg/aic8800`, at the
-commit the recipe's `.lock` records — and packaged into an `aic8800-firmware` deb by the
-kmod build node (see the device's `[[device_kmods]]` block and its `firmware` mapping).
-Driver and firmware move together on one pin, so the firmware always matches the exact
-driver revision it was validated with.
+The H96 MAX M9 has an AIC8800D80 Wi-Fi and Bluetooth chip. Its firmware is not stored in
+this repository. A build downloads it from the same commit of `radxa-pkg/aic8800` as the
+driver, so the two always match. The recipe's lock records the commit.
 
-**Licensing is UNSTATED.** AICSemi ships no explicit firmware license, and radxa
-redistributes the blobs without a stated grant. boot2deb therefore hosts none of these
-bytes: they are pulled from radxa's public repository at a pinned commit rather than
-stored in this project. **Their redistribution terms must be reviewed before any
-image built with this firmware is published.**
+> [!CAUTION]
+> The firmware has no stated license. AICSemi, the chip's maker, publishes none, and Radxa
+> redistributes the files without one. Review the terms before you publish an image that
+> contains this firmware.
 
-## Source and install
+## Source and installation
 
-- Source: `radxa-pkg/aic8800`, `src/SDIO/driver_fw/fw/aic8800D80/` at the locked commit.
-  radxa's D80 set is byte-different from a factory-eMMC extraction; it is the set paired
-  with radxa's driver revision, which is what boot2deb builds.
-- Install path: `/usr/lib/firmware/aic8800_fw/SDIO/aic8800D80/` — the path
-  `fix-sdio-firmware-path.patch` compiles into the BSP loader (`CONFIG_AIC_FW_PATH`).
-- Packaging: `aic8800-firmware`, `Architecture: all`, no kernel dependency. Kept out of
-  the per-kernel `aic8800-modules-<kver>` deb so two coexisting kernels (A/B slots, an
-  in-progress upgrade) never own the same firmware path and collide in dpkg.
+| | |
+|---|---|
+| Source | `src/SDIO/driver_fw/fw/aic8800D80/` in `radxa-pkg/aic8800` |
+| Installed in | `/usr/lib/firmware/aic8800_fw/SDIO/aic8800D80/` |
+| Package | `aic8800-firmware`, for all architectures |
+
+Radxa's files differ from the ones on the box's original eMMC. They are the set that goes
+with Radxa's driver, which boot2deb builds.
+
+Two patches in the driver set the directory. `fix-sdio-firmware-path.patch` sets
+`aic8800_fw/SDIO`, and `fix-sdio-per-chip-firmware-path.patch` adds `aic8800D80`.
+
+The firmware has its own package, separate from the driver's `aic8800-modules-<kver>`. Two
+installed kernels can then share one copy of the files.
 
 ## Files the driver loads
 
-From the hardware bring-up, the D80 SDIO driver requests: `fw_patch_table`, `fw_adid`,
-`fw_patch`, `fw_patch_ext0`, `fmacfw_8800d80_u02`, `lmacfw_rf`, and `aic_userconfig`.
-The whole `aic8800D80/` directory is staged, so the exact request set is covered without
-tracking each filename here.
+The driver requests these files:
+
+- `fw_patch_table`
+- `fw_adid`
+- `fw_patch`
+- `fw_patch_ext0`
+- `fmacfw_8800d80_u02`
+- `lmacfw_rf`
+- `aic_userconfig`
+
+The package contains the whole `aic8800D80/` directory.
 
 ## Bluetooth
 
-Bluetooth uses the same firmware deb. The Wi-Fi driver downloads the Bluetooth patch while
-it brings the chip up, and the controller then speaks HCI over UART4.
-`aic8800-bluetooth.service` attaches it. The driver's own Bluetooth-over-SDIO path, with
-its combined `fmacfwbt_*` firmware, is not used.
+Bluetooth uses the same package. The Wi-Fi driver loads the Bluetooth patch when it starts
+the chip, and `aic8800-bluetooth.service` then connects to it over UART4. The driver can
+also run Bluetooth over SDIO, with the `fmacfwbt_*` files, but boot2deb does not use that.
