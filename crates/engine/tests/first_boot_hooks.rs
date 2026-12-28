@@ -1,15 +1,21 @@
 //! The on-device scripts' shell harnesses, run under `cargo test`.
 //!
-//! Three scripts an image ships make decisions worth testing off the board:
+//! These scripts make decisions on the device that are worth testing off it:
 //!
+//! - `first-boot` (`base/overlay/usr/lib/boot2deb/`), which grows the root filesystem and
+//!   runs the hooks.
 //! - The seed hook (`base/overlay/etc/boot2deb/first-boot.d/10-seed`), which applies
 //!   hand-editable personalization.
+//! - The staged-package hook, `20-debs`, which installs what `press --deb` added.
 //! - The data-volume hook, which may partition a disk.
 //! - `boot2deb-install-to` (`base/overlay/usr/sbin/`), which writes an embedded image
 //!   over a whole disk.
+//! - The kernel hooks of the extlinux and efi loaders and the rpi-firmware boot method,
+//!   which rewrite what the board boots.
+//! - The RK3288 initramfs panic hook, which writes a report to the boot disk.
 //!
-//! All three are POSIX sh that runs on the device, where no boot2deb Rust code runs.
-//! Each has a harness beside it that stubs the system tools the script calls and
+//! All are POSIX sh that runs on the device, where no boot2deb Rust code runs. Each has a
+//! harness that stubs the system tools the script calls and
 //! asserts on what the script does with their output. Running the harnesses here puts
 //! the scripts under the same `cargo test` gate as the Rust code.
 //!
@@ -67,6 +73,34 @@ fn data_volume_hook_writes_only_a_proven_blank_disk() {
 #[test]
 fn seed_hook_applies_only_valid_values() {
     run_harness("base/test-seed.sh");
+}
+
+/// The first-boot script runs its hooks whether or not the root filesystem could be
+/// grown, and retries only the grow.
+#[test]
+fn first_boot_runs_its_hooks_when_the_grow_fails() {
+    run_harness("base/test-first-boot.sh");
+}
+
+/// The staged-package hook never removes a package it was asked to install, and reports
+/// only the installs dpkg records.
+#[test]
+fn staged_packages_are_kept_and_reported_as_dpkg_records_them() {
+    run_harness("base/test-debs.sh");
+}
+
+/// The kernel hooks leave the boot configuration alone when they cannot list the
+/// installed kernels, and sync what it names before they replace it.
+#[test]
+fn kernel_hooks_replace_the_boot_configuration_safely() {
+    run_harness("loaders/test-kernel-hooks.sh");
+}
+
+/// The RK3288 panic hook writes a limited number of reports, and only to the disk the
+/// board boots from.
+#[test]
+fn panic_reports_stay_on_the_boot_disk_and_within_their_limit() {
+    run_harness("socs/rk3288/test-breadcrumb.sh");
 }
 
 /// The installer writes nothing until the payload matches its record and the target
@@ -200,6 +234,30 @@ fn seed_hook_checks_agree_with_core() {
         "192.168.1.50/24\n",
     ];
 
+    let interfaces = [
+        "eth0",
+        "end0",
+        "enP4p65s0",
+        "enx001122334455",
+        "lan.5",
+        "br_0-a",
+        "",
+        "lo",
+        "lo0",
+        ".",
+        "..",
+        "-eth0",
+        "eth0 ",
+        "eth 0",
+        "eth0:1",
+        "eth/0",
+        "eth*",
+        "eth0\n",
+        "\u{e9}th0",
+        "fifteen-letters",
+        "sixteen-letters0",
+    ];
+
     let ssids: Vec<String> = [
         "lab net",
         "\u{dc}berfunk",
@@ -299,6 +357,9 @@ fn seed_hook_checks_agree_with_core() {
     }
     for v in static_ips {
         compare("check_static_ip", v, staticip::check(v).is_ok());
+    }
+    for v in interfaces {
+        compare("check_interface", v, staticip::check_interface(v).is_ok());
     }
     for v in &ssids {
         compare("check_ssid", v, wifi::check_ssid(v).is_ok());
