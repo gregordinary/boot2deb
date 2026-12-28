@@ -48,7 +48,7 @@ ntp_servers      = ["ntp.example.com"] # replaces the base list
 keymap           = "de"               # default: the device's keymap
 sudo             = "password"         # "password" or "nopasswd"
 first_boot_password_length = 12       # 8 to 64
-ssh_authorized_keys = []              # replaces the base list
+ssh_authorized_keys = []              # replaces the base list; with a key, the password does not expire
 groups           = ["video", "render"] # replaces the groups the layers add
 ```
 

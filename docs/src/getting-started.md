@@ -208,11 +208,12 @@ down. To read it:
 cat build/turing-rk1/forky/artifacts/turing-rk1-forky.credentials.toml
 ```
 
-You have to choose a new password the first time you log in.
+You have to choose a new password the first time you log in, unless the image has your SSH
+key.
 
-If you'd rather not type a password at all, add your SSH key to the config before you build.
-You can then log in with `ssh debian@<board>` on the first boot. See
-[The account, sudo, and SSH keys](access.md).
+To log in without the password, add your SSH key to the config before you build. `ssh
+debian@<board>` then works on the first boot, and the password doesn't expire. `sudo` still
+asks for it. See [The account, sudo, and SSH keys](access.md#authorizing-an-ssh-key).
 
 ## Flash the image
 

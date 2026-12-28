@@ -142,7 +142,8 @@ These steps build the base Turing RK1 image.
    The first build takes tens of minutes, and later ones reuse what's cached. The last few
    lines show where the image is, under `build/turing-rk1/forky/artifacts/`. They also show
    which file has the first-boot password for the `debian` user. Each image gets its own.
-   If you add your SSH key to the config first, you won't need to type it.
+   If you add your SSH key to the config first, you log in without it, and only `sudo` asks
+   for it.
 
    For hardware video, build `turing-rk1/media-accel-forky` instead.
 

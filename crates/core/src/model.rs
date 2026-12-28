@@ -318,8 +318,10 @@ pub struct FirstBootPassword {
     /// first login must set a new one. Unset, the password stands until the account
     /// changes it, and password aging is off for the account.
     ///
-    /// The one setting for both sources. It says whether the shipped password is a
-    /// first-login password or a standing one, which does not depend on who chose it.
+    /// Resolution guarantees it is unset when the image authorizes an SSH key, since an
+    /// expired password stops a login by key until it is changed. Otherwise it is the
+    /// configured `first_boot_password_expire`, for a generated and a supplied password
+    /// alike.
     pub expire: bool,
 }
 
@@ -2551,6 +2553,9 @@ pub struct BaseLayer {
     pub first_boot_password_hash: Option<String>,
     /// Whether images ship the first-boot password expired, so the first login must set a
     /// new one. Defaults to `true`. Applies to a generated and a supplied password alike.
+    /// It has no effect on an image that authorizes an SSH key
+    /// ([`ssh_authorized_keys`](Self::ssh_authorized_keys)), whose password does not
+    /// expire.
     #[serde(default = "default_password_expire")]
     pub first_boot_password_expire: bool,
     /// SSH public keys authorized for the default account, one `authorized_keys` line
@@ -2562,8 +2567,8 @@ pub struct BaseLayer {
     /// it. Empty by default, so an image authorizes nobody unless a config root says
     /// who.
     ///
-    /// With a key here, the generated first-boot password stops being the only way in.
-    /// It becomes the console fallback, which is what makes a long one cost nothing.
+    /// With a key here, the first-boot password is not needed to log in over SSH, and it
+    /// does not expire. The console and `sudo` still ask for it.
     #[serde(default)]
     pub ssh_authorized_keys: Vec<String>,
     /// Supplementary groups the default account is added to, beyond the login group
@@ -3327,7 +3332,8 @@ pub struct Recipe {
     #[serde(default)]
     pub first_boot_password_hash: Option<String>,
     /// First-boot password expiry override. `None` keeps the base
-    /// `first_boot_password_expire`.
+    /// `first_boot_password_expire`. Has no effect on a point that authorizes an SSH key,
+    /// whose password does not expire.
     #[serde(default)]
     pub first_boot_password_expire: Option<bool>,
     /// Authorized-key override. `None` → base `ssh_authorized_keys`. `Some`
@@ -3443,7 +3449,8 @@ pub struct Overrides {
     /// cannot say that every build of a point uses it.
     pub first_boot_password_hash: Option<String>,
     /// Override whether the first-boot password ships expired. Set from a recipe rather
-    /// than a flag, since it describes the image a point produces.
+    /// than a flag, since it describes the image a point produces. Has no effect on a point
+    /// that authorizes an SSH key, whose password does not expire.
     pub first_boot_password_expire: Option<bool>,
     /// Override the authorized SSH keys (`Some` replaces the base list). Set from a recipe
     /// rather than a flag. A key is written down so that every build of a point contains it,

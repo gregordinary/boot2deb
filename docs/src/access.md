@@ -14,7 +14,7 @@ the account can use. The defaults are safe for an image that goes to someone els
 | `first_boot_password` | `base.toml` | `generated` | Whether boot2deb makes the first password (`generated`) or you do (`supplied`) |
 | `first_boot_password_length` | `base.toml` | `12` | The length of a generated password |
 | `first_boot_password_hash` | your overlay's `base.toml` | none | The hash of a supplied password |
-| `first_boot_password_expire` | `base.toml` | `true` | Whether the first login has to change the password |
+| `first_boot_password_expire` | `base.toml` | `true` | Whether the first login has to change the password, on an image without an SSH key |
 | `ssh_authorized_keys` | `base.toml` | none | The SSH keys that can log in |
 | `groups` | `base.toml` and the hardware layers | `video`, `render`, `adm` | The groups the account belongs to |
 
@@ -48,7 +48,8 @@ password = "7kQmR3xLpAvB"
 note = "expired at first login (passwd -e); unique per assembled image"
 ```
 
-The first login has to change it, [unless you turn that off](#turning-expiry-off).
+The first login has to change it. There are two exceptions: an image built with
+[an SSH key](#authorizing-an-ssh-key), and one where you [turned that off](#turning-expiry-off).
 
 Keep the credentials file to yourself. If you share the image, only send the file to someone
 who should be able to log in. The password isn't written anywhere else. The build's output, the
@@ -88,8 +89,8 @@ Keep 12 or more for an image that you'll copy, publish or give away. If you flas
 yourself and don't share it, 8 is enough.
 
 If you want a shorter password because typing it is a nuisance, add
-[an SSH key](#authorizing-an-ssh-key) instead. You then won't need to type it at all, and the
-image is no weaker.
+[an SSH key](#authorizing-an-ssh-key) to the config instead. You then log in without it, and
+only `sudo` and the console ask for it.
 
 ### Supplying your own password
 
@@ -168,7 +169,10 @@ The first login then doesn't have to change it, and it never expires. Use this f
 that you supplied and mean to keep, on a board that only you can reach. With a generated
 password, the one in the credentials file stays valid until somebody changes it.
 
-`boot2deb try` checks that the image does what this setting says.
+An image built with [an SSH key](#authorizing-an-ssh-key) has a password that doesn't expire,
+whatever this setting says.
+
+`boot2deb try` checks that the image does what its config says.
 
 ### Handing the password to a group
 
@@ -206,8 +210,24 @@ ssh_authorized_keys = [
 ]
 ```
 
-`ssh debian@<board>` then works on the first boot. The password still works at the console, in
-case the key is on a laptop that you don't have with you.
+`ssh debian@<board>` then works on the first boot, and so does a command such as
+`ssh debian@<board> uptime`. The password still works at the console, in case the key is on a
+laptop that you don't have with you. `sudo` asks for it too, unless you
+[change that](#choosing-a-sudo-policy).
+
+### Keys and password expiry
+
+SSH asks for a new password if the account's password has expired, even when you log in with a
+key. For that reason, the password doesn't expire on an image built with a key. The one in the
+credentials file then stays valid until somebody changes it. To replace it, run `passwd` on the
+board.
+
+This only applies to a key in the config. The password still expires if you add the key later,
+with `press --ssh-key` or in `seed.txt`. Boards pressed from one image can share its password,
+and a published image's password can be public. On such a board:
+
+- The first login asks for the current password and then for a new one, even with the key.
+- `ssh debian@<board> <command>` fails until someone has changed the password.
 
 Write out the key itself. A path to it could mean a different key on another machine,
 or no key at all. Public keys aren't secret, so they're fine in config.
@@ -219,7 +239,7 @@ Choose where to put the key by which images need it:
 | A recipe | Images built from that recipe |
 | The `base.toml` of an [overlay](reference/overlays.md) | Every image you build with the overlay |
 | The shipped `base.toml` | Every image, if you keep your own fork of the config |
-| `boot2deb press --ssh-key` | One pressed image, with no rebuild. See [Producing images](press.md#personalizing-each-unit) |
+| `boot2deb press --ssh-key` | One pressed image, with no rebuild. The [password still expires](#keys-and-password-expiry). See [Producing images](press.md#personalizing-each-unit) |
 
 A recipe's list replaces the one in `base.toml`. To make an image that has none of your keys,
 set `ssh_authorized_keys = []` in its recipe.
@@ -293,9 +313,9 @@ The `.provenance.toml` file beside each image records its access settings in `[c
 ```toml
 [credentials]
 user = "debian"
-note = "the generated password is in the image's private credentials file, not here; expired at first login (passwd -e); unique per assembled image"
+note = "the generated password is in the image's private credentials file, not here; does not expire; unique per assembled image"
 password_source = "generated"
-expires = true
+expires = false
 sudo = "password"
 authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9... operator@workstation"]
 ```

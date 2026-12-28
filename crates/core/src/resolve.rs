@@ -2778,8 +2778,6 @@ fn resolve_account(
     overrides: &Overrides,
 ) -> Result<Account, ConfigError> {
     let sudo = overrides.sudo.unwrap_or(base.sudo);
-    let first_boot_password = resolve_first_boot_password(base, overrides)?;
-
     let authorized_keys = overrides
         .ssh_authorized_keys
         .clone()
@@ -2795,6 +2793,9 @@ fn resolve_account(
             });
         }
     }
+
+    let first_boot_password =
+        resolve_first_boot_password(base, overrides, !authorized_keys.is_empty())?;
 
     // A recipe replaces the whole resolved set; otherwise every hardware layer
     // contributes, in the same order the package merge uses. De-duplicated because
@@ -2829,9 +2830,14 @@ fn resolve_account(
 /// Each source ignores the other's input, so a hash an overlay supplies never gets to a
 /// point that returns to `generated`, and the base layer's default length never stands in
 /// the way of a supplied hash.
+///
+/// The password expires when the config says so and the point authorizes no SSH key
+/// (`authorizes_a_key`). An expired password stops a login by key as well: PAM asks for the
+/// current password and a new one before any command runs, so `ssh board command` fails.
 fn resolve_first_boot_password(
     base: &BaseLayer,
     overrides: &Overrides,
+    authorizes_a_key: bool,
 ) -> Result<FirstBootPassword, ConfigError> {
     let source = match overrides
         .first_boot_password
@@ -2868,9 +2874,10 @@ fn resolve_first_boot_password(
     };
     Ok(FirstBootPassword {
         source,
-        expire: overrides
-            .first_boot_password_expire
-            .unwrap_or(base.first_boot_password_expire),
+        expire: !authorizes_a_key
+            && overrides
+                .first_boot_password_expire
+                .unwrap_or(base.first_boot_password_expire),
     })
 }
 
@@ -4381,6 +4388,47 @@ mod tests {
             "{err}"
         );
         assert!(resolve_recipe(&root, "h96-max-m9/forky", &Overrides::default()).is_ok());
+    }
+
+    /// An expired password stops a login by key until it is changed, so a point that
+    /// authorizes a key ships a standing one, whatever layer the key is in and however the
+    /// password is chosen. A point without a key keeps the configured expiry.
+    #[test]
+    fn an_authorized_key_keeps_the_first_boot_password_from_expiring() {
+        let expires = |root: &ConfigRoot, overrides: &Overrides| {
+            let b = resolve_recipe(root, "turing-rk1/forky", overrides).unwrap();
+            image_of(&b).first_boot_password.expire
+        };
+        let keyed = Overrides {
+            ssh_authorized_keys: Some(vec![TEST_KEY.to_string()]),
+            ..Default::default()
+        };
+        let root = repo_root();
+        assert!(expires(&root, &Overrides::default()));
+        assert!(!expires(&root, &keyed));
+        // The key decides, not whether the expiry is written down.
+        assert!(!expires(
+            &root,
+            &Overrides {
+                first_boot_password_expire: Some(true),
+                ..keyed.clone()
+            }
+        ));
+
+        // A key every recipe gets, and a recipe that withholds it.
+        let (_keep, root) = overlaid(&format!(
+            "ssh_authorized_keys = [\"{TEST_KEY}\"]\n\
+             first_boot_password = \"supplied\"\n\
+             first_boot_password_hash = \"{SUPPLIED_HASH}\"\n"
+        ));
+        assert!(!expires(&root, &Overrides::default()));
+        assert!(expires(
+            &root,
+            &Overrides {
+                ssh_authorized_keys: Some(Vec::new()),
+                ..Default::default()
+            }
+        ));
     }
 
     /// The case a private overlay exists for: its `base.toml` selects `supplied` and sets

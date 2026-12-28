@@ -73,6 +73,9 @@ With `-` as the name, `press` reads the password from standard input. You can al
 the command line with `--wifi-psk`. Anyone else who is logged in to your computer can then see
 it while the command runs.
 
+With `--ssh-key`, the first login still asks for the image's password. See
+[Passwords on pressed images](#passwords-on-pressed-images).
+
 The Wi-Fi settings need NetworkManager, which the image of every board with Wi-Fi has. If an
 image can't apply a setting, it skips it and says so in the log.
 
@@ -314,15 +317,21 @@ Whether a pressed image has a new password depends on how it was made:
 | An image with added files, `--embed-image` or `--fresh-identity` | A new one, in a credentials file beside the image. For `card.img`, that's `card.img.credentials.toml` |
 | Any image of a recipe with a [supplied password](access.md#supplying-your-own-password) | The one you supplied. There's no credentials file |
 
-All of the boards that you flash from plain copies share one password. For more than a couple
-of boards, use `--ssh-key`.
+All of the boards that you flash from plain copies share one password, and each board asks you
+to change it at the first login. A new password from `press` expires in the same way as the
+build's.
+
+`--ssh-key` doesn't change that. The first login with the key asks for the current password and
+then for a new one, and `ssh debian@<board> <command>` fails until that's done. To log in with
+only the key, put it in the config and rebuild. The password then doesn't expire. See
+[Keys and password expiry](access.md#keys-and-password-expiry).
 
 Only you can read the credentials file. To share it, see
 [Handing the password to a group](access.md#handing-the-password-to-a-group). If you replace an
 image with one that needs no credentials file, `press` removes the old file.
 
-If you've changed a supplied password or the expiry since the build, `press` can stop and ask
-you to rebuild.
+If you've changed a supplied password, the expiry or the config's SSH keys since the build,
+`press` can stop and ask you to rebuild.
 
 ## A split build
 

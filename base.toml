@@ -81,8 +81,9 @@ ntp_servers = []
 # costs them. The account's name comes from the distro layer: `debian` on Debian,
 # `ubuntu` on Ubuntu. Every key here is overridable per recipe.
 #
-# Each image gets its own randomly generated first-boot password, expired so it must be
-# changed at first login, unless you supply your own (first_boot_password below). Three
+# Each image gets its own randomly generated first-boot password, unless you supply your
+# own (first_boot_password below). It is expired, so it must be changed at first login,
+# unless the image authorizes an SSH key (ssh_authorized_keys below). Three
 # facts about the shipped base decide how much that password is protecting, and they are
 # worth knowing before changing anything below:
 # openssh-server is installed and enabled, a DHCP client brings the board onto
@@ -132,7 +133,7 @@ first_boot_password = "generated"
 # rate limit and no board involved. 12 characters puts that out of reach as well.
 #
 # Before shortening this: the friction is transcribing a password at a console, and
-# `ssh_authorized_keys` below removes that entirely without giving anything up. Reach
+# `ssh_authorized_keys` below leaves it to the console and `sudo`. Reach
 # for it first. If you do shorten, 8 (~46 bits) is the minimum and it is a real minimum —
 # still far beyond guessing at an sshd that services tens of attempts per second, but
 # with the offline margin spent. It suits an image one operator flashes and boots, not
@@ -154,6 +155,10 @@ first_boot_password_length = 12
 # account. That suits a supplied password you mean to keep, on a board that is
 # reachable only by you; with a generated one it leaves a password that lives in a file
 # as the account's standing password.
+#
+# This applies to an image that authorizes no SSH key. With a key in ssh_authorized_keys
+# the password does not expire, whatever is set here: sshd asks for a new password on an
+# expired account even when the login used a key, so `ssh board command` would fail.
 first_boot_password_expire = true
 
 # SSH public keys authorized for the default account, one authorized_keys line each —
@@ -161,11 +166,13 @@ first_boot_password_expire = true
 # machine, and the point of writing a key down is that every build includes it). Public
 # keys are not secret, so they belong in config.
 #
-# This is the friendly answer to a long password: with a key here you never type the
-# password at all, and it becomes the console fallback for the day the key is on a
-# laptop you do not have. Empty here so a stock build authorizes nobody; set it in your
-# own recipe, or once for every recipe via a base.toml overlay (see the Overlays
-# reference).
+# This is the friendly answer to a long password. With a key here you log in over SSH
+# without it, and it does not expire. It still opens the console, for the day the key is
+# on a laptop you do not have, and it still answers `sudo` under the "password" policy.
+# A key added after the build, with `boot2deb press --ssh-key` or in seed.txt, leaves the
+# password expired: the first login then asks for it and for a new one. Empty here so a
+# stock build authorizes nobody; set it in your own recipe, or once for every recipe via
+# a base.toml overlay (see the Overlays reference).
 #
 #   ssh_authorized_keys = ["ssh-ed25519 AAAAC3Nza... operator@workstation"]
 #
