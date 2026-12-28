@@ -124,9 +124,9 @@ fn sha256_modulus_bits(algorithm: u64) -> Option<usize> {
 ///
 /// The signatures are checked against the data key inside the partition, and that key
 /// against the keyblock's checksum. That proves the contents are intact and were signed
-/// with that key. It does not prove that a given board's firmware trusts the key: the
-/// keyblock's own signature is made with a key the partition does not contain, and is not
-/// checked.
+/// with that key. It does not prove that a given board's firmware trusts the key. The
+/// keyblock's own signature is not checked, because the key that made it is not in the
+/// partition.
 #[derive(Clone)]
 pub struct KernelPartition {
     // Every range is an absolute byte range of the partition, checked to lie inside it, so

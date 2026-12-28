@@ -55,11 +55,11 @@ This command takes no flags of its own.
 
 ## support-matrix
 
-Print the support matrix: each shipped recipe's support claim joined to the exact pins its lock records. Each lock is checked against its recipe as `build` checks it. One that does not match leaves the recipe out and is an error
+Print the support matrix: each shipped recipe's support claim joined to the exact pins its lock records
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--markdown` |  | Emit the `docs/src/reference/support-matrix.md` page verbatim, for regenerating it after a claim changes or a lock is re-pinned. Emits nothing when a lock does not match its recipe |
+| `--markdown` |  | Emit the `docs/src/reference/support-matrix.md` page verbatim, for regenerating it after a claim changes or a lock is re-pinned |
 
 
 ## cli-reference
@@ -342,7 +342,7 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 
 ## reproduce
 
-Rebuild an image from the plan document a previous build published, then judge every output against that build's record. The lock pins the sources, and the plan pins the package versions the archive served, which the lock cannot. The rootfs installs the plan's exact set by the digests it records, reading neither a release nor a package index. The rebuild writes to its own directory (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches off. Exits zero only when every recorded output is identical. One that differs, is missing or could not be compared is an error, and so is a build that recorded none
+Rebuild an image from the plan document a previous build published, then judge every output against that build's record. The lock pins the sources, and the plan pins the package versions the archive served, which the lock cannot. The rootfs installs the plan's exact set by the digests it records, reading neither a release nor a package index. The rebuild writes to its own directory (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches off, and exits non-zero when any recorded output differs or is missing. Takes every `build` flag
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -389,7 +389,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 
 ## diff
 
-Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, the rootfs inputs and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed. A section or a value that only one side records is reported as not compared, never as a change
+Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one side can answer is reported unavailable rather than as a change. Offline — reads documents the build already wrote
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -398,7 +398,7 @@ Compare two build points on the packages, the kernel pin and its requested confi
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `rootfs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable), in the text and in `--json`. Default: all of them |
+| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable). Default: all of them |
 | `--patches-path` | `<PATCHES_PATH>` | `patches` checkout to resolve a moved patches commit into the files that changed. Default: the config root's sibling `../patches` |
 
 
@@ -457,7 +457,7 @@ List the build points a change affects: those whose build reads a file that diff
 
 ## why-rebuild
 
-Explain, per compile node, what the next `build` will actually redo. It says whether the cached source tree is reused or rebuilt (naming the pinned input that moved), and whether the durable artifact cache lets it skip the compile entirely. A lock that is out of date is an error, as it is for `build`
+Explain, per compile node, what the next `build` will actually redo. It says whether the cached source tree is reused or rebuilt (naming the pinned input that moved), and whether the durable artifact cache lets it skip the compile entirely. Offline: it reads the lock, the build stamps and the artifact store, and runs no build
 
 | argument | required | what it is |
 | --- | --- | --- |
