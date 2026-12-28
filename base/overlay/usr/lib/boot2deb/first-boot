@@ -18,12 +18,16 @@ set -e
 # `boot2deb press --fresh-identity` gives a medium identifiers of its own before
 # it is written, where no power cut can split them.
 #
-# `done` in /var/lib/boot2deb marks completion and gates the unit off
-# (ConditionPathExists). Every step below is idempotent, so a run that fails
-# partway simply retries in full on the next boot.
+# `first-boot.done` in /var/lib/boot2deb marks completion and gates the unit off
+# (ConditionPathExists). A run that fails partway is retried on the next boot, and
+# every step is safe to repeat. The hooks that personalize the unit do not depend on
+# the grow, so they run whether or not it succeeds. `first-boot.hooks-done` records
+# that all of them have run, and a later attempt at the grow then leaves them out.
 
 state=/var/lib/boot2deb
+hooks=/etc/boot2deb/first-boot.d
 done="$state/first-boot.done"
+hooks_done="$state/first-boot.hooks-done"
 mkdir -p "$state"
 
 # ssh-keygen -A creates only the missing host keys (the image ships with none --
@@ -40,21 +44,31 @@ ssh-keygen -A || true
 # resize2fs grows the mounted filesystem online (the build formats with
 # resize_inode and reserved GDT blocks, so online growth is the supported
 # path up to the reserved ceiling).
-rootdev="$(findmnt -no source /)"
-partnum="$(echo "$rootdev" | grep -Eo '[[:digit:]]*$')"
-disk="/dev/$(lsblk -no pkname "$rootdev")"
-echo "size=+" | sfdisk --no-reread -f -N "$partnum" "$disk"
-partx --update --nr "$partnum" "$disk"
-resize2fs "$rootdev"
+#
+# The chain of && is the error handling: the shell ignores `set -e` in a function
+# that is the condition of an `if`.
+grow_root() {
+    rootdev="$(findmnt -no source /)" \
+        && partnum="$(echo "$rootdev" | grep -Eo '[[:digit:]]*$')" \
+        && disk="/dev/$(lsblk -no pkname "$rootdev")" \
+        && echo "size=+" | sfdisk --no-reread -f -N "$partnum" "$disk" \
+        && partx --update --nr "$partnum" "$disk" \
+        && resize2fs "$rootdev"
+}
+grown=1
+if ! grow_root; then
+    grown=''
+    echo "first boot: could not grow the root filesystem; the next boot tries again" >&2
+fi
 
 # Board-specific first-boot steps are drop-ins the boot-method and device
 # overlays may supply, so the generic base stays portable: a target with no
 # board-specific work simply has no hooks here. A hook that is present but not
 # executable is a packaging fault, and it is fatal rather than skipped —
-# silently passing over a load-bearing step produces a device that misbehaves
+# silently passing over a required step produces a device that misbehaves
 # with no trace of why. Failing here leaves the unit re-runnable.
-if [ -d /etc/boot2deb/first-boot.d ]; then
-    for hook in /etc/boot2deb/first-boot.d/*; do
+if [ ! -e "$hooks_done" ] && [ -d "$hooks" ]; then
+    for hook in "$hooks"/*; do
         [ -e "$hook" ] || continue          # nothing to run; the glob did not match
         if [ ! -x "$hook" ]; then
             echo "first-boot hook $hook is not executable; refusing to skip it" >&2
@@ -64,5 +78,11 @@ if [ -d /etc/boot2deb/first-boot.d ]; then
     done
 fi
 
+if [ -z "$grown" ]; then
+    : > "$hooks_done"
+    exit 1
+fi
+
 : > "$done"
+rm -f "$hooks_done"
 systemctl disable boot2deb-firstboot.service || true
