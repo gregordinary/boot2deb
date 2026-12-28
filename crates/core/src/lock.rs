@@ -289,12 +289,14 @@ impl Lock {
     }
 
     /// Check what the per-field deserializers cannot: that the tables agree about the
-    /// boot firmware. A lock with `[blobs]` builds u-boot and pins exactly one BL31, the
-    /// `[blobs].atf` blob or the `[tfa]` table. A lock with no `[blobs]` builds no
-    /// u-boot and pins neither. A lock with `[gpu_firmware]` boots through the GPU
-    /// firmware and pins neither as well. Every path that parses a lock runs this. A
-    /// hand-edited lock that has two BL31s, or none, or both kinds of boot firmware,
-    /// then fails at load rather than in a build node.
+    /// boot firmware. A u-boot build pins its tree in `[uboot]` and its DDR TPL in
+    /// `[blobs]`, so a lock has both tables or neither. One that has them pins exactly
+    /// one BL31, the `[blobs].atf` blob or the `[tfa]` table. One that has neither pins
+    /// no BL31 and no `[uboot_patches]`. A lock with `[gpu_firmware]` boots through the
+    /// GPU firmware and builds no u-boot.
+    ///
+    /// Every path that parses a lock runs this. A hand-edited lock that breaks one of
+    /// these then fails at load rather than in a build node.
     ///
     /// # Errors
     ///
@@ -310,6 +312,15 @@ impl Lock {
             (None, Some(_)) => Some("it pins a [tfa] BL31 but no [blobs] DDR TPL to pack it with"),
             _ if self.gpu_firmware.is_some() && (self.blobs.is_some() || self.uboot.is_some()) => {
                 Some("it pins both [gpu_firmware] and a u-boot build")
+            }
+            (None, None) if self.uboot.is_some() => {
+                Some("it pins [uboot] but no [blobs] DDR TPL to pack it with")
+            }
+            (Some(_), _) if self.uboot.is_none() => {
+                Some("it pins [blobs] but no [uboot] tree to pack them with")
+            }
+            _ if self.uboot_patches.is_some() && self.uboot.is_none() => {
+                Some("it pins [uboot_patches] but no [uboot] tree to apply them to")
             }
             _ => None,
         };
@@ -1139,10 +1150,6 @@ mod tests {
         assert_eq!(lock, back);
     }
 
-    /// A minimal lock with no captured snapshot — the shape `update` writes today
-    /// (`pins.rs` always emits `snapshot: None`). The committed form must omit the
-    /// `[snapshot]` table entirely (`skip_serializing_if`), not write
-    /// `snapshot = ` or an empty table, and must round-trip back to `None`.
     #[test]
     fn a_re_pin_reports_the_captures_it_drops() {
         let next = base_lock();
@@ -1163,6 +1170,7 @@ mod tests {
         assert!(prev.captures_dropped_from(&prev).is_empty());
     }
 
+    /// A lock with no captured snapshot, as `update` writes one.
     fn base_lock() -> Lock {
         Lock {
             kernel: Some(KernelPin {
@@ -1304,8 +1312,20 @@ mod tests {
         // No u-boot, no BL31: a depthcharge lock pins neither and is well formed.
         let mut none = base_lock();
         none.blobs = None;
+        none.uboot = None;
         assert!(shape(&none));
         assert_eq!(none.bl31_provider(), None);
+        // The u-boot tree and its DDR TPL are pinned together or not at all.
+        let mut no_tpl = base_lock();
+        no_tpl.blobs = None;
+        assert!(!shape(&no_tpl), "[uboot] with no [blobs]");
+        let mut no_tree = base_lock();
+        no_tree.uboot = None;
+        assert!(!shape(&no_tree), "[blobs] with no [uboot]");
+        // A u-boot patch pin has a u-boot tree to apply to.
+        let mut patches = none.clone();
+        patches.uboot_patches = patches.patches.clone();
+        assert!(!shape(&patches), "[uboot_patches] with no [uboot]");
     }
 
     /// The kernel revision: kept while nothing reaching the kernel moved, moved on by one

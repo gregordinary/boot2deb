@@ -665,6 +665,17 @@ mod tests {
         assert!(trees.join("NOTES").exists());
     }
 
+    /// The smallest whole lock that pins u-boot at `commit`.
+    fn uboot_lock(commit: &str) -> String {
+        let (blobs, sha) = ("e".repeat(40), "9".repeat(64));
+        format!(
+            "[uboot]\nsource = \"u://s\"\nref = \"v2\"\ncommit = \"{commit}\"\n\
+             revision = 1\nconfig_sha256 = \"{sha}\"\n\
+             [blobs]\nsource = \"b://s\"\nref = \"master\"\ncommit = \"{blobs}\"\n\
+             atf = \"bl31.elf@sha256:{sha}\"\ntpl = \"ddr.bin@sha256:{sha}\"\n"
+        )
+    }
+
     #[test]
     fn verify_trees_counts_a_lock_in_any_root_and_at_either_depth() {
         // Liveness is a property of the whole config tree, so an overlay's lock keeps a
@@ -678,20 +689,12 @@ mod tests {
         std::fs::create_dir_all(overlay.path().join("recipes/h96-max-m9")).unwrap();
         std::fs::write(
             overlay.path().join("recipes/h96-max-m9/forky.lock"),
-            format!(
-                "[uboot]\nsource = \"u://s\"\nref = \"v2\"\ncommit = \"{overlay_pin}\"\n\
-                 revision = 1\nconfig_sha256 = \"{}\"\n",
-                "9".repeat(64)
-            ),
+            uboot_lock(&overlay_pin),
         )
         .unwrap();
         std::fs::write(
             tmp.path().join("recipes/stray.lock"),
-            format!(
-                "[uboot]\nsource = \"u://s\"\nref = \"v2\"\ncommit = \"{toplevel_pin}\"\n\
-                 revision = 1\nconfig_sha256 = \"{}\"\n",
-                "9".repeat(64)
-            ),
+            uboot_lock(&toplevel_pin),
         )
         .unwrap();
         let trees = tmp.path().join("cache/verify-trees");
