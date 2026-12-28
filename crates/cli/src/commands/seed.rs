@@ -1,9 +1,10 @@
 //! `seed`: rewrite the per-unit seed partition of an already-pressed image file.
 //!
 //! The smaller half of `press`'s personalization, for the file that already exists.
-//! No recipe, and no artifacts. The seed partition is found by its GPT label
-//! (`b2d-seed`), so the file is the whole input. With no keys the seed resets to
-//! the empty template.
+//! No recipe, and no artifacts: the file is the whole input. The seed partition is
+//! found in the file's own partition table. That is by its label (`b2d-seed`) on a GPT
+//! disk, and by its FAT12 type on an MBR one. With no keys the seed resets to the empty
+//! template.
 //!
 //! Deliberately a *file* operation. boot2deb does not write devices, so a block
 //! device is refused by name. A card that is already written is re-personalized by

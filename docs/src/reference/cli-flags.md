@@ -18,7 +18,7 @@ Accepted by every subcommand.
 | --- | --- | --- |
 | `--root` | `<ROOT>` (default `.`) | Config root (the boot2deb repo dir holding devices/, socs/, ...) |
 | `--overlay` | `<OVERLAY>`, repeatable | Out-of-tree overlay directory holding your own devices/, socs/, kernels/, features/, or recipes/ files. Repeatable. Later overlays win, and any overlay wins over the shipped root — a same-named layer is deep-merged last-wins, a new-named one adds a target. Fragments/blobs/overlay trees an overlay ships are resolved along the same path |
-| `--json` |  | Machine-readable output. `list-*`, `resolve`, `doctor`, and the `verify-*` commands print a JSON document. `build` streams NDJSON events (one JSON object per line, tagged by its `event` field, artifacts included) instead of the human rendering. A command with no machine form rejects the flag rather than ignoring it. Errors still go to stderr as text |
+| `--json` |  | Machine-readable output. `list-*`, `resolve`, `doctor`, the `verify-*` commands, `diff`, `size`, `outdated`, `affected` and `why-rebuild` print a JSON document. `build` and `reproduce` stream NDJSON events (one JSON object per line, tagged by its `event` field, artifacts included) instead of the human rendering. A command with no machine form rejects the flag rather than ignoring it. Errors still go to stderr as text |
 | `--quiet`, `-q` |  | Print only what a command produced — artifact paths and errors — and none of its progress. Conflicts with `--verbose`. Ignored under `--json`, where the stream is the record |
 | `--verbose`, `-v` |  | Print every line the build's subprocesses emit (`make`, `git`, `dpkg-buildpackage`) as well as the step boundaries and each stage's own decisions. The default shows the latter only, which keeps a tens-of-minutes compile readable. Reach for this when a stage fails or hangs |
 
@@ -146,7 +146,7 @@ Preflight the host: arch/OS facts, and whether every tool a build needs is prese
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `target` | no | Device/recipe to preflight. Omit to check only the requirements no board can opt out of (user namespaces, the `.deb` packaging tools, the vendored apt trust anchors) — the answerable half before a board is chosen |
+| `target` | no | Device/recipe to preflight. Omit to check only the requirements no board can opt out of (user namespaces, a seccomp filter, the vendored apt trust anchors) — the answerable half before a board is chosen |
 
 | flag | value | what it does |
 | --- | --- | --- |
@@ -235,7 +235,7 @@ Generate the kernel `.config` (base defconfig + fragments via `merge_config.sh`)
 
 ## verify-packages
 
-Ask the archives a build would resolve against whether they contain every package the recipe names, and report the ones they do not. Runs the read half of a resolve: release and indexes, nothing downloaded, no closure computed. One pass therefore answers every name at once, before any build work starts
+Ask the archives a build would resolve against whether they contain every package the recipe names. If they do, also check that every dependency can be met without a conflict. Reads the release files and the package lists, and downloads no package. One pass reports every problem at once, before any build work starts
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -245,7 +245,7 @@ This command takes no flags of its own.
 
 ## verify-image
 
-Hold a finished image artifact to the invariants that are checkable without a board. It checks that the artifact set is present. It checks that the plan document parses, that its digest matches what the provenance records, and that `[[archives]]` is well formed. It checks that the ext4 filesystem is exactly its GPT partition, and that the rootfs partition is marked bootable. It checks that a fitted `--image-size` left the slack it asked for
+Hold a finished image artifact to the invariants that are checkable without a board. It compares the files with the digests in the provenance manifest. It checks the partition table, the boot partition and the bootloader. It checks the root filesystem, its file list and the compiled packages. It checks the free space that a fitted `--image-size` asked for, and the recipe's committed outputs
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -329,8 +329,8 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which holds a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
 | `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`). Default: the recipe/device layout. Lock-independent — it changes only image packaging, not any pinned source, so it is safe to set against an existing lock |
 | `--image-size` | `<IMAGE_SIZE>` | Image-size override (e.g. `4G`, or `fit+20%` to size the image to its contents with a fifth of the rootfs left free). Default: the recipe/device `image_size`. Lock-independent — it changes only image geometry, not any pinned source |
-| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, `snapshot.debian.org` fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
-| `--save-snapshot` |  | After a successful build, capture the current UTC time as a `snapshot.debian.org` timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin` |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
+| `--save-snapshot` |  | After a successful build, capture the current UTC time as a snapshot timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin` |
 | `--save-manifest` |  | After the rootfs stage, commit the solved package manifest beside the lock and record its sha256 in the lock (`[rootfs].manifest_sha256`). That is the reproducibility pin later builds verify a fresh solve against |
 | `--save-outputs` |  | After a whole build, record the sha256 of every output it wrote as this lock's committed outputs, `recipes/<recipe>.outputs`, under this build host's architecture. `verify-image` then holds a later build of the lock to those bytes. Outputs that contain the per-image password are left out |
 | `--allow-manifest-drift` |  | Downgrade a solved-manifest drift from the committed pin to a warning instead of a hard error — for co-development or a knowingly-moved mirror. Re-pin deliberately with `--save-manifest` (which skips the drift check entirely, so combining the two is rejected as contradictory) |
@@ -376,8 +376,8 @@ Rebuild an image from the plan document a previous build published, then judge e
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which holds a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
 | `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`). Default: the recipe/device layout. Lock-independent — it changes only image packaging, not any pinned source, so it is safe to set against an existing lock |
 | `--image-size` | `<IMAGE_SIZE>` | Image-size override (e.g. `4G`, or `fit+20%` to size the image to its contents with a fifth of the rootfs left free). Default: the recipe/device `image_size`. Lock-independent — it changes only image geometry, not any pinned source |
-| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, `snapshot.debian.org` fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
-| `--save-snapshot` |  | After a successful build, capture the current UTC time as a `snapshot.debian.org` timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin` |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
+| `--save-snapshot` |  | After a successful build, capture the current UTC time as a snapshot timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin` |
 | `--save-manifest` |  | After the rootfs stage, commit the solved package manifest beside the lock and record its sha256 in the lock (`[rootfs].manifest_sha256`). That is the reproducibility pin later builds verify a fresh solve against |
 | `--save-outputs` |  | After a whole build, record the sha256 of every output it wrote as this lock's committed outputs, `recipes/<recipe>.outputs`, under this build host's architecture. `verify-image` then holds a later build of the lock to those bytes. Outputs that contain the per-image password are left out |
 | `--allow-manifest-drift` |  | Downgrade a solved-manifest drift from the committed pin to a warning instead of a hard error — for co-development or a knowingly-moved mirror. Re-pin deliberately with `--save-manifest` (which skips the drift check entirely, so combining the two is rejected as contradictory) |
@@ -434,7 +434,7 @@ Break down what an image's package set weighs, from the plan document a build pu
 
 ## outdated
 
-Survey what has moved upstream since the locks were pinned. For each recipe's git source pins, it reports whether a newer release tag exists (and how far behind the pin is), or whether a pinned branch's tip has moved. Read-only — one `git ls-remote` per distinct remote, no fetch and no re-pin. Being behind is not a failure, so this always exits zero. `verify-sources` is the gate, and it answers the different question of whether a pin is still fetchable at all
+Survey what has moved upstream since the locks were pinned. For each recipe's git source pins, it reports whether a newer release tag exists (and how far behind the pin is), or whether a pinned branch's tip has moved. It also looks for newer Rockchip firmware files, packages fetched by URL and .NET SDKs. Read-only: one listing per distinct upstream, no fetch and no re-pin. Being behind is not a failure, so this always exits zero. `verify-sources` is the gate, and it answers the different question of whether a pin is still fetchable at all
 
 | argument | required | what it is |
 | --- | --- | --- |

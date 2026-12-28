@@ -248,7 +248,8 @@ pub struct Lock {
     /// or feature adds one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_debs: Vec<ExtraDeb>,
-    /// `snapshot.debian.org` availability backstop, captured but dormant.
+    /// The moment at which the distribution's snapshot archive has every package a build
+    /// used, once `build --save-snapshot` has captured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotPin>,
 }
@@ -347,6 +348,29 @@ impl Lock {
         if let (Some(next), Some(before)) = (self.rootfs.as_mut(), prev.rootfs.as_ref()) {
             next.source_date_epoch = before.source_date_epoch;
         }
+    }
+
+    /// What a `build` captured in `prev` that this lock, its replacement, does not
+    /// contain: the snapshot timestamp and the committed package manifest's digest.
+    ///
+    /// `update` writes neither, since both describe a build of the pins in the old lock.
+    /// Each item names the flag that captures it again. An operator who pinned a release
+    /// therefore learns that the next build is not held to it.
+    pub fn captures_dropped_from(&self, prev: &Lock) -> Vec<String> {
+        let mut dropped = Vec::new();
+        if let (Some(snapshot), None) = (&prev.snapshot, &self.snapshot) {
+            dropped.push(format!(
+                "snapshot {} (capture one again with `build --save-snapshot`)",
+                snapshot.timestamp
+            ));
+        }
+        let digest = |lock: &Lock| lock.rootfs.as_ref()?.manifest_sha256.clone();
+        if let (Some(_), None) = (digest(prev), digest(self)) {
+            dropped.push(
+                "package manifest (commit one again with `build --save-manifest`)".to_string(),
+            );
+        }
+        dropped
     }
 
     /// Give this lock's kernel the revision that `prev`, the lock it replaces, implies.
@@ -994,7 +1018,7 @@ impl SnapshotMode {
     }
 }
 
-/// A captured `snapshot.debian.org` timestamp and its activation mode.
+/// A captured timestamp in the distribution's snapshot archive, and its activation mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotPin {
@@ -1118,6 +1142,26 @@ mod tests {
     /// (`pins.rs` always emits `snapshot: None`). The committed form must omit the
     /// `[snapshot]` table entirely (`skip_serializing_if`), not write
     /// `snapshot = ` or an empty table, and must round-trip back to `None`.
+    #[test]
+    fn a_re_pin_reports_the_captures_it_drops() {
+        let next = base_lock();
+        let mut prev = base_lock();
+        assert!(next.captures_dropped_from(&prev).is_empty());
+
+        prev.snapshot = Some(SnapshotPin {
+            timestamp: "20260628T083000Z".into(),
+            mode: SnapshotMode::Pin,
+        });
+        prev.rootfs.as_mut().unwrap().manifest_sha256 = Some("e".repeat(64));
+        let dropped = next.captures_dropped_from(&prev);
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert!(dropped[0].contains("20260628T083000Z") && dropped[0].contains("--save-snapshot"));
+        assert!(dropped[1].contains("--save-manifest"));
+
+        // A lock that still has both dropped nothing.
+        assert!(prev.captures_dropped_from(&prev).is_empty());
+    }
+
     fn base_lock() -> Lock {
         Lock {
             kernel: Some(KernelPin {

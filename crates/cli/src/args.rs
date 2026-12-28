@@ -30,10 +30,10 @@ pub(crate) struct Cli {
     #[arg(long = "overlay", global = true)]
     pub(crate) overlay: Vec<PathBuf>,
 
-    /// Machine-readable output. `list-*`, `resolve`, `doctor`, and the `verify-*`
-    /// commands print a JSON document. `build` streams NDJSON events (one JSON object
-    /// per line, tagged by its `event` field, artifacts included) instead of the human
-    /// rendering. A command with no machine form rejects the flag rather than ignoring
+    /// Machine-readable output. `list-*`, `resolve`, `doctor`, the `verify-*` commands,
+    /// `diff`, `size`, `outdated`, `affected` and `why-rebuild` print a JSON document.
+    /// `build` and `reproduce` stream NDJSON events (one JSON object per line, tagged by
+    /// its `event` field, artifacts included) instead of the human rendering. A command with no machine form rejects the flag rather than ignoring
     /// it. Errors still go to stderr as text.
     #[arg(long, global = true)]
     pub(crate) json: bool,
@@ -123,8 +123,8 @@ pub(crate) enum Command {
     /// requirements every board shares. A missing required tool is a non-zero exit.
     Doctor {
         /// Device/recipe to preflight. Omit to check only the requirements no board
-        /// can opt out of (user namespaces, the `.deb` packaging tools, the vendored
-        /// apt trust anchors) — the answerable half before a board is chosen.
+        /// can opt out of (user namespaces, a seccomp filter, the vendored apt
+        /// trust anchors) — the answerable half before a board is chosen.
         target: Option<String>,
         /// Scratch dir the target would build in. Default: `<root>/build/<target>`.
         /// Only the overlay check reads it, and it probes the filesystem that dir
@@ -162,22 +162,21 @@ pub(crate) enum Command {
         args: ConfigArgs,
     },
     /// Ask the archives a build would resolve against whether they contain every
-    /// package the recipe names, and report the ones they do not. Runs the read half
-    /// of a resolve: release and indexes, nothing downloaded, no closure computed.
-    /// One pass therefore answers every name at once, before any build work starts.
+    /// package the recipe names. If they do, also check that every dependency can be met
+    /// without a conflict. Reads the release files and the package lists, and downloads no
+    /// package. One pass reports every problem at once, before any build work starts.
     VerifyPackages {
         /// Recipe whose resolved package set to check (e.g. turing-rk1/forky).
         recipe: String,
     },
     /// Hold a finished image artifact to the invariants that are checkable without a
-    /// board. It checks that the artifact set is present. It checks that the plan
-    /// document parses, that its digest matches what the provenance records, and that
-    /// `[[archives]]` is well formed. It checks that the ext4 filesystem is exactly
-    /// its GPT partition, and that the rootfs partition is marked bootable. It checks
-    /// that a fitted `--image-size` left the slack it asked for.
+    /// board. It compares the files with the digests in the provenance manifest. It
+    /// checks the partition table, the boot partition and the bootloader. It checks the
+    /// root filesystem, its file list and the compiled packages. It checks the free space
+    /// that a fitted `--image-size` asked for, and the recipe's committed outputs.
     ///
-    /// Read-only, no root: only the head of the artifact is decompressed. The
-    /// off-board half of the hardware gate.
+    /// Read-only, and needs no root. A compressed image is decompressed to a temporary
+    /// file in its own directory, which needs the space for it.
     VerifyImage {
         /// Build points whose built images to verify (e.g. turing-rk1/forky). Each is
         /// verified in turn, and one exit status covers them all.
@@ -322,8 +321,9 @@ pub(crate) enum Command {
     },
     /// Survey what has moved upstream since the locks were pinned. For each recipe's
     /// git source pins, it reports whether a newer release tag exists (and how far
-    /// behind the pin is), or whether a pinned branch's tip has moved. Read-only — one
-    /// `git ls-remote` per distinct remote, no fetch and no re-pin. Being behind is
+    /// behind the pin is), or whether a pinned branch's tip has moved. It also looks for
+    /// newer Rockchip firmware files, packages fetched by URL and .NET SDKs. Read-only:
+    /// one listing per distinct upstream, no fetch and no re-pin. Being behind is
     /// not a failure, so this always exits zero. `verify-sources` is the gate, and it
     /// answers the different question of whether a pin is still fetchable at all.
     Outdated {
@@ -644,13 +644,13 @@ pub(crate) struct BuildArgs {
     #[arg(long = "image-size")]
     pub(crate) image_size: Option<String>,
     /// Snapshot activation for the rootfs bootstrap: `off` (live mirror),
-    /// `fallback` (live first, `snapshot.debian.org` fills 404s), `pin` (snapshot
+    /// `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot
     /// only, fully deterministic). Default: the lock's captured mode (off if none).
     /// `fallback`/`pin` need a captured snapshot (`--save-snapshot`).
     #[arg(long, value_parser = parse_snapshot_mode)]
     pub(crate) snapshot: Option<SnapshotMode>,
     /// After a successful build, capture the current UTC time as a
-    /// `snapshot.debian.org` timestamp into the lock (dormant, `mode = off`). The
+    /// snapshot timestamp into the lock (dormant, `mode = off`). The
     /// solved versions then stay fetchable after they rotate off the live mirror. A later
     /// build activates it with `--snapshot fallback|pin`.
     #[arg(long)]
@@ -775,7 +775,7 @@ impl From<ShellStageArg> for boot2deb_engine::shell::ShellStage {
 /// A subset of [`BuildArgs`], and deliberately only the flags that decide *which tree*
 /// is entered. Those are the work dir it lives under, and the feature selection that
 /// picks the lock. They also include the snapshot activation and mirror list its key
-/// covers, and the one layer input (`--build-libmali`) that changes what is staged
+/// covers, and the one layer input (`--userspace`) that changes what is staged
 /// over it. A flag that only changes what a build *produces* has nothing to say to a
 /// session.
 #[derive(Args)]

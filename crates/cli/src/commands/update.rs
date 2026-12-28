@@ -398,6 +398,12 @@ pub(crate) fn run(
     for bump in &bumps {
         println!("  bumped   {bump} (config constraint)");
     }
+    // A release's snapshot and package manifest describe the lock just replaced, so the
+    // new one has neither. Said here because the next build would otherwise quietly
+    // return to the live mirror.
+    for capture in prev.iter().flat_map(|p| lock.captures_dropped_from(p)) {
+        println!("  dropped  {capture}");
+    }
     // Only the pins this build actually has are printed. A row for an absent one
     // would claim a dependency the lock deliberately does not record.
     match (&lock.kernel, build.image.as_ref().map(|i| &i.kernel)) {

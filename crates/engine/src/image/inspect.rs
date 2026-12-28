@@ -58,8 +58,9 @@ const MBR_ACTIVE: u64 = 0x80;
 ///
 /// A raw `.img` is read where it is. A `.img.xz` or `.img.gz` cannot seek, so it is
 /// decompressed into a sparse temporary file in the scratch directory the caller names.
-/// The file is removed when this is dropped, and stays proportional to the image's data
-/// rather than its length.
+/// The file has no name there, so the kernel frees its space when this is dropped and
+/// also when the process is killed. It stays proportional to the image's data rather
+/// than its length.
 pub struct RawImage {
     /// The open image bytes: the artifact itself, or the decompressed temporary file.
     file: File,
@@ -67,8 +68,6 @@ pub struct RawImage {
     len: u64,
     /// The artifact this was opened from, for messages.
     artifact: PathBuf,
-    /// The decompressed temporary file, kept alive for as long as `file` is read.
-    _temp: Option<tempfile::NamedTempFile>,
 }
 
 impl RawImage {
@@ -81,19 +80,14 @@ impl RawImage {
     /// image artifact by name.
     pub fn open(artifact: &Path, scratch: &Path) -> Result<Self, EngineError> {
         use crate::press::write::Container;
-        let (file, temp) = if Container::of(artifact)? == Container::Raw {
-            (
-                File::open(artifact).map_err(|s| EngineError::io(artifact, s))?,
-                None,
-            )
+        let file = if Container::of(artifact)? == Container::Raw {
+            File::open(artifact).map_err(|s| EngineError::io(artifact, s))?
         } else {
-            let mut temp = tempfile::Builder::new()
-                .prefix(".boot2deb-verify-")
-                .tempfile_in(scratch)
-                .map_err(|s| EngineError::io(scratch, s))?;
-            decompress_sparse(artifact, temp.as_file_mut())?;
-            let file = temp.reopen().map_err(|s| EngineError::io(temp.path(), s))?;
-            (file, Some(temp))
+            let mut temp =
+                tempfile::tempfile_in(scratch).map_err(|s| EngineError::io(scratch, s))?;
+            decompress_sparse(artifact, &mut temp)?;
+            temp.rewind().map_err(|s| EngineError::io(scratch, s))?;
+            temp
         };
         let len = file
             .metadata()
@@ -103,7 +97,6 @@ impl RawImage {
             file,
             len,
             artifact: artifact.to_path_buf(),
-            _temp: temp,
         })
     }
 
@@ -505,6 +498,33 @@ fn decompress_sparse(artifact: &Path, out: &mut File) -> Result<(), EngineError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compressed artifact reads back whole, and its decompressed copy has no name in
+    /// the scratch directory, so a killed run leaves nothing there to clean up.
+    #[test]
+    fn a_decompressed_image_leaves_no_file_in_the_scratch_directory() {
+        use std::io::Write;
+        let artifacts = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut raw = vec![0u8; 3 << 20];
+        raw[..4].copy_from_slice(b"head");
+        raw[(2 << 20)..(2 << 20) + 4].copy_from_slice(b"tail");
+        let path = artifacts.path().join("small.img.gz");
+        let mut encoder = flate2::write::GzEncoder::new(
+            File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        encoder.write_all(&raw).unwrap();
+        encoder.finish().unwrap();
+
+        let image = RawImage::open(&path, scratch.path()).unwrap();
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        assert_eq!(image.len(), raw.len() as u64);
+        assert_eq!(
+            image.sha256_at(0, image.len()).unwrap(),
+            crate::blobs::sha256_hex(&raw)
+        );
+    }
 
     /// The reader, against a real shipped artifact: the filesystem fills its partition,
     /// and the free-block count is a plausible fraction of it.
