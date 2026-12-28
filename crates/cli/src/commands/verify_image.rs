@@ -48,15 +48,22 @@
 //!     placed**. Each is read at its offset and compared with the digest the stage
 //!     recorded for the file it consumed. A split build's boot image is checked against
 //!     the same record.
-//! 12. **The rootfs contains exactly the files its manifest lists.** The rootfs partition
+//! 12. **The seed partition is one the board finds and reads.** It has the label or the
+//!     type the first-boot script looks for, and a FAT12 volume labeled `B2D-SEED` that
+//!     scans clean and contains `seed.txt`.
+//! 13. Under `depthcharge`, **the first kernel slot contains a kernel that boots this
+//!     image**. Its signatures verify and its command line roots on this disk. Every slot
+//!     has the place, type and attributes the firmware selects it by, and the spare ones
+//!     are empty.
+//! 14. **The rootfs contains exactly the files its manifest lists.** The rootfs partition
 //!     is walked where it sits and compared with the `<stem>.rootfs.uapi16` the build
 //!     wrote from the same filesystem, every field of every path.
-//! 13. Where the recipe has a committed outputs record (`recipes/<recipe>.outputs`),
+//! 15. Where the recipe has a committed outputs record (`recipes/<recipe>.outputs`),
 //!     **the artifact directory has every file it lists for this build host, byte for
 //!     byte.** The files are hashed where they sit, so the check covers what would
 //!     ship, whichever run wrote it. A record with no entry for this host passes, saying
 //!     so, since another host's compilers make other bytes.
-//! 14. Where the build compiles anything, **every `.deb` it recorded as
+//! 16. Where the build compiles anything, **every `.deb` it recorded as
 //!     local-repository input follows the package rules**
 //!     ([`boot2deb_core::debcheck`]). That is the check that accepted each package,
 //!     run again on the bytes in the artifact directory.
@@ -90,6 +97,15 @@ struct Check {
     detail: String,
     /// Whether the invariant is met.
     ok: bool,
+}
+
+/// A check whose whole outcome is `found`: what it found, or why it failed.
+fn fact(what: &'static str, found: Result<String, String>) -> Check {
+    Check {
+        what,
+        ok: found.is_ok(),
+        detail: found.unwrap_or_else(|why| why),
+    }
 }
 
 /// What verifying one point came to: the image read, and every invariant checked.
@@ -640,7 +656,30 @@ fn verify_point(
         }
     }
 
-    // 12. The files in the rootfs are the files its manifest lists, down to every
+    // 12. The seed partition, as the board finds it and reads it.
+    let seed = table
+        .as_ref()
+        .map_err(|e| e.to_string())
+        .and_then(|t| inspect::check_seed(&raw, t, &ids).map_err(|e| e.to_string()));
+    checks.push(fact("seed partition", seed));
+
+    // 13. The kernel slots, on a board whose firmware boots them. Each is found by the GUID
+    //     the image's identity gives it.
+    if matches!(
+        build.boot,
+        boot2deb_core::model::ResolvedBoot::Depthcharge(_)
+    ) {
+        let slots = table
+            .as_ref()
+            .map_err(|e| e.to_string())
+            .and_then(|t| {
+                inspect::check_kernel_slots(&raw, t, ib, &identity).map_err(|e| e.to_string())
+            })
+            .and_then(|found| found.ok_or_else(|| "the geometry has no kernel slot".into()));
+        checks.push(fact("kernel slots", slots));
+    }
+
+    // 14. The files in the rootfs are the files its manifest lists, down to every
     //     field. The manifest was written from this filesystem before it was placed, so
     //     any difference is a defect in the placement or the record, and nothing is set
     //     aside.
@@ -702,7 +741,7 @@ fn verify_point(
     );
     drop(raw);
 
-    // 13. The bytes a build of this lock wrote before, where the recipe records them.
+    // 15. The bytes a build of this lock wrote before, where the recipe records them.
     let committed_path = root.outputs_path(reference.as_str())?;
     if committed_path.is_file() {
         let committed = boot2deb_core::outputs::CommittedOutputs::from_toml_str(
@@ -714,7 +753,7 @@ fn verify_point(
         checks.push(committed_check(&committed, host, &found));
     }
 
-    // 14. Every package the rootfs stage took into its local repository follows the
+    // 16. Every package the rootfs stage took into its local repository follows the
     //     package rules: the same check that accepted it, run again on the bytes that
     //     are there now, each compared first with the digest the rootfs stage recorded. A
     //     build that compiles nothing took no package, and its every package came from
