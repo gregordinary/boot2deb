@@ -3,12 +3,19 @@
 # written by `boot2deb press --deb`): dpkg -i over the whole set, alphabetical.
 #
 # Tolerant like the seed hook: every failure logs and exits 0, because a board
-# that does not come up is worse than a board missing a package. The honest
-# caveat: dpkg -i resolves nothing — a dependency not already in the image
-# leaves the package unconfigured until `apt-get -f install` can run, which
-# needs network the board may not have yet on its first boot. The staged files
-# are kept either way, so `dpkg -i /var/lib/boot2deb/firstboot-debs/*.deb` by
-# hand is always a valid retry.
+# that does not come up is worse than a board missing a package. dpkg -i resolves
+# nothing, so a dependency that is not already in the image leaves the package
+# unconfigured. apt then fetches it if the network is up, which it might not be yet
+# on the first boot.
+#
+# apt runs with --no-remove. The image ships no package lists, and against an empty
+# list the one repair `apt-get -f install` can offer is to remove the staged package.
+# So the lists are fetched first, and a repair that needs a removal is refused.
+# Neither tool's exit status says what became of each package: success is reported
+# only when dpkg records every staged package as installed at the staged version.
+#
+# The staged files are kept either way, so the commands the failure message prints
+# can be run at any time.
 
 dir=/var/lib/boot2deb/firstboot-debs
 [ -d "$dir" ] || exit 0
@@ -16,25 +23,66 @@ set -- "$dir"/*.deb
 [ -e "$1" ] || exit 0
 
 export DEBIAN_FRONTEND=noninteractive
-if dpkg -i -- "$@"; then
+
+# This hook runs inside boot2deb-firstboot.service, which ssh.service and
+# multi-user.target are ordered after. A package script that restarts sshd, or starts
+# any service ordered after one of those, would wait for this unit to finish while
+# this unit waits for the script. Package scripts therefore find a `systemctl` that
+# queues each job without waiting for it, and systemd runs the queued jobs when this
+# unit is done.
+real_systemctl=$(command -v systemctl) || real_systemctl=''
+shim=''
+if [ -n "$real_systemctl" ]; then
+    if ! shim=$(mktemp -d); then
+        echo "boot2deb debs: no scratch directory; not installing the staged package(s)" >&2
+        exit 0
+    fi
+    trap 'rm -rf "$shim"' EXIT
+    printf '#!/bin/sh\nexec %s --no-block "$@"\n' "$real_systemctl" > "$shim/systemctl"
+    chmod 755 "$shim" "$shim/systemctl"
+    PATH="$shim:$PATH"
+    export PATH
+fi
+
+# Log each staged package that dpkg does not record as installed at the staged
+# version. Succeeds when there is none.
+all_installed() {
+    missing=0
+    for deb do
+        if ! want=$(dpkg-deb --show --showformat='${Package}:${Architecture} ${Version}' "$deb"); then
+            echo "boot2deb debs: ${deb##*/} cannot be read as a package" >&2
+            missing=$((missing + 1))
+            continue
+        fi
+        have=$(dpkg-query --show --showformat='${db:Status-Status} ${Version}' "${want%% *}" 2>/dev/null)
+        if [ "$have" != "installed ${want#* }" ]; then
+            echo "boot2deb debs: ${want%%:*} is not installed (dpkg says: ${have:-nothing})" >&2
+            missing=$((missing + 1))
+        fi
+    done
+    [ "$missing" -eq 0 ]
+}
+
+if dpkg -i -- "$@" && all_installed "$@"; then
     echo "boot2deb debs: installed $# staged package(s)"
     exit 0
 fi
 
-# dpkg left something unconfigured — almost always missing dependencies. Fetch
-# them only if the network is already reachable (the seed hook has run, but a
-# Wi-Fi association may still be seconds away); otherwise say what to run. The
-# probe resolves the archive host the image's own apt sources name, which is the
-# first server `apt-get` would reach.
+# Almost always missing dependencies. Fetch them only if the network is already
+# reachable (the seed hook has run, but a Wi-Fi association may still be seconds
+# away). The probe resolves the archive host the image's own apt sources name, which
+# is the first server `apt-get` would reach. DPkg::Path is emptied so that apt leaves
+# PATH, and the systemctl above, as they are.
+retry="apt-get update && apt-get -f install --no-remove"
 archive=$(sed -n 's|^URIs:[[:space:]]*[a-z]*://\([^/[:space:]]*\).*|\1|p' \
     /etc/apt/sources.list.d/*.sources 2>/dev/null | head -n1)
-if [ -n "$archive" ] && timeout 10 getent hosts "$archive" >/dev/null 2>&1; then
-    if apt-get -f install -y; then
-        echo "boot2deb debs: dependencies fetched; staged package(s) configured"
-        exit 0
-    fi
-    echo "boot2deb debs: apt-get -f install failed; run it by hand once the network is up" >&2
+if [ -z "$archive" ] || ! timeout 10 getent hosts "$archive" >/dev/null 2>&1; then
+    echo "boot2deb debs: dependencies missing and no network yet. Once online, run as root: $retry" >&2
+elif apt-get update && apt-get -o DPkg::Path= -f install -y --no-remove && all_installed "$@"; then
+    echo "boot2deb debs: dependencies fetched; $# staged package(s) installed"
+    exit 0
 else
-    echo "boot2deb debs: dependencies missing and no network yet; run 'apt-get -f install' once online" >&2
+    echo "boot2deb debs: could not finish installing the staged package(s). To try again, run as root: $retry" >&2
 fi
+echo "boot2deb debs: the package files are still in $dir" >&2
 exit 0

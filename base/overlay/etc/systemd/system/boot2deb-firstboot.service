@@ -6,7 +6,9 @@ ConditionPathExists=!/var/lib/boot2deb/first-boot.done
 After=local-fs.target
 Requires=local-fs.target
 # Host keys must exist before sshd validates its config, whether ssh.service starts
-# at boot or on the first connection to ssh.socket.
+# at boot or on the first connection to ssh.socket. ssh.service, and anything ordered
+# after multi-user.target, therefore waits for this unit: a first-boot hook that starts
+# or restarts a service has to do it with `systemctl --no-block`, or both wait forever.
 Before=ssh.service
 
 [Service]
