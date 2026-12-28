@@ -17,3 +17,6 @@ image_size = "2G"
 [support]
 status = "expected"
 date   = "2026-07-20"
+caveats = [
+  "Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.",
+]

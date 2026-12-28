@@ -60,9 +60,10 @@ check = "sound-card"
 name  = "VEYRON-I2S"
 
 # --- The board profile ---------------------------------------------------------
-# `speedy` is the *stock* depthcharge profile, and it is the default deliberately: a
-# stock-profile image boots on stock firmware AND on a unit running libreboot, while
-# the reverse is not true.
+# `speedy` is the *stock* depthcharge profile, and it is the default deliberately. A
+# stock-profile image is within the limits of the stock firmware AND boots on a unit
+# running libreboot, while a libreboot image is too large for stock firmware. It is
+# tested on libreboot only. The stock firmware is untested.
 #
 # `speedy-libreboot` is the profile for a unit running libreboot: real FIT ramdisks
 # instead of an initramfs address patched into every DTB, and a 32 MiB firmware buffer

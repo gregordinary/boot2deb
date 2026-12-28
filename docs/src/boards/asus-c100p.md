@@ -162,8 +162,8 @@ The images build, but nobody has booted one on a C100P yet. Both recipes are `ex
 the [support matrix](../reference/support-matrix.md).
 
 There's good reason to expect them to work. The kernel, boot method, initramfs and packages
-are the same as in the C201's image, which does boot. What's untested is this laptop's
-device tree, its firmware and its `minnie` board profile. Unlike the C201, there's no
+are the same as in the C201's image, which boots on a C201 with libreboot. What's untested is
+this laptop's device tree, its original ChromeOS firmware and its `minnie` board profile. Unlike the C201, there's no
 libreboot version of that profile, so these images are for the original firmware.
 
 Apart from the touchscreen and the battery gauge, the kernel has a driver for all of the

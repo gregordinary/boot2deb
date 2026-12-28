@@ -358,7 +358,8 @@ packed.
 The profile describes the firmware a unit runs, not the model. An ASUS C201 has one profile with
 its original firmware and another with libreboot. The device sets a default and the profiles it
 supports, and a recipe selects one with `board`. An image for the original firmware also boots
-on libreboot, but not the other way around, so the original is the default.
+on libreboot, but not the other way around, so the original is the default. Only
+libreboot has been tested.
 
 A profile with a higher limit needs larger kernel partitions. A device sets both together, as in
 `devices/asus-c201-libreboot.toml`:

@@ -2,12 +2,12 @@
 
 The ASUS Chromebook C201 (also sold as the C201PA) is an 11.6" laptop with a Rockchip
 **RK3288**. ChromeOS calls it `google,veyron-speedy`. boot2deb builds Debian images for it,
-whether it has its original firmware or libreboot.
+whether it has its original firmware or libreboot. They've only been tested on libreboot.
 
 ## Recipes
 
-If you're not sure which one to use, build `asus-c201/forky`. It works on either firmware,
-and it's the one that's been tested on a real C201.
+If you're not sure which one to use, build `asus-c201/forky`. It's made for either firmware,
+and it's the one that's been tested on a real C201, with libreboot.
 
 | Recipe | Kernel | Status |
 | --- | --- | --- |
@@ -343,7 +343,7 @@ initramfs have to fit in that space together:
 | Kernel slot | 16 MiB | 32 MiB |
 | Initramfs | xz, without the display driver | zstd, with the display driver |
 | Root filesystem starts at | 44 MiB | 76 MiB |
-| Boots on | original firmware and libreboot | libreboot only |
+| Made for | original firmware (untested) and libreboot | libreboot only |
 
 xz makes the smallest initramfs but is slow to unpack. With twice the space, the libreboot
 images can use zstd, which is much faster.

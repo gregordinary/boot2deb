@@ -179,8 +179,8 @@ This doesn't change the firmware's screens, which always use their own layout. S
 
 The images build, but nobody has booted one on a Chromebit yet. Both recipes are `expected`
 in the [support matrix](../reference/support-matrix.md). The kernel, boot method, initramfs
-and packages are the same as in the C201's image, which does boot. What's untested is the
-Chromebit's own firmware and its device tree.
+and packages are the same as in the C201's image, which boots on a C201 with libreboot. What's
+untested is the Chromebit's own firmware and its device tree.
 
 Other people have reported two problems with this board, using other images:
 

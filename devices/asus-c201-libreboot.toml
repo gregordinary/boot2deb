@@ -19,7 +19,7 @@
 # two at 16), and an image that boots ONLY on a libreboot unit. depthcharge-tools sets
 # hwid-match = None on this profile, so a running depthchargectl on a libreboot unit
 # resolves to the plain `speedy` profile and applies the stock constraints — which is
-# why asus-c201 is the default and boots on either firmware.
+# why asus-c201 is the default and is built for either firmware.
 extends     = "asus-c201"
 description = "ASUS Chromebook C201 running libreboot (RK3288, google,veyron-speedy)"
 

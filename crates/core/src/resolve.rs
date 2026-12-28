@@ -6345,12 +6345,18 @@ mod tests {
     fn caveats_join_silicon_then_board_then_build_point() {
         let root = repo_root();
         // A libre C201: the SoC states an HDMI limit, the board a display-controller
-        // one, and the recipe the radio that linux-libre puts out of reach.
+        // one, and the recipe both the firmware it is untested on and the radio that
+        // linux-libre cannot use.
         let build = resolve_recipe(&root, "asus-c201/libre-forky", &Overrides::default()).unwrap();
         let scopes: Vec<CaveatScope> = build.caveats.iter().map(|c| c.scope).collect();
         assert_eq!(
             scopes,
-            [CaveatScope::Soc, CaveatScope::Device, CaveatScope::Recipe],
+            [
+                CaveatScope::Soc,
+                CaveatScope::Device,
+                CaveatScope::Recipe,
+                CaveatScope::Recipe
+            ],
             "{:#?}",
             build.caveats
         );
@@ -6365,24 +6371,18 @@ mod tests {
         // board picks it up.
         let sibling =
             resolve_recipe(&root, "asus-c201/mainline-forky", &Overrides::default()).unwrap();
-        assert!(
-            sibling
-                .caveats
-                .iter()
-                .all(|c| c.scope != CaveatScope::Recipe),
-            "{:#?}",
-            sibling.caveats
-        );
+        let radio = |b: &ResolvedBuild| b.caveats.iter().any(|c| c.text.contains("BCM4354"));
+        assert!(radio(&build), "{:#?}", build.caveats);
+        assert!(!radio(&sibling), "{:#?}", sibling.caveats);
         // ...while the hardware's are kept unchanged, because they are the board's.
-        assert_eq!(
-            sibling.caveats.iter().map(|c| &c.text).collect::<Vec<_>>(),
-            build
-                .caveats
+        let hardware = |b: &ResolvedBuild| {
+            b.caveats
                 .iter()
                 .filter(|c| c.scope != CaveatScope::Recipe)
-                .map(|c| &c.text)
+                .map(|c| c.text.clone())
                 .collect::<Vec<_>>()
-        );
+        };
+        assert_eq!(hardware(&sibling), hardware(&build));
     }
 }
 

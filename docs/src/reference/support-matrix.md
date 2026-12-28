@@ -151,9 +151,22 @@ that cannot be checked from the running system.
 
 - The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.
 
+### `asus-c201/forky`
+
+- Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.
+
 ### `asus-c201/libre-forky`
 
+- Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.
 - The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.
+
+### `asus-c201/mainline-forky`
+
+- Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.
+
+### `asus-c201/trixie`
+
+- Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.
 
 ### `h96-max-m9/media-accel`
 

@@ -1,8 +1,8 @@
 # recipes/asus-c201/libre-forky.toml — the C201 on GNU Linux-libre, with no nonfree
 # firmware in the image.
 #
-# The stock-firmware half of the pair: this image boots on a unit whose SPI flash
-# still holds the ChromeOS firmware, and on a libreboot one too (the `speedy` board
+# The stock-firmware half of the pair: this image is built for a unit whose SPI flash
+# still contains the ChromeOS firmware, and for a libreboot one too (the `speedy` board
 # profile is valid on both). Reach for asus-c201-libreboot/libre-forky when the
 # firmware has been replaced and the wider kernel slot is worth having.
 #
@@ -38,5 +38,6 @@ image_size = "2G"
 status = "expected"
 date   = "2026-12-21"
 caveats = [
+  "Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.",
   "The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.",
 ]
