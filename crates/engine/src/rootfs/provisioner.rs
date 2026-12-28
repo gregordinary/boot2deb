@@ -2046,7 +2046,7 @@ mod tests {
     #[test]
     fn the_customize_env_contains_the_resolved_account_policy() {
         const ED25519: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9dY/aLK4WVQ5c4tYlYCkkC1J3Ry+d0nc3TgtDe operator@workstation";
-        const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EA laptop";
+        const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAEQDBwsPExcbHyMnKy8zNzs/Q laptop";
 
         // The shipped default: a prompting sudo, and nobody authorized by key. sudo
         // takes the *last* matching rule, so a stray NOPASSWD beside it would not be
