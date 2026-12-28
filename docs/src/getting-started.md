@@ -162,7 +162,8 @@ hardware video packages, and `asus-c201/forky` doesn't compile anything.
 
 The build takes its source versions from the recipe's lock and never looks for newer ones.
 If the recipe uses patches, the build fetches them too, at the commit in the lock. If
-there's a `../patches` checkout beside the repository, it uses that instead.
+there's a `../patches` checkout beside the repository, it uses that instead. You only need
+[that checkout](reference/cli.md#the-patches-checkout) to run `boot2deb update`.
 
 Two options are useful when you build again:
 

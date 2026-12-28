@@ -390,7 +390,7 @@ contains the [settings for one unit](../press.md#personalizing-each-unit).
 | --- | --- | --- |
 | `rockchip-rkbin`, `extlinux` | GPT | Seed, root |
 | `rockchip-rkbin`, `efi` | GPT | Seed, EFI system partition, root |
-| `depthcharge` | GPT | The two kernel partitions and the seed, then root |
+| `depthcharge` | GPT | Seed, the two kernel partitions, root |
 | `rpi-firmware` | MBR | Boot volume, seed, root |
 
 u-boot looks for a partition with the "legacy BIOS bootable" attribute. The build sets it on the

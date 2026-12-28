@@ -4,7 +4,7 @@ If you change any of these, a script checks your writing, and CI fails if it fin
 
 - This book
 - The README
-- The doc comment on a public item in `core`, `engine` or the CLI
+- The doc comment on a public item in `core`, `engine`, `cros-kpart` or the CLI
 - A flag description in `crates/cli/src/args.rs`
 - A `caveats` or `description` value in the config
 

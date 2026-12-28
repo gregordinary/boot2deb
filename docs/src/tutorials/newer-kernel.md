@@ -34,7 +34,9 @@ Keep a copy of the old lock, so you can compare it afterwards:
 cp recipes/turing-rk1/forky.lock /tmp/old.lock
 ```
 
-Then re-pin, check and build:
+`update` pins the patches from
+[your clone of the patches repository](../reference/cli.md#the-patches-checkout), so make one if
+you don't have it yet. Then re-pin, check and build:
 
 ```sh
 # 1. Write the new version to the lock.

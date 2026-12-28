@@ -127,7 +127,7 @@ loader's files up to date after a kernel upgrade are in `loaders/<loader>/overla
 
 #### The file name
 
-Name the file with letters, digits and dashes, up to 64 characters. The name has to work as a
+Name the file with letters, digits and dashes, up to 63 characters. The name has to work as a
 host name, so use `my-board` and not `my_board`. `new-device` accepts only lowercase. See
 [Value checks](../reference/config-model.md#value-checks).
 

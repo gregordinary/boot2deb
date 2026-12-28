@@ -21,6 +21,11 @@ boot2deb build turing-rk1/jellyfin-forky
 Flash it like any other [Turing RK1](boards/turing-rk1.md) image. When the board is up, open
 `http://<board>:8096` to set up Jellyfin. Hardware encoding is already on.
 
+> [!CAUTION]
+> Set it up right away. The server starts by itself on port 8096 of every network the board is
+> on. Until setup is finished, whoever opens that page first becomes the administrator.
+> Keep the board off any network you don't trust until you've done it.
+
 > [!NOTE]
 > Leave **Playback > Transcoding > Enable hardware decoding for** empty. The stock server
 > can't use this board's decoders. If you tick a codec, the video is still decoded on the CPU,
@@ -102,6 +107,8 @@ boot2deb outdated turing-rk1/jellyfin-forky   # what's new upstream
 boot2deb update   turing-rk1/jellyfin-forky
 boot2deb build    turing-rk1/jellyfin-forky
 ```
+
+`update` needs [a clone of the patches repository](reference/cli.md#the-patches-checkout).
 
 To see which version of Jellyfin an image has, look in the `<recipe>.pkgs.lock` file beside
 it. Each build installs the newest one.

@@ -167,6 +167,9 @@ boot2deb update turing-rk1/forky --feature media-accel-rockchip --feature jellyf
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin
 ```
 
+`update` needs [a clone of the patches repository](https://gregordinary.github.io/boot2deb/reference/cli.html#the-patches-checkout)
+beside this one.
+
 Your list replaces any features the recipe already has. Each combination gets its own lock,
 so the original recipe doesn't change.
 

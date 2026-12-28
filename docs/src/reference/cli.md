@@ -198,6 +198,24 @@ Each pin moves by its own rule:
 | A bare commit | Keeps it. Only a flag moves it |
 | Patches | Pins the current commit of your `patches` checkout |
 
+### The patches checkout
+
+For a recipe with patches, `update` needs your own clone of the `patches` repository, because it
+pins the commit that the clone is on. It looks beside the `boot2deb` directory, so make the
+clone there:
+
+```sh
+git clone https://github.com/gregordinary/patches.git ../patches
+```
+
+To get newer patches later, run `git -C ../patches pull` before `update`. If your clone is
+somewhere else, pass `--patches-path`.
+
+`build` and the `verify-` commands don't need a clone. Without one, they download the patches at
+the pinned commit.
+
+### Other versions and features
+
 Flags such as `--uboot-ref` pin another version of one source. `--feature` pins a
 [feature selection](config-model.md#feature-selections), which has a lock of its own:
 

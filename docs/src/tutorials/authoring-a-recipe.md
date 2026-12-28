@@ -170,7 +170,9 @@ boot2deb verify-config <recipe>
 boot2deb build <recipe>
 ```
 
-If the recipe installs Debian's kernel, skip steps 4 and 5.
+If the recipe has patches, step 3 needs
+[a clone of the patches repository](../reference/cli.md#the-patches-checkout). If it installs
+Debian's kernel, skip steps 4 and 5.
 
 `update` writes `<leaf>.lock` beside the recipe. **Commit the lock.** `build` takes its pins
 from that file and doesn't look anything up, so anyone with the lock builds from the same

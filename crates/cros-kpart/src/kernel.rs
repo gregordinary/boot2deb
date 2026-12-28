@@ -120,10 +120,10 @@ fn sha256_modulus_bits(algorithm: u64) -> Option<usize> {
 /// The signatures are checked against the data key inside the partition. That proves the
 /// contents are intact and were signed with that key. It does not prove that a given
 /// board's firmware trusts the key.
-// Every range is an absolute byte range of the partition, checked to lie inside it, so
-// nothing after `parse` indexes out of bounds.
 #[derive(Clone)]
 pub struct KernelPartition {
+    // Every range is an absolute byte range of the partition, checked to lie inside it, so
+    // nothing after `parse` indexes out of bounds.
     /// The whole partition image, as written to a kernel slot.
     bytes: Vec<u8>,
     /// The vboot algorithm the keyblock's data key declares.

@@ -75,6 +75,9 @@ boot2deb update turing-rk1/forky --feature media-accel-rockchip --feature jellyf
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin
 ```
 
+If a recipe or feature has patches, `update` needs
+[a clone of the patches repository](../reference/cli.md#the-patches-checkout).
+
 A variant has its own lock, package manifest, work directory and image name, so it never
 overwrites the recipe's files. Before you use one, note that:
 

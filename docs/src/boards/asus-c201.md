@@ -105,8 +105,11 @@ The laptop has no serial console, but how it fails tells you something:
 - **It never restarts.** The kernel failed or hung before it reached the initramfs.
 
 If it restarts, check the card on another computer. If the initramfs gave up, it leaves
-a report in `BOOT2DEB-PANIC.txt` on each ext4 partition it can write to. The report has the
-kernel log and the stack of every stalled task.
+a report in `BOOT2DEB-PANIC.txt` on each ext4 partition of the disk you booted from. The
+report has the kernel log and the stack of every stalled task. The four reports before it are
+kept as `BOOT2DEB-PANIC.1.txt` to `.4.txt`, and older ones are deleted.
+
+If there's no report, the initramfs couldn't find that disk, or couldn't write to it.
 
 ## First boot
 
@@ -277,7 +280,7 @@ The libre kernel changes the rest of the image too:
 
 - Debian's `firmware-brcm80211` package is left out, and so are the two Broadcom files that
   boot2deb adds to the other images.
-- `/etc/apt/sources.list` only lists `main`, so you can't install nonfree firmware by
+- `/etc/apt/sources.list.d/debian.sources` only lists `main`, so you can't install nonfree firmware by
   accident.
 
 To check that it's in effect, run `boot2deb resolve asus-c201/libre-forky` and look for the
@@ -359,13 +362,14 @@ from other boards' images.
 
 The C201 has no u-boot or GRUB. Its firmware is coreboot and depthcharge, in a chip on the
 board. The firmware looks through a disk's partition table for ChromeOS kernel partitions,
-then loads a signed kernel from the best one. The image has three partitions:
+then loads a signed kernel from the best one. The image has four partitions:
 
 | # | Partition | Contents |
 | --- | --- | --- |
-| 1 | `KERN-A`, 16 MiB at 12 MiB | the signed kernel |
-| 2 | `KERN-B`, 16 MiB at 28 MiB | empty, with priority 0, for the first kernel upgrade |
-| 3 | Root filesystem, ext4 at 44 MiB | everything else. It grows on the first boot |
+| 1 | Seed, 1 MiB at 11 MiB | the [settings for this unit](../press.md#personalizing-each-unit) |
+| 2 | `KERN-A`, 16 MiB at 12 MiB | the signed kernel |
+| 3 | `KERN-B`, 16 MiB at 28 MiB | empty, with priority 0, for the first kernel upgrade |
+| 4 | Root filesystem, ext4 at 44 MiB | everything else. It grows on the first boot |
 
 The empty slot makes upgrades safe. `apt` writes a new kernel to the slot you're *not*
 running from. If the new kernel doesn't boot, the firmware goes back to the old one by

@@ -24,7 +24,8 @@ builds a mainline Debian image for it, with an unpatched `v7.4` kernel and u-boo
 | --- | --- | --- |
 | `radxa-zero-3e/forky` | Whole-disk Debian forky image | experimental |
 
-It's a minimal image: Debian's standard userland, with no features added.
+It's a minimal image: Debian's [base system](../reference/base-image.md), with no features
+added.
 
 ```sh
 boot2deb build radxa-zero-3e/forky
