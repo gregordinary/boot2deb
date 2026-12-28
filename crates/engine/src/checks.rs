@@ -52,7 +52,7 @@ use ferroday_cage::provision::debian::foreign_interpreter;
 pub struct Check {
     /// Human name of the requirement (a tool name or a capability).
     pub name: String,
-    /// What the build needs it for, with a plan section reference.
+    /// What the build needs it for.
     pub purpose: &'static str,
     /// A hard requirement (`true`) vs. a fallback-only convenience (`false`).
     /// A missing required check fails preflight, and a missing fallback is a note.
@@ -605,7 +605,7 @@ fn nearest_existing(path: &Path) -> Option<PathBuf> {
 /// `arch`, reported with the interpreter it will actually run.
 ///
 /// Reads the registration through
-/// [`foreign_interpreter`](ferroday_cage::provision::debian::foreign_interpreter) — the
+/// [`foreign_interpreter`] — the
 /// same reader [`HostToolchain`](crate::toolchain::HostToolchain) identifies the
 /// interpreter from, and the same one the rootfs provisioner's own preflight uses. One
 /// reader of one `/proc` file, so what `doctor` reports, what a build folds into its
@@ -758,13 +758,11 @@ mod tests {
 
     /// The user-namespace remedy is a diagnosis, not a list of guesses.
     ///
-    /// It used to be a constant naming three sysctls and `usermod --add-subuids`. On a
-    /// Debian host with a perfectly good `/etc/subuid` allocation but no `uidmap`
-    /// package, every one of those four was already correct and the one missing thing
-    /// went unnamed — so the operator fixed nothing and the check still failed. The
-    /// text must now come from whichever classifier recognizes the host, and this
-    /// asserts the two ends of that: a host that *can* map says so and does not block,
-    /// and a host that cannot gets a non-empty explanation rather than a blank line.
+    /// A host can lack one thing out of several, such as the `uidmap` package beside a
+    /// good `/etc/subuid` allocation, and a fixed list would send the operator to the
+    /// others. The text comes from whichever classifier recognizes the host. This asserts
+    /// the two ends of that: a host that *can* map says so and does not block, and a host
+    /// that cannot gets a non-empty explanation rather than a blank line.
     ///
     /// Host-dependent by nature, so it asserts the invariant on whichever branch this
     /// machine falls into — both are exercised across the project's build hosts.

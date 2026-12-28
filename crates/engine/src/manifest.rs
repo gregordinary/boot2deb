@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_base_the_archive_moved_past_names_what_moved() {
-        // The §5 case exactly: one directory name, two different libc6.
+        // One directory name, two different libc6.
         let tmp = tempfile::tempdir().unwrap();
         let f = recorded(tmp.path(), &["libc6 2.42-17 arm64 aaaa"]);
         let solved = [pkg("libc6", "2.43-3", "cccc")];

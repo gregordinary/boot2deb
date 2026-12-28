@@ -32,8 +32,8 @@ use std::path::Path;
 /// Password alphabet: mixed case + digits with the visually ambiguous characters
 /// (`0`/`O`/`o`, `1`/`l`/`I`) removed, so the one-time secret transcribes cleanly
 /// at a console. 56 symbols; the character class is a legibility choice, not a safety
-/// one — the plaintext never leaves this process, since the hash is computed here and
-/// spliced into `/etc/shadow` at image assembly.
+/// one. No shell or other program parses the password: the hash is computed in this
+/// process, and the plaintext goes only to the image's private credential document.
 const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Raw salt bytes drawn per hash. `sha512crypt` encodes the salt in its 6-bit crypt
 /// alphabet, so 12 bytes become the 16 salt characters the format allows at most.
@@ -436,10 +436,6 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
-    /// The length the config asked for is the length that comes out, across the range
-    /// resolution allows and at both of its ends — the generator refills its random
-    /// buffer in 64-byte blocks, so a length near or above one block is a distinct case
-    /// from a short one.
     /// A group is one argument `getent` reads as a key: never empty, never an option,
     /// and nothing a `group(5)` line could not hold.
     #[test]
@@ -565,6 +561,10 @@ mod tests {
         assert_eq!(document_group(&tmp.path().join("absent")), None);
     }
 
+    /// The length the config asked for is the length that comes out, across the range
+    /// resolution allows and at both of its ends. The generator refills its random
+    /// buffer in 64-byte blocks, so a length near one block is a distinct case from a
+    /// short one.
     #[test]
     fn password_has_the_requested_length_and_alphabet() {
         use boot2deb_core::model::{
