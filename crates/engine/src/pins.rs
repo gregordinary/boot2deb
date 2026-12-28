@@ -506,24 +506,10 @@ fn git_pin(url: &str, reference: &str) -> Result<GitPin, EngineError> {
 
 /// Write a lock to `recipes/<name>.lock` in its canonical committed form.
 ///
-/// The write is atomic: a uniquely-named temp beside the destination, renamed into
-/// place. The lock is the build's source of truth. An interruption or storage fault
-/// mid-write must never leave a truncated `.lock` a later `build` would parse or
-/// partially trust. The temp shares the destination's directory so
-/// the rename stays on one filesystem (where rename is atomic).
+/// The lock is the build's source of truth, so it is [published](crate::publish) whole. An
+/// interruption mid-write leaves the earlier lock, never a truncated one.
 pub fn write_lock(path: &Path, lock: &Lock) -> Result<(), EngineError> {
-    let text = lock.to_toml_string()?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("recipe.lock");
-    let tmp = dir.join(format!(".{file_name}.{}.partial", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|source| EngineError::io(&tmp, source))?;
-    std::fs::rename(&tmp, path).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(path, source)
-    })
+    crate::publish::write(path, lock.to_toml_string()?.as_bytes())
 }
 
 /// Assemble a [`Lock`] from already-resolved values. Pure: no I/O, so the mapping

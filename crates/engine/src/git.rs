@@ -12,6 +12,46 @@ use crate::error::{EngineError, PinRelation};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The variables that point git at a repository, or change what it reads from one.
+///
+/// Every name `git rev-parse --local-env-vars` prints is here, which a test holds against
+/// the host's own git. The last five are not on that list: `GIT_TEMPLATE_DIR` puts hooks
+/// into a repository `init` or `clone` creates, `GIT_NAMESPACE` renames a remote's refs,
+/// `GIT_ATTR_SOURCE` supplies attributes from another tree, and the other two change
+/// what `diff` prints.
+const REPOSITORY_ENV: [&str; 20] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_TEMPLATE_DIR",
+    "GIT_NAMESPACE",
+    "GIT_ATTR_SOURCE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+];
+
+/// The variables that name a commit's author, its committer and their dates.
+const IDENTITY_ENV: [&str; 6] = [
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+];
+
 /// A `git` command with the build host's git configuration neutralized: no
 /// `/etc/gitconfig`, no `~/.gitconfig`, no `$XDG_CONFIG_HOME/git/config`, no
 /// `/etc/gitattributes`, and no config injected through the environment.
@@ -35,6 +75,13 @@ use std::process::{Command, Output};
 /// cannot reach a fetch. Both are removed. Dropping the count is sufficient for the
 /// numbered form: git reads the pairs only up to it.
 ///
+/// **Nor is configuration.** Git sets `GIT_DIR` and its companions for a hook and for
+/// `rebase --exec` in a linked worktree, and they win over `-C`. A command that inherited
+/// them would run in the operator's own repository, and a cache tree's `reset --hard`
+/// would discard work there. Every variable in [`REPOSITORY_ENV`] is removed for that
+/// reason, and every one in [`IDENTITY_ENV`] because it wins over the `user.*` settings
+/// a patched tree's commit takes its identity from.
+///
 /// `LC_ALL=C` because the engine reads git's output. The clone retry in
 /// [`crate::build`] classifies a failure as transient by matching English markers in
 /// stderr, and on a localized host every transient network failure would otherwise
@@ -51,9 +98,10 @@ pub(crate) fn command(repo: Option<&Path>) -> Command {
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS");
+        .env("LC_ALL", "C");
+    for name in REPOSITORY_ENV.iter().chain(&IDENTITY_ENV) {
+        cmd.env_remove(name);
+    }
     if let Some(r) = repo {
         cmd.arg("-C").arg(r);
     }
@@ -762,7 +810,7 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
                 .find(|(key, _)| *key == std::ffi::OsStr::new(k))
                 .map(|(_, v)| *v)
         };
-        for removed in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        for removed in REPOSITORY_ENV.iter().chain(&IDENTITY_ENV).copied() {
             assert_eq!(
                 value(removed),
                 Some(None),
@@ -781,6 +829,50 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
                 "{key} must be declared as {want}"
             );
         }
+    }
+
+    /// The list is git's to extend, so the host's git is asked for it.
+    #[test]
+    fn every_repository_variable_git_names_is_cleared() {
+        let out = command(None)
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("spawn git");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("GIT_DIR"), "git listed nothing: {text}");
+        let missing: Vec<&str> = text
+            .lines()
+            .filter(|name| !REPOSITORY_ENV.contains(name))
+            .collect();
+        assert!(missing.is_empty(), "not cleared: {missing:?}");
+    }
+
+    /// Host configuration and an inherited `GIT_DIR` are excluded in [`command`] alone, so
+    /// a `git` constructed anywhere else would have neither exclusion.
+    #[test]
+    fn no_other_code_constructs_a_git_command() {
+        fn visit(dir: &Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Each file's test module comes last, and fixtures run git freely.
+                    let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                    let allowed = usize::from(path.ends_with("engine/src/git.rs"));
+                    if code.matches("Command::new(\"git\")").count() > allowed {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut found = Vec::new();
+        for name in ["core", "engine", "cli"] {
+            visit(&crates.join(name).join("src"), &mut found);
+        }
+        assert!(found.is_empty(), "use `git::command` in {found:?}");
     }
 
     #[test]

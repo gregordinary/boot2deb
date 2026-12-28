@@ -799,7 +799,7 @@ impl IsEmpty for KernelChanges {
 
 impl IsEmpty for Vec<SymbolChange> {
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Vec::is_empty(self)
     }
 }
 
@@ -837,7 +837,7 @@ pub struct PatchAxisChange {
 
 impl IsEmpty for Vec<PatchAxisChange> {
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Vec::is_empty(self)
     }
 }
 
@@ -857,13 +857,13 @@ pub struct SourceChange {
 
 impl IsEmpty for Vec<SourceChange> {
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Vec::is_empty(self)
     }
 }
 
 impl IsEmpty for Vec<Change> {
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Vec::is_empty(self)
     }
 }
 
@@ -885,7 +885,7 @@ pub struct ExtraDebChange {
 
 impl IsEmpty for Vec<ExtraDebChange> {
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Vec::is_empty(self)
     }
 }
 

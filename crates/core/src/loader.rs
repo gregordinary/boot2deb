@@ -1096,6 +1096,118 @@ fn recipe_half(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// One conditional package entry whose `suites` name nothing this config tree builds.
+///
+/// Almost always a typo. Enumerating suites is what makes a conditional entry checkable
+/// against the archive (see [`crate::model::PackageEntry`]). The cost of enumerating
+/// is that a misspelled suite name is silent. The entry simply never applies, so the
+/// package goes missing from every image with nothing said. This is the check that
+/// makes it visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreachableSuite {
+    /// The layer or feature the entry was read from.
+    pub layer: String,
+    /// The package in the entry.
+    pub package: String,
+    /// The suite in the entry that no recipe in this tree builds.
+    pub suite: String,
+}
+
+impl ConfigRoot {
+    /// Conditional package entries naming a suite no recipe in this tree builds.
+    ///
+    /// Walks the layers that every recipe uses:
+    ///
+    /// - Base
+    /// - Its SoC
+    /// - Its boot method
+    /// - Its device
+    /// - Its features
+    ///
+    /// Each `suites` name that appears in none of the tree's recipes is reported. A
+    /// layer that no recipe uses is not walked. It contributes to no image, so a suite
+    /// name in it is a different kind of dead config.
+    ///
+    /// A report is advice, not a verdict. A tree that legitimately contains a layer
+    /// ahead of the recipe that will use it produces one. A suite being prepared for
+    /// is such a layer, and a caller says so rather than refusing.
+    pub fn unreachable_suites(&self) -> Result<Vec<UnreachableSuite>, ConfigError> {
+        let recipes = self.list_recipes()?;
+        let mut built: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for name in &recipes {
+            let recipe = self.recipe(name)?;
+            if let Some(suite) = &recipe.suite {
+                built.insert(suite.clone());
+            } else if let Ok(device) = self.device(&recipe.device) {
+                // A recipe that sets no suite takes the device's default, which is the
+                // suite that recipe builds just as much as an explicit one is.
+                built.insert(device.default_suite.clone());
+            }
+        }
+
+        let mut found = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        // Debian's symbolic suite names are permanent fixtures of the archive, so naming
+        // one is never a typo however the tree's recipes are written. `sid` in
+        // particular is the codename of unstable and, alone among codenames, never
+        // becomes a release — a layer that uses it is stating what a future unstable
+        // build should get, which is a correct thing to say before such a recipe exists.
+        const ALWAYS: [&str; 5] = ["sid", "unstable", "testing", "stable", "oldstable"];
+        let mut check = |layer: &str,
+                         entries: &[crate::model::PackageEntry],
+                         out: &mut Vec<UnreachableSuite>| {
+            for entry in entries {
+                for suite in entry.suites().unwrap_or_default() {
+                    if built.contains(suite) || ALWAYS.contains(&suite.as_str()) {
+                        continue;
+                    }
+                    let key = (layer.to_string(), entry.name().to_string(), suite.clone());
+                    if seen.insert(key) {
+                        out.push(UnreachableSuite {
+                            layer: layer.to_string(),
+                            package: entry.name().to_string(),
+                            suite: suite.clone(),
+                        });
+                    }
+                }
+            }
+        };
+
+        if let Ok(base) = self.base() {
+            check("the base layer", &base.packages, &mut found);
+        }
+        for name in &recipes {
+            let Ok(recipe) = self.recipe(name) else {
+                continue;
+            };
+            let Ok(device) = self.device(&recipe.device) else {
+                continue;
+            };
+            let device_layer = format!("device '{}'", recipe.device);
+            check(&device_layer, &device.packages, &mut found);
+            check(&device_layer, &device.nonfree_firmware_packages, &mut found);
+            if let Ok(soc) = self.soc(device.soc) {
+                let soc_layer = format!("soc '{}'", device.soc);
+                check(&soc_layer, &soc.packages, &mut found);
+                check(&soc_layer, &soc.nonfree_firmware_packages, &mut found);
+            }
+            if let Ok(bm) = self.boot_method(device.boot_method) {
+                let bm_layer = format!("boot method '{}'", device.boot_method);
+                check(&bm_layer, bm.packages(), &mut found);
+            }
+            for feature in &recipe.features {
+                if let Ok(f) = self.feature(feature) {
+                    check(&format!("feature '{feature}'"), &f.packages, &mut found);
+                }
+            }
+        }
+        found.sort_by(|a, b| {
+            (&a.layer, &a.package, &a.suite).cmp(&(&b.layer, &b.package, &b.suite))
+        });
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A misspelt suite is the one failure enumerating suites can hide: the entry never
@@ -2009,117 +2121,5 @@ packages = [
             shipped.kmod("../devices/h96-max-m9"),
             Err(ConfigError::InvalidName { kind: "kmod", .. })
         ));
-    }
-}
-
-/// One conditional package entry whose `suites` name nothing this config tree builds.
-///
-/// Almost always a typo. Enumerating suites is what makes a conditional entry checkable
-/// against the archive (see [`crate::model::PackageEntry`]). The cost of enumerating
-/// is that a misspelled suite name is silent. The entry simply never applies, so the
-/// package goes missing from every image with nothing said. This is the check that
-/// makes it visible.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreachableSuite {
-    /// The layer or feature the entry was read from.
-    pub layer: String,
-    /// The package in the entry.
-    pub package: String,
-    /// The suite in the entry that no recipe in this tree builds.
-    pub suite: String,
-}
-
-impl ConfigRoot {
-    /// Conditional package entries naming a suite no recipe in this tree builds.
-    ///
-    /// Walks the layers that every recipe uses:
-    ///
-    /// - Base
-    /// - Its SoC
-    /// - Its boot method
-    /// - Its device
-    /// - Its features
-    ///
-    /// Each `suites` name that appears in none of the tree's recipes is reported. A
-    /// layer that no recipe uses is not walked. It contributes to no image, so a suite
-    /// name in it is a different kind of dead config.
-    ///
-    /// A report is advice, not a verdict. A tree that legitimately contains a layer
-    /// ahead of the recipe that will use it produces one. A suite being prepared for
-    /// is such a layer, and a caller says so rather than refusing.
-    pub fn unreachable_suites(&self) -> Result<Vec<UnreachableSuite>, ConfigError> {
-        let recipes = self.list_recipes()?;
-        let mut built: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for name in &recipes {
-            let recipe = self.recipe(name)?;
-            if let Some(suite) = &recipe.suite {
-                built.insert(suite.clone());
-            } else if let Ok(device) = self.device(&recipe.device) {
-                // A recipe that sets no suite takes the device's default, which is the
-                // suite that recipe builds just as much as an explicit one is.
-                built.insert(device.default_suite.clone());
-            }
-        }
-
-        let mut found = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        // Debian's symbolic suite names are permanent fixtures of the archive, so naming
-        // one is never a typo however the tree's recipes are written. `sid` in
-        // particular is the codename of unstable and, alone among codenames, never
-        // becomes a release — a layer that uses it is stating what a future unstable
-        // build should get, which is a correct thing to say before such a recipe exists.
-        const ALWAYS: [&str; 5] = ["sid", "unstable", "testing", "stable", "oldstable"];
-        let mut check = |layer: &str,
-                         entries: &[crate::model::PackageEntry],
-                         out: &mut Vec<UnreachableSuite>| {
-            for entry in entries {
-                for suite in entry.suites().unwrap_or_default() {
-                    if built.contains(suite) || ALWAYS.contains(&suite.as_str()) {
-                        continue;
-                    }
-                    let key = (layer.to_string(), entry.name().to_string(), suite.clone());
-                    if seen.insert(key) {
-                        out.push(UnreachableSuite {
-                            layer: layer.to_string(),
-                            package: entry.name().to_string(),
-                            suite: suite.clone(),
-                        });
-                    }
-                }
-            }
-        };
-
-        if let Ok(base) = self.base() {
-            check("the base layer", &base.packages, &mut found);
-        }
-        for name in &recipes {
-            let Ok(recipe) = self.recipe(name) else {
-                continue;
-            };
-            let Ok(device) = self.device(&recipe.device) else {
-                continue;
-            };
-            let device_layer = format!("device '{}'", recipe.device);
-            check(&device_layer, &device.packages, &mut found);
-            check(&device_layer, &device.nonfree_firmware_packages, &mut found);
-            if let Ok(soc) = self.soc(device.soc) {
-                let soc_layer = format!("soc '{}'", device.soc);
-                check(&soc_layer, &soc.packages, &mut found);
-                check(&soc_layer, &soc.nonfree_firmware_packages, &mut found);
-            }
-            if let Ok(bm) = self.boot_method(device.boot_method) {
-                let bm_layer = format!("boot method '{}'", device.boot_method);
-                check(&bm_layer, bm.packages(), &mut found);
-            }
-            for feature in &recipe.features {
-                if let Ok(f) = self.feature(feature) {
-                    check(&format!("feature '{feature}'"), &f.packages, &mut found);
-                }
-            }
-        }
-        found.sort_by(|a, b| {
-            (&a.layer, &a.package, &a.suite).cmp(&(&b.layer, &b.package, &b.suite))
-        });
-        Ok(found)
     }
 }

@@ -65,18 +65,7 @@ impl DebStore {
             });
         }
         let dest = self.path_for(expected_sha256);
-        // Write to a temp beside dest (same filesystem → rename is atomic), then
-        // move it over. Two concurrent puts of the *same* sha write identical bytes,
-        // so a temp-name race is harmless; distinct content cannot collide (distinct
-        // sha). The pid keeps a stray temp from a crashed run out of the way.
-        let tmp = self
-            .dir
-            .join(format!(".{expected_sha256}.{}.partial", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(|s| EngineError::io(&tmp, s))?;
-        std::fs::rename(&tmp, &dest).map_err(|s| {
-            let _ = std::fs::remove_file(&tmp);
-            EngineError::io(&dest, s)
-        })?;
+        crate::publish::write(&dest, bytes)?;
         Ok(dest)
     }
 }

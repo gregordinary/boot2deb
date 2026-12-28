@@ -516,7 +516,7 @@ fn run_point(
     // Sweep stale `.partial` staging temps a hard-killed prior run may have left in the
     // artifact dir before the compile stages publish into it. No-op when the
     // dir does not exist yet.
-    boot2deb_engine::gc::sweep_stale_temps(&out_dir);
+    boot2deb_engine::gc::sweep_stale_outputs(&out_dir);
     let blob_cache = crate::config::blob_cache(root);
     let blobs = match &args.blobs_dir {
         Some(dir) => uboot::BlobSource::Dir(dir),

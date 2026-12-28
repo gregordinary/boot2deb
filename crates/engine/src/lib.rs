@@ -78,6 +78,7 @@ pub mod hosttool;
 pub mod image;
 pub mod kconfig;
 pub mod keyring;
+pub mod lockfile;
 pub mod manifest;
 pub mod netfetch;
 pub mod patchdelta;
@@ -87,6 +88,7 @@ pub mod patchimport;
 pub mod pins;
 pub mod plan;
 pub mod press;
+pub mod publish;
 pub mod repo;
 pub mod rootcache;
 pub mod rootfs;
@@ -100,6 +102,9 @@ pub mod sources;
 pub mod srcfetch;
 pub mod toolchain;
 pub mod tryboot;
+
+use boot2deb_core::host::HostInfo;
+use boot2deb_core::model::Arch;
 
 pub use bootstrap::Archive;
 pub use error::EngineError;
@@ -117,6 +122,59 @@ pub use event::{Event, EventSink, Step, Stream};
 /// the workspace that links the library. The pure core defines the provenance field
 /// and the CLI fills it in. Neither can see the value without this.
 pub const CAGE_VERSION: &str = ferroday_cage::VERSION;
+
+/// Host identity + the two cross-arch facts for a given target arch.
+///
+/// This is the coarse "can this host build this target at all" summary. The concrete
+/// tool/capability checks (`git`, user namespaces, an overlay, `qemu-user` binfmt, the
+/// image path's `tar`/`cp`, with remediation) are [`checks::tool_checks`].
+///
+/// Only one of the two booleans is a host *requirement*. `cross_toolchain` decides what a
+/// provisioned root is given, not what the host must have — the compiler is a package
+/// either way. They are kept apart because they come apart: see
+/// [`HostInfo::needs_cross_toolchain`] and [`HostInfo::needs_interpreter`].
+#[derive(Debug, Clone)]
+pub struct Preflight {
+    /// Detected build host.
+    pub host: HostInfo,
+    /// Producing target binaries needs a cross toolchain → the cross root is
+    /// bootstrapped with `crossbuild-essential-<target>` and the compile is passed
+    /// `CROSS_COMPILE`. Not a host requirement: the toolchain is a package of that root.
+    pub cross_toolchain: bool,
+    /// Running target binaries needs a `qemu-user` interpreter and a registered binfmt
+    /// handler → the target-arch sandbox's compiles and the rootfs's maintainer scripts
+    /// are emulated. This one *is* a host requirement, since the interpreter runs on the
+    /// host kernel's binfmt handler and no root can provide it.
+    pub interpreter: bool,
+}
+
+/// Detect the host and answer both cross questions for `target_arch`.
+pub fn preflight(target_arch: Arch) -> Preflight {
+    let host = HostInfo::detect();
+    Preflight {
+        cross_toolchain: host.needs_cross_toolchain(target_arch),
+        interpreter: host.needs_interpreter(target_arch),
+        host,
+    }
+}
+
+impl Preflight {
+    /// Refuse a host that cannot run a build at all.
+    ///
+    /// Every stage past resolution assumes Linux — user namespaces for the sandbox,
+    /// binfmt for the interpreter, the loop-free image assembly. Answering here rather
+    /// than letting the pipeline discover it means a macOS client fails on the first
+    /// thing it does. The alternative is failing minutes in, on whichever syscall
+    /// happened to be first.
+    pub fn ensure_can_build(&self) -> Result<(), EngineError> {
+        if self.host.is_linux() {
+            return Ok(());
+        }
+        Err(EngineError::HostNotLinux {
+            os: self.host.os.to_string(),
+        })
+    }
+}
 
 /// Shared fixtures for the stage tests, so the resolved-RK1 build is defined once
 /// rather than copied into each stage module.
@@ -192,61 +250,5 @@ pub(crate) mod test_support {
     /// the real ones change.
     pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
         repo_root().lock(RK1_MEDIA_ACCEL).unwrap()
-    }
-}
-
-use boot2deb_core::host::HostInfo;
-use boot2deb_core::model::Arch;
-
-/// Host identity + the two cross-arch facts for a given target arch.
-///
-/// This is the coarse "can this host build this target at all" summary. The concrete
-/// tool/capability checks (`git`, user namespaces, an overlay, `qemu-user` binfmt, the
-/// image path's `tar`/`cp`, with remediation) are [`checks::tool_checks`].
-///
-/// Only one of the two booleans is a host *requirement*. `cross_toolchain` decides what a
-/// provisioned root is given, not what the host must have — the compiler is a package
-/// either way. They are kept apart because they come apart: see
-/// [`HostInfo::needs_cross_toolchain`] and [`HostInfo::needs_interpreter`].
-#[derive(Debug, Clone)]
-pub struct Preflight {
-    /// Detected build host.
-    pub host: HostInfo,
-    /// Producing target binaries needs a cross toolchain → the cross root is
-    /// bootstrapped with `crossbuild-essential-<target>` and the compile is passed
-    /// `CROSS_COMPILE`. Not a host requirement: the toolchain is a package of that root.
-    pub cross_toolchain: bool,
-    /// Running target binaries needs a `qemu-user` interpreter and a registered binfmt
-    /// handler → the target-arch sandbox's compiles and the rootfs's maintainer scripts
-    /// are emulated. This one *is* a host requirement, since the interpreter runs on the
-    /// host kernel's binfmt handler and no root can provide it.
-    pub interpreter: bool,
-}
-
-/// Detect the host and answer both cross questions for `target_arch`.
-pub fn preflight(target_arch: Arch) -> Preflight {
-    let host = HostInfo::detect();
-    Preflight {
-        cross_toolchain: host.needs_cross_toolchain(target_arch),
-        interpreter: host.needs_interpreter(target_arch),
-        host,
-    }
-}
-
-impl Preflight {
-    /// Refuse a host that cannot run a build at all.
-    ///
-    /// Every stage past resolution assumes Linux — user namespaces for the sandbox,
-    /// binfmt for the interpreter, the loop-free image assembly. Answering here rather
-    /// than letting the pipeline discover it means a macOS client fails on the first
-    /// thing it does. The alternative is failing minutes in, on whichever syscall
-    /// happened to be first.
-    pub fn ensure_can_build(&self) -> Result<(), EngineError> {
-        if self.host.is_linux() {
-            return Ok(());
-        }
-        Err(EngineError::HostNotLinux {
-            os: self.host.os.to_string(),
-        })
     }
 }

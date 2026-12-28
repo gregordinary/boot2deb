@@ -285,7 +285,7 @@ pub fn tree_listing(
         Bounded::Ok(o) if o.status.success() => {}
         _ => return Err("could not init a scratch repo for the listing".into()),
     }
-    let mut fetch = Command::new("git");
+    let mut fetch = crate::git::command(None);
     crate::build::bound_git_network(&mut fetch);
     fetch
         .arg("-C")
@@ -307,7 +307,7 @@ pub fn tree_listing(
         Bounded::Spawn(e) => return Err(format!("could not run git: {e}")),
     }
     let local = |args: &[&str]| -> Result<String, String> {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::git::command(None);
         cmd.arg("-C").arg(repo).args(args);
         match run_bounded(cmd, FETCH_BY_SHA_TIMEOUT) {
             Bounded::Ok(o) if o.status.success() => {
@@ -448,7 +448,7 @@ fn ancestry_probe(
 /// `git ls-remote --end-of-options <url>` (all advertised refs, peeled tags
 /// included by default).
 fn ls_remote_cmd(url: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command(None);
     crate::build::bound_git_network(&mut cmd);
     cmd.args(["ls-remote", "--end-of-options"]).arg(url);
     cmd
@@ -456,14 +456,14 @@ fn ls_remote_cmd(url: &str) -> Command {
 
 /// `git -C <dir> init -q`.
 fn git_init_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command(None);
     cmd.arg("-C").arg(dir).args(["init", "-q"]);
     cmd
 }
 
 /// `git -C <dir> fetch --depth 1 <url> <commit>` — a shallow fetch of one commit.
 fn fetch_by_sha_cmd(dir: &Path, url: &str, commit: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command(None);
     crate::build::bound_git_network(&mut cmd);
     cmd.arg("-C")
         .arg(dir)
@@ -476,7 +476,7 @@ fn fetch_by_sha_cmd(dir: &Path, url: &str, commit: &str) -> Command {
 /// `git -C <dir> fetch --tags <url> +refs/heads/*:refs/remotes/origin/*` — full
 /// history of every branch and tag, for the ancestry check.
 fn fetch_history_cmd(dir: &Path, url: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command(None);
     crate::build::bound_git_network(&mut cmd);
     cmd.arg("-C")
         .arg(dir)

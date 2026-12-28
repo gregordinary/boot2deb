@@ -25,13 +25,13 @@
 use crate::build::{self, BuildEnv};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git;
 use crate::sandbox::{BuildRoot, BuildRootSpec, CompileRoot, PackagingSandbox};
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
 use boot2deb_core::lock::{KmodPin, Lock};
 use boot2deb_core::model::{KmodFirmware, ResolvedKmod};
 use boot2deb_core::{ImageBuild, ResolvedBuild};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Stage-recipe version for a kmod **tree** signature (Tier-1 fetched+patched tree):
 /// bump when the fetch/patch logic that shapes a reused driver tree changes.
@@ -425,11 +425,8 @@ fn git_apply(tree: &Path, patch: &Path, step: &Step) -> Result<(), EngineError> 
             location: tree.display().to_string(),
         });
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(tree)
-        .args(["apply", "-p1", "--verbose"])
-        .arg(patch);
+    let mut cmd = git::command(Some(tree));
+    cmd.args(["apply", "-p1", "--verbose"]).arg(patch);
     build::run(cmd, "git", &format!("git apply {}", patch.display()), step)
 }
 

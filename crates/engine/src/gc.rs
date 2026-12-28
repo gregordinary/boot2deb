@@ -15,9 +15,12 @@
 //! entry and never a temp. It does accumulate as disk clutter, because the durable
 //! stores under `<root>/cache` outlive the work dirs that read them.
 //!
-//! [`sweep_stale_temps`] removes those leftovers best-effort at store-open and
-//! build-start. A temp is deleted only when it is both name-matched and older than
-//! `STALE_AGE`, so an in-flight temp from a concurrent build is never disturbed.
+//! [`sweep_stale_temps`] removes those leftovers best-effort when a store opens. A temp is
+//! deleted only when it is both name-matched and older than `STALE_AGE`, so an in-flight
+//! temp from a concurrent build is never disturbed.
+//!
+//! A store is a directory only boot2deb writes. The directory `build --out-dir` names is
+//! the operator's, whatever it contains, so [`sweep_stale_outputs`] is narrower there.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -48,6 +51,31 @@ fn is_temp_name(name: &str) -> bool {
 /// untouched.
 pub fn sweep_stale_temps(dir: &Path) {
     sweep_dir(dir, STALE_AGE, SystemTime::now(), true);
+}
+
+/// Remove the stale publish temporaries directly inside `dir`, an output directory the
+/// operator chose, best-effort.
+///
+/// Only a regular file is removed, and only one whose whole name is in the form the engine
+/// gives a temporary ([`is_temp_file_name`](crate::publish::is_temp_file_name)). No
+/// subdirectory is removed or entered: everything else in there belongs to the operator.
+pub fn sweep_stale_outputs(dir: &Path) {
+    sweep_outputs(dir, STALE_AGE, SystemTime::now());
+}
+
+/// The age-parameterized core of [`sweep_stale_outputs`].
+fn sweep_outputs(dir: &Path, min_age: Duration, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_temp = name.to_str().is_some_and(crate::publish::is_temp_file_name);
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_temp && is_file && is_stale(&entry, min_age, now) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The age-parameterized core of [`sweep_stale_temps`]. `descend` sweeps one level of
@@ -120,6 +148,33 @@ mod tests {
             dir.join("kernel").join("real.deb").exists(),
             "nested real deb kept"
         );
+    }
+
+    /// The output directory is the operator's: a name that only mentions `.partial`, a
+    /// directory, and anything in a subdirectory are all left alone.
+    #[test]
+    fn an_output_directory_loses_only_the_engines_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(".board.img.123.partial"), b"x").unwrap();
+        std::fs::write(dir.join("notes.partial.md"), b"x").unwrap();
+        std::fs::create_dir(dir.join(".fetch-notes")).unwrap();
+        std::fs::create_dir(dir.join(".dir.5.partial")).unwrap();
+        std::fs::create_dir_all(dir.join("Videos/holiday.partial")).unwrap();
+        std::fs::write(dir.join("Videos/.sig.5.partial"), b"x").unwrap();
+
+        sweep_outputs(dir, Duration::ZERO, SystemTime::now());
+
+        assert!(!dir.join(".board.img.123.partial").exists());
+        for kept in [
+            "notes.partial.md",
+            ".fetch-notes",
+            ".dir.5.partial",
+            "Videos/holiday.partial",
+            "Videos/.sig.5.partial",
+        ] {
+            assert!(dir.join(kept).exists(), "{kept} was removed");
+        }
     }
 
     #[test]
