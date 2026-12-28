@@ -34,14 +34,18 @@
 //! against what the two builds' passwords allow. It is set aside for generated ones and
 //! compared for the same supplied hash, and a changed password is reported as one.
 //!
-//! A difference or a missing output exits non-zero.
+//! Only a reproduction that is shown to be one exits zero. A difference, a missing output,
+//! an output that could not be compared and an original that recorded none each exit
+//! non-zero, with the reason. Under `--stage` the judgment covers the outputs of that
+//! stage alone, since the rest of the output directory is another run's.
 
-use crate::args::BuildArgs;
+use crate::args::{BuildArgs, StageArg};
 use crate::builder::ConfigStamp;
 use crate::render::{note, Verbosity};
-use boot2deb_core::outputs::Verdict;
+use boot2deb_core::outputs::{Output, Verdict};
 use boot2deb_core::provenance::{BuiltWithProvenance, ProvenanceManifest};
 use boot2deb_core::ConfigRoot;
+use clap::ValueEnum;
 use std::path::{Path, PathBuf};
 
 /// Run `reproduce <recipe>`.
@@ -74,7 +78,9 @@ pub(crate) fn run(
             .clone()
             .unwrap_or_else(|| own_artifacts.join("reproduce")),
     );
-    if rebuilt == published {
+    // Compared with their links resolved: an output directory that is a symlink to the
+    // original is the original.
+    if crate::fsutil::resolve_links(&rebuilt) == crate::fsutil::resolve_links(&published) {
         return Err(format!(
             "the reproduction would write over the build it is judged against ({}) — \
              pass an --out-dir of its own",
@@ -122,93 +128,120 @@ pub(crate) fn run(
         ),
     );
     // The builder advisory: what produced the image, against what is running now. Read
-    // from the provenance manifest beside the plan when one is there, and skipped
-    // quietly when it is not — a plan alone is enough to replay, and refusing for a
-    // missing advisory would make the record a requirement it was never meant to be.
+    // from the provenance manifest beside the plan when one is there. A plan alone is
+    // enough to replay, so its absence is said now, before the build, and decides only
+    // the judgment at the end.
     let provenance = published.join(format!("{stem}.provenance.toml"));
     let line = match builder_stamp(&provenance)? {
         Some(stamp) => advice(&stamp, crate::builder::config_stamp(root)),
         None => format!(
-            "no provenance manifest at {} — replaying the plan without a builder \
-             comparison",
+            "no provenance manifest at {} — the plan is replayed, but there is no record to \
+             judge the rebuild against, so this run ends in an error",
             provenance.display()
         ),
     };
     note(json, verbosity, &sink, "reproduce", line);
 
-    super::build::run(root, recipe, args, Some(&plan), json, verbosity)?;
+    // Read whole before the build: a record that will not parse is worth knowing about
+    // before the hours a rebuild takes.
+    let original = provenance
+        .exists()
+        .then(|| read_provenance(&provenance))
+        .transpose()?;
 
-    // The judgment needs the original's record. A plan alone is enough to replay, and
-    // then there is nothing recorded to hold the rebuild to.
-    if !provenance.exists() {
-        note(
-            json,
-            verbosity,
-            &sink,
-            "reproduce",
-            "no provenance manifest recorded the original's outputs, so the rebuild is not \
-             judged"
-                .into(),
-        );
-        return Ok(());
-    }
-    let judged = judge(&published, &rebuilt, &stem)?;
-    report(&judged, &published, &rebuilt, &stem, json);
-    if judged.reproduced() {
-        Ok(())
-    } else {
-        let failed = judged
-            .outputs
-            .iter()
-            .filter(|o| o.verdict.is_failure())
-            .count();
-        Err(format!(
-            "{failed} of {} recorded outputs did not reproduce",
-            judged.outputs.len()
+    let stage = args.stage;
+    let run = super::build::run(root, recipe, args, Some(&plan), json, verbosity)?;
+
+    let Some(mut original) = original else {
+        return Err(format!(
+            "the rebuild is not judged: no provenance manifest at {} records what the \
+             original wrote",
+            provenance.display()
         )
-        .into())
+        .into());
+    };
+    original.outputs = of_stage(original.outputs, stage);
+    let judged = judge(&original, &published, &run, &rebuilt, &stem)?;
+    report(&judged, &published, &rebuilt, &stem, json);
+    match judged.shortfall() {
+        None => Ok(()),
+        Some(why) => Err(format!("the original is not reproduced: {why}").into()),
     }
 }
 
-/// Judge the rebuild in `rebuilt` against the original in `published`, from the two
-/// provenance manifests and, for the image, the two rootfs file manifests they name and
-/// the disks around them.
+/// The recorded outputs that a run of `stage` writes again: that stage's own, or all of
+/// them for a full build. A stage's name is the step its artifacts are announced under.
+fn of_stage(outputs: Vec<Output>, stage: StageArg) -> Vec<Output> {
+    if stage == StageArg::All {
+        return outputs;
+    }
+    let step = stage
+        .to_possible_value()
+        .expect("every stage has a name on the command line");
+    outputs
+        .into_iter()
+        .filter(|o| o.step == step.get_name())
+        .collect()
+}
+
+/// Read a published provenance manifest.
+fn read_provenance(path: &Path) -> Result<ProvenanceManifest, Box<dyn std::error::Error>> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(ProvenanceManifest::from_toml_str(
+        &text,
+        &path.display().to_string(),
+    )?)
+}
+
+/// Judge what `run` wrote to `rebuilt` against what `original` records of `published`.
+///
+/// The images are compared through the two rootfs file manifests and the disks around
+/// them, when this run wrote a provenance manifest. One it did not write is another run's,
+/// and says nothing about this one.
 fn judge(
+    original: &ProvenanceManifest,
     published: &Path,
+    run: &super::build::RunOutputs,
     rebuilt: &Path,
     stem: &str,
 ) -> Result<boot2deb_core::outputs::Reproduction, Box<dyn std::error::Error>> {
-    let read = |dir: &Path| -> Result<ProvenanceManifest, Box<dyn std::error::Error>> {
-        let path = dir.join(format!("{stem}.provenance.toml"));
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Ok(ProvenanceManifest::from_toml_str(
-            &text,
-            &path.display().to_string(),
-        )?)
-    };
-    let (original, rebuild) = (read(published)?, read(rebuilt)?);
-    let images = match (
-        crate::artifacts::files_manifest(&original, published)?,
-        crate::artifacts::files_manifest(&rebuild, rebuilt)?,
-    ) {
-        (Some(a), Some(b)) => Some(boot2deb_core::outputs::ImageComparison {
-            files: boot2deb_core::files::compare(&a, &b),
-            disk: disk_differences(&original, published, &rebuild, rebuilt),
-            // `/etc/shadow` is compared when both builds supplied the same password, set
-            // aside when they generated theirs, and a changed password is named as one.
-            shadow: boot2deb_core::outputs::ShadowRule::between(
-                &original.credentials.password_record(),
-                &rebuild.credentials.password_record(),
-            ),
-        }),
-        _ => None,
+    let images = if run.provenance {
+        let rebuild = read_provenance(&rebuilt.join(format!("{stem}.provenance.toml")))?;
+        compare_images(original, published, &rebuild, rebuilt)?
+    } else {
+        None
     };
     Ok(boot2deb_core::outputs::judge(
         &original.outputs,
-        &rebuild.outputs,
+        &run.outputs,
         images,
     ))
+}
+
+/// Compare two builds' images, or `None` where either recorded no file manifest.
+fn compare_images(
+    original: &ProvenanceManifest,
+    published: &Path,
+    rebuild: &ProvenanceManifest,
+    rebuilt: &Path,
+) -> Result<Option<boot2deb_core::outputs::ImageComparison>, Box<dyn std::error::Error>> {
+    let (Some(a), Some(b)) = (
+        crate::artifacts::files_manifest(original, published)?,
+        crate::artifacts::files_manifest(rebuild, rebuilt)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(boot2deb_core::outputs::ImageComparison {
+        files: boot2deb_core::files::compare(&a, &b),
+        disk: disk_differences(original, published, rebuild, rebuilt),
+        // `/etc/shadow` is compared when both builds supplied the same password, set
+        // aside when they generated theirs, and a changed password is named as one.
+        shadow: boot2deb_core::outputs::ShadowRule::between(
+            &original.credentials.password_record(),
+            &rebuild.credentials.password_record(),
+        ),
+    }))
 }
 
 /// What differs between two builds' disks outside the rootfs's files, one sentence each.
@@ -277,6 +310,7 @@ fn report(
         let mut value = serde_json::to_value(judged).unwrap_or_default();
         if let Some(map) = value.as_object_mut() {
             map.insert("event".into(), "reproduction".into());
+            map.insert("reproduced".into(), judged.reproduced().into());
         }
         println!("{value}");
         return;
@@ -402,7 +436,7 @@ fn config_advice(stamp: &BuiltWithProvenance, current: Option<ConfigStamp>) -> O
 /// The builder half of [`advice`]: what produced the image, against what is running.
 fn builder_advice(stamp: &BuiltWithProvenance) -> String {
     let running_version = env!("CARGO_PKG_VERSION");
-    let running_commit = option_env!("BOOT2DEB_GIT_COMMIT").filter(|s| !s.is_empty());
+    let running_commit = crate::builder::commit();
     let built = match (&stamp.commit, stamp.dirty) {
         (Some(commit), true) => format!("{} ({commit}, dirty)", stamp.version),
         (Some(commit), false) => format!("{} ({commit})", stamp.version),
@@ -596,6 +630,91 @@ mod tests {
         }
     }
 
+    /// An output directory that is a symlink to the original is the original, and is
+    /// refused before anything is written to it.
+    #[test]
+    fn a_rebuild_through_a_symlink_to_the_original_is_refused() {
+        use clap::Parser;
+        let tmp = tempfile::tempdir().unwrap();
+        let published = tmp.path().join("published");
+        std::fs::create_dir(&published).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&published, &link).unwrap();
+        let cli = crate::args::Cli::try_parse_from([
+            "boot2deb",
+            "reproduce",
+            "turing-rk1/forky",
+            "--from",
+            published.to_str().unwrap(),
+            "--out-dir",
+            link.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::args::Command::Reproduce {
+            recipe, from, args, ..
+        } = cli.command
+        else {
+            panic!("a reproduce command");
+        };
+        let root = ConfigRoot::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let err = run(&root, &recipe, from, false, args, false, Verbosity::Quiet)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write over the build"), "{err}");
+    }
+
+    fn output(step: &str, file: &str) -> Output {
+        Output {
+            step: step.into(),
+            role: "deb".into(),
+            file: file.into(),
+            size: 3,
+            sha256: boot2deb_engine::blobs::sha256_hex(file.as_bytes()),
+            per_image: false,
+        }
+    }
+
+    /// A run of one stage writes that stage's outputs again and no others, so the rest of
+    /// the original's record is not held against it. A stage the original recorded nothing
+    /// for leaves nothing to judge, which is not a reproduction.
+    #[test]
+    fn a_stage_is_judged_on_its_own_outputs() {
+        let recorded = vec![output("kernel", "linux.deb"), output("uboot", "u-boot.itb")];
+        let judge = |stage, rebuilt: &[Output]| {
+            let of_stage = of_stage(recorded.clone(), stage);
+            boot2deb_core::outputs::judge(&of_stage, rebuilt, None)
+        };
+        let kernel = [output("kernel", "linux.deb")];
+        assert!(judge(StageArg::Kernel, &kernel).reproduced());
+        let whole = judge(StageArg::All, &kernel);
+        assert_eq!(
+            whole.shortfall().as_deref(),
+            Some("of 2 recorded outputs, 1 did not reproduce")
+        );
+        let none = judge(StageArg::Dtb, &[output("dtb", "board.dtb")]);
+        assert!(none.shortfall().unwrap().contains("recorded no output"));
+    }
+
+    /// Every stage that a published image records outputs for is the step they are
+    /// recorded under.
+    #[test]
+    fn a_stage_name_is_the_step_name_its_outputs_have() {
+        for (stage, step) in [
+            (StageArg::Kernel, "kernel"),
+            (StageArg::Kmod, "kmod"),
+            (StageArg::Uboot, "uboot"),
+            (StageArg::Userspace, "userspace"),
+            (StageArg::Ffmpeg, "ffmpeg"),
+            (StageArg::App, "app"),
+            (StageArg::Rootfs, "rootfs"),
+            (StageArg::Image, "image"),
+        ] {
+            let kept = of_stage(vec![output(step, "x"), output("other", "y")], stage);
+            assert_eq!(kept.len(), 1, "{step}");
+            assert_eq!(kept[0].step, step);
+        }
+    }
+
     /// A manifest that is present but unreadable is an error rather than a missing
     /// advisory — the difference between "there is nothing to compare" and "the record
     /// is broken" is exactly what an operator reproducing an image needs told.
@@ -610,9 +729,9 @@ mod tests {
             .is_none());
     }
 
-    /// The stamp is read out of a whole provenance manifest, and the manifest contains a
-    /// banner of TOML comments plus sections this struct does not name — including the
-    /// first-boot credential, which must not have to be parsed to read the builder.
+    /// The stamp is read out of a whole provenance manifest, past the banner of TOML
+    /// comments and past the sections this struct does not name. One of those has a shape
+    /// this version does not parse, and the builder is still read.
     #[test]
     fn the_stamp_is_read_from_a_full_manifest_without_its_other_sections() {
         let dir = tempfile::tempdir().unwrap();
@@ -624,7 +743,7 @@ mod tests {
              device = \"turing-rk1\"\n\
              \n\
              [credentials]\n\
-             password = \"secret\"\n\
+             user = 7\n\
              \n\
              [built_with]\n\
              version = \"0.1.0\"\n\

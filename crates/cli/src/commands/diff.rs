@@ -659,7 +659,8 @@ fn print_sources(changes: &[SourceChange]) {
 /// an axis that pins a bare sha as its ref. A revision, digest or source column follows
 /// only where a change has one, since few axes state them and fewer move them.
 fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
-    let optional: [(&str, fn(&SourceChange) -> Option<String>); 3] = [
+    type Cell = fn(&SourceChange) -> Option<String>;
+    let optional: [(&str, Cell); 3] = [
         ("revision", |c| c.revision.as_ref().map(arrow)),
         ("digest", |c| c.digest.as_ref().map(digest_arrow)),
         ("source", |c| c.source.as_ref().map(arrow)),

@@ -178,9 +178,39 @@ pub struct Reproduction {
 }
 
 impl Reproduction {
-    /// Whether every recorded output reproduced: nothing differs and nothing is missing.
+    /// Whether the original is shown to be reproduced: it recorded at least one output,
+    /// and every one it recorded is [`Identical`](Verdict::Identical).
     pub fn reproduced(&self) -> bool {
-        !self.outputs.iter().any(|o| o.verdict.is_failure())
+        self.shortfall().is_none()
+    }
+
+    /// Why the original is not shown to be reproduced, or `None` when it is.
+    ///
+    /// An output that could not be compared counts against it as much as one that
+    /// differs. So does a record with no outputs. Neither is evidence that the rebuild is
+    /// the same.
+    pub fn shortfall(&self) -> Option<String> {
+        if self.outputs.is_empty() {
+            return Some("the original recorded no output to compare the rebuild with".into());
+        }
+        let count = |f: fn(&Verdict) -> bool| self.outputs.iter().filter(|o| f(&o.verdict)).count();
+        let failed = count(Verdict::is_failure);
+        let unjudged = count(|v| matches!(v, Verdict::NotComparable { .. }));
+        let reasons: Vec<String> = [
+            (failed, "did not reproduce"),
+            (unjudged, "could not be compared"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        (!reasons.is_empty()).then(|| {
+            format!(
+                "of {} recorded outputs, {}",
+                self.outputs.len(),
+                reasons.join(" and ")
+            )
+        })
     }
 }
 
@@ -453,7 +483,8 @@ mod tests {
     }
 
     /// An image never matches byte for byte, so without both manifests it is not
-    /// comparable, which is not a failure.
+    /// comparable. That is no difference, and no evidence of a reproduction either: the
+    /// reason counts it apart from the outputs that differ.
     #[test]
     fn an_image_without_manifests_is_not_comparable() {
         let original = vec![out("x.img.xz", '1', true)];
@@ -463,7 +494,29 @@ mod tests {
             r.outputs[0].verdict,
             Verdict::NotComparable { .. }
         ));
-        assert!(r.reproduced());
+        assert!(!r.outputs[0].verdict.is_failure());
+        assert!(!r.reproduced());
+        assert_eq!(
+            r.shortfall().as_deref(),
+            Some("of 1 recorded outputs, 1 could not be compared")
+        );
+
+        let original = [original, vec![out("a.deb", 'a', false)]].concat();
+        let r = judge(&original, &reproduced, None);
+        assert_eq!(
+            r.shortfall().as_deref(),
+            Some("of 2 recorded outputs, 1 did not reproduce and 1 could not be compared")
+        );
+    }
+
+    /// An original that recorded no output has nothing to hold a rebuild to, so nothing
+    /// is shown to be reproduced.
+    #[test]
+    fn an_original_that_recorded_nothing_is_not_reproduced() {
+        let r = judge(&[], &[out("a.deb", 'a', false)], None);
+        assert_eq!(r.unrecorded, ["a.deb"]);
+        assert!(!r.reproduced());
+        assert!(r.shortfall().unwrap().contains("recorded no output"));
     }
 
     /// Through the manifests, an image that differs only in the per-image password is

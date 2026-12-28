@@ -28,9 +28,9 @@
 //!
 //! Recording real license data is a follow-on with its own accuracy question.
 //!
-//! **A package URL names whoever built the package.** A scanner looks a `pkg:deb` URL up
-//! in the advisories of the distribution it names. Only a package from the image's own
-//! distribution therefore gets that name. One this build compiled is
+//! **A package URL says who built the package.** A scanner looks a `pkg:deb` URL up in the
+//! advisories of the distribution in its namespace. Only a package from the image's own
+//! distribution therefore gets that namespace. One this build compiled is
 //! `pkg:deb/boot2deb/…`, which is no distribution's. One from a repository a feature adds
 //! has the name of that repository. A pre-built `.deb` has a URL and a digest and no
 //! package URL, since boot2deb does not know who maintains it.

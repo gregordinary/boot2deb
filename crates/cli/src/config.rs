@@ -345,6 +345,28 @@ pub(crate) fn fragment_paths(root: &ConfigRoot, build: &ResolvedBuild) -> Result
     Ok(paths)
 }
 
+/// Refuse a lock that the config tree has moved away from since `update` wrote it.
+///
+/// Every command that says what a build of the lock does asks this first, so each gives
+/// the answer `build` gives. Three checks, for the three ways a lock goes stale:
+///
+/// - The axes a resolve decides, such as the kernel, the patch series and the suite.
+/// - The kernel's configuration inputs. They live in the config tree rather than in a pin,
+///   so they are compared by digest. A changed fragment under the same revision would
+///   build a kernel apt could not tell from the one the lock pins.
+/// - The u-boot package's, for the same reason: its defconfig, its offsets and the board
+///   description.
+pub(crate) fn check_lock(
+    root: &ConfigRoot,
+    lock: &boot2deb_core::lock::Lock,
+    build: &ResolvedBuild,
+) -> Result<()> {
+    pins::check_lock_consistency(lock, build)?;
+    pins::check_kernel_config(lock, kernel_config_sha256(root, build)?.as_deref())?;
+    pins::check_uboot_config(lock, pins::uboot_config_digest(build).as_deref())?;
+    Ok(())
+}
+
 /// The digest of a compiled kernel's configuration inputs, as the lock records it in
 /// [`KernelPin::config_sha256`](boot2deb_core::lock::KernelPin::config_sha256): the base
 /// defconfig, each fragment's contents, and each board device-tree source, read from the

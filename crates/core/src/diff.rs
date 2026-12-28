@@ -14,7 +14,7 @@
 //! evidence. A value one side alone states inside a section both answer is listed as
 //! [`Unstated`], for the same reason.
 //!
-//! [`Side::from_lock`] takes a [`Lock`] and its tables apart field by field, so a pin the
+//! [`Side::from_lock`] takes a [`Lock`] and its tables apart field by field. A pin the
 //! lock gains does not compile until this module compares it or says why it does not.
 //!
 //! Typed rather than a generic TOML-value diff, so a version bump renders as

@@ -107,6 +107,8 @@ boot2deb doctor turing-rk1/forky
 
 `support-matrix --markdown` prints the [Support matrix](support-matrix.md) page. A test fails
 if the committed page is out of date, so generate it again after you change a claim or a lock.
+`support-matrix` checks that each lock belongs to its recipe, as `build` does. If one does not,
+the command leaves the recipe out, says what differs, and exits with an error.
 
 ### resolve
 
@@ -233,7 +235,8 @@ environment to do this.
 `update` writes the lock even if it prints a note or a warning. It tells you about these:
 
 - A kernel or u-boot version that a patch series does not cover. A build refuses it.
-- A `validated` support claim whose pins moved.
+- A `validated` support claim whose pins moved. The kernel config and the list of patch series
+  count as pins too.
 - A support matrix page that needs generating again.
 - A captured snapshot or package list in the old lock. The new lock does not keep it.
 
@@ -489,8 +492,8 @@ default for `--from` is the recipe's own output directory.
 The new files go to `artifacts/reproduce/` in the work directory, or to `--out-dir`. The caches
 are off, unless you pass `--with-caches`.
 
-Each output is `identical`, `differs`, `missing` or `not comparable`. The command exits with an
-error if any output differs or is missing. [Reproducibility](reproducibility.md) explains the
+Each output is `identical`, `differs`, `missing` or `not comparable`. The command succeeds only
+if every output is identical. [Reproducibility](reproducibility.md) explains the
 comparison, and what to pin so that an image can be rebuilt later.
 
 ## Verification
@@ -927,7 +930,7 @@ asus-c201/forky  2026-07-14 at 7d1c6f5ec599  moved   arches/armv7.toml (+35 more
 
 The status is `holds`, `moved` or `unknown`. If a claim has `moved`, test a new image and record
 its commit, or change the claim to `expected`. A claim is `unknown` if the commit is not in your
-clone, as in a shallow one.
+clone, as in a shallow one. A recipe that cannot be read is skipped, and the output says why.
 
 Both forms exit with status 0. In CI, use `--json` and read the result.
 
@@ -952,6 +955,9 @@ Each line says two things:
   shows the input that changed.
 - `artifact cache hit` says that the compiled packages are in the [cache](#caches). The build
   does not compile them, even if the source tree has changed.
+
+If the lock is out of date, `why-rebuild` stops with the same error as `build`. Run `update`
+first.
 
 It does not predict the root filesystem, which depends on the package versions in the archive.
 A `builder  blocks` line means that `build` will refuse to run, because your `boot2deb` program

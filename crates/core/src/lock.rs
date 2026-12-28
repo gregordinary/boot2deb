@@ -923,7 +923,7 @@ pub struct RootfsPin {
     /// from the artifact cache clones no tree to read. The compile stages keep their own
     /// epochs, read from the tree each one builds.
     ///
-    /// It changes only when a pin moves ([`Lock::keep_source_date_epoch`]). So it joins
+    /// It changes only when a pin moves ([`Lock::follow`]). So it joins
     /// the rootfs cache key without costing a cache hit, and `reproduce` replays it with
     /// the lock.
     pub source_date_epoch: u64,

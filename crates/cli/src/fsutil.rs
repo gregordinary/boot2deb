@@ -25,6 +25,26 @@ pub(crate) fn absolutize(path: PathBuf) -> PathBuf {
     normalize(absolute)
 }
 
+/// `path` with every symlink in it resolved, for deciding whether two paths are one
+/// directory.
+///
+/// A path that does not exist yet is resolved as far as it does: its nearest existing
+/// ancestor, with the rest joined on. An output directory is therefore comparable before
+/// anything creates it.
+pub(crate) fn resolve_links(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    for ancestor in path.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            return rest.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match ancestor.file_name() {
+            Some(name) => rest.push(name),
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Lexically normalize `path`: drop `.` components and cancel each `..` against the
 /// component before it, without touching the filesystem.
 ///
@@ -130,6 +150,23 @@ mod tests {
         assert!(remove_if_present(tmp.path())
             .unwrap_err()
             .contains("cannot remove"));
+    }
+
+    /// A symlink and what it points to are one directory, and so are two paths under
+    /// them that nothing has created yet. A sibling is another.
+    #[test]
+    fn two_paths_to_one_directory_resolve_to_the_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("published");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(resolve_links(&link), resolve_links(&real));
+        assert_eq!(
+            resolve_links(&link.join("new/dir")),
+            resolve_links(&real.join("new/dir"))
+        );
+        assert_ne!(resolve_links(&link.join("new")), resolve_links(&real));
     }
 
     #[test]

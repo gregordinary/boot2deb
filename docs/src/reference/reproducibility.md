@@ -61,8 +61,17 @@ Each output in the original's provenance manifest gets a verdict:
 | `missing` | The rebuild did not write this file |
 | `not comparable` | The two records are not enough to decide. The message gives the reason |
 
-The command exits with an error if any output `differs` or is `missing`. With `--json`, it
-prints the verdicts as one `reproduction` record after the build's events.
+The command succeeds only if every output is `identical`. It exits with an error, and says why,
+in each of these cases:
+
+- An output `differs`, is `missing` or is `not comparable`.
+- The original's provenance manifest lists no outputs.
+- The directory has no `.provenance.toml` file. The command still rebuilds the image, but there is
+  nothing to compare it with.
+
+With `--stage`, only the outputs of that stage are compared. With `--json`, the command prints
+the verdicts as one `reproduction` record after the build's events. The record's `reproduced`
+value is `true` or `false`.
 
 ### Images and passwords
 
@@ -432,7 +441,7 @@ Every image has a `<stem>.provenance.toml` file beside it. These sections descri
 | Section | What it records |
 | --- | --- |
 | `[image]` | The device, suite, features, layout and other settings. `image_bytes` is the final disk size, which `image_size = "fit"` does not say |
-| `[sources]`, `[[userspace]]`, `[[apps]]` | The source versions and commits |
+| `[sources]`, `[[kmods]]`, `[[userspace]]`, `[[apps]]` | The source versions and commits, and the patch series |
 | `[[source_durability]]` | Whether each source was pinned by a name or by a bare commit |
 | `[blobs]`, `[gpu_firmware]` | The boot files and their digests |
 | `[rootfs]` | The package manifest and the plan, with their digests |
@@ -454,7 +463,8 @@ have no `[cross_sandbox]`.
 ### Archives
 
 There is one `[[archives]]` entry for each package archive. It records the mirror, suite and
-components, and these facts about the release file:
+components. An archive that a feature adds also has `apt_source`, its name in the feature. The
+entry has these facts about the release file:
 
 - Its sha256, and its `Date` and `Valid-Until` fields.
 - `signed_by`, the certificate that verified it. `blobs/keyrings/*.fingerprints` lists the same

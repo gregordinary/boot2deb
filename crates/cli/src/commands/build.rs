@@ -52,7 +52,7 @@ pub(crate) fn run_many(
     verbosity: Verbosity,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let [point] = points {
-        return run(root, point, args, None, json, verbosity);
+        return run(root, point, args, None, json, verbosity).map(|_| ());
     }
     let per_point: Vec<&str> = [
         ("--feature", !args.features.is_empty()),
@@ -100,7 +100,7 @@ pub(crate) fn run_many(
         let result = run(root, point, args.clone(), None, false, verbosity);
         let took = format!("{}s", started.elapsed().as_secs());
         match result {
-            Ok(()) => outcomes.push((point.clone(), "succeeded".into(), took)),
+            Ok(_) => outcomes.push((point.clone(), "succeeded".into(), took)),
             Err(e) => {
                 eprintln!("error: {point}: {e}");
                 failed += 1;
@@ -137,7 +137,7 @@ pub(crate) fn run(
     pinned_plan: Option<&std::path::Path>,
     json: bool,
     verbosity: Verbosity,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<RunOutputs, Box<dyn std::error::Error>> {
     let mut record: Option<RecordFile> = None;
     let result = run_point(
         root,
@@ -153,7 +153,7 @@ pub(crate) fn run(
     };
     let ended = record.end(result.as_ref().err().map(|e| e.to_string()));
     match (result, ended) {
-        (Ok(()), Err(e)) => Err(format!(
+        (Ok(_), Err(e)) => Err(format!(
             "the build succeeded but its outcome could not be recorded, so nothing can \
              vouch for its artifacts: {e}"
         )
@@ -164,6 +164,17 @@ pub(crate) fn run(
         }
         (result, Ok(())) => result,
     }
+}
+
+/// What one run wrote, for the caller that judges it against another build.
+#[derive(Default)]
+pub(crate) struct RunOutputs {
+    /// Every artifact this run emitted. Empty for an ordinary build that wrote no
+    /// provenance manifest: hashing them is work only a replay has a reader for.
+    pub(crate) outputs: Vec<boot2deb_core::outputs::Output>,
+    /// Whether this run wrote the provenance manifest that is now in the output
+    /// directory. One that a run did not write describes an earlier run.
+    pub(crate) provenance: bool,
 }
 
 /// The build record of one accepted build, and where it is written.
@@ -335,7 +346,7 @@ fn run_point(
     json: bool,
     verbosity: Verbosity,
     record: &mut Option<RecordFile>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<RunOutputs, Box<dyn std::error::Error>> {
     // `build` reads only the lock for pinned sources; the resolved build
     // supplies the axes. Only the lock-independent image options (layout, size) are
     // overridable here — the lock pins no image geometry. The source-pinning axes
@@ -443,20 +454,7 @@ fn run_point(
     // Fail fast if the config drifted since `update`: the lock's resolved-derived axes
     // (kernel id, patch series, suite, extra_debs) must still match a fresh resolve,
     // or the build would mix new resolved axes with stale pins.
-    boot2deb_engine::pins::check_lock_consistency(&lock, &resolved)?;
-    // The kernel's configuration inputs live in the config tree rather than in a pin,
-    // so they are compared by digest: a changed fragment under the same revision would
-    // build a kernel apt could not tell from the one the lock pins.
-    boot2deb_engine::pins::check_kernel_config(
-        &lock,
-        crate::config::kernel_config_sha256(root, &resolved)?.as_deref(),
-    )?;
-    // Likewise the u-boot package's: a defconfig, offset or board description that moved
-    // under the same revision would archive a package apt could not tell from the last.
-    boot2deb_engine::pins::check_uboot_config(
-        &lock,
-        boot2deb_engine::pins::uboot_config_digest(&resolved).as_deref(),
-    )?;
+    crate::config::check_lock(root, &lock, &resolved)?;
     // Validate the cheap local config invariants (image geometry, kernel-fragment
     // and apt-keyring existence) up front, so a bad layout or a missing file fails
     // before any stage runs rather than deep in the pipeline.
@@ -1374,6 +1372,17 @@ fn run_point(
         })?,
         None => None,
     };
+    let written = match (&recorded, pinned_plan) {
+        (Some(outputs), _) => RunOutputs {
+            outputs: outputs.clone(),
+            provenance: true,
+        },
+        (None, Some(_)) => RunOutputs {
+            outputs: emitted.rows(&state.per_image)?,
+            provenance: false,
+        },
+        (None, None) => RunOutputs::default(),
+    };
     // Only the record above reads the stages' outputs as a whole; what is left is the
     // two lock updates and the closing summary, each of which sets its own field.
     let BuildState {
@@ -1519,7 +1528,7 @@ fn run_point(
             }
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Everything the provenance record reads. A struct for the reason [`RootfsStage`] is

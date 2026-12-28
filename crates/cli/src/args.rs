@@ -71,10 +71,12 @@ pub(crate) enum Command {
     /// entries).
     ListKmods,
     /// Print the support matrix: each shipped recipe's support claim joined to the
-    /// exact pins its lock records.
+    /// exact pins its lock records. Each lock is checked against its recipe as `build`
+    /// checks it. One that does not match leaves the recipe out and is an error.
     SupportMatrix {
         /// Emit the `docs/src/reference/support-matrix.md` page verbatim, for
-        /// regenerating it after a claim changes or a lock is re-pinned.
+        /// regenerating it after a claim changes or a lock is re-pinned. Emits nothing
+        /// when a lock does not match its recipe.
         #[arg(long)]
         markdown: bool,
     },
@@ -229,8 +231,11 @@ pub(crate) enum Command {
     /// installs the plan's exact set by the digests it records, reading neither a
     /// release nor a package index. The rebuild writes to its own directory
     /// (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches
-    /// off, and exits non-zero when any recorded output differs or is missing. Takes
-    /// every `build` flag.
+    /// off. Exits zero only when every recorded output is identical. One that differs, is
+    /// missing or could not be compared is an error, and so is a build that recorded
+    /// none.
+    ///
+    /// Takes every `build` flag. With `--stage`, only that stage's outputs are judged.
     Reproduce {
         /// Recipe to reproduce (e.g. turing-rk1/forky). Its `.lock` must exist.
         recipe: String,
@@ -355,8 +360,10 @@ pub(crate) enum Command {
     /// Explain, per compile node, what the next `build` will actually redo. It says
     /// whether the cached source tree is reused or rebuilt (naming the pinned input
     /// that moved), and whether the durable artifact cache lets it skip the compile
-    /// entirely. Offline: it reads the lock, the build stamps and the artifact store,
-    /// and runs no build.
+    /// entirely. A lock that is out of date is an error, as it is for `build`.
+    ///
+    /// Offline: it reads the lock, the build stamps and the artifact store, and runs no
+    /// build.
     WhyRebuild {
         /// Recipe to inspect (e.g. turing-rk1/forky). Its `.lock` must exist.
         recipe: String,

@@ -26,7 +26,7 @@ use crate::builder::SOURCE_PATHS;
 use crate::config::{build_inputs, lock_files};
 use crate::render::{print_columns, short};
 use boot2deb_core::affected::{is_toml_input, toml_equivalent, touched, under_any};
-use boot2deb_core::model::SupportStatus;
+use boot2deb_core::model::{Support, SupportStatus};
 use boot2deb_core::ConfigRoot;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -150,6 +150,22 @@ fn run_since(root: &ConfigRoot, repo: &Path, rev: &str, json_out: bool) -> Resul
     Ok(())
 }
 
+/// The support claims by recipe, and the recipes that could not be read with the reason.
+type Claims = (Vec<(String, Support)>, Vec<(String, String)>);
+
+/// Every support claim under `root`. A survey is not lost to one recipe that does not
+/// parse, so that recipe is named instead.
+fn claims(root: &ConfigRoot) -> Result<Claims> {
+    let (mut claims, mut skipped) = Claims::default();
+    for recipe in root.list_recipes()? {
+        match root.recipe(&recipe) {
+            Ok(read) => claims.extend(read.support.map(|claim| (recipe, claim))),
+            Err(e) => skipped.push((recipe, e.to_string())),
+        }
+    }
+    Ok((claims, skipped))
+}
+
 /// `affected --claims`: each `validated` claim against the commit it records.
 fn run_claims(root: &ConfigRoot, repo: &Path, json_out: bool) -> Result<()> {
     struct ClaimRow {
@@ -161,10 +177,8 @@ fn run_claims(root: &ConfigRoot, repo: &Path, json_out: bool) -> Result<()> {
         builder: usize,
     }
     let mut rows = Vec::new();
-    for recipe in root.list_recipes()? {
-        let Some(claim) = root.recipe(&recipe)?.support else {
-            continue;
-        };
+    let (claims, skipped) = claims(root)?;
+    for (recipe, claim) in claims {
         let (SupportStatus::Validated, Some(commit)) = (claim.status, claim.commit) else {
             continue;
         };
@@ -228,9 +242,15 @@ fn run_claims(root: &ConfigRoot, repo: &Path, json_out: bool) -> Result<()> {
                     }
                     row
                 }).collect::<Vec<_>>(),
+                "skipped": skipped.iter().map(|(p, why)| json!({
+                    "point": p, "error": why,
+                })).collect::<Vec<_>>(),
             }))?
         );
         return Ok(());
+    }
+    for (recipe, why) in &skipped {
+        eprintln!("  skipped {recipe}: {why}");
     }
     if rows.is_empty() {
         println!("no recipe contains a validated claim, so there is nothing to check.");
@@ -399,6 +419,22 @@ mod tests {
         );
         assert!(!p.inputs.contains(&rel("devices/h96-max-m9.toml")));
         assert_eq!(p.outside, 0);
+    }
+
+    /// One recipe that does not parse is named with its error, and the claims of every
+    /// other recipe are still read.
+    #[test]
+    fn a_recipe_that_does_not_parse_is_skipped_by_name() {
+        let (_tmp, root) = crate::testsupport::editable_recipes();
+        let (before, skipped) = claims(&root).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let broken = root.path().join("recipes/turing-rk1/forky.toml");
+        std::fs::write(&broken, "device = \n").unwrap();
+        let (after, skipped) = claims(&root).unwrap();
+        assert_eq!(after.len(), before.len() - 1);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, "turing-rk1/forky");
+        assert!(skipped[0].1.contains("forky.toml"), "{}", skipped[0].1);
     }
 
     #[test]

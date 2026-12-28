@@ -4,6 +4,9 @@
 //! - Which pinned inputs changed, if it will rebuild.
 //! - Whether the durable artifact cache lets it skip the compile entirely.
 //!
+//! A lock that the config tree has moved away from is refused with the error `build` gives,
+//! since that build would redo nothing.
+//!
 //! Offline. It reads the lock, the on-disk build stamps, and the artifact store's
 //! directory listing. It runs no build, and touches no network or hardware.
 
@@ -144,6 +147,8 @@ pub(crate) fn run(
 ) -> Result<()> {
     let lock = root.lock(recipe)?;
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
+    // A build of a stale lock redoes nothing: it stops here, and so does the answer.
+    crate::config::check_lock(root, &lock, &build)?;
     let work_dir = work_dir_for(root, recipe, args.work_dir);
     let nodes = predict(
         root,
@@ -346,6 +351,45 @@ mod tests {
             status: NodeStatus::Reuse,
             artifact,
             keys: None,
+        }
+    }
+
+    /// `why-rebuild` answers what `build` does, and `build` stops at a stale lock. A
+    /// kernel configuration, a u-boot configuration and a series list that moved since
+    /// the lock was written each stop both.
+    #[test]
+    fn a_stale_lock_is_refused_as_a_build_refuses_it() {
+        let recipe = "turing-rk1/forky";
+        type Edit = fn(&mut Lock);
+        let edits: [(Edit, &str); 3] = [
+            (
+                |l| l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64),
+                "kernel configuration",
+            ),
+            (
+                |l| l.uboot.as_mut().unwrap().config_sha256 = "0".repeat(64),
+                "u-boot configuration",
+            ),
+            (|l| l.patches.as_mut().unwrap().series.clear(), "patch"),
+        ];
+        let (_tmp, root) = crate::testsupport::editable_recipes();
+        let shipped = root.lock(recipe).unwrap();
+        let ask = || {
+            use clap::Parser;
+            let cli = crate::args::Cli::try_parse_from(["boot2deb", "why-rebuild", recipe]);
+            let crate::args::Command::WhyRebuild { args, .. } = cli.unwrap().command else {
+                panic!("a why-rebuild command");
+            };
+            run(&root, recipe, args, true)
+        };
+        ask().unwrap();
+        for (edit, axis) in edits {
+            let mut lock = shipped.clone();
+            edit(&mut lock);
+            let path = root.lock_path(recipe).unwrap();
+            boot2deb_engine::pins::write_lock(&path, &lock).unwrap();
+            let err = ask().unwrap_err().to_string();
+            assert!(err.contains(axis), "{axis}: {err}");
         }
     }
 
