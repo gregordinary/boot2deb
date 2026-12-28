@@ -57,7 +57,7 @@ pub(crate) fn run(
     // The archives a build would resolve against: the lock's captured snapshot where it
     // has one, else the live mirror. Verifying against a different archive than the
     // build resolves from would not be a verification.
-    let lock = root.lock(recipe).ok();
+    let lock = crate::recipelock::read(root, recipe)?;
     let archive = boot2deb_engine::Archive::resolve(
         &build.distro,
         lock.as_ref().and_then(|l| l.snapshot.as_ref()),

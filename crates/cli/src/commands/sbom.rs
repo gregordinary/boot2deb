@@ -121,8 +121,7 @@ pub(crate) fn write_beside(
             FormatArg::Spdx => serde_json::to_string_pretty(&spdx::Document::render(&sbom))?,
             FormatArg::Cyclonedx => serde_json::to_string_pretty(&cyclonedx::Bom::render(&sbom))?,
         };
-        std::fs::write(&path, format!("{json}\n"))
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        boot2deb_engine::publish::write(&path, format!("{json}\n").as_bytes())?;
         written.push(path);
     }
     Ok(written)

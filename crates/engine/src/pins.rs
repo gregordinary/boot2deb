@@ -97,8 +97,9 @@ pub struct AppTreePins<'a> {
 /// [`resolve_lock`] stays the one place that decides *which* pins exist, and asks this
 /// for the one it cannot compute itself.
 pub trait NugetResolver {
-    /// Restore `app`'s package set from `pins`, write it as the sidecar the returned
-    /// pin refers to, and return that pin.
+    /// Restore `app`'s package set from `pins`, make the sidecar the returned pin refers
+    /// to, and return that pin. The sidecar replaces the committed one only when the lock
+    /// is written.
     fn resolve(&self, app: &App, pins: &AppTreePins) -> Result<NugetPin, EngineError>;
 }
 
@@ -613,7 +614,7 @@ fn assemble_lock(
 ///
 /// Nor is the URL of either `patches` pin compared, though a kernel definition or a boot
 /// method sets it. The build fetches a series from the URL the pin records, next to the
-/// commit it records, so a changed setting cannot send an old commit to a new
+/// commit it records. A changed setting therefore cannot send an old commit to a new
 /// repository. The new URL takes effect at the next `update`.
 ///
 /// Kept beside `assemble_lock` so the two stay in lockstep — every other

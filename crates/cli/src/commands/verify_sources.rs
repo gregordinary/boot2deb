@@ -1,8 +1,8 @@
 //! `verify-sources`: the source-pin durability survey.
 //!
 //! Probes each locked pin against its *configured* upstream URL and reports whether
-//! it is a durable tag, an ephemeral branch tip, or ORPHANED (not re-fetchable).
-//! Read-only — `git ls-remote` plus a timeout-bounded ancestry check, no build, no
+//! it is a durable tag, an ephemeral branch tip, or ORPHANED (on no branch or tag, so a
+//! later fetch can fail). Read-only — `git ls-remote` plus a timeout-bounded ancestry check, no build, no
 //! checkout, no hardware. An orphaned pin exits non-zero so CI can gate on it.
 
 use crate::config::{source_axes, SourceAxis};
@@ -133,8 +133,8 @@ pub(crate) fn run(
     }
     if orphaned > 0 {
         return Err(format!(
-            "{orphaned} source pin(s) are ORPHANED — not re-fetchable from their configured URL. \
-             Re-pin via `boot2deb update` to a durable tag, or point the source at a mirror that \
+            "{orphaned} source pin(s) are ORPHANED — no branch or tag of their configured URL has \
+             the commit. Re-pin via `boot2deb update` to a durable tag, or point the source at a mirror that \
              holds the commit (the config `git` field / a `--<pkg>-src` build override). A build \
              from these pins needs a local checkout of the source."
         )

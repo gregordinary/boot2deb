@@ -74,7 +74,7 @@ pub(crate) fn run(
     // The same archive a build would resolve the root from: the lock's captured
     // snapshot mode where it has one, else the live mirror. A gate that generated its
     // config with a different toolchain than the build would use is not a gate.
-    let gate_lock = root.lock(recipe).ok();
+    let gate_lock = crate::recipelock::read(root, recipe)?;
     let archive = boot2deb_engine::Archive::resolve(
         &build.distro,
         gate_lock.as_ref().and_then(|l| l.snapshot.as_ref()),

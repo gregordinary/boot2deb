@@ -191,7 +191,7 @@ impl KeyHorizon {
     /// A signing key is reported once it has lapsed, and from [`LAPSE_WARNING_DAYS`]
     /// before. The keyring does not say which of its keys an archive signs with, so
     /// every signing key follows the same rule. A certificate that grants nothing, as a
-    /// revoked one does, is reported at any time: the manifest vouches for it, and the
+    /// revoked one does, is reported at any time. The manifest vouches for it, and the
     /// verifier accepts nothing it signs.
     pub fn warning(&self, now: i64) -> Option<String> {
         let at = match self.lapse {

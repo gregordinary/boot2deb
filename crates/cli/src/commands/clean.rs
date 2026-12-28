@@ -57,6 +57,8 @@
 //! - The artifact store is addressed by each node's output signature. An entry whose
 //!   key no lock's build predicts ([`live_artifacts`]) is never restored, and is dead.
 //!
+//! A checkout another run has locked is in use, and stays whatever the locks pin.
+//!
 //! Either decision is only sound if the live set is complete. A lock that cannot be
 //! read, parsed or (for the artifact keys) resolved therefore aborts the sweep rather
 //! than narrowing it. The one narrowing this cannot detect is a missing `--overlay`. The
@@ -77,7 +79,9 @@ use boot2deb_core::lock::Lock;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::artstore::{self, StoreEntry, StoreKey};
+use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::sandbox::PublicationLock;
+use boot2deb_engine::srcfetch::tree_lock_path;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -228,6 +232,39 @@ fn unpinned_checkouts(store: &Path, pinned: &BTreeSet<String>) -> Vec<PathBuf> {
     dead
 }
 
+/// What [`lock_checkouts`] found.
+#[derive(Default)]
+struct CheckoutLocks {
+    /// The locks it took.
+    held: Vec<LockFile>,
+    /// The checkouts another run is using.
+    busy: Vec<PathBuf>,
+}
+
+/// Take the lock of each cached checkout in `paths` without waiting for any. A path not
+/// named for a commit has no such lock and is passed over.
+fn lock_checkouts<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<CheckoutLocks, Box<dyn std::error::Error>> {
+    let mut locks = CheckoutLocks::default();
+    for path in paths {
+        let (Some(store), Some(commit)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let Some(commit) = commit
+            .to_str()
+            .filter(|c| boot2deb_core::sources::is_full_sha(c))
+        else {
+            continue;
+        };
+        match LockFile::try_exclusive(&tree_lock_path(store, commit))? {
+            Some(lock) => locks.held.push(lock),
+            None => locks.busy.push(path.clone()),
+        }
+    }
+    Ok(locks)
+}
+
 /// The publication lock a provisioned rootfs at `path` has — `<path>.lock`, beside
 /// the tree rather than inside it.
 ///
@@ -250,6 +287,16 @@ pub(crate) fn run(
     let work_scoped = args.cache || args.sandbox || args.build_roots;
     // With no selector at all the target is the whole work dir, which is work-scoped.
     let work_scoped = work_scoped || !root_scoped;
+    // A shared store is swept for every recipe at once. An operator who names one expects
+    // the sweep to stop at it, so the two together are refused rather than swept wider.
+    if !work_scoped && (recipe.is_some() || args.work_dir.is_some()) {
+        return Err(
+            "`--artifacts`, `--verify-trees`, `--kconfig` and `--all-caches` sweep stores \
+             every recipe shares, so a RECIPE or --work-dir does not narrow them — leave it \
+             out, or add `--cache`, `--sandbox` or `--build-roots` to clean that work dir too"
+                .into(),
+        );
+    }
 
     // Each target records what its removal may take beside it: only this module knows
     // which of them are rootfs trees the provisioner published and which merely hold
@@ -352,6 +399,34 @@ pub(crate) fn run(
         }
     }
 
+    // A checkout another run is reading or patching stays. The locks of the others are
+    // kept until this run ends, so none of them is taken into use while it is removed.
+    let mut tree_locks = Vec::new();
+    if !args.dry_run && args.verify_trees {
+        let locks = lock_checkouts(targets.iter().map(|(target, _)| target))?;
+        targets.retain(|(target, _)| !locks.busy.contains(target));
+        for busy in &locks.busy {
+            println!("  {} (in use by another run, kept)", busy.display());
+        }
+        tree_locks = locks.held;
+    }
+    if !args.dry_run && args.all_caches {
+        let mut checkouts = Vec::new();
+        for store in [verify_trees_cache(root), patches_cache(root)] {
+            checkouts.extend(unpinned_checkouts(&store, &BTreeSet::new()));
+        }
+        let locks = lock_checkouts(&checkouts)?;
+        if let Some(busy) = locks.busy.first() {
+            return Err(format!(
+                "{} is in use by another run, so the cache was left alone; run this again \
+                 when that run ends",
+                busy.display()
+            )
+            .into());
+        }
+        tree_locks = locks.held;
+    }
+
     let mut removed_any = false;
     // Every path an earlier removal in this run already took. A `PublicationLock::Take`
     // removal takes the `<tree>.lock` a published rootfs has, along with the tree —
@@ -399,6 +474,7 @@ pub(crate) fn run(
             removed_any = true;
         }
     }
+    drop(tree_locks);
     if args.dry_run {
         println!("(dry run — nothing removed)");
     } else if !removed_any {
@@ -837,8 +913,8 @@ mod tests {
         for sandbox_only in [false, true] {
             let outer = tempfile::tempdir().unwrap();
             let work_dir = outer.path().join("work");
-            std::fs::create_dir_all(work_dir.join("sandbox/build-arm64-forky-abc")).unwrap();
             mark_work_dir(&work_dir).unwrap();
+            std::fs::create_dir_all(work_dir.join("sandbox/build-arm64-forky-abc")).unwrap();
             let (removed, sibling_of) = if sandbox_only {
                 (work_dir.join("sandbox"), work_dir.clone())
             } else {
@@ -866,6 +942,31 @@ mod tests {
             );
             assert!(pkgs.exists(), "nor is anything else beside it");
         }
+    }
+
+    #[test]
+    fn a_shared_store_is_not_swept_for_one_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let kept = kconfig_cache(&root).join("board");
+        std::fs::create_dir_all(&kept).unwrap();
+        let kconfig = || CleanArgs {
+            kconfig: true,
+            ..args(&tmp.path().join("w"), false, false)
+        };
+        let err = run(&root, Some("board/forky"), kconfig()).unwrap_err();
+        assert!(err.to_string().contains("every recipe shares"), "{err}");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_checkout_in_use_is_reported_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [used, free] = ["a", "b"].map(|c| tmp.path().join(c.repeat(40)));
+        let _user = LockFile::shared(&tree_lock_path(tmp.path(), &"a".repeat(40)), || {}).unwrap();
+        let locks = lock_checkouts([&used, &free, &tmp.path().join("kconfig")]).unwrap();
+        assert_eq!(locks.busy, [used]);
+        assert_eq!(locks.held.len(), 1);
     }
 
     #[test]

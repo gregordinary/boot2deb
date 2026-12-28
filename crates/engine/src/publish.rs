@@ -109,6 +109,98 @@ pub fn persist(tmp: &Path, dest: &Path) -> Result<(), EngineError> {
     sync_dir(parent_of(dest))
 }
 
+/// A finished file waiting beside its destination, for a file that another one names by
+/// digest. Dropping it unpublished removes it.
+///
+/// A lock records the digest of a file beside it, and two files cannot be renamed at
+/// once. [`publish_with`] therefore keeps both versions on disk while the lock changes,
+/// and [`settle`] lets a reader finish a change that was interrupted.
+#[derive(Debug)]
+pub struct Staged {
+    tmp: PathBuf,
+    dest: PathBuf,
+}
+
+impl Staged {
+    /// Write `bytes` beside `dest`, leaving `dest` as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] naming the path that failed.
+    pub fn new(dest: &Path, bytes: &[u8]) -> Result<Self, EngineError> {
+        let staged = Staged {
+            tmp: temp_sibling(dest),
+            dest: dest.to_path_buf(),
+        };
+        std::fs::write(&staged.tmp, bytes).map_err(|s| EngineError::io(&staged.tmp, s))?;
+        Ok(staged)
+    }
+
+    /// The file this one is to replace.
+    pub fn dest(&self) -> &Path {
+        &self.dest
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Already renamed, once published.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Where a staged file waits while the file that names its digest is replaced:
+/// `.<name>.pending`. The name is fixed, so [`settle`] finds it.
+fn pending_sibling(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    parent_of(dest).join(format!(".{name}.pending"))
+}
+
+/// Publish `parts` together with the file that records their digests, which `index` writes.
+///
+/// Every part is moved to its pending name, then `index` runs, then each part takes its
+/// final name. Up to the write in `index`, the old index and the old parts are in place.
+/// After it, the new index is, and each part it lists is on disk under its final or its
+/// pending name. So the index never records a digest that no file has. The caller keeps
+/// other writers of the same files out.
+///
+/// # Errors
+///
+/// What `index` returns, or [`EngineError::Io`] from a rename. An interruption or an error
+/// after `index` is what [`settle`] repairs.
+pub fn publish_with(
+    parts: &[Staged],
+    index: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    for part in parts {
+        persist(&part.tmp, &pending_sibling(&part.dest))?;
+    }
+    index()?;
+    for part in parts {
+        persist(&pending_sibling(&part.dest), &part.dest)?;
+    }
+    Ok(())
+}
+
+/// Finish an interrupted [`publish_with`] for `dest`, whose index records `sha256`. When
+/// `dest` has other bytes and its pending file has those, the pending file takes its place.
+/// Otherwise nothing changes, and the caller's own digest check says what is wrong.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] when the pending file cannot be moved.
+pub fn settle(dest: &Path, sha256: &str) -> Result<(), EngineError> {
+    let has = |path: &Path| crate::blobs::sha256_file(path).is_ok_and(|(_, d)| d == sha256);
+    let pending = pending_sibling(dest);
+    if pending.exists() && !has(dest) && has(&pending) {
+        persist(&pending, dest)?;
+    }
+    Ok(())
+}
+
 /// Flush a directory's entries to disk, which is what makes a rename in it durable.
 ///
 /// # Errors
@@ -132,6 +224,46 @@ pub fn sync_dir(dir: &Path) -> Result<(), EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_and_the_index_naming_it_are_replaced_without_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("forky.pkgs.lock");
+        let digest = crate::blobs::sha256_hex;
+        std::fs::write(&sidecar, "old").unwrap();
+
+        // An index that fails leaves the old file, and the staged one waiting unnamed.
+        let part = Staged::new(&sidecar, b"new").unwrap();
+        assert!(matches!(
+            publish_with(&[part], || Err(EngineError::io(
+                dir.path(),
+                std::io::Error::other("interrupted")
+            ))),
+            Err(EngineError::Io { .. })
+        ));
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"old");
+        // The old index still names the old file, so a reader changes nothing.
+        settle(&sidecar, &digest(b"old")).unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"old");
+        // Had the new index been written before the interruption, its reader finds the
+        // file it names.
+        settle(&sidecar, &digest(b"new")).unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"new");
+
+        // While the index is written, both versions are on disk.
+        let part = Staged::new(&sidecar, b"newer").unwrap();
+        publish_with(&[part], || {
+            assert_eq!(std::fs::read(&sidecar).unwrap(), b"new");
+            assert_eq!(std::fs::read(pending_sibling(&sidecar)).unwrap(), b"newer");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"newer");
+
+        // An unpublished one leaves nothing behind.
+        drop(Staged::new(&sidecar, b"unused").unwrap());
+        assert_eq!(names(dir.path()), ["forky.pkgs.lock"]);
+    }
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)

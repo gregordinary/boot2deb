@@ -36,17 +36,10 @@ pub(crate) fn load(out_dir: &Path, stem: &str) -> Result<Inventory> {
 }
 
 /// Write `inventory` in place of `stem`'s, atomically, so a reader never sees half of
-/// one: staged under a `.partial` name the artifact directory's sweep knows, then renamed.
+/// one.
 pub(crate) fn save(out_dir: &Path, stem: &str, inventory: &Inventory) -> Result<()> {
-    let name = boot2deb_core::inventory::inventory_name(stem);
-    let path = out_dir.join(&name);
-    let tmp = out_dir.join(format!(".{name}.{}.partial", std::process::id()));
-    std::fs::write(&tmp, inventory.to_toml())
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("cannot write {} ({e})", path.display())
-        })?;
+    let path = out_dir.join(boot2deb_core::inventory::inventory_name(stem));
+    boot2deb_engine::publish::write(&path, inventory.to_toml().as_bytes())?;
     Ok(())
 }
 

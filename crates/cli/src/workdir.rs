@@ -2,7 +2,7 @@
 //!
 //! `clean --work-dir <path>` removes a tree recursively. It must therefore be able
 //! to prove the target is boot2deb's own scratch, and not a mistyped path into the
-//! user's home. `build` stamps every work dir it creates with a marker file.
+//! user's home. `build` stamps every work dir it starts empty with a marker file.
 //! `clean` refuses to remove an unstamped one unless forced.
 
 use crate::fsutil::absolutize;
@@ -38,18 +38,45 @@ pub(crate) const WORK_DIR_MARKER: &str = ".boot2deb-work";
 
 /// Create `work_dir` (if needed) and stamp it with the [`WORK_DIR_MARKER`], so a
 /// later `clean` recognizes it as boot2deb-owned.
+///
+/// Only a directory this command found absent or empty is stamped. One that already has
+/// files is somebody's: it is used as asked, without the stamp, and `clean` then needs
+/// `--force` to remove it. boot2deb's own dot files in a work dir do not count as such
+/// files. A directory stamped before stays stamped.
 pub(crate) fn mark_work_dir(work_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(work_dir)
         .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
     let marker = work_dir.join(WORK_DIR_MARKER);
-    if !marker.exists() {
-        std::fs::write(
-            &marker,
-            "boot2deb work dir; `boot2deb clean` may remove this tree\n",
-        )
-        .map_err(|e| format!("failed to write {}: {e}", marker.display()))?;
+    if marker.exists() {
+        return Ok(());
     }
+    if has_foreign_files(work_dir)? {
+        eprintln!(
+            "note: {} already had files in it, so it is not marked as a boot2deb work dir; \
+             `boot2deb clean` will not remove it without --force",
+            work_dir.display()
+        );
+        return Ok(());
+    }
+    std::fs::write(
+        &marker,
+        "boot2deb work dir; `boot2deb clean` may remove this tree\n",
+    )
+    .map_err(|e| format!("failed to write {}: {e}", marker.display()))?;
     Ok(())
+}
+
+/// Whether `dir` has an entry that is not one of the `.boot2deb-*` files boot2deb keeps
+/// at the top of a work dir.
+fn has_foreign_files(dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let unreadable = |e| format!("failed to read {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let name = entry.map_err(unreadable)?.file_name();
+        if !name.to_string_lossy().starts_with(".boot2deb-") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The removal guard: `Ok` when `clean` may remove (within) `work_dir` —
@@ -107,6 +134,27 @@ mod tests {
         assert!(check_work_dir_removable(&dir, false).is_ok());
         // An absent dir passes; the removal loop reports it absent and skips.
         assert!(check_work_dir_removable(&tmp.path().join("missing"), false).is_ok());
+    }
+
+    #[test]
+    fn a_directory_with_files_of_its_own_is_never_stamped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("home");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("thesis.tex"), "").unwrap();
+        mark_work_dir(&dir).unwrap();
+        assert!(check_work_dir_removable(&dir, false).is_err());
+
+        // A lock file of boot2deb's own does not make a new work dir somebody else's.
+        let locked = tmp.path().join("work");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join(".boot2deb-lock"), "").unwrap();
+        mark_work_dir(&locked).unwrap();
+        assert!(check_work_dir_removable(&locked, false).is_ok());
+        // Nor does what a build put there take the stamp away.
+        std::fs::create_dir(locked.join("artifacts")).unwrap();
+        mark_work_dir(&locked).unwrap();
+        assert!(check_work_dir_removable(&locked, false).is_ok());
     }
 
     #[test]

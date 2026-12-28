@@ -190,7 +190,7 @@ verify-sources <recipe>` asks each repository and reports one of these:
 | --- | --- |
 | `durable` | A release tag points at the commit |
 | `ephemeral` | The commit is on a branch, or can only be fetched directly. A rewritten branch can remove it |
-| `ORPHANED` | The commit cannot be fetched any more |
+| `ORPHANED` | No branch or tag has the commit, so a later build might not be able to fetch it |
 | `skipped` | The source was not checked |
 
 The command fails if any pin is orphaned, so CI can use it. boot2deb never replaces an orphaned
@@ -286,6 +286,9 @@ lock does not fix the package versions by default. Four things can:
 | The snapshot | Fetches packages as the archive was at one moment | After `build --save-snapshot` |
 
 `update` clears the last two, because they describe a build of the old lock.
+
+If the lock's pins change while a build runs, its `--save-*` flags save nothing and the build
+fails. Build again to save from the new pins.
 
 ### The plan
 

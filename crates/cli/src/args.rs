@@ -89,9 +89,9 @@ pub(crate) enum Command {
         #[arg(long)]
         markdown: bool,
     },
-    /// Print a shell completion script on stdout, for the shell you give. Install it
-    /// where your shell looks (e.g. `boot2deb completions bash > \
-    /// ~/.local/share/bash-completion/completions/boot2deb`). boot2deb writes no files
+    /// Print a shell completion script on stdout, for the shell you give. Redirect it to
+    /// where your shell looks, for bash
+    /// `~/.local/share/bash-completion/completions/boot2deb`. boot2deb writes no files
     /// itself, since where they belong is the packager's call.
     Completions {
         /// Shell to generate for.
@@ -192,8 +192,8 @@ pub(crate) enum Command {
         out_dir: Option<PathBuf>,
     },
     /// Probe each locked source pin against its *configured* upstream URL and
-    /// report whether it is a durable tag, an ephemeral branch, or ORPHANED (not
-    /// re-fetchable). This is the source-pin durability survey as a command.
+    /// report whether it is a durable tag, an ephemeral branch, or ORPHANED (on no
+    /// branch or tag, so a later fetch can fail). This is the source-pin durability survey as a command.
     /// Read-only: `git ls-remote` plus a timeout-bounded ancestry check, no build,
     /// no checkout, no hardware.
     VerifySources {
@@ -531,7 +531,8 @@ pub(crate) struct BuildArgs {
     #[arg(long, value_enum, default_value_t = StageArg::All)]
     pub(crate) stage: StageArg,
     /// Kernel clone source (git URL or local path). Default: the kernel
-    /// definition's source URL. A local clone (e.g. ../linux) is far faster.
+    /// definition's source URL. A local clone (e.g. ../linux) is far faster. This flag
+    /// and its siblings are refused when the recipe does not have the source they set.
     #[arg(long)]
     pub(crate) kernel_src: Option<String>,
     /// u-boot clone source (git URL or local path). Default: the boot method's
@@ -613,7 +614,8 @@ pub(crate) struct BuildArgs {
     pub(crate) jobs: Option<usize>,
     /// Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise
     /// uses the tar the rootfs stage recorded in the artifact inventory for the current
-    /// lock. Pass it only for a tar built elsewhere.
+    /// lock. Pass it only for a tar built elsewhere, and with `--stage image`: any other
+    /// stage selection is refused.
     #[arg(long)]
     pub(crate) rootfs_tar: Option<PathBuf>,
     /// ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes.
@@ -663,12 +665,14 @@ pub(crate) struct BuildArgs {
     /// After a successful build, capture the current UTC time as a
     /// snapshot timestamp into the lock (dormant, `mode = off`). The
     /// solved versions then stay fetchable after they rotate off the live mirror. A later
-    /// build activates it with `--snapshot fallback|pin`.
+    /// build activates it with `--snapshot fallback|pin`. Needs the rootfs stage, or a
+    /// whole build. Refused if the lock's pins change while the build runs.
     #[arg(long)]
     pub(crate) save_snapshot: bool,
     /// After the rootfs stage, commit the solved package manifest beside the lock
     /// and record its sha256 in the lock (`[rootfs].manifest_sha256`). That is the
-    /// reproducibility pin later builds verify a fresh solve against.
+    /// reproducibility pin later builds verify a fresh solve against. A `--stage` without
+    /// it is refused, and so is a lock whose pins change while the build runs.
     #[arg(long)]
     pub(crate) save_manifest: bool,
     /// After a whole build, record the sha256 of every output it wrote as this lock's
@@ -688,7 +692,8 @@ pub(crate) struct BuildArgs {
     /// a build never silently gains a file. The same documents can be produced later
     /// from the published provenance manifest with `boot2deb sbom`. Set
     /// `SOURCE_DATE_EPOCH` for a byte-reproducible document — everything else in it is
-    /// derived from the image's own content.
+    /// derived from the image's own content. Needs a stage that assembles an image, and
+    /// is refused with `--rootfs-tar`, whose packages nothing records.
     #[arg(long = "sbom", value_enum)]
     pub(crate) sbom: Vec<commands::sbom::FormatArg>,
     /// Ignore a rootfs cache hit and re-bootstrap, refreshing the stored tree.
@@ -837,7 +842,8 @@ pub(crate) struct ShellArgs {
 /// `RECIPE` positional is required. `--cache`/`--sandbox`/`--build-roots` (and the
 /// no-selector whole-tree default) name a subtree of *one recipe's* work dir.
 /// `--artifacts`/`--verify-trees`/`--kconfig`/`--all-caches` name a store under the
-/// config root that every recipe shares, so they sweep without naming one.
+/// config root that every recipe shares, so they sweep without naming one and refuse one on its
+/// own.
 #[derive(Args)]
 pub(crate) struct CleanArgs {
     /// Build scratch dir to clean (default: `<root>/build/RECIPE`).
@@ -901,7 +907,8 @@ pub(crate) struct CleanArgs {
     #[arg(long)]
     pub(crate) dry_run: bool,
     /// Remove the work dir even when it is not stamped as boot2deb-created (no
-    /// `.boot2deb-work` marker). Without this, `clean` refuses such a target, so
+    /// `.boot2deb-work` marker). A build stamps only a directory it finds absent or
+    /// empty. Without this, `clean` refuses such a target, so
     /// a mistyped `--work-dir` cannot recursively delete an arbitrary tree.
     #[arg(long)]
     pub(crate) force: bool,
@@ -1169,6 +1176,8 @@ pub(crate) struct UpdateArgs {
     /// re-pin (e.g. after importing a patch) needs no kernel tag the user did not
     /// touch. Required only for the first update, which has no prior ref to inherit.
     /// Auto-resolving a kernel `track` to its latest tag is a later refinement.
+    /// This flag and its siblings are refused when the recipe does not have the source
+    /// they pin.
     #[arg(long)]
     pub(crate) kernel_ref: Option<String>,
     /// u-boot ref to pin. Defaults to the boot-method's `uboot_ref`, re-read on every
@@ -1266,8 +1275,9 @@ pub(crate) struct VerifyArgs {
     pub(crate) patches_url: Option<String>,
     /// Verify against this kernel version instead of the one the lock pins, leaving
     /// the lock untouched. It shows whether the series would survive 7.4 before
-    /// adopting 7.4. Takes a kernel tag (`v7.4`, `v7.4-rc3`). Pair it with
-    /// `--kernel-path` or `--kernel-src` pointing at a tree that contains it.
+    /// adopting 7.4. Takes a kernel tag (`v7.4`, `v7.4-rc3`). Needs `--kernel-path`
+    /// pointing at a tree that contains it. `--kernel-src` does not serve, since the
+    /// auto-fetch only gets the locked commit.
     ///
     /// A version outside the series' declared `applies_to_kernel` is measured rather
     /// than refused. That is the case worth asking about, and gating on the envelope
@@ -1307,7 +1317,8 @@ pub(crate) struct ConfigArgs {
     /// for a clean-merge check only.
     #[arg(long)]
     pub(crate) reference_config: Option<PathBuf>,
-    /// Directory for the two out-of-tree config builds (default: a temp dir).
+    /// Directory for the two out-of-tree config builds (default:
+    /// `<root>/cache/kconfig/`, with one directory per recipe).
     #[arg(long)]
     pub(crate) work_dir: Option<PathBuf>,
     /// Kernel clone source (git URL or local path) for the auto-fetch, in place of
@@ -1322,8 +1333,8 @@ pub(crate) struct ConfigArgs {
     /// lock's `patches.commit`.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
-    /// Clone URL for auto-fetching the `patches` series. Default: the kernel
-    /// definition's `patches_url`. Used only when auto-fetching the kernel tree.
+    /// Clone URL for auto-fetching the `patches` series. Default: the repo in the
+    /// lock's patch pin. Used only when auto-fetching the kernel tree.
     #[arg(long)]
     pub(crate) patches_url: Option<String>,
 }
@@ -1387,10 +1398,12 @@ pub(crate) struct PatchImportArgs {
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
     /// Source checkout to dry-run `git am`-verify the spliced series against.
-    /// Omit to import without verifying (a warning is printed).
+    /// The patches repo is written only if it applies. Omit to import without verifying
+    /// (a warning is printed).
     #[arg(long)]
     pub(crate) verify_tree: Option<PathBuf>,
-    /// Overwrite the destination file if it already exists (default: refuse).
+    /// Replace the destination file if it already exists (default: refuse). A patch the
+    /// series already lists keeps its place in it.
     #[arg(long)]
     pub(crate) force: bool,
 }
@@ -1429,8 +1442,9 @@ pub(crate) struct OverrideArgs {
     /// `default_loader`. Must be one of the boot method's `loaders`.
     #[arg(long, value_parser = parse_loader)]
     pub(crate) loader: Option<Loader>,
-    /// How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap) or
-    /// `depthcharge` (a signed ChromeOS kernel partition). Default: the device's own.
+    /// How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap),
+    /// `depthcharge` (a signed ChromeOS kernel partition) or `rpi-firmware` (the
+    /// Raspberry Pi firmware loads u-boot from a FAT partition). Default: the device's own.
     /// Must be one of the device's `supported_boot_methods`.
     #[arg(long = "boot-method", value_parser = parse_boot_method)]
     pub(crate) boot_method: Option<BootMethod>,

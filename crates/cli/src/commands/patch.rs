@@ -3,12 +3,13 @@
 //! Fetches from a URL, a file, or stdin, then:
 //!
 //! - Normalizes to canonical `git am`-ready mbox.
-//! - Writes it into the patches repo.
-//! - Inserts its label into the series' scope at the requested position.
 //! - Dry-run `git am`-verifies the resulting series, under `--verify-tree`.
+//! - Writes it into the patches repo.
+//! - Inserts its label into the series' scope at the requested position. A label the
+//!   series already lists keeps its place, and only the patch file is replaced.
 //!
-//! The file write and the series edit are rolled back if the verify fails, so a
-//! rejected patch leaves the repo untouched.
+//! The verify works on a copy of the series, and the repo is written only after it. A
+//! rejected patch therefore leaves the repo untouched, `--force` included.
 //!
 //! A successful import is deliberately inert. Builds read the series at the lock's
 //! pinned commit. The patch therefore gets into a build only after a commit in the
@@ -22,7 +23,7 @@ use boot2deb_core::mbox::{self, ImportMeta};
 use boot2deb_core::model::Overrides;
 use boot2deb_core::series::derive_prefix;
 use boot2deb_core::{load_series, resolve_recipe, ConfigRoot};
-use boot2deb_engine::{patches, patchimport, EngineError};
+use boot2deb_engine::{patchimport, EngineError};
 
 /// Run `patch import <source>`.
 pub(crate) fn import(
@@ -69,8 +70,8 @@ pub(crate) fn import(
     // that reads near its neighbours, and verifies the spliced series. A range on a
     // neighbour changes neither, and the imported entry is written bare (= always).
     let scope_list: Vec<&str> = series.scope(args.scope).iter().map(|e| e.path()).collect();
-    let index = insert_index(args.position, scope_list.len())
-        .map_err(|e| format!("--position {e} (the {} scope)", args.scope.as_str()))?;
+    let position_error = |e| format!("--position {e} (the {} scope)", args.scope.as_str());
+    let index = insert_index(args.position, scope_list.len()).map_err(position_error)?;
 
     // The destination label: `--as` verbatim, else <dest-dir>/<prefix>-<slug>.patch.
     let label = match &args.label {
@@ -104,82 +105,87 @@ pub(crate) fn import(
         normalized.subject
     );
 
-    // Write the normalized patch into the repo.
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    // The series as it will read, and where in it the patch is.
+    let listed = scope_list.iter().position(|l| *l == label);
+    let index = match listed {
+        Some(at) => listed_index(at, args.position).map_err(position_error)?,
+        None => index,
+    };
+    let mut resulting = scope_list.clone();
+    if listed.is_none() {
+        resulting.insert(index, label.as_str());
     }
-    std::fs::write(&dest_path, &normalized.mbox)?;
-    println!(
-        "patch import: wrote {} ({} bytes)",
-        label,
-        normalized.mbox.len()
-    );
 
     // Recipes whose kernel uses this series — named in both the "verify it now" hint
     // (when the import is unverified) and the re-pin follow-up. Computed once.
     let recipes = recipes_using_series(root, &args.series);
 
-    // Verify the resulting series (with the new patch spliced in at `index`) against
-    // a source checkout, if one was supplied. A failure rolls back the written file.
-    match &args.verify_tree {
-        Some(tree) => {
-            let mut spliced = scope_list.clone();
-            spliced.insert(index, label.as_str());
-            let target = format!("{} ({})", args.series, tree.display());
-            match patches::verify_tree(
-                &patches_path,
-                &spliced,
-                tree,
-                args.scope.as_str(),
-                &target,
-                patches::OnFailure::Stop,
-            ) {
-                Ok((n, _)) => println!(
-                    "patch import: git am-verified the {} series ({n} patches) against {}",
-                    args.scope.as_str(),
-                    tree.display()
-                ),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&dest_path);
-                    return Err(e.into());
-                }
-            }
-        }
-        None => {
-            // Unverified: the patch is on disk but has not been dry-run against a
-            // kernel tree, so a non-applying patch would surface only at build time.
-            // Name the exact command that verifies it now — `verify-patches`
-            // auto-fetches the locked kernel, so no hand-cloned checkout is needed —
-            // and point at `--verify-tree` for verifying during import next time.
-            let verify_cmd = match recipes.first() {
-                Some(r) => format!("boot2deb verify-patches {r}"),
-                None => "boot2deb verify-patches <recipe>".to_string(),
-            };
-            eprintln!("\n!! patch written but NOT verified — it has not been dry-run against a kernel tree.");
-            eprintln!("   verify it now:   {verify_cmd}");
-            eprintln!("                    (auto-fetches the locked kernel at its pin — no checkout needed)");
-            eprintln!(
-                "   next time:        add --verify-tree <kernel-checkout> to verify during import."
-            );
-        }
+    // Verify the resulting series against a source checkout, if one was supplied. The
+    // patches repo is not written until it passes.
+    if let Some(tree) = &args.verify_tree {
+        let target = format!("{} ({})", args.series, tree.display());
+        let applied = patchimport::verify_candidate(
+            &patches_path,
+            &resulting,
+            &label,
+            &normalized.mbox,
+            tree,
+            args.scope,
+            &target,
+        )?;
+        println!(
+            "patch import: git am-verified the {} series ({applied} patches) against {}",
+            args.scope.as_str(),
+            tree.display()
+        );
     }
 
-    // Slot the label into the series manifest, preserving its comments/layout. If
-    // this fails, roll back the written patch so no partial import survives.
+    // The patch file and its place in the series manifest, as one change.
     let series_path = patches_path
         .join("series")
         .join(format!("{}.toml", args.series));
-    if let Err(e) = patchimport::insert_into_series(&series_path, args.scope, index, &label) {
-        let _ = std::fs::remove_file(&dest_path);
-        return Err(e.into());
-    }
+    let insert = listed
+        .is_none()
+        .then_some((series_path.as_path(), args.scope, index));
+    patchimport::publish_patch(&patches_path, &label, &normalized.mbox, insert)?;
     println!(
-        "patch import: {}/{} now lists the patch at position {} of {}",
+        "patch import: wrote {} ({} bytes)",
+        label,
+        normalized.mbox.len()
+    );
+    println!(
+        "patch import: {}/{} {} the patch at position {} of {}",
         args.series,
         args.scope.as_str(),
+        if listed.is_some() {
+            "already listed"
+        } else {
+            "now lists"
+        },
         index + 1,
-        scope_list.len() + 1
+        resulting.len()
     );
+    if args.verify_tree.is_none() {
+        // Unverified: the patch is on disk but has not been dry-run against a
+        // kernel tree, so a non-applying patch would surface only at build time.
+        // Name the exact command that verifies it now — `verify-patches`
+        // auto-fetches the locked kernel, so no hand-cloned checkout is needed —
+        // and point at `--verify-tree` for verifying during import next time.
+        let verify_cmd = match recipes.first() {
+            Some(r) => format!("boot2deb verify-patches {r}"),
+            None => "boot2deb verify-patches <recipe>".to_string(),
+        };
+        eprintln!(
+            "\n!! patch written but NOT verified — it has not been dry-run against a kernel tree."
+        );
+        eprintln!("   verify it now:   {verify_cmd}");
+        eprintln!(
+            "                    (auto-fetches the locked kernel at its pin — no checkout needed)"
+        );
+        eprintln!(
+            "   next time:        add --verify-tree <kernel-checkout> to verify during import."
+        );
+    }
 
     // The two follow-ups without which the import never gets into a build: the
     // series is read at the lock's pinned patches commit, so an uncommitted or
@@ -223,6 +229,19 @@ fn insert_index(position: Option<usize>, len: usize) -> Result<usize, String> {
             len + 1
         )),
         Some(p) => Ok(p - 1),
+    }
+}
+
+/// The index of a patch the scope already lists at index `at`. A `--position` that asks
+/// for another place is an error: replacing a patch does not reorder its series.
+fn listed_index(at: usize, position: Option<usize>) -> Result<usize, String> {
+    match position {
+        Some(p) if p != at + 1 => Err(format!(
+            "{p} would move a patch the series already lists at {}; edit the series to \
+             reorder it",
+            at + 1
+        )),
+        _ => Ok(at),
     }
 }
 
@@ -278,6 +297,15 @@ mod tests {
         assert!(insert_index(Some(5), 3)
             .unwrap_err()
             .contains("past the end"));
+    }
+
+    #[test]
+    fn a_listed_patch_keeps_its_place() {
+        assert_eq!(listed_index(2, None), Ok(2));
+        assert_eq!(listed_index(2, Some(3)), Ok(2));
+        assert!(listed_index(2, Some(1))
+            .unwrap_err()
+            .contains("already lists at 3"));
     }
 
     #[test]

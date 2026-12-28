@@ -324,6 +324,8 @@ A recipe can have several userspace trees and modules, so those flags take a nam
 boot2deb build h96-max-m9/forky --kmod-src aic8800=../aic8800
 ```
 
+A flag for a source that the recipe does not have is an error, and so is an unknown name.
+
 ### Several builds
 
 `build` accepts several recipes and builds them in turn:
@@ -993,7 +995,9 @@ Use `--build-roots` if a build fails with **`the <stage> build root does not sat
 dependencies`**. A build root is created once and then kept, so its packages can fall behind the
 archive. The next build creates a new one.
 
-`clean` only removes a directory that `build` created. `--force` turns that check off.
+`clean` only removes a directory that `build` marked as its own. `build` marks a work directory
+that is new or empty. If you point `--work-dir` at a directory with files in it, `build` uses it
+but does not mark it. `--force` turns that check off.
 
 > [!CAUTION]
 > With `--force`, `clean` removes whatever directory `--work-dir` points to. Check the path with
@@ -1001,7 +1005,8 @@ archive. The next build creates a new one.
 
 ### Sweeping the shared caches
 
-All recipes share the caches in `<root>/cache`. These selectors do not take a recipe:
+All recipes share the caches in `<root>/cache`. These selectors do not take a recipe, and refuse
+one:
 
 ```sh
 boot2deb clean --verify-trees --artifacts --kconfig --dry-run
@@ -1019,6 +1024,9 @@ the next build downloads and compiles everything again.
 
 `clean` reads every lock to find out what is in use. If it cannot read one, it stops and removes
 nothing.
+
+Sources and patches that another command is using stay. `--all-caches` removes nothing while a
+command is using them.
 
 > [!CAUTION]
 > Pass the same `--overlay` flags that you build with. Without them, `clean` does not see the

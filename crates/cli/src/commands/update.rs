@@ -22,8 +22,10 @@ use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::dotnet::DotnetCache;
 use boot2deb_engine::error::EngineError;
 use boot2deb_engine::event::{Event, Step};
+use boot2deb_engine::publish::{self, Staged};
 use boot2deb_engine::sandbox::RootlessSandbox;
 use boot2deb_engine::{extradebs, pins, sources};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 /// What `update` needs to resolve a `dotnet-deb` app's NuGet pins: the host-arch cross
@@ -43,6 +45,9 @@ struct AppNuget<'a> {
     host_deb_arch: &'static str,
     work_dir: PathBuf,
     verbosity: Verbosity,
+    /// The sidecars resolved so far, written but not in place: they replace the committed
+    /// ones together with the lock that names their digests.
+    staged: RefCell<Vec<Staged>>,
 }
 
 impl AppNuget<'_> {
@@ -101,6 +106,7 @@ impl AppNuget<'_> {
             host_deb_arch,
             work_dir,
             verbosity,
+            staged: RefCell::default(),
         }))
     }
 }
@@ -128,7 +134,11 @@ impl pins::NugetResolver for AppNuget<'_> {
         let leaf = self.recipe.rsplit('/').next().unwrap_or(self.recipe);
         let name = boot2deb_core::nuget::sidecar_name(leaf, &app.name);
         let path = self.root.lock_sibling(self.recipe, &name)?;
-        let manifest_sha256 = boot2deb_engine::dotnet::write_manifest(&path, &manifest)?;
+        let text = manifest.to_toml_string()?;
+        self.staged
+            .borrow_mut()
+            .push(Staged::new(&path, text.as_bytes())?);
+        let manifest_sha256 = boot2deb_engine::blobs::sha256_hex(text.as_bytes());
         Ok(NugetPin {
             manifest: name,
             manifest_sha256,
@@ -174,6 +184,59 @@ fn take(
     chosen
 }
 
+/// Refuse a ref flag for a source `build` does not have, before anything is resolved.
+fn refuse_absent_refs(
+    recipe: &str,
+    args: &UpdateArgs,
+    build: &ResolvedBuild,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let boot = build.rkbin_boot();
+    let ffmpeg = build.image.as_ref().and_then(|i| i.ffmpeg.as_ref());
+    let trees: Vec<&str> = build
+        .image
+        .iter()
+        .flat_map(|i| &i.userspace)
+        .map(|t| t.name.as_str())
+        .collect();
+    crate::sourceflags::refuse_absent(
+        recipe,
+        &[
+            (
+                "--kernel-ref",
+                args.kernel_ref.is_some(),
+                build.compiles_kernel(),
+            ),
+            ("--uboot-ref", args.uboot_ref.is_some(), boot.is_some()),
+            (
+                "--tfa-ref",
+                args.tfa_ref.is_some(),
+                boot.is_some_and(|b| b.bl31.tfa().is_some()),
+            ),
+            (
+                "--userspace-ref",
+                !args.userspace_refs.is_empty(),
+                !trees.is_empty(),
+            ),
+            (
+                "--ffmpeg-base-ref",
+                args.ffmpeg_base_ref.is_some(),
+                ffmpeg.is_some(),
+            ),
+            (
+                "--ffmpeg-rockchip-ref",
+                args.ffmpeg_rockchip_ref.is_some(),
+                ffmpeg.is_some_and(|f| f.rockchip.is_some()),
+            ),
+        ],
+    )?;
+    crate::sourceflags::refuse_unknown(
+        recipe,
+        "--userspace-ref",
+        args.userspace_refs.iter().map(|(name, _)| name.as_str()),
+        &trees,
+    )
+}
+
 /// Run `update <recipe>`.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -184,7 +247,7 @@ pub(crate) fn run(
     // A `--feature` selection makes this a *variant* of the recipe. Every path below
     // is derived from the reference rather than the recipe name, so the variant's
     // lock and solved manifest land beside — never on top of — the recipe's own.
-    let point = crate::config::build_point(recipe, args.features)?;
+    let point = crate::config::build_point(recipe, args.features.clone())?;
     let reference = point.reference();
     let recipe = reference.as_str();
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
@@ -193,6 +256,7 @@ pub(crate) fn run(
     // `rootfs_offset` or a typo'd fragment fails here rather than being pinned into
     // the lock and failing at the next build.
     preflight_config(root, &build)?;
+    refuse_absent_refs(recipe, &args, &build)?;
     // An omitted per-tree ref flag takes the *config's* declared ref, so editing a
     // constraint in `boot-methods/` or `socs/` applies to every already-locked recipe on
     // the next `update` rather than moving only the boards that have no lock yet. A
@@ -204,10 +268,11 @@ pub(crate) fn run(
     // source axis should start where the recipe already pinned it — otherwise the
     // variant would demand a `--kernel-ref` the operator never chose and could easily
     // answer differently, silently building the "same" image against another kernel.
-    let prev = root
-        .lock(recipe)
-        .ok()
-        .or_else(|| point.is_variant().then(|| root.lock(point.recipe()).ok())?);
+    let own = crate::recipelock::read(root, recipe)?;
+    let prev = match &own {
+        None if point.is_variant() => crate::recipelock::read(root, point.recipe())?,
+        own => own.clone(),
+    };
     // Constraint bumps this run followed, reported after the lock is written so a
     // propagated move is visible at pin time instead of surfacing later as an
     // unexplained ref change in the lock diff.
@@ -387,7 +452,22 @@ pub(crate) fn run(
         step.finish();
     }
     let path = root.lock_path(recipe)?;
-    pins::write_lock(&path, &lock)?;
+    let staged = app_nuget
+        .map(|resolver| resolver.staged.into_inner())
+        .unwrap_or_default();
+    {
+        let _guard = crate::recipelock::guard(root, recipe)?;
+        // Everything above was decided from the lock as it was when this run started.
+        if crate::recipelock::read(root, recipe)? != own {
+            return Err(format!(
+                "{} was changed while this update ran, and writing now would undo that \
+                 change — run the update again",
+                path.display()
+            )
+            .into());
+        }
+        publish::publish_with(&staged, || pins::write_lock(&path, &lock))?;
+    }
 
     println!("wrote {}", path.display());
     // List every pin that moved because a config constraint moved, not because the
@@ -651,4 +731,55 @@ pub(crate) fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`refuse_absent_refs`] says to an `update` command line, against the shipped
+    /// config.
+    fn checked(recipe: &str, flags: &[&str]) -> Result<(), String> {
+        use clap::Parser;
+        let argv = ["boot2deb", "update", recipe]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let crate::args::Command::Update { args, .. } =
+            crate::args::Cli::try_parse_from(argv).unwrap().command
+        else {
+            unreachable!("an update command line parses as update");
+        };
+        let build = resolve_recipe(
+            &crate::testsupport::repo_root(),
+            recipe,
+            &Overrides::default(),
+        )
+        .unwrap();
+        refuse_absent_refs(recipe, &args, &build).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_ref_flag_for_a_source_the_recipe_lacks_is_refused() {
+        let rk1 = "turing-rk1/media-accel-forky";
+        let given = ["--kernel-ref", "v7.4", "--userspace-ref", "mpp=v1"];
+        assert_eq!(checked(rk1, &given), Ok(()));
+        for (recipe, flags, says) in [
+            (rk1, ["--tfa-ref", "v2.16"], "--tfa-ref "),
+            (rk1, ["--userspace-ref", "mmp=v1"], "names 'mmp'"),
+            (
+                "rk3576-generic/loader",
+                ["--kernel-ref", "v7.4"],
+                "--kernel-ref ",
+            ),
+            ("asus-c201/forky", ["--uboot-ref", "v1"], "--uboot-ref "),
+            (
+                "turing-rk1/forky",
+                ["--ffmpeg-base-ref", "n9"],
+                "--ffmpeg-base-ref ",
+            ),
+        ] {
+            let err = checked(recipe, &flags).unwrap_err();
+            assert!(err.contains(says), "{flags:?}: {err}");
+        }
+    }
 }

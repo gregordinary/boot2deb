@@ -48,7 +48,9 @@ and adds it to the series. These options control where it goes and whether it's 
 - **`--position`** puts it at that place in the list, counting from 1. Without it, the
   patch goes last.
 - **`--verify-tree <checkout>`** tests the whole series against a checkout. If a patch doesn't
-  apply, the import is undone.
+  apply, nothing in the `patches` repository is changed.
+- **`--force`** replaces a patch file that already exists. If the series already lists it, the
+  patch keeps its place.
 
 The file name gets a number that matches its place in the list. If there's no free number
 between its neighbors, it gets a letter as well, such as `070a`.
@@ -57,12 +59,12 @@ The output ends with what to do next:
 
 ```text
 patch import: wrote media-accel/kernel/045-fix-foo.patch (3812 bytes)
+patch import: rk3588-accel/kernel now lists the patch at position 5 of 11
 
 !! patch written but NOT verified — it has not been dry-run against a kernel tree.
    verify it now:   boot2deb verify-patches turing-rk1/forky
                     (auto-fetches the locked kernel at its pin — no checkout needed)
    next time:        add --verify-tree <kernel-checkout> to verify during import.
-patch import: rk3588-accel/kernel now lists the patch at position 5 of 11
 
 next steps — no build reads the patch until the series is committed and re-pinned:
   1. commit it:      git -C /home/you/dev/patches add -A && git -C /home/you/dev/patches commit

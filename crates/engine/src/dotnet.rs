@@ -399,40 +399,29 @@ pub fn read_packages_folder(
     NugetManifest::new(runtime, packages, origin).map_err(EngineError::from)
 }
 
-/// Write `manifest` to `path` in its committed form, atomically, and return the sha256
-/// of what was written — the digest a lock's [`NugetPin`](boot2deb_core::lock::NugetPin)
-/// records. The directory is created if it does not exist yet, as an image's output
-/// directory does not before its first artifact.
-///
-/// A uniquely named temp beside `path` is renamed into place. An interrupted write
-/// therefore never leaves a truncated sidecar that a later build would hash, find
-/// wrong, and blame on the lock.
+/// Write `manifest` to `path` in its committed form, whole or not at all. Returns the
+/// sha256 of what was written, which a lock's
+/// [`NugetPin`](boot2deb_core::lock::NugetPin) records. The directory is created if it
+/// does not exist yet, as an image's output directory does not before its first artifact.
 pub fn write_manifest(path: &Path, manifest: &NugetManifest) -> Result<String, EngineError> {
     let text = manifest.to_toml_string()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|s| EngineError::io(dir, s))?;
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("nuget.lock");
-    let tmp = path.with_file_name(format!(".{name}.{}.partial", std::process::id()));
-    std::fs::write(&tmp, &text).map_err(|s| EngineError::io(&tmp, s))?;
-    std::fs::rename(&tmp, path).map_err(|s| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(path, s)
-    })?;
+    crate::publish::write(path, text.as_bytes())?;
     Ok(crate::blobs::sha256_hex(text.as_bytes()))
 }
 
 /// Read the sidecar at `path`, check it hashes to `expected_sha256` — the digest the
 /// lock pins — and parse it. A sidecar that drifted from its lock is
-/// [`EngineError::NugetManifestMismatch`], caught before anything is fetched.
+/// [`EngineError::NugetManifestMismatch`], caught before anything is fetched. One whose
+/// update was interrupted is put in place first ([`crate::publish::settle`]).
 pub fn read_pinned_manifest(
     app: &str,
     path: &Path,
     expected_sha256: &str,
 ) -> Result<NugetManifest, EngineError> {
+    crate::publish::settle(path, expected_sha256)?;
     let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
     let actual = crate::blobs::sha256_hex(&bytes);
     if actual != expected_sha256 {

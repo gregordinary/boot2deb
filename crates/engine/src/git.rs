@@ -392,8 +392,9 @@ pub(crate) fn pin_relation(repo: &Path, expected: &str, actual: &str) -> PinRela
 /// stage's `HEAD == pinned` check passes even for an uppercase sha a user pins.
 ///
 /// The query has 60 seconds to answer. A remote that accepts the connection and then
-/// says nothing is therefore an [`EngineError::GitFailed`] rather than a hang, whatever
-/// the transport: git's own low-speed abort covers only http. git is also told never to
+/// says nothing is therefore an [`EngineError::GitFailed`] rather than a hang. That
+/// covers every transport, where git's own low-speed abort covers only http. The command is
+/// also told never to
 /// prompt, since a prompt would use that time up with nobody to answer it.
 pub fn resolve_ref(url: &str, reference: &str) -> Result<String, EngineError> {
     resolve_ref_within(url, reference, crate::sources::HISTORY_TIMEOUT)

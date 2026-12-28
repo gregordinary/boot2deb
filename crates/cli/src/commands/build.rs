@@ -126,10 +126,11 @@ pub(crate) fn run_many(
 /// the two commands share one pipeline rather than one of them being a second
 /// implementation of it. `None` is an ordinary build.
 ///
-/// Once the point's lock has been read, the build is *accepted*, and its outcome is
-/// recorded beside its artifacts ([`boot2deb_core::buildrecord`]): `running` at
-/// admission, then `succeeded` or `failed` with the error it ended on. An invocation
-/// refused before that, for a point with no lock, touches no artifact directory.
+/// Once the point's lock has been read and its arguments fit it, the build is *accepted*,
+/// and its outcome is recorded beside its artifacts ([`boot2deb_core::buildrecord`]):
+/// `running` at admission, then `succeeded` or `failed` with the error it ended on. An
+/// invocation refused before that, for a point with no lock or for flags the point cannot
+/// take, creates and marks no directory.
 pub(crate) fn run(
     root: &ConfigRoot,
     recipe: &str,
@@ -213,23 +214,12 @@ impl RecordFile {
     }
 
     /// Write `record` in place of the file, atomically, so a reader never sees half of
-    /// one: staged under a `.partial` name the artifact dir's sweep knows, then renamed.
+    /// one.
     fn write(
         &self,
         record: &boot2deb_core::buildrecord::BuildRecord,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .expect("a record path has a file name");
-        let tmp = self
-            .path
-            .with_file_name(format!(".{name}.{}.partial", std::process::id()));
-        std::fs::write(&tmp, record.to_toml())
-            .map_err(|e| format!("cannot write {} ({e})", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("cannot write {} ({e})", self.path.display()))?;
+        boot2deb_engine::publish::write(&self.path, record.to_toml().as_bytes())?;
         Ok(())
     }
 }
@@ -288,6 +278,212 @@ fn credentials_group(
         .into());
     }
     Ok(Some(CredentialGroup::resolve(group)?))
+}
+
+/// Refuse the flags that `resolved` or the chosen stage gives nothing to act on, each with
+/// what would make it work. The one place `build` decides that, before any stage runs or
+/// any directory is made, so no contradiction waits for the end of a long compile.
+/// `userspace` is the set of trees this run compiles.
+fn check_args(
+    args: &BuildArgs,
+    resolved: &ResolvedBuild,
+    userspace: &[boot2deb_core::model::UserspaceTree],
+    recipe: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let has_image = resolved.image.is_some();
+    let all = args.stage == StageArg::All;
+    let makes_rootfs = has_image && (all || args.stage == StageArg::Rootfs);
+    let makes_image = has_image && (all || args.stage == StageArg::Image);
+    let rules = [
+        (
+            args.rootfs_tar.is_some() && args.stage != StageArg::Image,
+            "--rootfs-tar replaces the root filesystem the image stage reads, so the \
+             image would not be the one this run's other stages describe — pass it with \
+             `--stage image`",
+        ),
+        (
+            args.save_manifest && !makes_rootfs,
+            "--save-manifest commits the package manifest the rootfs stage solves — run \
+             it with `--stage all` or `--stage rootfs`, on a recipe that builds an image",
+        ),
+        (
+            args.save_snapshot && !(all || makes_rootfs),
+            "--save-snapshot records the time of an archive this run installed from — \
+             run it with `--stage all` or `--stage rootfs`",
+        ),
+        (
+            args.save_outputs && !(all && has_image),
+            "--save-outputs records every output of a whole image build — run it without \
+             --stage, on a recipe that builds an image",
+        ),
+        (
+            !args.sbom.is_empty() && !makes_image,
+            "--sbom describes the image a run assembles — run it with `--stage all` or \
+             `--stage image`, on a recipe that builds an image",
+        ),
+        (
+            !args.sbom.is_empty() && args.rootfs_tar.is_some(),
+            "--sbom lists the packages of a root filesystem this project built, and \
+             nothing records those of a --rootfs-tar — pass one or the other",
+        ),
+    ];
+    if let Some((_, why)) = rules.iter().find(|(refused, _)| *refused) {
+        return Err((*why).into());
+    }
+
+    let boot = resolved.rkbin_boot();
+    let image = resolved.image.as_ref();
+    let kmods: Vec<&str> = image
+        .iter()
+        .flat_map(|i| &i.device_kmods)
+        .map(|k| k.name.as_str())
+        .collect();
+    let trees: Vec<&str> = userspace.iter().map(|t| t.name.as_str()).collect();
+    crate::sourceflags::refuse_absent(
+        recipe,
+        &[
+            (
+                "--kernel-src",
+                args.kernel_src.is_some(),
+                resolved.compiles_kernel(),
+            ),
+            ("--uboot-src", args.uboot_src.is_some(), boot.is_some()),
+            ("--blobs-dir", args.blobs_dir.is_some(), boot.is_some()),
+            (
+                "--tfa-src",
+                args.tfa_src.is_some(),
+                boot.is_some_and(|b| b.bl31.tfa().is_some()),
+            ),
+            (
+                "--userspace-src",
+                !args.userspace_srcs.is_empty(),
+                !trees.is_empty(),
+            ),
+            (
+                "--ffmpeg-base-src",
+                args.ffmpeg_base_src.is_some(),
+                image.is_some_and(|i| i.ffmpeg.is_some()),
+            ),
+            ("--kmod-src", !args.kmod_srcs.is_empty(), !kmods.is_empty()),
+        ],
+    )?;
+    fn names(sources: &[(String, String)]) -> impl Iterator<Item = &str> {
+        sources.iter().map(|(name, _)| name.as_str())
+    }
+    crate::sourceflags::refuse_unknown(recipe, "--kmod-src", names(&args.kmod_srcs), &kmods)?;
+    // An optional tree is only compiled when asked for, and its source flag does not ask.
+    if let Some(name) = names(&args.userspace_srcs).find(|name| {
+        !trees.contains(name)
+            && image.is_some_and(|i| i.userspace.iter().any(|t| t.optional && &t.name == name))
+    }) {
+        return Err(format!(
+            "--userspace-src names '{name}', an optional tree this run does not build — \
+             add `--userspace {name}`"
+        )
+        .into());
+    }
+    crate::sourceflags::refuse_unknown(
+        recipe,
+        "--userspace-src",
+        names(&args.userspace_srcs),
+        &trees,
+    )
+}
+
+/// What a finished build writes back beside its recipe's lock.
+struct SaveBack<'a> {
+    /// `--save-outputs`: the build host's architecture and what it wrote.
+    outputs: Option<(&'a str, &'a [boot2deb_core::outputs::Output])>,
+    /// `--save-snapshot`: the timestamp to record.
+    snapshot: Option<String>,
+    /// `--save-manifest`: the solved manifest this run published, and its sha256.
+    manifest: Option<(&'a Path, &'a str)>,
+}
+
+/// Write `save` into `recipe`'s committed files, and return a line for each thing saved
+/// plus the lock file's new digest when it was rewritten. `built` is the lock this run
+/// built from.
+///
+/// The build took long enough for an `update` to run beside it. So the lock is read again
+/// under its [guard](crate::recipelock::guard), only the two fields that are this command's
+/// change, and nothing is written when the pins are no longer the ones that were built.
+fn save_back(
+    root: &ConfigRoot,
+    recipe: &str,
+    built: &boot2deb_core::lock::Lock,
+    save: SaveBack,
+) -> Result<(Vec<String>, Option<String>), Box<dyn std::error::Error>> {
+    use boot2deb_engine::publish;
+    let mut saved = Vec::new();
+    let _guard = crate::recipelock::guard(root, recipe)?;
+    let path = root.lock_path(recipe)?;
+    let mut lock = crate::recipelock::read(root, recipe)?
+        .filter(|now| crate::recipelock::same_pins(now, built))
+        .ok_or_else(|| {
+            format!(
+                "{} was changed while this build ran, so its pins are not the ones that \
+                 were built. Nothing was saved; build again to save from the new pins",
+                path.display()
+            )
+        })?;
+    if let Some((host, outputs)) = save.outputs {
+        let path = root.outputs_path(recipe)?;
+        let mut committed = match std::fs::read_to_string(&path) {
+            Ok(text) => boot2deb_core::outputs::CommittedOutputs::from_toml_str(
+                &text,
+                &path.display().to_string(),
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(format!("read {}: {e}", path.display()).into()),
+        };
+        committed.record(host, outputs);
+        publish::write(&path, committed.to_toml_string()?.as_bytes())?;
+        saved.push(format!(
+            "saved outputs : {} ({} for {host})",
+            path.display(),
+            committed.hosts[host].len(),
+        ));
+    }
+    if save.snapshot.is_none() && save.manifest.is_none() {
+        return Ok((saved, None));
+    }
+    if let Some(timestamp) = save.snapshot {
+        saved.push(format!(
+            "saved snapshot: {timestamp} (mode off — activate with --snapshot fallback|pin)"
+        ));
+        // Captured dormant (mode=off): provenance until a later `--snapshot`
+        // activates it, so it never silently changes the hot path.
+        lock.snapshot = Some(SnapshotPin {
+            timestamp,
+            mode: SnapshotMode::Off,
+        });
+    }
+    let mut parts = Vec::new();
+    if let Some((solved, digest)) = save.manifest {
+        let bytes = std::fs::read(solved).map_err(|e| format!("read {}: {e}", solved.display()))?;
+        if boot2deb_engine::blobs::sha256_hex(&bytes) != digest {
+            return Err(format!(
+                "{} was changed after the rootfs stage wrote it, so it is not saved",
+                solved.display()
+            )
+            .into());
+        }
+        let pin = lock
+            .rootfs
+            .as_mut()
+            .ok_or("the lock pins no rootfs to save a package manifest for")?;
+        let committed = root.lock_sibling(recipe, &pin.manifest)?;
+        parts.push(publish::Staged::new(&committed, &bytes)?);
+        pin.manifest_sha256 = Some(digest.to_string());
+        saved.push(format!(
+            "saved manifest: {} (sha256 {})",
+            committed.display(),
+            short(digest)
+        ));
+    }
+    publish::publish_with(&parts, || pins::write_lock(&path, &lock))?;
+    saved.push(format!("updated lock  : {}", path.display()));
+    Ok((saved, Some(crate::inventory::lock_digest(root, recipe)?)))
 }
 
 /// Publish the `.deb`s a compile stage produced as `stage`'s inventory entry under the
@@ -386,6 +582,30 @@ fn run_point(
                 err.into()
             }
         })?;
+    // The arguments, checked against the point before anything is written. A refusal here
+    // leaves no work dir, and an operator's own directory unmarked.
+    let overrides = Overrides {
+        layout: args.layout,
+        image_size: args.image_size.clone(),
+        ..Overrides::default()
+    };
+    let resolved = resolve_recipe(root, recipe, &overrides)?;
+    let compress = crate::args::image_compression(&args.compress)?;
+    // The userspace trees this run compiles: the SoC's whole set, less the optional ones
+    // `--userspace` did not name. Resolved once, so the userspace stage's layer, the
+    // ffmpeg key and the provenance all read the same answer.
+    let userspace = crate::config::enabled_userspace(
+        resolved
+            .image
+            .as_ref()
+            .map(|i| i.userspace.as_slice())
+            .unwrap_or(&[]),
+        &args.userspace,
+    )?;
+    check_args(&args, &resolved, &userspace, recipe)?;
+    // Who besides the builder reads the credential document: a group the builder cannot
+    // give a file would otherwise fail after the image is assembled.
+    let credentials_group = credentials_group(&args, &resolved, recipe)?;
     // Accepted: the point exists and has a lock. From here every way this run ends is
     // recorded beside the artifacts, a refusal below included, so a check of the
     // directory never mistakes the previous build's image for this one's.
@@ -403,19 +623,7 @@ fn run_point(
     // admission: the artifact inventory binds each stage's files to it, and a consumer
     // takes them only under the same lock ([`boot2deb_core::inventory`]).
     let lock_sha256 = crate::inventory::lock_digest(root, recipe)?;
-    // Resolved before any work: a contradictory `--compress` is an argument error,
-    // and discovering it after a multi-hour compile would waste the whole build.
-    let compress = crate::args::image_compression(&args.compress)?;
-    // A record of what a build of this lock writes has to hold every output. A single
-    // stage writes some of them, and recording that would drop the rest from the record.
-    if args.save_outputs && args.stage != StageArg::All {
-        return Err(
-            "--save-outputs records every output of a whole build — run it \
-                    without --stage"
-                .into(),
-        );
-    }
-    // Checked here for the same reason, and it is the one preflight whose failure is
+    // Checked before any work, because it is the one preflight whose failure is
     // otherwise invisible until the end: a stale binary compiles a perfectly good image
     // and then stamps it with a commit that is not what ran. A few `git` reads now, or a
     // wrong provenance record discovered after the compiles are paid for.
@@ -445,12 +653,6 @@ fn run_point(
     if let Some(line) = config_stamp.as_ref().and_then(|stamp| stamp.note()) {
         eprintln!("warning: {line}");
     }
-    let overrides = Overrides {
-        layout: args.layout,
-        image_size: args.image_size.clone(),
-        ..Overrides::default()
-    };
-    let resolved = resolve_recipe(root, recipe, &overrides)?;
     // Fail fast if the config drifted since `update`: the lock's resolved-derived axes
     // (kernel id, patch series, suite, extra_debs) must still match a fresh resolve,
     // or the build would mix new resolved axes with stale pins.
@@ -459,11 +661,6 @@ fn run_point(
     // and apt-keyring existence) up front, so a bad layout or a missing file fails
     // before any stage runs rather than deep in the pipeline.
     preflight_config(root, &resolved)?;
-    // Who besides the builder reads the credential document, decided before any stage
-    // runs: a group the builder cannot give a file would otherwise fail after the image
-    // is assembled.
-    let credentials_group = credentials_group(&args, &resolved, recipe)?;
-
     // Snapshot activation: the effective mode is `--snapshot`, else the
     // lock's captured mode, else off. Resolve the archive here so a fallback/pin
     // request with no captured snapshot fails before any stage runs.
@@ -480,6 +677,7 @@ fn run_point(
     if let (false, Some(rootfs)) = (args.save_manifest, &lock.rootfs) {
         if let Some(pinned) = &rootfs.manifest_sha256 {
             let committed = root.lock_sibling(recipe, &rootfs.manifest)?;
+            boot2deb_engine::publish::settle(&committed, pinned)?;
             if !committed.exists() {
                 return Err(format!(
                     "lock pins a manifest sha256 but the committed manifest {} is missing \
@@ -537,35 +735,6 @@ fn run_point(
     let device_kmods = image
         .map(|ib| ib.image.device_kmods.as_slice())
         .unwrap_or(&[]);
-    // The userspace trees this run compiles: the SoC's whole set, less the optional ones
-    // `--userspace` did not name. Resolved once, so the userspace stage's layer, the
-    // ffmpeg key and the provenance all read the same answer.
-    let userspace = crate::config::enabled_userspace(
-        image.map(|ib| ib.image.userspace.as_slice()).unwrap_or(&[]),
-        &args.userspace,
-    )?;
-    // A `--kmod-src` naming no declared module would be silently ignored — the kmod
-    // node looks its overrides up by name and falls back to the locked source, so a
-    // mistyped name would fetch from upstream and report nothing. Checked here, before
-    // any stage runs, so the answer does not arrive after a kernel compile.
-    if let Some((name, _)) = args
-        .kmod_srcs
-        .iter()
-        .find(|(n, _)| !device_kmods.iter().any(|k| &k.name == n))
-    {
-        let declared: Vec<&str> = device_kmods.iter().map(|k| k.name.as_str()).collect();
-        return Err(format!(
-            "--kmod-src names '{name}', which recipe '{recipe}' does not build. \
-             Declared modules: {}",
-            if declared.is_empty() {
-                "none".to_string()
-            } else {
-                declared.join(", ")
-            }
-        )
-        .into());
-    }
-
     let kernel_src = match (
         &args.kernel_src,
         image.and_then(|ib| ib.image.kernel.compiled()),
@@ -1402,108 +1571,57 @@ fn run_point(
         ..
     } = state;
 
-    // `--save-outputs`: record what this build wrote as the lock's committed outputs,
-    // for this build host. Every stage ran (checked before the first one), so a build
-    // that wrote no provenance stopped short of the image.
-    if args.save_outputs {
-        let outputs = recorded.as_ref().ok_or(
-            "--save-outputs records the outputs the provenance manifest lists, and this \
-             build wrote none",
+    // The `--save-*` flags write what this build found back beside the recipe. Every
+    // stage they need ran, which `check_args` saw to.
+    if args.save_outputs || args.save_snapshot || args.save_manifest {
+        let outputs = args
+            .save_outputs
+            .then(|| {
+                recorded.as_deref().ok_or(
+                    "--save-outputs records the outputs the provenance manifest lists, and \
+                     this build wrote none",
+                )
+            })
+            .transpose()?;
+        let snapshot = args
+            .save_snapshot
+            .then(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|now| boot2deb_engine::snapshot::format_timestamp(now.as_secs()))
+                    .map_err(|e| format!("system clock is before the Unix epoch: {e}"))
+            })
+            .transpose()?;
+        let manifest = args
+            .save_manifest
+            .then(|| {
+                rootfs_manifest
+                    .as_deref()
+                    .zip(solved_manifest_digest.as_deref())
+                    .ok_or("--save-manifest needs the rootfs stage, and it left no manifest")
+            })
+            .transpose()?;
+        let (saved, rewritten) = save_back(
+            root,
+            recipe,
+            &lock,
+            SaveBack {
+                outputs: outputs.map(|rows| (pf.host.arch, rows)),
+                snapshot,
+                manifest,
+            },
         )?;
-        let path = root.outputs_path(recipe)?;
-        let mut committed = match std::fs::read_to_string(&path) {
-            Ok(text) => boot2deb_core::outputs::CommittedOutputs::from_toml_str(
-                &text,
-                &path.display().to_string(),
-            )?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(e) => return Err(format!("read {}: {e}", path.display()).into()),
-        };
-        committed.record(pf.host.arch, outputs);
-        std::fs::write(&path, committed.to_toml_string()?)
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        note(
-            json,
-            verbosity,
-            &sink,
-            "build",
-            format!(
-                "saved outputs : {} ({} for {})",
-                path.display(),
-                committed.hosts[pf.host.arch].len(),
-                pf.host.arch
-            ),
-        );
-    }
-
-    // `--save-snapshot` / `--save-manifest`: persist the captured snapshot timestamp
-    // and/or the freshly-solved manifest into the committed lock. Both mutate
-    // the same lock, so apply them together and write it once.
-    if args.save_snapshot || args.save_manifest {
-        let mut new_lock = lock.clone();
-        if args.save_snapshot {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| format!("system clock is before the Unix epoch: {e}"))?
-                .as_secs();
-            let ts = boot2deb_engine::snapshot::format_timestamp(now);
-            // Captured dormant (mode=off): provenance until a later `--snapshot`
-            // activates it, so it never silently changes the hot path.
-            new_lock.snapshot = Some(SnapshotPin {
-                timestamp: ts.clone(),
-                mode: SnapshotMode::Off,
-            });
-            note(
-                json,
-                verbosity,
-                &sink,
-                "build",
-                format!("saved snapshot: {ts} (mode off — activate with --snapshot fallback|pin)"),
-            );
-        }
-        if args.save_manifest {
-            let manifest_path = rootfs_manifest.as_ref().ok_or(
-                "--save-manifest needs the rootfs stage — run --stage all or --stage rootfs",
-            )?;
-            let digest = solved_manifest_digest.as_ref().ok_or(
-                "--save-manifest needs the freshly-solved manifest digest — run --stage all or --stage rootfs",
-            )?;
-            let rootfs_pin = new_lock
-                .rootfs
-                .as_mut()
-                .expect("--save-manifest requires the rootfs stage, which pins a rootfs");
-            let committed = root.lock_sibling(recipe, &rootfs_pin.manifest)?;
-            std::fs::copy(manifest_path, &committed)
-                .map_err(|e| format!("commit manifest to {}: {e}", committed.display()))?;
-            rootfs_pin.manifest_sha256 = Some(digest.clone());
-            note(
-                json,
-                verbosity,
-                &sink,
-                "build",
-                format!(
-                    "saved manifest: {} (sha256 {})",
-                    committed.display(),
-                    short(digest)
-                ),
-            );
-        }
-        let path = root.lock_path(recipe)?;
-        pins::write_lock(&path, &new_lock)?;
         // The new lock pins what this run built, so the artifacts this run published are
         // the new lock's: move their inventory entries to its digest. Entries an earlier
         // run wrote under another lock stay that lock's.
-        let rewritten = crate::inventory::lock_digest(root, recipe)?;
-        let mut inventory = crate::inventory::load(&out_dir, &stem)?;
-        inventory.restamp(&lock_sha256, &rewritten);
-        crate::inventory::save(&out_dir, &stem, &inventory)?;
-        note(
-            json,
-            verbosity,
-            &sink,
-            "build",
-            format!("updated lock  : {}", path.display()),
-        );
+        if let Some(rewritten) = rewritten {
+            let mut inventory = crate::inventory::load(&out_dir, &stem)?;
+            inventory.restamp(&lock_sha256, &rewritten);
+            crate::inventory::save(&out_dir, &stem, &inventory)?;
+        }
+        for line in saved {
+            note(json, verbosity, &sink, "build", line);
+        }
     }
 
     // Where the time went, what this build point does not do, then what to do with
@@ -1816,8 +1934,7 @@ fn write_provenance(
         let prov = boot2deb_core::provenance::assemble(r.ib, r.lock, &facts);
         // The provenance is written to this recipe's own out_dir, named for the leaf
         // (slash-free), matching the committed manifest's leaf-based filename.
-        std::fs::write(&prov_path, prov.to_toml_string()?)
-            .map_err(|e| format!("write provenance {}: {e}", prov_path.display()))?;
+        boot2deb_engine::publish::write(&prov_path, prov.to_toml_string()?.as_bytes())?;
         emit_artifact(r.sink, "image", "provenance", &prov_path);
 
         // `--sbom`: the bill of materials, rendered from the two documents just
@@ -2485,18 +2602,10 @@ fn publish_root_manifest(
     sink: &dyn boot2deb_engine::event::EventSink,
 ) -> Result<boot2deb_core::provenance::ProvisionedRootProvenance, Box<dyn std::error::Error>> {
     let published = out_dir.join(name);
-    std::fs::copy(base_manifest, &published).map_err(|e| {
-        format!(
-            "publish the base manifest {} to {}: {e}",
-            base_manifest.display(),
-            published.display()
-        )
-    })?;
+    let bytes = std::fs::read(base_manifest)
+        .map_err(|e| format!("read the base manifest {}: {e}", base_manifest.display()))?;
+    boot2deb_engine::publish::write(&published, &bytes)?;
     emit_artifact(sink, "image", kind, &published);
-    // Re-read rather than reuse the source bytes: the digest must describe the file a
-    // reader of the provenance will open, not the one it was copied from.
-    let bytes =
-        std::fs::read(&published).map_err(|e| format!("read {}: {e}", published.display()))?;
     Ok(boot2deb_core::provenance::ProvisionedRootProvenance {
         suite: suite.to_string(),
         architecture: architecture.to_string(),
@@ -2557,6 +2666,166 @@ mod tests {
             } => (recipes, args, keep_going),
             _ => unreachable!("a build command line parses as build"),
         }
+    }
+
+    /// What [`check_args`] says to a `build` command line, against the shipped config.
+    fn checked(recipe: &str, flags: &[&str]) -> Result<(), String> {
+        let argv: Vec<&str> = ["build", recipe].iter().chain(flags).copied().collect();
+        let (_, args, _) = build_args(&argv);
+        let resolved = resolve_recipe(
+            &crate::testsupport::repo_root(),
+            recipe,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let trees = resolved
+            .image
+            .as_ref()
+            .map(|i| i.userspace.as_slice())
+            .unwrap_or(&[]);
+        let userspace = crate::config::enabled_userspace(trees, &args.userspace).unwrap();
+        check_args(&args, &resolved, &userspace, recipe).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_flag_the_stage_or_the_point_cannot_use_is_refused() {
+        let rk1 = "turing-rk1/media-accel-forky";
+        for ok in [
+            &["--stage", "image", "--rootfs-tar", "r.tar"][..],
+            &["--stage", "rootfs", "--save-manifest", "--save-snapshot"],
+            &["--save-manifest", "--save-snapshot", "--save-outputs"],
+            &["--stage", "image", "--sbom", "spdx"],
+            &["--kernel-src", "../linux", "--userspace-src", "mpp=../mpp"],
+            &["--userspace", "libmali", "--userspace-src", "libmali=../m"],
+        ] {
+            assert_eq!(checked(rk1, ok), Ok(()), "{ok:?}");
+        }
+        for (recipe, flags, says) in [
+            (rk1, &["--rootfs-tar", "r.tar"][..], "--rootfs-tar "),
+            (
+                rk1,
+                &["--stage", "image", "--save-manifest"],
+                "--save-manifest ",
+            ),
+            (
+                rk1,
+                &["--stage", "kernel", "--save-snapshot"],
+                "--save-snapshot ",
+            ),
+            (
+                rk1,
+                &["--stage", "image", "--save-outputs"],
+                "--save-outputs ",
+            ),
+            (rk1, &["--stage", "rootfs", "--sbom", "spdx"], "--sbom "),
+            (
+                rk1,
+                &["--stage", "image", "--rootfs-tar", "r", "--sbom", "spdx"],
+                "--sbom ",
+            ),
+            (rk1, &["--tfa-src", "../tfa"], "--tfa-src "),
+            (
+                rk1,
+                &["--userspace-src", "mmp=../mpp"],
+                "--userspace-src names 'mmp'",
+            ),
+            (
+                rk1,
+                &["--userspace-src", "libmali=../m"],
+                "add `--userspace libmali`",
+            ),
+            (
+                "rk3576-generic/loader",
+                &["--save-manifest"],
+                "--save-manifest ",
+            ),
+            (
+                "rk3576-generic/loader",
+                &["--kernel-src", "../l"],
+                "--kernel-src ",
+            ),
+        ] {
+            let err = checked(recipe, flags).unwrap_err();
+            assert!(err.contains(says), "{flags:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_refused_command_line_leaves_the_work_dir_unmarked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let (_, args, _) = build_args(&[
+            "build",
+            "turing-rk1/forky",
+            "--work-dir",
+            work.to_str().unwrap(),
+            "--rootfs-tar",
+            "r.tar",
+        ]);
+        run(
+            &crate::testsupport::repo_root(),
+            "turing-rk1/forky",
+            args,
+            None,
+            false,
+            Verbosity::Normal,
+        )
+        .unwrap_err();
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn saving_a_builds_findings_keeps_what_changed_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let shipped = crate::testsupport::repo_root();
+        let recipe = "turing-rk1/forky";
+        let path = tmp.path().join("recipes/turing-rk1/forky.lock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let built = shipped.lock(recipe).unwrap();
+        // Another build captured a snapshot while this one ran.
+        let mut now = built.clone();
+        now.snapshot = Some(SnapshotPin {
+            timestamp: "20260101T000000Z".into(),
+            mode: SnapshotMode::Off,
+        });
+        pins::write_lock(&path, &now).unwrap();
+        let solved = tmp.path().join("solved.pkgs");
+        std::fs::write(&solved, "a 1\n").unwrap();
+        let digest = boot2deb_engine::blobs::sha256_hex(b"a 1\n");
+        let save = |sha: &str| {
+            save_back(
+                &root,
+                recipe,
+                &built,
+                SaveBack {
+                    outputs: None,
+                    snapshot: None,
+                    manifest: Some((&solved, sha)),
+                },
+            )
+        };
+        let (_, rewritten) = save(&digest).unwrap();
+        assert_eq!(
+            rewritten.unwrap(),
+            crate::inventory::lock_digest(&root, recipe).unwrap()
+        );
+        let saved = root.lock(recipe).unwrap();
+        let rootfs = saved.rootfs.as_ref().unwrap();
+        assert_eq!(rootfs.manifest_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(saved.snapshot, now.snapshot);
+        let committed = root.lock_sibling(recipe, &rootfs.manifest).unwrap();
+        assert_eq!(std::fs::read(&committed).unwrap(), b"a 1\n");
+
+        // An update moved a pin: nothing is written.
+        let mut moved = saved.clone();
+        moved.kernel.as_mut().unwrap().commit = "f".repeat(40);
+        pins::write_lock(&path, &moved).unwrap();
+        std::fs::write(&committed, "theirs").unwrap();
+        let err = save(&digest).unwrap_err().to_string();
+        assert!(err.contains("was changed while this build ran"), "{err}");
+        assert_eq!(root.lock(recipe).unwrap(), moved);
+        assert_eq!(std::fs::read(&committed).unwrap(), b"theirs");
     }
 
     #[test]

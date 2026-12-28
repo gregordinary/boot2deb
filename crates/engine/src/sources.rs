@@ -1,7 +1,7 @@
 //! Source-pin durability probe — a read-only network classification of
 //! whether a locked git pin is still re-fetchable from its *configured* URL.
 //!
-//! A commit stays re-fetchable only while a ref of the remote reaches it. A server can
+//! A commit stays re-fetchable only while a ref of the remote leads to it. A server can
 //! serve one by its id after that, as GitHub does for any commit it still stores, until
 //! it collects its garbage. So the verdict comes from the refs. This probe
 //! reports, per pin, one of `durable | ephemeral | ORPHANED | skipped`:
@@ -14,9 +14,9 @@
 //! - **`ORPHANED`** — no tag and no branch contains the commit. Either the server still
 //!   serves it by id for now, which the detail says, or it might exist only in a local
 //!   checkout (the mpp anti-pattern).
-//! - **`skipped`** — the probe could not complete: a network error, or the bounded
-//!   ancestry check timed out on a huge-history repo (the FFmpeg base) that does not
-//!   serve the commit by id either. Reported, never hung on.
+//! - **`skipped`** — the probe could not complete, because of a network error or a timeout.
+//!   The bounded ancestry check can time out on a huge-history repo (the FFmpeg base)
+//!   that does not serve the commit by id either. Reported, never hung on.
 //!
 //! The classification of `git ls-remote` output ([`classify_refs`]) is pure and
 //! unit-tested. The network (the `ls-remote` and the bounded ancestry fetch) is the
@@ -349,8 +349,8 @@ pub fn pin_warning(url: &str, reference: &str, commit: &str) -> PinWarning {
 /// Probe one pin's durability against its configured `url`.
 ///
 /// One `ls-remote` classifies tag/tip cheaply. A commit that is neither is put
-/// through a bounded ancestry check: a timeout-bounded fetch of every ref's history, and
-/// a fetch of the commit by its id. A reachable-but-untagged commit is thereby told from
+/// through a bounded ancestry check. That is a timeout-bounded fetch of every ref's
+/// history, and a fetch of the commit by its id. A reachable-but-untagged commit is thereby told from
 /// an orphaned one, while a huge-history repo is reported on its by-id answer rather than
 /// hung on.
 /// Never mutates the configured remote and never writes the lock.

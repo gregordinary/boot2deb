@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 /// therefore keeps this value for as long as it reads or changes the tree. The tree is
 /// free to other commands once it is dropped.
 ///
-/// The lock file is [`tree_lock_path`], beside the tree rather than in it: the tree is a
+/// The lock file is [`tree_lock_path`], beside the tree rather than in it. The tree is a
 /// git checkout that has to stay clean, and it can be deleted and fetched again.
 #[derive(Debug)]
 #[must_use = "another run can change the tree as soon as this is dropped"]
@@ -58,7 +58,7 @@ pub fn tree_lock_path(cache_root: &Path, commit: &str) -> PathBuf {
 ///
 /// The tree is the caller's alone until it drops the [`CachedTree`]: the lock is
 /// exclusive, because a gate patches the tree and resets it. It is taken before the
-/// cache is looked at, so of two runs that both need a new commit, one fetches it and the
+/// cache is looked at. Of two runs that both need a new commit, one fetches it and the
 /// other finds it there.
 ///
 /// The returned tree always sits at `commit` with a clean worktree. A verify gate can

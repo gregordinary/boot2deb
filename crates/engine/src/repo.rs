@@ -94,7 +94,7 @@ impl LocalDistsRepo {
     /// That is the same amount of determinism the rest of that build has.
     ///
     /// Any prior contents of `dir` are removed first, so the repo reflects exactly
-    /// `debs`. A removal that fails is an error: a package left behind would be indexed
+    /// `debs`. A removal that fails is an error. A package left behind would be indexed
     /// with the rest, and apt would install it wherever its version is the higher one.
     /// `Pool::publish` is incremental by design, and this repo is a
     /// per-build view of one set of published packages rather than an accumulating

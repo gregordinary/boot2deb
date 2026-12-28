@@ -42,7 +42,7 @@ const GIX_STALL_LIMIT: Duration = Duration::from_secs(60);
 ///
 /// The fetch stages into a temporary sibling and atomically renames on success. An
 /// interrupted clone therefore never leaves a half-materialized tree a later run
-/// trusts. A first fetch has the tree's lock to itself, so a second run that needs the
+/// trusts. A first fetch has the tree's lock to itself. A second run that needs the
 /// same commit waits for it and then uses its result.
 ///
 /// A hit returns without touching the network, once the tree is seen to be a clean

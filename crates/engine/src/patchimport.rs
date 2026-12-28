@@ -8,6 +8,7 @@
 //! side effects normalization cannot do off-host: the fetch and the manifest edit.
 
 use crate::error::EngineError;
+use crate::publish;
 use boot2deb_core::series::Scope;
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -69,8 +70,104 @@ pub fn safe_label(label: &str) -> Result<(), EngineError> {
     }
 }
 
-/// Insert `label` into `scope`'s ordered array in the series manifest at `series_path`,
-/// at position `index`, preserving the file's comments and layout.
+/// Check that `labels`, in order, apply to the checkout at `tree` when `label` reads as
+/// `mbox`. Nothing in `patches_root` is written. The series is put together in a
+/// temporary directory, so a patch that does not apply leaves the repo as it was.
+/// Returns how many patches applied.
+///
+/// # Errors
+///
+/// [`EngineError::PatchDoesNotApply`] for the first patch that does not apply, and
+/// whatever else [`verify_tree`](crate::patches::verify_tree) refuses.
+pub fn verify_candidate(
+    patches_root: &Path,
+    labels: &[&str],
+    label: &str,
+    mbox: &str,
+    tree: &Path,
+    scope: Scope,
+    target: &str,
+) -> Result<usize, EngineError> {
+    let temp_dir = std::env::temp_dir();
+    let staged = tempfile::Builder::new()
+        .prefix("boot2deb-import-")
+        .tempdir()
+        .map_err(|e| EngineError::io(&temp_dir, e))?;
+    let root = std::fs::canonicalize(patches_root).map_err(|e| EngineError::io(patches_root, e))?;
+    for each in labels {
+        let path = staged.path().join(each);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| EngineError::io(parent, e))?;
+        }
+        if *each == label {
+            std::fs::write(&path, mbox).map_err(|e| EngineError::io(&path, e))?;
+        } else {
+            let from = root.join(each);
+            std::fs::copy(&from, &path).map_err(|e| EngineError::io(&from, e))?;
+        }
+    }
+    crate::patches::verify_tree(
+        staged.path(),
+        labels,
+        tree,
+        scope.as_str(),
+        target,
+        crate::patches::OnFailure::Stop,
+    )
+    .map(|(applied, _)| applied)
+}
+
+/// Write `mbox` as `label` in the patches repo and, when `insert` gives a series manifest,
+/// a scope and an index, list the label there (see [`series_with`]).
+///
+/// The two are one change. If the manifest cannot be written, the patch file gets its
+/// former content back, or is removed with the directories made for it.
+pub fn publish_patch(
+    patches_root: &Path,
+    label: &str,
+    mbox: &str,
+    insert: Option<(&Path, Scope, usize)>,
+) -> Result<(), EngineError> {
+    let dest = patches_root.join(label);
+    // Worked out first, so a manifest that cannot be edited changes nothing.
+    let manifest = insert
+        .map(|(path, scope, index)| series_with(path, scope, index, label).map(|new| (path, new)))
+        .transpose()?;
+    let original = match std::fs::read(&dest) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(EngineError::io(&dest, e)),
+    };
+    let new_dirs: Vec<&Path> = dest
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.exists())
+        .collect();
+    let written = (|| {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| EngineError::io(parent, e))?;
+        }
+        publish::write(&dest, mbox.as_bytes())?;
+        match &manifest {
+            Some((path, text)) => publish::write(path, text.as_bytes()),
+            None => Ok(()),
+        }
+    })();
+    if written.is_err() {
+        // Best effort: the write that failed is the error worth reporting.
+        let _ = match original {
+            Some(bytes) => publish::write(&dest, &bytes),
+            None => std::fs::remove_file(&dest).map_err(|e| EngineError::io(&dest, e)),
+        };
+        for dir in new_dirs {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    written
+}
+
+/// The text of the series manifest at `series_path` with `label` inserted into `scope`'s
+/// ordered array at position `index`, its comments and layout preserved.
 ///
 /// The manifest is parsed with `toml_edit`, so every comment and blank line outside
 /// the edited array is kept byte-for-byte. Only the one array grows. A scope key
@@ -78,12 +175,12 @@ pub fn safe_label(label: &str) -> Result<(), EngineError> {
 /// array is rendered one-label-per-line with a trailing comma, matching the series
 /// convention. A parse failure or a non-array scope value is
 /// [`EngineError::PatchImportSeries`].
-pub fn insert_into_series(
+pub fn series_with(
     series_path: &Path,
     scope: Scope,
     index: usize,
     label: &str,
-) -> Result<(), EngineError> {
+) -> Result<String, EngineError> {
     let text = std::fs::read_to_string(series_path).map_err(|e| EngineError::io(series_path, e))?;
     let mut doc =
         text.parse::<toml_edit::DocumentMut>()
@@ -122,12 +219,88 @@ pub fn insert_into_series(
         arr.set_trailing("\n");
     }
 
-    std::fs::write(series_path, doc.to_string()).map_err(|e| EngineError::io(series_path, e))
+    Ok(doc.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`series_with`], written back to the file it read.
+    fn insert_into_series(
+        path: &Path,
+        scope: Scope,
+        index: usize,
+        label: &str,
+    ) -> Result<(), EngineError> {
+        let text = series_with(path, scope, index, label)?;
+        std::fs::write(path, text).map_err(|e| EngineError::io(path, e))
+    }
+
+    #[test]
+    fn a_failed_import_leaves_the_patches_repo_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("patches");
+        std::fs::create_dir_all(repo.join("k")).unwrap();
+        std::fs::write(repo.join("k/001-a.patch"), "original").unwrap();
+        let tree = tmp.path().join("linux");
+        std::fs::create_dir_all(&tree).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-mx",
+            ],
+        ] {
+            assert!(crate::git::command(Some(&tree))
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let label = "k/001-a.patch";
+        verify_candidate(
+            &repo,
+            &[label],
+            label,
+            "not a patch",
+            &tree,
+            Scope::Kernel,
+            "t",
+        )
+        .unwrap_err();
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel));
+        assert_eq!(read(label).unwrap(), "original");
+
+        // The manifest cannot be replaced, because a directory has its name.
+        let series = repo.join("series.toml");
+        std::fs::write(&series, "kernel = [1").unwrap();
+        for label in [label, "new/dir/002-b.patch"] {
+            publish_patch(&repo, label, "new", Some((&series, Scope::Kernel, 0))).unwrap_err();
+        }
+        assert_eq!(read(label).unwrap(), "original");
+        assert!(!repo.join("new").exists());
+
+        std::fs::write(&series, "kernel = []\n").unwrap();
+        publish_patch(
+            &repo,
+            "new/dir/002-b.patch",
+            "new",
+            Some((&series, Scope::Kernel, 0)),
+        )
+        .unwrap();
+        assert_eq!(read("new/dir/002-b.patch").unwrap(), "new");
+        assert!(read("series.toml").unwrap().contains("new/dir/002-b.patch"));
+        // Listed already: the content is replaced and the manifest is not.
+        publish_patch(&repo, label, "replaced", None).unwrap();
+        assert_eq!(read(label).unwrap(), "replaced");
+    }
 
     #[test]
     fn safe_label_accepts_repo_relative_and_rejects_escapes() {

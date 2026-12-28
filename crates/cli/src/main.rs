@@ -41,8 +41,10 @@ mod fsutil;
 mod inventory;
 mod nextstep;
 mod prompt;
+mod recipelock;
 mod render;
 mod sandboxes;
+mod sourceflags;
 #[cfg(test)]
 mod testsupport;
 mod timing;
