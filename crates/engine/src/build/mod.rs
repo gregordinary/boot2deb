@@ -43,8 +43,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 
 /// How many trailing stderr lines to keep for a [`EngineError::CommandFailed`]
-/// message. The full output already reached the caller as [`Event::Log`] events
-/// ([`Event`](crate::event::Event)); this is just a self-contained error summary.
+/// message. The full output already reached the caller as [`Event::Log`](crate::event::Event::Log)
+/// events; this is just a self-contained error summary.
 pub(crate) const STDERR_TAIL: usize = 40;
 
 /// Host/target build parameters shared by the compile stages.
@@ -424,7 +424,7 @@ const GIT_STALL_SECS: &str = "60";
 
 /// Apply git's http low-speed stall abort to a network-facing git `Command` — the
 /// clone/fetch operations that talk to a remote. Must be called on a fresh
-/// [`git::command`](crate::git::command) before the subcommand args, since `-c` config
+/// [`git::command`] before the subcommand args, since `-c` config
 /// is only honored ahead of the subcommand. Set both as `-c` config (git's own
 /// transport) and via `GIT_HTTP_LOW_SPEED_*` env (read by the `git-remote-https`
 /// helper). Local git ops (init/checkout/rev-parse/cat-file) touch no remote and are

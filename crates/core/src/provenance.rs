@@ -1670,7 +1670,7 @@ pub fn system_identity(ib: ImageBuild, lock: &Lock) -> SystemIdentity {
 /// Provenance is emitted by the image node, which runs only after the rootfs node has
 /// written its pin — so the lock's `[rootfs]` table is present by the time this reads it.
 /// The build's own image axis needs no such assertion: [`assemble`] takes the
-/// [`ResolvedImage`], so a deliverable without one cannot reach here.
+/// [`ResolvedImage`](crate::model::ResolvedImage), so a deliverable without one cannot reach here.
 const ROOTFS_PIN: &str = "provenance is assembled after the rootfs node, which writes the pin";
 
 impl SystemIdentity {

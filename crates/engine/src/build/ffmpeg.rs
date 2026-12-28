@@ -92,7 +92,7 @@ const LOOKUP_PROBE_REPORT: &str = "lookup-probe.log";
 /// (`build-essential`, `pkg-config`) is already in the sandbox base set; these are
 /// the codec/format libraries `./configure` probes, and they come from the suite.
 /// `librockchip-mpp-dev` / `librga-dev` are *not* here — they are this build's own
-/// output, added per SoC by [`userspace_dev_packages`] and resolved from the pool.
+/// output, added per SoC by [`userspace_layer_packages`] and resolved from the pool.
 ///
 /// The nonfree flavor's own dep is not here either, for the same reason it is not in
 /// [`BASE_CONFIGURE_FLAGS`]: see [`NONFREE_DEPS`].

@@ -129,8 +129,13 @@ jobs:
       # `core` and `engine` contain `#![warn(missing_docs)]`; denying warnings here
       # is what makes an undocumented public item, or a broken intra-doc link, a
       # build failure instead of a note nobody reads.
+      #
+      # The second pass covers private items, whose broken links the first does not read.
+      # Only the first sees a public item link to a private one, so both run.
       - name: Build the docs, warning-clean
-        run: cargo doc --locked --no-deps --workspace
+        run: |
+          cargo doc --locked --no-deps --workspace
+          cargo doc --locked --no-deps --workspace --document-private-items
         env:
           RUSTDOCFLAGS: "-D warnings"
 

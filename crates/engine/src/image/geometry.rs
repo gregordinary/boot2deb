@@ -776,7 +776,7 @@ const MAX_SLACK_BYTES: u64 = 64 << 30;
 /// Translate an authored fit slack into the formatter's own, refusing one the search
 /// will not accept.
 ///
-/// The two types say the same thing in different vocabularies — [`parse_image_size`]
+/// The two types say the same thing in different vocabularies — [`parse_image_size`](boot2deb_core::size::parse_image_size)
 /// validates the *grammar* and stops there, deliberately, because the limits belong to
 /// whoever runs the search. This is where they are applied, and it runs at resolution
 /// time as well as at build time: a `fit+95%` that the formatter would refuse must fail

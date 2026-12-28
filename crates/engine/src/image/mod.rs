@@ -1184,7 +1184,8 @@ pub fn press_image(
 }
 
 /// The boot payloads to place, as `(name, length)` pairs in the order the boot
-/// method writes them — the input to [`Geometry::check_payload_fit`].
+/// method writes them: the input to
+/// [`check_payload_fit`](geometry::BootRegion::check_payload_fit).
 fn boot_payloads<'a>(
     boot: &BootPayload<'a>,
     kpart: Option<&'a Path>,
