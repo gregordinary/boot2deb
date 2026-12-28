@@ -50,6 +50,21 @@ driver, from <https://github.com/radxa-pkg/aic8800> at the commit its lock pins.
 vendor states no license for the firmware, so review its terms before publishing an image
 that contains it. See `devices/h96-max-m9/FIRMWARE-PROVENANCE.md`.
 
+## AIC8800 driver patches — `kmods/aic8800/patches/`
+
+boot2deb's changes to the vendor's AIC8800 Wi-Fi driver, which a build fetches from
+<https://github.com/radxa-pkg/aic8800>. `0001-quiet-log-level.patch` is two hunks of a
+patch by Feng Zhang <feng@radxa.com>. The driver's modules declare the license `GPL`, and
+the patches are under the same license as the code they change.
+
+## H96 MAX M9 device trees — `devices/h96-max-m9/dts/`
+
+- `rk3576-h96-max-m9.dts`
+- `rk3576-h96-max-m9-npu.dts`
+
+Copyright (c) 2024 Rockchip Electronics Co., Ltd., as the first file's header states. Both
+are licensed `GPL-2.0+ OR MIT`, as their `SPDX-License-Identifier` lines say.
+
 ## Boot and kernel-hook scripts — `loaders/extlinux/overlay/`
 
 - `boot/mk_extlinux`
@@ -67,7 +82,7 @@ Each keyring holds the public keys that verify one package repository:
 
 - `debian-archive-keyring.gpg` — from Debian's `debian-archive-keyring` package, which is
   distributed under the GNU General Public License, version 2.
-- `ubuntu-archive-keyring.gpg` — from Ubuntu's `ubuntu-keyring` package. Its copyright file
+- `ubuntu-archive-keyring.gpg` — archive keys from Ubuntu's `ubuntu-keyring` package. Its copyright file
   states that the keys fall under no copyright, and that the rest of the package is under
   the GNU General Public License, version 2 or later.
 - `raspbian-archive-keyring.gpg` — from Raspbian's `raspbian-archive-keyring` package.

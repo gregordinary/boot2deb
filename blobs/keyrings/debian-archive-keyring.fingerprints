@@ -9,8 +9,8 @@
 #   /usr/share/keyrings/debian-archive-keyring.gpg on any Debian host
 #
 # Primary keys only. A subkey cannot enter a certificate without a binding signature
-# from its primary key — which gpgv verifies during the bootstrap and which cannot be
-# forged without the primary secret — so pinning the primaries pins the whole keyring.
+# from its primary key — which the build verifies during the bootstrap and which cannot
+# be forged without the primary secret — so pinning the primaries pins the whole keyring.
 #
 # <40-hex v4 fingerprint>  <uid>
 
