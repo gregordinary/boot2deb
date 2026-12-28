@@ -4880,7 +4880,7 @@ mod tests {
         assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.4");
         assert_eq!(b.kernel_dtb, "rockchip/rk3588-turing-rk1.dtb");
         // kernel fragments precede device fragments in apply order; the generated
-        // Debian baseline is first, then the curated rockchip slices.
+        // baseline is first, then the hardening and the curated rockchip slices.
         let kernel = image_of(&b)
             .kernel
             .compiled()
@@ -4889,6 +4889,7 @@ mod tests {
             kernel.config_fragments,
             vec![
                 "base/debian-arm64-7.4",
+                "base/hardening-arm64",
                 "soc/rk3588",
                 "accel/full",
                 "device/turing-rk1"
@@ -4904,6 +4905,45 @@ mod tests {
         assert_eq!(boot.offsets.partitions, "16MiB");
         assert_eq!(boot.bl31.rkbin_file(), Some("rk3588_bl31_v1.56.elf"));
         assert!(b.depthcharge_boot().is_none());
+    }
+
+    /// The hardening options are a fragment of their own so that no kernel can lack them
+    /// unnoticed, and no later fragment may take one back.
+    #[test]
+    fn every_compiled_arm64_kernel_is_hardened() {
+        let root = repo_root();
+        let read = |name: &str| {
+            let path = root.path().join(format!("fragments/{name}.config"));
+            crate::kconfig::KernelConfig::parse(&std::fs::read_to_string(path).unwrap())
+        };
+        let hardening = read("base/hardening-arm64");
+        for recipe in [
+            "turing-rk1/forky",
+            "nanopi-r6s/forky",
+            "h96-max-m9/media-accel",
+            "rk3576-evb1-v10/forky",
+            "radxa-zero-3e/forky",
+        ] {
+            let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+            let fragments = image_of(&build)
+                .kernel
+                .compiled()
+                .unwrap()
+                .config_fragments
+                .clone();
+            let at = fragments
+                .iter()
+                .position(|f| f == "base/hardening-arm64")
+                .unwrap_or_else(|| panic!("{recipe} has no hardening fragment"));
+            for later in &fragments[at + 1..] {
+                let later_config = read(later);
+                let both: Vec<_> = hardening
+                    .iter()
+                    .filter(|(symbol, _)| later_config.iter().any(|(s, _)| s == *symbol))
+                    .collect();
+                assert!(both.is_empty(), "{recipe}: {later} sets {both:?}");
+            }
+        }
     }
 
     #[test]
@@ -4993,6 +5033,7 @@ mod tests {
             k.config_fragments,
             vec![
                 "base/debian-arm64-7.4".to_string(),
+                "base/hardening-arm64".to_string(),
                 "soc/rk3576".to_string(),
                 "device/h96-max-m9".to_string(),
                 "accel/rk3576-npu".to_string(),

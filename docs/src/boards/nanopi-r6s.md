@@ -166,7 +166,7 @@ sets that clock when it boots from microSD. The fix is in u-boot from v2027.01.
 
 ### The BL31
 
-These recipes build the BL31 from Trusted Firmware-A's source, at `v2.16-rc0`. The DDR init
+These recipes build the BL31 from Trusted Firmware-A's source, at `v2.16.0`. The DDR init
 is rkbin's `v1.24`. rkbin pairs that DDR init with its own BL31 v1.53 or later, and nobody
 has tested it with Trusted Firmware-A on these boards.
 

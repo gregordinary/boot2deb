@@ -443,7 +443,7 @@ places:
 # socs/rk3588.toml
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref        = "v2.16-rc0"
+ref        = "v2.16.0"
 plat       = "rk3588"          # TF-A's PLAT=
 submodules = ["contrib/dtc"]   # the only one a BL31 build needs
 ```

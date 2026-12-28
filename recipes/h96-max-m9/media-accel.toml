@@ -69,4 +69,4 @@ image_size = "3G"
 # scaling, suspend, reboot into maskrom and power-off have been checked there too.
 [support]
 status = "experimental"
-date   = "2026-12-21"
+date   = "2026-12-28"

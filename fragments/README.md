@@ -20,7 +20,8 @@ A fragment's name is its path without `.config`, such as `soc/rk3588`.
 
 | Fragment | Kind | Contents |
 |---|---|---|
-| `base/debian-arm64-7.4` | Generated | Debian's general arm64 options for a 7.4 kernel, as the difference from `defconfig`. Every compiled arm64 kernel uses it. |
+| `base/debian-arm64-7.4` | Generated | General arm64 options for a 7.4 kernel, as the difference from `defconfig`. Every compiled arm64 kernel uses it. Its header says where it differs from Debian's configuration. |
+| `base/hardening-arm64` | Curated | The kernel hardening options, with Debian's values. Every compiled arm64 kernel uses it. |
 | `base/debian-armhf` | Generated | Debian's general armhf options, as the difference from `multi_v7_defconfig`, without the options `soc/rk3288` makes unusable. |
 | `base/debian-rpi` | Generated | Debian's general ARMv6 options, as the difference from `bcm2835_defconfig`. |
 | `soc/bcm2835` | Curated | The drivers a BCM2835 board needs to boot, connect and restart. |
@@ -37,8 +38,8 @@ A fragment's name is its path without `.config`, such as `soc/rk3588`.
 
 ## Generated and curated fragments
 
-A generated fragment has thousands of lines, and they are Debian's choices. Do not edit
-one by hand. A curated fragment has fewer than a hundred options. Those are choices made
+A generated fragment has thousands of lines of general options. Do not make a choice for
+the hardware in one. A curated fragment has fewer than a hundred options. Those are choices made
 for the hardware, so edit and review them by hand.
 
 The split is for readers. The same options in different files produce the same `.config`,

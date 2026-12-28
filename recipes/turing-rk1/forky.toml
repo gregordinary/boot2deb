@@ -52,7 +52,14 @@ image_size = "2G"
 # - panthor takes fixes to its huge-page mapping checks and to its sync-object cleanup,
 #   which this image does not reach, since it installs no Mesa.
 #
-# The kernel configuration is the 7.4 base fragment. 7.4 removes seven symbols Debian's
+# The kernel is hardened as Debian's is, by `base/hardening-arm64`: unprivileged BPF is
+# off, `dmesg` and a forced write to `/proc/<pid>/mem` need privilege, Landlock is on,
+# stack variables start at zero, and the allocators check their free lists. `/dev/mem`
+# refuses a region a driver has claimed, unless the board boots with `iomem=relaxed`.
+# No image with these options has booted on this board. The PSCI checker, which
+# hotplugged every CPU as a self-test, does not run at boot.
+#
+# The other options are the 7.4 base fragment. 7.4 removes seven symbols that
 # baseline set, none of them used by this board, and the staging RTL8723BS driver gives
 # way to rtw88's. The coreboot firmware drivers stay off under their 7.4 names. arm64
 # randomizes the mmap base over 28 bits rather than 18, the kernel checks its own page
@@ -150,4 +157,4 @@ image_size = "2G"
 # patch series and the SPL clock fix in the u-boot series are what have moved since.
 [support]
 status = "expected"
-date   = "2026-12-21"
+date   = "2026-12-28"

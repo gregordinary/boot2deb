@@ -8,6 +8,6 @@ flavor           = "mainline"
 source           = "linux-stable"        # 7.4.x releases live in linux-stable
 track            = "7.4.y"               # the lock pins the exact tag (update --kernel-ref)
 base_defconfig   = "defconfig"           # in-tree arm64 base; fragments merge onto it
-config_fragments = ["base/debian-arm64-7.4", "soc/rk3566"]
+config_fragments = ["base/debian-arm64-7.4", "base/hardening-arm64", "soc/rk3566"]
 patch_series     = []                    # pristine: the tree is built as tagged
 supported_socs   = ["rk3566"]

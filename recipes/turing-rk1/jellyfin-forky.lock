@@ -6,8 +6,8 @@ id = "rk3588-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "7351350728ab06ffc3ac36673f41cbf833c599902ead0e69b4c031c0882b6980"
+revision = 2
+config_sha256 = "bfe0e34911663a208328e9dd2457106368beaa108b608645b74e08c44ec619a9"
 
 [patches]
 series = ["rk3588-accel"]

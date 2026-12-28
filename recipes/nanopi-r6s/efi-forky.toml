@@ -24,4 +24,4 @@ image_size = "2G"
 # `experimental` until an image from this pin boots on the board.
 [support]
 status = "experimental"
-date   = "2026-12-21"
+date   = "2026-12-28"

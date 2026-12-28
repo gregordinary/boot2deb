@@ -6,8 +6,8 @@ id = "rk3566-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "5fc4b9b022ed6f64b0049b0e6d564eb4636aa57021cde1501c0e5de1fc0c42a7"
+revision = 2
+config_sha256 = "22ab6f07198c9d2776a8d30d507aecbcc1e10999be0ecff0b6f0857d94c2ff67"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"

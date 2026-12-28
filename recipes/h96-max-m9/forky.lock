@@ -6,8 +6,8 @@ id = "rk3576-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 2
-config_sha256 = "4270ccf9711e665b5770e13efa0f792f570109caf80127489f34a029c7fd36d5"
+revision = 3
+config_sha256 = "850c1ee745b802bffa8a2b433208d281ddc9392f0b70ea107ae3a6ed42e2b9e8"
 
 [patches]
 series = ["rk3576-fixes", "rk3576-npu"]

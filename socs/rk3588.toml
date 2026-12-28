@@ -63,7 +63,7 @@ dir = "bin/rk35"
 # fetched at the commit the pinned TF-A tree records for it.
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref        = "v2.16-rc0"
+ref        = "v2.16.0"
 plat       = "rk3588"
 submodules = ["contrib/dtc"]
 

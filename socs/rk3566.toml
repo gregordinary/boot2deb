@@ -56,7 +56,7 @@ dir = "bin/rk35"
 # libfdt, from contrib/dtc.
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref        = "v2.16-rc0"
+ref        = "v2.16.0"
 plat       = "rk3568"
 submodules = ["contrib/dtc"]
 

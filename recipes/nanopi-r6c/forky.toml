@@ -23,4 +23,4 @@ image_size = "2G"
 # BL31.
 [support]
 status = "experimental"
-date   = "2026-12-21"
+date   = "2026-12-28"

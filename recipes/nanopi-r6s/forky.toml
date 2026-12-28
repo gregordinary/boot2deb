@@ -42,7 +42,7 @@ image_size = "2G"
 # - The USB-DP PHY takes fixes to its LFPS detection threshold and SSC deviation, and
 #   keeps its clocks running across a re-init.
 # - The kernel configuration changes as turing-rk1/forky's does, on the same base
-#   fragment.
+#   fragment. It has the HDMI PHY driver, without which there is no picture.
 #
 # From the 7.3 point releases, the device tree reserves through pinctrl the pins it
 # drives as the PCIe reset lines and reads as the microSD card-detect line, the combo
@@ -57,12 +57,11 @@ image_size = "2G"
 # rather than hang.
 #
 # u-boot v2026.10 builds from the board's own defconfig with one SoC patch, the RK3588
-# SPL clock fix, which sets SPLL on an eMMC boot as well. TF-A is v2.16-rc0, the
-# first tag with the RK3588 CVE-2025-10263 workaround, built from source in the cross
-# root.
+# SPL clock fix, which sets SPLL on an eMMC boot as well. TF-A is v2.16.0,
+# which has the RK3588 CVE-2025-10263 workaround, built from source in the cross root.
 #
 # `experimental` until an image from this pin boots on the board: nothing has, on either
 # BL31.
 [support]
 status = "experimental"
-date   = "2026-12-21"
+date   = "2026-12-28"

@@ -68,7 +68,13 @@ image_size = "2G"
 #   ops now take. The module downloads its firmware from module init, in process
 #   context, so the kernel-thread filesystem isolation 7.3 brought does not reach it.
 #
-# The kernel configuration is the 7.4 base fragment. 7.4 removes seven symbols Debian's
+# The kernel is hardened as Debian's is, by `base/hardening-arm64`: unprivileged BPF is
+# off, `dmesg` and a forced write to `/proc/<pid>/mem` need privilege, Landlock is on,
+# stack variables start at zero, and the allocators check their free lists. `/dev/mem`
+# refuses a region a driver has claimed, unless the board boots with `iomem=relaxed`.
+# No image with these options has booted on this board.
+#
+# The other options are the 7.4 base fragment. 7.4 removes seven symbols that
 # baseline set, none of them used by this board; the staging RTL8723BS driver gives way
 # to rtw88's; the PCA963x LED driver stays off, so the multicolor LED class does too;
 # and the coreboot firmware drivers, which 7.4's defconfig turns on, stay off under
@@ -99,4 +105,4 @@ image_size = "2G"
 # `h96-max-m9/media-accel` at the same kernel and bootloader pins, on TF-A.
 [support]
 status = "experimental"
-date   = "2026-12-21"
+date   = "2026-12-28"

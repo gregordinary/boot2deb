@@ -16,4 +16,4 @@ image_size = "2G"
 # that recipe for what the bump moves. Nothing it touches is suite-coupled.
 [support]
 status = "expected"
-date   = "2026-12-21"
+date   = "2026-12-28"

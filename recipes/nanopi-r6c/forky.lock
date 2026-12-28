@@ -6,8 +6,8 @@ id = "rk3588-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
-config_sha256 = "4b4a57b3df0550215f8ebf03be3e5dc82f14e8a2ce8cab074615db47da6195d8"
+revision = 2
+config_sha256 = "dbb482caccbb3f6563e5e1a3259fbc2ff2d8db2b0330d889cc0c1080bf6a4e7b"
 
 [patches]
 series = ["rk3588-accel"]
@@ -19,7 +19,7 @@ commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 5
+revision = 1
 config_sha256 = "d70efee127f4474a443294d994d6b05d22fe73c39f99776beaeaebc56f6a8d1c"
 
 [uboot_patches]
@@ -30,14 +30,14 @@ commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 
 [tfa]
 source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref = "v2.16-rc0"
-commit = "9347b8bbd8d56da5cfbf7d9f1af3ca4f6d6e3920"
+ref = "v2.16.0"
+commit = "87cc230066271910096e025cf07376dba6c361d8"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-source_date_epoch = 1797878782
+source_date_epoch = 1798451115
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"

@@ -67,4 +67,4 @@ image_size = "2G"
 # are what have moved since.
 [support]
 status = "expected"
-date   = "2026-12-21"
+date   = "2026-12-28"
