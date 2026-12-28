@@ -277,6 +277,16 @@ impl KernelPartition {
         std::str::from_utf8(&area[..end]).map_err(|_| malformed("its command line is not UTF-8"))
     }
 
+    /// The signed body: the kernel, then the command line, the parameters and the
+    /// bootloader stub.
+    ///
+    /// On an ARM board the kernel is a flattened image tree, so the body starts with one.
+    /// The image tree's descriptions often state the kernel's version.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.bytes[self.body.clone()]
+    }
+
     /// Replace the command line with `cmdline`, then sign the body and the preamble again
     /// with `key` and verify both.
     ///
@@ -531,6 +541,14 @@ mod tests {
         // body whose command line sits 8 KiB below the end of the stub's page.
         assert_eq!(part.body.start, 0x10000);
         assert_eq!(part.config.start - part.body.start, 0x2000);
+    }
+
+    #[test]
+    fn the_body_starts_with_the_kernel_that_was_packed() {
+        let part = KernelPartition::parse(SIGNED.to_vec()).unwrap();
+        // The stand-in kernel's bytes, as `testdata/README.md` defines them.
+        let kernel: Vec<u8> = (0..6000u32).map(|i| (i * 7 + 3) as u8).collect();
+        assert!(part.body().starts_with(&kernel));
     }
 
     /// Signatures are deterministic, so signing the same contents with the same key must
