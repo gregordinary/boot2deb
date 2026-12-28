@@ -317,9 +317,9 @@ Whether a pressed image has a new password depends on how it was made:
 | An image with added files, `--embed-image` or `--fresh-identity` | A new one, in a credentials file beside the image. For `card.img`, that's `card.img.credentials.toml` |
 | Any image of a recipe with a [supplied password](access.md#supplying-your-own-password) | The one you supplied. There's no credentials file |
 
-All of the boards that you flash from plain copies share one password, and each board asks you
-to change it at the first login. A new password from `press` expires in the same way as the
-build's.
+All of the boards that you flash from plain copies share one password. Each board asks you to
+change it at the first login, unless the config has your SSH key. A new password from `press`
+follows the same rule.
 
 `--ssh-key` doesn't change that. The first login with the key asks for the current password and
 then for a new one, and `ssh debian@<board> <command>` fails until that's done. To log in with
