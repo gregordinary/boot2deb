@@ -290,7 +290,7 @@ you to rebuild.
 ## A split build
 
 A recipe with the `split` layout makes two images: one to boot from, and one for the disk that
-holds the system. Name both files:
+has the system. Name both files:
 
 ```sh
 boot2deb press turing-rk1/forky --layout split \
@@ -316,7 +316,7 @@ Neither one changes the build.
 
 - **The build is current.** `press` only uses files that the build recorded for the recipe's
   present lock, and only if they haven't changed since. If the build is out of date or
-  unfinished, the error names the stage to run again.
+  unfinished, the error says which stage to run again.
 - **The result is right.** A copied image is read back and compared with the build. A
   re-assembled one goes through the same filesystem checks as a build.
 - **The outputs are safe to write.** Each has to be a regular file or not exist yet. It can't be

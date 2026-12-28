@@ -33,7 +33,7 @@ use ferroday_cage::provision::debian::Plan;
 use ferroday_cage::provision::digest::Algorithm;
 use std::path::Path;
 
-/// How many offenders [`EngineError::ManifestIncomplete`] names.
+/// How many offenders [`EngineError::ManifestIncomplete`] lists.
 const INCOMPLETE_SAMPLE: usize = 5;
 
 /// Project a resolved plan onto manifest packages, in the plan's own order.
@@ -114,7 +114,7 @@ pub fn verify_reproduced(expected: &str, actual: &str) -> Result<(), EngineError
     }
 }
 
-/// What a tree's recorded manifest holds that a fresh solve no longer gives, and the
+/// What a tree's recorded manifest contains that a fresh solve no longer gives, and the
 /// reverse. Empty when the record still describes what the archive would resolve now.
 ///
 /// A base sandbox's manifest is a *record* of what a bootstrap installed. A record
@@ -182,7 +182,7 @@ mod tests {
     }
 
     /// A manifest line states a SHA-256, so a package its archive records only a
-    /// SHA-512 for is named as unpinned rather than written under the wrong algorithm.
+    /// SHA-512 for is reported as unpinned rather than written under the wrong algorithm.
     #[test]
     fn a_package_its_archive_records_no_sha256_for_is_refused_by_name() {
         let plan = plan_of(&[

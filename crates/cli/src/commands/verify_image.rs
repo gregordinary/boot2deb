@@ -5,15 +5,15 @@
 //! one exit status for them all, the form a gate pass checks its builds in.
 //!
 //! First it reads the point's build record ([`boot2deb_core::buildrecord`]). The
-//! artifact directory holds whatever the last build to finish a stage left there. Only
+//! artifact directory contains whatever the last build to finish a stage left there. Only
 //! the record says whether the newest build of the point was a whole one that
 //! succeeded. When it was not (a failed or unfinished run, or a later `--stage kernel`)
 //! that is the point's whole report, since every other check would be judging files the
 //! newest build did not write.
 //!
-//! The image is the one the point's artifact inventory ([`boot2deb_core::inventory`])
-//! names. That is the image stage's entry for the current lock, in the layout that stage
-//! laid out. The artifact is the one for the role that holds the rootfs: the whole disk,
+//! The image is the one in the point's artifact inventory
+//! ([`boot2deb_core::inventory`]). That is the image stage's entry for the current lock, in the layout that stage
+//! laid out. The artifact is the one for the role that contains the rootfs: the whole disk,
 //! or a split build's rootfs image. Then it asks:
 //!
 //!  1. **The artifact is the bytes the build recorded.** A file changed since ends the
@@ -32,7 +32,7 @@
 //!     (header and entry-array CRCs, every extent inside the disk), and the backup sits
 //!     on the disk's last LBA and agrees with it.
 //!  7. The rootfs partition is the one with the PARTUUID the image's identity gives it,
-//!     whatever `--rootfs-label` named it, and its type is a Linux filesystem's.
+//!     whatever its `--rootfs-label`. Its type is a Linux filesystem's.
 //!  8. **The ext4 filesystem is exactly its GPT partition**, as the superblock on the
 //!     disk states it and as the provenance recorded it. Larger and it will not mount
 //!     at all. Smaller and the difference is wasted.
@@ -44,20 +44,20 @@
 //!     EFI system type, be FAT32, and scan clean. It has to hold the loader at the
 //!     removable-media path, and the DTB under the name u-boot loads it by.
 //! 10. A fitted `image_size` left the slack it asked for, by the superblock's count.
-//! 11. Under `rockchip-rkbin`, **the boot region holds the payloads the image stage
-//!     placed**. Each is read at its offset and held to the digest the stage recorded for
-//!     the file it consumed. A split build's boot image is held to the same record.
-//! 12. **The rootfs holds exactly the files its manifest lists.** The rootfs partition
+//! 11. Under `rockchip-rkbin`, **the boot region contains the payloads the image stage
+//!     placed**. Each is read at its offset and compared with the digest the stage recorded for
+//!     the file it consumed. A split build's boot image is checked against the same record.
+//! 12. **The rootfs contains exactly the files its manifest lists.** The rootfs partition
 //!     is walked where it sits and compared with the `<stem>.rootfs.uapi16` the build
 //!     wrote from the same filesystem, every field of every path.
 //! 13. Where the recipe has a committed outputs record (`recipes/<recipe>.outputs`),
-//!     **the artifact directory holds every file it names for this build host, byte for
-//!     byte.** The files are hashed where they sit, so the check holds what would
+//!     **the artifact directory has every file it lists for this build host, byte for
+//!     byte.** The files are hashed where they sit, so the check covers what would
 //!     ship, whichever run wrote it. A record with no entry for this host passes, saying
 //!     so, since another host's compilers make other bytes.
 //! 14. Where the build compiles anything, **every `.deb` it recorded as
-//!     local-repository input holds to the package rules**
-//!     ([`boot2deb_core::debcheck`]). That is the check that admitted each package,
+//!     local-repository input follows the package rules**
+//!     ([`boot2deb_core::debcheck`]). That is the check that accepted each package,
 //!     run again on the bytes in the artifact directory.
 //!
 //! Every structure is read by the code that writes it, or by the strict reader that
@@ -595,7 +595,7 @@ fn verify_point(
 
     // 11. The boot region holds the bootloader the image stage placed, byte for byte:
     //     each payload, at its offset, against the digest the stage recorded for the
-    //     file it consumed. A split build's boot image is held to the same record.
+    //     file it consumed. A split build's boot image is checked against the same record.
     if let Some(boot) = build.rkbin_boot() {
         let mut media = vec![(None, &raw)];
         let boot_raw;

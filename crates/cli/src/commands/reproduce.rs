@@ -4,7 +4,7 @@
 //! A recipe's `.lock` pins sources, patches, and the builder. It does not pin *which
 //! package versions the archive served*, so the same lock a month later resolves a
 //! different userland. The plan document a build publishes beside its image pins
-//! exactly that, and this command replays it. That document holds every package
+//! exactly that, and this command replays it. That document contains every package
 //! name, version and sha256, plus the state of each repository they were selected
 //! from.
 //!
@@ -30,7 +30,7 @@
 //! Each output the original's provenance manifest recorded then gets a [`Verdict`] from
 //! [`boot2deb_core::outputs::judge`]. An image contains its first-boot password, so it is
 //! judged through its file manifest and the disk around it. The disk is the partition
-//! table, the filesystem record, and the disk's size. The password's own file is held to
+//! table, the filesystem record, and the disk's size. The password's own file is checked against
 //! what the two builds' passwords allow. It is set aside for generated ones and compared
 //! for the same supplied hash, and a changed password is reported as one.
 //!

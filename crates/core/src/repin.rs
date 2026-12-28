@@ -38,9 +38,9 @@ use crate::sources::is_full_sha;
 /// 4. `locked`, when `configured` is empty — the axis declares no constraint, so
 ///    there is nothing to prefer over the existing pin.
 ///
-/// Returns the empty string when nothing declares the axis and no lock holds it.
-/// That is how the caller spells "this build has no such tree". The engine never
-/// reads a ref for a tree the build does not include.
+/// Returns the empty string when nothing declares the axis and no lock pins it. That is
+/// how the caller says "this build has no such tree". The engine never reads a ref for
+/// a tree the build does not include.
 ///
 /// `flag` is taken by value because it is moved straight into the engine's ref set.
 /// The other two are borrows of config and lock.

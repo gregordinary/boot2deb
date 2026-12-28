@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 /// its stored `.deb`s instead of compiling them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactStatus {
-    /// The store holds this node's current output signature: the compile is skipped.
+    /// The store has this node's current output signature: the compile is skipped.
     Hit,
     /// No entry for the current signature — the node compiles, then stores.
     Miss,
@@ -107,7 +107,7 @@ pub struct NodePlan {
 
 impl NodePlan {
     /// Evaluate a node: compare the `current` recomputed manifest against the stamp
-    /// beside `tree`, and ask the artifact store whether it already holds `output`.
+    /// beside `tree`, and ask the artifact store whether it already has `output`.
     ///
     /// `output` is the node's Tier-2 signature manifest, or `None` when it could not
     /// be computed — which reports [`ArtifactStatus::Unknown`] rather than guessing.
@@ -708,7 +708,7 @@ mod tests {
         );
     }
 
-    /// An optional tree gets a node exactly when the build named it. The prediction is
+    /// An optional tree gets a node exactly when the build asks for it. The prediction is
     /// given the same narrowed set the build compiles, so a `--userspace libmali` run
     /// and a plain one predict different node sets — which is the truth, since only one
     /// of them builds that tree.

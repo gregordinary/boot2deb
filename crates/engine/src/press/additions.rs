@@ -76,7 +76,7 @@ pub struct TreeAdditions {
     /// `{{image.recipe}}`. The identity document states the axes a reference
     /// resolves to rather than the reference itself, so it comes from here.
     recipe: String,
-    /// The `--hostname` seed key this press writes, when it names one. Held
+    /// The `--hostname` seed key this press writes, when it has one. Kept
     /// because a template's `{{image.hostname}}` must be the name the unit will
     /// answer to, and the seed — applied at first boot — supersedes the
     /// recipe's default in the identity document.
@@ -109,7 +109,7 @@ struct AddedFile {
     /// Permission bits; ownership is always root:root, like the rest of the
     /// generated tree.
     mode: u16,
-    /// How this addition is named in the plan output and the dry run.
+    /// What this addition is called in the plan output and the dry run.
     label: &'static str,
 }
 
@@ -156,7 +156,7 @@ impl TreeAdditions {
     /// Additions for a press of `source_stem`'s artifacts, initially empty.
     ///
     /// `recipe` is the build point being pressed, and `identity` the identifiers
-    /// its image will contain. A [template] names them, and the marker records
+    /// its image will contain. A [template] refers to them, and the marker records
     /// whether the press drew them fresh.
     #[must_use]
     pub fn new(
@@ -207,7 +207,7 @@ impl TreeAdditions {
     ///
     /// A source named `*.tmpl` is a [template]: it is
     /// read and its `{{image.…}}` references are checked now, and it is expanded
-    /// when the merge runs. The destination is exactly what was named — the
+    /// when the merge runs. The destination is exactly what was given — the
     /// suffix rule decides the *destination* only where the destination is
     /// derived, which is [`copy_tree`](Self::copy_tree).
     ///
@@ -217,7 +217,7 @@ impl TreeAdditions {
     ///
     /// - A destination that is not a clean absolute file path, or is reserved
     /// - A source that is missing or not a regular file
-    /// - A template that is oversized, not UTF-8, or names something outside the
+    /// - A template that is oversized, not UTF-8, or refers to something outside the
     ///   vocabulary
     pub fn copy(&mut self, src: &Path, dest: &str) -> Result<(), EngineError> {
         let normalized = normalize_dest(dest).map_err(|detail| EngineError::PressAddition {
@@ -251,7 +251,7 @@ impl TreeAdditions {
     ///
     /// Directories are not placed as entries of their own. The merge synthesizes
     /// the parents it needs as root-owned `0755`, so a site tree's umask never
-    /// reaches the image. Files take `0644`, or `0755` when executable on the
+    /// affects the image. Files take `0644`, or `0755` when executable on the
     /// host, exactly as [`copy`](Self::copy) does. Symlinks are recorded as
     /// symlinks and never followed, so a link pointing outside the tree is placed as
     /// the link it is.
@@ -267,9 +267,9 @@ impl TreeAdditions {
     /// [`EngineError::PressAddition`] when `dir`:
     ///
     /// - Cannot be walked
-    /// - Names no files at all
-    /// - Holds a path that is not UTF-8, or that resolves to a reserved destination
-    /// - Holds an entry that is neither a regular file, a symlink, nor a directory
+    /// - Contains no files at all
+    /// - Contains a path that is not UTF-8, or that resolves to a reserved destination
+    /// - Contains an entry that is neither a regular file, a symlink, nor a directory
     ///
     /// Anything else — a device node, a FIFO, a socket, a hard link — is refused
     /// rather than silently dropped. A site tree containing one means something
@@ -373,9 +373,10 @@ impl TreeAdditions {
     ///
     /// Beside it goes `<name>.info` ([`embedded_info`]): the artifact's digest and the
     /// disk it decompresses to, as the build's inventory recorded them. The installer
-    /// holds the payload to them before it touches the target disk. It holds what it
-    /// wrote to the disk digest before it reports success. A payload damaged on the card
-    /// therefore cannot become a half-written disk that claims to be installed.
+    /// checks the payload against them before it touches the target disk. It checks
+    /// what it wrote against the disk digest before it reports success. A payload
+    /// damaged on the card therefore cannot become a half-written disk that claims to
+    /// be installed.
     ///
     /// # Errors
     ///
@@ -625,7 +626,7 @@ fn normalize_dest(dest: &str) -> Result<String, String> {
 }
 
 /// [`normalize_dest`] for a destination the tree walk derived, whose failure
-/// names the tree rather than a destination the operator typed.
+/// mentions the tree rather than a destination the operator typed.
 fn normalize_tree_dest(
     dest: &str,
     tree_err: &impl Fn(String) -> EngineError,
@@ -688,7 +689,7 @@ fn host_template(src: &Path, dest: &str) -> Result<(Template, bool), EngineError
     Ok((parse_template(&content, src, dest)?, executable))
 }
 
-/// A template's bytes, held to [`MAX_TEMPLATE_BYTES`] and parsed. `src` names the
+/// A template's bytes, limited to [`MAX_TEMPLATE_BYTES`] and parsed. `src` identifies the
 /// file in errors.
 ///
 /// The bytes come from `content` rather than from `src`, so a template a
@@ -749,7 +750,7 @@ fn file_name(path: &Path) -> Result<String, EngineError> {
         })
 }
 
-/// What an entry kind is called in the refusal that names it.
+/// What an entry kind is called in the message that refuses it.
 fn kind_name(kind: &EntryKind) -> &'static str {
     match kind {
         EntryKind::Directory => "directory",
@@ -1199,7 +1200,7 @@ mod tests {
     }
 
     /// A press that seeds a hostname bakes *that* name into its templates: the
-    /// identity document still holds the recipe's, and the unit will not.
+    /// identity document still contains the recipe's, and the unit will not.
     #[test]
     fn a_template_bakes_the_hostname_the_unit_will_answer_to() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1220,7 +1221,7 @@ mod tests {
     }
 
     /// An oversized template is refused rather than read into memory, and the
-    /// message names the way out.
+    /// message gives the way out.
     #[test]
     fn an_oversized_template_is_refused() {
         let tmp = tempfile::tempdir().unwrap();

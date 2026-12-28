@@ -84,10 +84,10 @@ pub fn format_size(bytes: u64) -> String {
 /// What an authored `image_size` asks for: a stated whole-disk size, or one to be
 /// measured from the rootfs itself.
 ///
-/// The two run the image node in opposite orders. A stated size lays out the disk
-/// first and formats the rootfs into the partition that leaves. A fitted one formats
-/// first, searching for the smallest filesystem that holds the rootfs with the stated
-/// room to spare. It then lays out the disk around the answer.
+/// The two run the image node in opposite orders. A stated size lays out the disk first
+/// and formats the rootfs into the partition that leaves. A fitted one formats first,
+/// searching for the smallest filesystem that fits the rootfs with the stated room to
+/// spare. It then lays out the disk around the answer.
 ///
 /// Only the grammar is decided here. What a fit costs and what limits it are the
 /// formatter's, and the image node applies them.
@@ -99,7 +99,7 @@ pub enum ImageSize {
     Fit(Slack),
 }
 
-/// How much of a fitted rootfs must remain free once it holds the source.
+/// How much of a fitted rootfs must remain free once the source is in it.
 ///
 /// A restatement of the formatter's own slack in terms this crate can hold, which the
 /// image node translates. The *grammar* is config's business, and this crate is where

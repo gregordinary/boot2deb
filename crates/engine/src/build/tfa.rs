@@ -9,7 +9,7 @@
 //!
 //! The output is reproducible. TF-A embeds a version string and a build timestamp,
 //! and both are passed explicitly, derived from the pinned ref, commit and commit
-//! date. Neither `git describe` nor the wall clock reaches the binary.
+//! date. Neither `git describe` nor the wall clock affects the binary.
 //!
 //! Linux side effects, like every compile stage: a clone, a sandboxed `make`, and the
 //! Tier-1 tree and Tier-2 artifact caches the other stages use.
@@ -55,7 +55,7 @@ fn outputs_dir(work_dir: &Path) -> PathBuf {
     work_dir.join("tfa-out")
 }
 
-/// The BL31 image, as TF-A names it and as this stage stores it.
+/// The BL31 image, as TF-A calls it and as this stage stores it.
 const BL31_ELF: &str = "bl31.elf";
 
 /// TF-A's license text, as this stage stores it. Read from `docs/license.rst`.
@@ -67,7 +67,7 @@ pub struct TfaOptions<'a> {
     /// SoC's `[tfa].git`. A local clone speeds the shallow clone.
     pub source: &'a str,
     /// Scratch directory holding the TF-A clone and the stage's outputs. The u-boot
-    /// stage's work dir, so its compile root reaches `bl31.elf`.
+    /// stage's work dir, so its compile root can access `bl31.elf`.
     pub work_dir: &'a Path,
     /// The host-arch cross root `make` runs in
     /// ([`SandboxRole::Cross`](crate::sandbox::SandboxRole::Cross)), the same root the
@@ -274,7 +274,7 @@ fn collect(tree: &Path, plat: &str, outputs: &Path) -> Result<TfaArtifacts, Engi
 ///
 /// Each submodule is checked out at the commit the TF-A tree records for it, so the
 /// TF-A commit content-addresses the whole tree and the lock needs no pin of its own
-/// for them. Fetched from the URL TF-A's `.gitmodules` names, whatever `source` is.
+/// for them. Fetched from the URL TF-A's `.gitmodules` gives, whatever `source` is.
 fn clone_verified(
     source: &str,
     pin: &TfaPin,
@@ -315,7 +315,7 @@ fn clone_verified(
 
 /// The Tier-1 signature manifest of the cloned TF-A tree. It folds the commit, which
 /// content-addresses the tree and every submodule it records, and the submodules
-/// fetched. The source URL is excluded, since the commit names the content.
+/// fetched. The source URL is excluded, since the commit identifies the content.
 pub fn clone_manifest(
     src: &TfaSource,
     lock: &Lock,

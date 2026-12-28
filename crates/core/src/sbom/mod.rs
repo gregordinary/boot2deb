@@ -86,15 +86,15 @@ pub struct Component {
     /// and kind rather than derived from the name, because a package name can contain
     /// characters SPDX ids forbid (`libstdc++6`).
     pub id: String,
-    /// Component name as its ecosystem spells it.
+    /// Component name as its ecosystem writes it.
     pub name: String,
     /// Version, where the component has one. A blob has none — its identity is its
     /// digest.
     pub version: Option<String>,
     /// What kind of thing it is.
     pub kind: ComponentKind,
-    /// Package URL, where one can be stated exactly. Absent for a blob, which no
-    /// package ecosystem names.
+    /// Package URL, where one can be stated exactly. Absent for a blob, which has no
+    /// package ecosystem.
     pub purl: Option<String>,
     /// Lowercase-hex sha256 of the component's bytes, where the build pinned one.
     pub sha256: Option<String>,
@@ -138,7 +138,7 @@ pub struct Sbom {
 
 impl Sbom {
     /// Build the model from a published provenance manifest and the solved package
-    /// manifest it names.
+    /// manifest it refers to.
     ///
     /// `name` is the document name — the image's artifact stem. `created` is an
     /// RFC 3339 UTC timestamp ([`crate::datetime::format_rfc3339`]). Pass the value of
@@ -150,7 +150,7 @@ impl Sbom {
     /// under another's identity.
     ///
     /// `sources` maps a binary package name to the source package it was built from,
-    /// for the packages whose source is named separately
+    /// for the packages whose source has a different name
     /// ([`weight::source_index`](crate::weight::source_index) builds it from the
     /// published plan). It ties the several binary packages of one source back to the
     /// thing that was built, which no other document boot2deb writes can answer. Empty

@@ -15,7 +15,7 @@
 //! `CREATE_IDB` and `NEWIDB`.
 //!
 //! `rkdeveloptool db` downloads only the CODE471 and CODE472 entries, so the
-//! container omits the LOADER section. That section holds the storage-write blobs,
+//! container omits the LOADER section. That section contains the storage-write blobs,
 //! which `db` never touches. It is also the only part containing an encrypted or
 //! signed header, which is why omitting it keeps the writer pure and deterministic.
 //!

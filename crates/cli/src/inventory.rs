@@ -4,8 +4,8 @@
 //! The document and its rules are [`boot2deb_core::inventory`]'s. The side effects are
 //! here: the lock's digest, the atomic write, and the hash of every file on the way in and
 //! out. A consumer never takes a file because of its name. It takes the entry for the
-//! stage that publishes it, and holds the entry to the lock it is acting on. It then holds
-//! the file's bytes to the digest the entry records.
+//! stage that publishes it, and checks the entry against the lock it is acting on. It then checks
+//! the file's bytes against the digest the entry records.
 
 use boot2deb_core::inventory::{DiskDigest, Inventory, InventoryFile, Stage, StageEntry};
 use boot2deb_core::ConfigRoot;

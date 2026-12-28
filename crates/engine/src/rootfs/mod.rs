@@ -25,7 +25,7 @@
 //!
 //! The manifest is fully content-pinned, `name + version + arch + sha256` per
 //! package, from the archive-recorded digests in the resolved plan. Each row
-//! therefore names the exact `.deb` the image contains.
+//! therefore identifies the exact `.deb` the image contains.
 //!
 //! Board firmware (rockchip display, panthor Mali, Realtek NIC) is staged as Debian
 //! `non-free-firmware` packages declared on the SoC layer. For RK3588 that is
@@ -72,7 +72,7 @@ pub struct RootfsOptions<'a> {
     /// The boot-method-specific configuration written into the pre-install overlay
     /// ([`BootConfig`]), or `None` where the boot method generates none.
     pub boot_config: Option<BootConfig<'a>>,
-    /// The GPU firmware an `rpi-firmware` build's boot volume holds, already verified
+    /// The GPU firmware an `rpi-firmware` build's boot volume contains, already verified
     /// against the lock. It has one file per name the SoC lists
     /// ([`GpuFirmware::files`](boot2deb_core::model::GpuFirmware::files)), in that order. Each is staged at
     /// `/boot/firmware/<name>`, the root of the volume the image node formats from the
@@ -94,15 +94,15 @@ pub struct RootfsOptions<'a> {
     /// every other generated file ([`crate::rootcache::dir_fingerprints`]). A cached
     /// tree can never be reused under an identity that disagrees with it.
     pub image_identity: &'a boot2deb_core::provenance::SystemIdentity,
-    /// The partitions the image node will write, as the rootfs names them
+    /// The partitions the image node will write, as the rootfs refers to them
     /// ([`Partitions`]).
     ///
     /// They are *inputs* to the rootfs, not outputs of the partition table.
     /// `depthchargectl` derives the signed kernel's `root=` from the image's own
     /// `/etc/fstab`. Under the `efi` loader, update-grub's menu and GRUB's core image are
-    /// written before the partitions exist. Each has to name them first. Every value
-    /// reaches the rootfs cache key, through the staged fstab or explicitly. A cached
-    /// tree can therefore never name a partition the table does not.
+    /// written before the partitions exist. Each has to refer to them first. Every value
+    /// is part of the rootfs cache key, through the staged fstab or explicitly. A cached
+    /// tree can therefore never refer to a partition the table does not have.
     pub partitions: Partitions,
     /// Directory the rootfs tarball is written to.
     pub out_dir: &'a Path,
@@ -155,7 +155,7 @@ pub struct RootfsOptions<'a> {
     /// (`reproduce`). `None` — every ordinary build — resolves against the mirrors.
     ///
     /// Set, the archive is not consulted at all. No release is fetched and no package
-    /// index is. The exact versions the document names are installed by the digests it
+    /// index is. The exact versions in the document are installed by the digests it
     /// records.
     ///
     /// **That moves the trust anchor.** An ordinary build's package digests chain to
@@ -166,7 +166,7 @@ pub struct RootfsOptions<'a> {
     /// document itself describes a set the archive ever offered.
     ///
     /// That trade is right for reproducing a published image and wrong for a routine
-    /// build. It is therefore reachable only through the command that names it.
+    /// build. It is therefore reachable only through the command that asks for it.
     pub pinned_plan: Option<&'a Path>,
     /// The archive the bootstrap resolves against: every pocket of the image's suite.
     /// Each pocket is at the live mirror, plus the distribution's point-in-time copy
@@ -206,7 +206,7 @@ pub struct RootfsOptions<'a> {
     pub source_date_epoch: u64,
 }
 
-/// What the rootfs names of the partitions the image node will write, before they
+/// What the rootfs says about the partitions the image node will write, before they
 /// exist. The caller derives every value from the image's identity and geometry
 /// ([`crate::image::partitions`]), the same ones the image node then writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,8 +279,8 @@ pub struct RootfsArtifacts {
     /// The plan document: the install set *and* the archive state it resolved against,
     /// in the archive's own deb822 control format.
     ///
-    /// The manifest beside it answers "which package bytes shipped". This additionally
-    /// answers "selected from what", and it is the form a later
+    /// The manifest beside it says which package bytes shipped. This additionally
+    /// says what they were selected from, and it is the form a later
     /// [`pinned_plan`](RootfsOptions::pinned_plan) replays. A `reproduce` run republishes
     /// the document it was given, byte for byte, rather than re-rendering the plan it
     /// parsed — see [`RootfsProvenance::plan_sha256`](boot2deb_core::provenance::RootfsProvenance::plan_sha256).
@@ -308,7 +308,7 @@ pub struct RootfsArtifacts {
 /// it, and `cp` refuses to merge a later layer's directory into an earlier layer's link
 /// (`cannot overwrite non-directory`), so the merge itself never leaves the staging
 /// tree. Everything the rootfs stage then generates into the merged tree goes through
-/// [`place_staged`], which holds the same line.
+/// [`place_staged`], which follows the same rule.
 fn copy_overlay_trees(
     staging: &Path,
     overlay_dirs: &[PathBuf],
@@ -427,7 +427,7 @@ fn strip_overlay_attributes(root: &Path) -> Result<(), EngineError> {
 }
 
 /// The NUL-separated names of `path`'s extended attributes, read without following a
-/// symlink. Empty on a filesystem that holds no extended attributes.
+/// symlink. Empty on a filesystem that has no extended attributes.
 fn attribute_names(path: &Path) -> Result<Vec<u8>, EngineError> {
     use rustix::io::Errno;
     loop {
@@ -460,7 +460,7 @@ const ROOT_ONLY_DIRS: &[&str] = &["etc/netplan"];
 ///
 /// Only files the staging tree itself contains are narrowed. The walk starts only when
 /// every component of the entry is a real directory in the tree, and descends only into
-/// real directories. A layer's symlink there names a directory on the target, so
+/// real directories. A layer's symlink there points to a directory on the target, so
 /// following it on the build host would re-mode host files with the builder's
 /// permissions.
 fn restrict_root_only_files(staging: &Path) -> Result<(), EngineError> {
@@ -672,7 +672,7 @@ fn stage_preinstall_overlay(
 /// via `cp -a` so symlinks and the executable bit survive), then write the
 /// *generated* config into it and normalize every mode and modification time
 /// ([`normalize_overlay_modes`], [`normalize_overlay_times`]) so neither the build
-/// host's umask nor its checkout time reaches the image. Later layers and the generated
+/// host's umask nor its checkout time affects the image. Later layers and the generated
 /// config win. An `rpi-firmware` build's GPU firmware is staged with the generated
 /// config ([`RootfsOptions::gpu_firmware`]).
 #[allow(clippy::too_many_arguments)] // the node's staging inputs, each its own concern
@@ -816,7 +816,7 @@ fn stage_overlay(
 /// Stage `files`, the GPU firmware ([`RootfsOptions::gpu_firmware`]), at the root of the
 /// boot volume's tree, each at mode `0644`.
 ///
-/// The files must be exactly the ones the build names, by name and in order: an
+/// The files must be exactly the ones the build needs, by name and in order: an
 /// `rpi-firmware` image without one does not boot, and any other image has no volume
 /// to hold them.
 fn stage_gpu_firmware(
@@ -851,7 +851,7 @@ fn stage_gpu_firmware(
 /// mode keeps generated `/etc` config reproducible regardless of the build host's
 /// umask (a `002` umask would otherwise leave it group-writable); the parent
 /// directories it creates are covered by the staging tree's closing
-/// [`normalize_overlay_modes`] pass, which the umask reaches the same way.
+/// [`normalize_overlay_modes`] pass, which the umask affects the same way.
 fn write_staged(
     staging: &Path,
     rel: &str,
@@ -912,7 +912,7 @@ enum StagedEntry<'a> {
 /// component at a time without following a symlink at any of them.
 ///
 /// The merged layer overlays keep their symlinks as symlinks ([`copy_overlay_trees`]),
-/// and each one names a path on the *target*. Resolved on the build host instead, a
+/// and each one points to a path on the *target*. Resolved on the build host instead, a
 /// legitimate absolute link (`etc/hostname -> /run/hostname`, or a whole `etc`) leads
 /// out of the staging tree, and writing through it would overwrite or re-mode a host
 /// file with the builder's permissions. So:
@@ -1053,14 +1053,14 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), EngineError> {
 ///    both call.
 ///  - `dracut`: `dracut`, which its kernel hook calls by name, and `update-initramfs`,
 ///    the shim the package ships for its own trigger and for other packages' calls.
-///    The shim reaches `dracut` by `PATH` as well, but it is shadowed in its own
+///    The shim runs `dracut` by `PATH` as well, but it is shadowed in its own
 ///    right: once `dracut` succeeds it `sync`s the initrd `dracut` was to write, and
 ///    a placeholder writes none.
 ///
-/// Removed by the same customize step that builds the real initrd, so none reaches
+/// Removed by the same customize step that builds the real initrd, so none is in
 /// the image — and each is a file in the staging tree only, not a `dpkg-divert`, so a
 /// build that dies before that leaves nothing to undo: the staging tree is discarded,
-/// and no cached artifact ever holds one.
+/// and no cached artifact ever contains one.
 pub(crate) fn initramfs_stubs(generator: InitramfsGenerator) -> &'static [&'static str] {
     match generator {
         InitramfsGenerator::InitramfsTools => &["/usr/local/sbin/update-initramfs"],
@@ -1087,7 +1087,7 @@ pub(crate) const INITRAMFS_STUB_LOG: &str = "/var/lib/boot2deb/initramfs-stub.lo
 ///    `/etc/initramfs-tools/modules`, which is a conffile of the package. `mkinitramfs`
 ///    reads every file in this directory whatever `MODULES=` says.
 ///  - `dracut`: a drop-in in the distribution's `dracut.conf.d`, beside the one
-///    [`initramfs_conf_path`] names. An administrator's file of the same name under
+///    [`initramfs_conf_path`] gives. An administrator's file of the same name under
 ///    `/etc/dracut.conf.d` replaces it.
 pub(crate) fn initramfs_modules_drop_in(generator: InitramfsGenerator) -> &'static str {
     match generator {
@@ -1125,8 +1125,8 @@ pub(crate) fn initramfs_conf_path(generator: InitramfsGenerator) -> &'static str
 pub(crate) const DRACUT_BUILTIN_FIRMWARE_MODULE: &str =
     "usr/lib/dracut/modules.d/90boot2deb-builtin-firmware/module-setup.sh";
 
-/// The dracut module [`DRACUT_BUILTIN_FIRMWARE_MODULE`] names: one committed bash file,
-/// byte-identical for every build, which dracut sources. It reads the kernel's
+/// The dracut module [`DRACUT_BUILTIN_FIRMWARE_MODULE`] refers to: one committed bash
+/// file, byte-identical for every build, which dracut sources. It reads the kernel's
 /// `modules.builtin.modinfo` and installs each listed file in the first spelling the
 /// kernel's loader opens.
 const DRACUT_BUILTIN_FIRMWARE: &str = include_str!("dracut/builtin-firmware.sh");
@@ -1150,13 +1150,13 @@ pub(crate) fn ntp_conf_path(client: TimeClient) -> &'static str {
     }
 }
 
-/// The unit that holds `time-sync.target` until the time client has synchronized the
+/// The unit that delays `time-sync.target` until the time client has synchronized the
 /// clock, and the bounded command the image runs it with. See [`clock_wait`].
 pub(crate) struct ClockWait {
     /// The unit's name, which is also the stem of its drop-in directory.
     pub unit: &'static str,
     /// The target whose `.wants` directory enabling the unit links it into, as the
-    /// unit's own `[Install]` section names it.
+    /// unit's own `[Install]` section gives it.
     pub wanted_by: &'static str,
     /// The command the drop-in runs in place of the unit's own. Its leading `-` makes
     /// systemd record a failure without failing the unit.
@@ -1171,16 +1171,16 @@ pub(crate) struct ClockWait {
 ///
 /// The maintenance jobs of both distributions (apt-daily, logrotate, man-db, fstrim,
 /// e2scrub_all, dpkg-db-backup) order themselves `After=time-sync.target`. Nothing
-/// reaches that target until one of these units is enabled, and neither distribution
+/// starts that target until one of these units is enabled, and neither distribution
 /// enables one, so on a stock image the ordering is inert and the jobs check dates
 /// against whatever the clock says at boot. A board with no RTC boots with a stale clock,
 /// and apt then rejects Release files and TLS certificates as not valid yet.
 ///
 /// The image enables the unit, and bounds it. Stock, `systemd-time-wait-sync` ships
 /// `TimeoutStartSec=infinity`, and `chrony-wait` waits three minutes and then fails. On
-/// a board that never reaches a time server that holds back everything ordered after
+/// a board that never connects to a time server that delays everything ordered after
 /// the target, and Debian's `anacron.service` is both `After=time-sync.target` and
-/// `Before=multi-user.target`, so it holds back `multi-user.target` too. Logins still
+/// `Before=multi-user.target`, so it delays `multi-user.target` too. Logins still
 /// work, which makes the failure quiet. The bounded command releases the target after
 /// 45 seconds and succeeds either way: ordering is satisfied when a job finishes rather
 /// than when it succeeds, and a failed unit would leave `systemctl is-system-running` at
@@ -1273,8 +1273,8 @@ mod config {
 
     /// `/etc/fstab`. Every image roots on the **PARTUUID** the image node stamps
     /// into the GPT ([`ImageIdentity::rootfs_partuuid`](crate::image::ImageIdentity)),
-    /// derived up front and threaded through both nodes so this entry always names the
-    /// partition the image will actually write. The value is the device's boot
+    /// derived up front and threaded through both nodes so this entry always identifies
+    /// the partition the image will actually write. The value is the device's boot
     /// identity for its whole life: nothing on the device rewrites it (first-boot
     /// grows the partition but keeps its PARTUUID), so the references that contain it —
     /// this file, the loader's menu, the signed depthcharge kernel — never go
@@ -1361,8 +1361,8 @@ mod config {
     /// The placeholder the pre-install overlay lays at `path`, one of
     /// [`initramfs_stubs`](super::initramfs_stubs) for `generator`.
     ///
-    /// It answers `--version` with the generator's name on purpose: initramfs-tools'
-    /// `postinst.d` hook checks that `update-initramfs` names `initramfs-tools` before
+    /// It responds to `--version` with the generator's name on purpose: initramfs-tools'
+    /// `postinst.d` hook checks that `update-initramfs` reports `initramfs-tools` before
     /// calling it, and a placeholder that failed the check would be skipped silently
     /// instead of taking the call and recording it. Every other invocation is a no-op
     /// that appends the program's name and its arguments to
@@ -1396,7 +1396,7 @@ mod config {
     ///    whose ref reads as a version tag, normalized to the release the kernel
     ///    itself reports (`v7.1.6` → `7.1.6`, `v7.2` → `7.2.0`) and matched as a
     ///    prefix of `uname -r`. A distro kernel's version belongs to the suite,
-    ///    and a vendor branch or bare commit names no version — neither emits
+    ///    and a vendor branch or bare commit states no version — neither emits
     ///    the line.
     ///  - `kernel-flavor` — the `uname -r` suffix: the arch tail `bindeb-pkg`
     ///    bakes into a compiled kernel's `LOCALVERSION`, or the distro package's
@@ -1418,7 +1418,7 @@ mod config {
     ///    rather than a sweep because losing a kernel is worse than shipping two,
     ///    so the build fails and says which versions it found.
     ///  - `unique-partuuid` — unconditional, and also restating nothing: every
-    ///    PARTUUID the running system mounts by names one attached partition. It
+    ///    PARTUUID the running system mounts by identifies one attached partition. It
     ///    fails when a second disk written from the same image is attached, which
     ///    `boot2deb-partuuid-check.service` also reports on every boot.
     ///  - `initramfs-module` — one per name in the resolved
@@ -1494,13 +1494,13 @@ mod config {
     ///
     /// For initramfs-tools that is the bare name. For dracut it is a `force_drivers+=`
     /// line per name, its form of the same instruction: install the module and load it in the
-    /// initramfs, as initramfs-tools loads every module its list names. The spaces
+    /// initramfs, as initramfs-tools loads every module in its list. The spaces
     /// around each name are dracut's own convention for appending to a list, and
-    /// resolution holds a name to letters, digits, `-` and `_`, so none can end the
+    /// resolution limits a name to letters, digits, `-` and `_`, so none can end the
     /// quoted string.
     ///
     /// The reason each module is listed lives beside it in the layer's TOML, which is
-    /// where the next editor looks. This file names its source instead.
+    /// where the next editor looks. This file says where its source is instead.
     pub fn initramfs_modules(generator: InitramfsGenerator, modules: &[String]) -> String {
         let mut out = String::from(
             "# Generated by boot2deb from the `[initramfs] modules` lists of this image's\n\
@@ -1516,8 +1516,8 @@ mod config {
         out
     }
 
-    /// The kernel release a pinned ref names, spelled the way the built kernel
-    /// will spell it — which is what the runner prefix-matches `uname -r`
+    /// The kernel release a pinned ref stands for, written the way the built kernel
+    /// will write it — which is what the runner prefix-matches `uname -r`
     /// against.
     ///
     /// [`parse_tag`](boot2deb_core::version::parse_tag) is the only thing that
@@ -1639,8 +1639,8 @@ mod config {
     ///
     /// Always the live mirror. A snapshot is a fetch-time concern of the build, and a
     /// device updates from the distribution's own archive whichever copy built it.
-    /// `Signed-By` names the keyring the distribution's keyring package installs, so the
-    /// board keeps verifying as the archive rotates keys.
+    /// `Signed-By` points to the keyring the distribution's keyring package installs,
+    /// so the board keeps verifying as the archive rotates keys.
     pub fn apt_sources(distro: &ResolvedDistro, components: &[String]) -> String {
         let mut archives: Vec<(&str, Vec<&str>)> = Vec::new();
         for pocket in &distro.pockets {
@@ -1726,7 +1726,7 @@ mod config {
     }
 
     /// The [`ntp_conf_path`](super::ntp_conf_path) content: the NTP servers the image
-    /// reaches for first, in the form `client` reads.
+    /// tries first, in the form `client` reads.
     ///
     /// Neither form replaces the distribution's own servers, so a configured server is
     /// a preference that still degrades to them, where replacing them would strand an
@@ -1739,10 +1739,10 @@ mod config {
     ///    is `prefer`, as Ubuntu's own pools are, and `require trust`. Ubuntu's pools use
     ///    NTS, and in chrony's default `authselectmode mix` an authenticated source makes
     ///    every unauthenticated one usable only while an authenticated one is selectable
-    ///    and agrees with it. A server named here without `require trust` would then
+    ///    and agrees with it. A server listed here without `require trust` would then
     ///    never set the clock on a network that cannot reach those pools, which is the
-    ///    network it is most often named for. With them, chrony takes the operator's word
-    ///    for it.
+    ///    network it is most often listed for. With them, chrony takes the operator's
+    ///    word for it.
     ///
     /// Resolution guarantees each entry is whitespace-free, which is what makes the
     /// space-separated join and the one-server-per-line form unambiguous.
@@ -1821,8 +1821,8 @@ mod config {
     ///  - `reproducible="yes"`, so dracut dates and orders the archive from the
     ///    `SOURCE_DATE_EPOCH` the customize step runs under, as `mkinitramfs` does
     ///    unasked. The modes it records follow the umask of the process that runs it,
-    ///    and the customize step reaches it through `run-parts`, which runs every
-    ///    hook under `022`, so the build host's umask never reaches the archive.
+    ///    and the customize step runs it through `run-parts`, which runs every
+    ///    hook under `022`, so the build host's umask never affects the archive.
     ///
     /// For `initramfs-tools`, two:
     ///
@@ -1832,7 +1832,7 @@ mod config {
     /// board then retries it for about thirty seconds every boot before giving up.
     ///
     /// `FSTYPE`: the fsck hook reads `FSTYPE=auto` as an instruction to resolve the root
-    /// device named in `/etc/fstab` and probe it for its type — and that is a `PARTUUID`
+    /// device given in `/etc/fstab` and probe it for its type — and that is a `PARTUUID`
     /// belonging to a disk the image has not been written to yet, so the probe finds
     /// nothing and the initramfs ships with no `fsck` at all, leaving the root filesystem
     /// unchecked on every boot. Naming the type skips the probe. It selects which helper
@@ -1854,11 +1854,12 @@ mod config {
     /// `installed_dtb` is the device's `kernel_dtb` where the kernel installs it
     /// ([`Arch::installed_dtb`](boot2deb_core::model::Arch::installed_dtb)), and
     /// `DTB_PATH` contains it. The hooks read the DTB at
-    /// `/usr/lib/linux-image-<release>/$DTB_PATH`. `DTB_NAME`, its file name, names the
-    /// copy a hook places in `/boot` or on the boot volume. Under the `efi` loader
-    /// `ESP_DTB_PATH`
-    /// names the copy on the EFI system partition, under its `dtb/`: the name the
-    /// board's u-boot loads by ([`ResolvedEfi::dtb`](boot2deb_core::model::ResolvedEfi::dtb)).
+    /// `/usr/lib/linux-image-<release>/$DTB_PATH`. `DTB_NAME`, its file name, is the
+    /// name of the copy a hook places in `/boot` or on the boot volume. Under the `efi`
+    /// loader `ESP_DTB_PATH`
+    /// is the path of the copy on the EFI system partition, under its `dtb/`: the name
+    /// the board's u-boot loads by
+    /// ([`ResolvedEfi::dtb`](boot2deb_core::model::ResolvedEfi::dtb)).
     ///
     /// Under the `rpi-firmware` boot method `FIRMWARE_CONFIG` contains the authored
     /// `config.txt` directives ([`ResolvedRpiBoot::config_txt`]), space-separated, which
@@ -2036,8 +2037,8 @@ mod tests {
         );
     }
 
-    /// A staged overlay holds no extended attribute the copy into the rootfs would carry,
-    /// whatever the build host stamped on the checkout, and the pass reaches nothing
+    /// A staged overlay has no extended attribute the copy into the rootfs would carry,
+    /// whatever the build host stamped on the checkout, and the pass changes nothing
     /// outside the tree.
     ///
     /// Skipped where the filesystem under the test's temporary directory takes no
@@ -2348,7 +2349,7 @@ mod tests {
     /// The ESP PARTUUID the image node will write under the efi loader.
     const ESP_PARTUUID: uuid::Uuid = uuid::Uuid::from_bytes([0xe5; 16]);
 
-    /// The partitions a raw-gap or depthcharge image names: root alone.
+    /// The partitions a raw-gap or depthcharge image refers to: root alone.
     const PARTITIONS: Partitions = Partitions {
         rootfs_partuuid: PartUuid::Gpt(PARTUUID),
         rootfs_fs_uuid: uuid::Uuid::from_bytes([0xe4; 16]),
@@ -2461,7 +2462,7 @@ mod tests {
         assert!(!plain.contains("FIRMWARE_CONFIG"), "{plain}");
     }
 
-    /// `board.conf` names the DTB where the board's kernel package installs it: flat
+    /// `board.conf` gives the DTB where the board's kernel package installs it: flat
     /// for 32-bit Arm, under its vendor directory for arm64.
     #[test]
     fn board_conf_locates_the_dtb_where_the_kernel_package_installs_it() {
@@ -2503,7 +2504,7 @@ mod tests {
     }
 
     /// The GPU firmware lands at the boot volume's root under its mount point, at the
-    /// staged tree's file mode, and only as the exact set the SoC names.
+    /// staged tree's file mode, and only as the exact set the SoC lists.
     #[test]
     fn the_gpu_firmware_is_staged_onto_the_boot_volume_as_named() {
         use std::os::unix::fs::PermissionsExt;
@@ -2879,7 +2880,7 @@ mod tests {
         );
     }
 
-    /// The identity document reaches the image, at the path a tool reading this disk
+    /// The identity document is in the image, at the path a tool reading this disk
     /// from outside looks for it.
     ///
     /// The two assertions are the two halves of why the file exists. The board profile
@@ -3084,9 +3085,9 @@ mod tests {
         }
     }
 
-    /// The initramfs module list reaches the image as a generated `modules.d` drop-in,
+    /// The initramfs module list goes into the image as a generated `modules.d` drop-in,
     /// staged before any package so the first initramfs the install builds already has
-    /// it. A board that names no module gets no drop-in, and `initramfs-tools` selects on
+    /// it. A board that lists no module gets no drop-in, and `initramfs-tools` selects on
     /// its own.
     #[test]
     fn the_initramfs_list_is_staged_as_a_generated_drop_in() {
@@ -3211,7 +3212,7 @@ mod tests {
         assert_eq!(target, Path::new("../boot2deb-selftest.service"));
     }
 
-    /// The `kernel-release` line is derived only from a ref that names a version.
+    /// The `kernel-release` line is derived only from a ref that states a version.
     #[test]
     fn a_kernel_release_check_needs_a_version_shaped_ref() {
         let mut build = rk1();
@@ -3682,7 +3683,7 @@ mod tests {
 
     /// The pre-install overlay contains an executable placeholder for every program
     /// the generator's kernel hook and trigger reach, each a real shell script that
-    /// logs its own name and answers `--version` with the generator's.
+    /// logs its own name and responds to `--version` with the generator's.
     #[test]
     fn the_preinstall_overlay_shadows_the_generator_s_programs() {
         use std::os::unix::fs::PermissionsExt;
@@ -3985,8 +3986,9 @@ mod tests {
     }
 
     /// Narrowing `/etc/netplan` to root-only touches only files the staging tree
-    /// contains. A layer's symlink at the directory, or at an ancestor of it, names a
-    /// directory on the target, so the files it reaches on the build host keep their mode.
+    /// contains. A layer's symlink at the directory, or at an ancestor of it, points to a
+    /// directory on the target, so the files it points to on the build host keep their
+    /// mode.
     #[test]
     fn root_only_narrowing_never_follows_a_layer_s_symlink() {
         use std::os::unix::fs::PermissionsExt;
@@ -4026,7 +4028,7 @@ mod tests {
     /// The overlay merge never writes through an earlier layer's symlink. A later layer's
     /// file replaces the link (`--remove-destination` unlinks it first), and a later
     /// layer's directory over the link makes `cp` refuse, so the merge fails rather than
-    /// writing into whatever the link reaches on the build host.
+    /// writing into whatever the link points to on the build host.
     #[test]
     fn the_overlay_merge_never_writes_through_an_earlier_layer_s_symlink() {
         let tmp = tempfile::tempdir().unwrap();

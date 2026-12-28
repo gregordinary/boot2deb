@@ -4,6 +4,7 @@
 # families the configuration runs as `ratchet` are held to it.
 README.md chain 1
 docs/src/access.md heading 1
+docs/src/boards/asus-c201.md house_word 1
 docs/src/boards/asus-c201.md restatement 11
 docs/src/boards/asus-chromebit-cs10.md restatement 12
 docs/src/boards/h96-max-m9.md restatement 1
@@ -26,7 +27,7 @@ docs/src/localization.md restatement 1
 docs/src/press.md inverted 1
 docs/src/reference/base-image.md restatement 1
 docs/src/reference/cli.md coinage 1
-docs/src/reference/cli.md heading 2
+docs/src/reference/cli.md heading 1
 docs/src/reference/cli.md restatement 1
 docs/src/reference/config-model.md restatement 3
 docs/src/reference/image-identity.md restatement 1
@@ -35,7 +36,7 @@ docs/src/tutorials/adapting-a-recipe.md restatement 2
 docs/src/tutorials/authoring-a-recipe.md restatement 1
 crates/core/src/affected.rs chain 1
 crates/core/src/affected.rs characters 1
-crates/core/src/affected.rs inverted 2
+crates/core/src/affected.rs inverted 3
 crates/core/src/authkeys.rs chain 1
 crates/core/src/buildpoint.rs chain 1
 crates/core/src/buildpoint.rs characters 7
@@ -59,10 +60,11 @@ crates/core/src/debcheck.rs history 1
 crates/core/src/debcheck.rs inverted 2
 crates/core/src/debdep.rs characters 2
 crates/core/src/debdep.rs heading 2
+crates/core/src/debdep.rs house_word 1
 crates/core/src/debdep.rs inverted 1
 crates/core/src/debdep.rs self_assessment 3
 crates/core/src/diff.rs chain 2
-crates/core/src/diff.rs characters 12
+crates/core/src/diff.rs characters 11
 crates/core/src/diff.rs correction 1
 crates/core/src/diff.rs inverted 1
 crates/core/src/diff.rs restatement 2
@@ -76,7 +78,7 @@ crates/core/src/error.rs inverted 1
 crates/core/src/error.rs refrain 1
 crates/core/src/error.rs restatement 3
 crates/core/src/error.rs self_assessment 1
-crates/core/src/expect.rs chain 3
+crates/core/src/expect.rs chain 4
 crates/core/src/expect.rs characters 4
 crates/core/src/feature.rs chain 4
 crates/core/src/feature.rs characters 15
@@ -111,7 +113,7 @@ crates/core/src/lock.rs chain 8
 crates/core/src/lock.rs characters 15
 crates/core/src/lock.rs contrast_and 1
 crates/core/src/lock.rs refrain 4
-crates/core/src/lock.rs restatement 10
+crates/core/src/lock.rs restatement 11
 crates/core/src/manifest.rs chain 2
 crates/core/src/manifest.rs characters 4
 crates/core/src/manifest.rs correction 1
@@ -126,10 +128,10 @@ crates/core/src/model.rs inverted 18
 crates/core/src/model.rs rebuttal 2
 crates/core/src/model.rs refrain 8
 crates/core/src/model.rs residue 1
-crates/core/src/model.rs restatement 62
+crates/core/src/model.rs restatement 61
 crates/core/src/model.rs self_assessment 4
 crates/core/src/nuget.rs inverted 1
-crates/core/src/nuget.rs restatement 2
+crates/core/src/nuget.rs restatement 1
 crates/core/src/outdated.rs chain 2
 crates/core/src/outdated.rs characters 4
 crates/core/src/outdated.rs coinage 1
@@ -150,7 +152,7 @@ crates/core/src/provenance.rs contrast_and 1
 crates/core/src/provenance.rs correction 2
 crates/core/src/provenance.rs inverted 12
 crates/core/src/provenance.rs refrain 1
-crates/core/src/provenance.rs restatement 22
+crates/core/src/provenance.rs restatement 24
 crates/core/src/provenance.rs self_assessment 6
 crates/core/src/repin.rs chain 2
 crates/core/src/repin.rs characters 5
@@ -182,7 +184,7 @@ crates/core/src/series.rs self_assessment 1
 crates/core/src/size.rs chain 1
 crates/core/src/size.rs characters 2
 crates/core/src/size.rs coinage 1
-crates/core/src/size.rs inverted 2
+crates/core/src/size.rs inverted 3
 crates/core/src/sources.rs chain 2
 crates/core/src/sources.rs characters 3
 crates/core/src/sources.rs inverted 2
@@ -200,14 +202,15 @@ crates/core/src/weight.rs coinage 2
 crates/core/src/weight.rs inverted 1
 crates/core/src/wifi.rs restatement 6
 crates/engine/src/archfetch.rs chain 1
-crates/engine/src/archfetch.rs house_word 1
 crates/engine/src/archive.rs chain 4
 crates/engine/src/archive.rs characters 3
 crates/engine/src/archive.rs contrast_and 1
+crates/engine/src/archive.rs house_word 1
 crates/engine/src/archive.rs inverted 1
 crates/engine/src/archive.rs restatement 1
 crates/engine/src/artstore.rs chain 4
 crates/engine/src/artstore.rs characters 3
+crates/engine/src/artstore.rs house_word 1
 crates/engine/src/blobrepo.rs restatement 1
 crates/engine/src/bootstrap.rs inverted 1
 crates/engine/src/build/app.rs characters 5
@@ -234,7 +237,7 @@ crates/engine/src/build/mod.rs contrast_and 1
 crates/engine/src/build/mod.rs correction 2
 crates/engine/src/build/mod.rs inverted 3
 crates/engine/src/build/mod.rs rebuttal 1
-crates/engine/src/build/mod.rs restatement 11
+crates/engine/src/build/mod.rs restatement 12
 crates/engine/src/build/mod.rs self_assessment 2
 crates/engine/src/build/probe.rs chain 1
 crates/engine/src/build/probe.rs characters 5
@@ -245,6 +248,7 @@ crates/engine/src/build/rkboot.rs characters 1
 crates/engine/src/build/tfa.rs restatement 4
 crates/engine/src/build/uboot.rs chain 1
 crates/engine/src/build/uboot.rs characters 4
+crates/engine/src/build/uboot.rs house_word 1
 crates/engine/src/build/uboot.rs inverted 1
 crates/engine/src/build/uboot.rs restatement 15
 crates/engine/src/build/userspace.rs chain 2
@@ -271,7 +275,6 @@ crates/engine/src/event.rs chain 1
 crates/engine/src/event.rs characters 4
 crates/engine/src/event.rs self_assessment 1
 crates/engine/src/extradebs.rs characters 1
-crates/engine/src/extradebs.rs restatement 1
 crates/engine/src/git.rs chain 2
 crates/engine/src/git.rs contrast_and 1
 crates/engine/src/git.rs history 1
@@ -285,7 +288,6 @@ crates/engine/src/image/ext4.rs chain 1
 crates/engine/src/image/ext4.rs characters 3
 crates/engine/src/image/ext4.rs contrast_and 2
 crates/engine/src/image/files.rs inverted 1
-crates/engine/src/image/files.rs restatement 1
 crates/engine/src/image/geometry.rs inverted 1
 crates/engine/src/image/gpt.rs characters 1
 crates/engine/src/image/gpt.rs restatement 1
@@ -293,13 +295,14 @@ crates/engine/src/image/inspect.rs chain 3
 crates/engine/src/image/inspect.rs inverted 5
 crates/engine/src/image/inspect.rs restatement 3
 crates/engine/src/image/mbr.rs chain 1
+crates/engine/src/image/mbr.rs restatement 1
 crates/engine/src/image/mod.rs chain 5
 crates/engine/src/image/mod.rs characters 16
 crates/engine/src/image/mod.rs contrast_and 1
 crates/engine/src/image/mod.rs correction 1
 crates/engine/src/image/mod.rs history 2
 crates/engine/src/image/mod.rs inverted 2
-crates/engine/src/image/mod.rs restatement 8
+crates/engine/src/image/mod.rs restatement 6
 crates/engine/src/image/mod.rs self_assessment 1
 crates/engine/src/kconfig.rs characters 4
 crates/engine/src/kconfig.rs restatement 2
@@ -346,6 +349,7 @@ crates/engine/src/press/seed.rs characters 7
 crates/engine/src/press/seed.rs inverted 1
 crates/engine/src/press/template.rs chain 1
 crates/engine/src/press/template.rs characters 5
+crates/engine/src/press/template.rs house_word 1
 crates/engine/src/press/template.rs inverted 1
 crates/engine/src/press/template.rs restatement 1
 crates/engine/src/press/verify.rs chain 1
@@ -370,7 +374,7 @@ crates/engine/src/rootfs/mod.rs characters 7
 crates/engine/src/rootfs/mod.rs correction 1
 crates/engine/src/rootfs/mod.rs history 1
 crates/engine/src/rootfs/mod.rs inverted 2
-crates/engine/src/rootfs/mod.rs restatement 7
+crates/engine/src/rootfs/mod.rs restatement 6
 crates/engine/src/rootfs/mod.rs self_assessment 1
 crates/engine/src/rootfs/provisioner.rs chain 2
 crates/engine/src/rootfs/provisioner.rs characters 3
@@ -391,9 +395,8 @@ crates/engine/src/secret.rs inverted 1
 crates/engine/src/shell.rs chain 5
 crates/engine/src/shell.rs characters 2
 crates/engine/src/shell.rs heading 1
-crates/engine/src/shell.rs house_word 1
 crates/engine/src/shell.rs inverted 2
-crates/engine/src/shell.rs restatement 4
+crates/engine/src/shell.rs restatement 5
 crates/engine/src/signature.rs chain 2
 crates/engine/src/signature.rs characters 3
 crates/engine/src/signature.rs coinage 3
@@ -401,21 +404,21 @@ crates/engine/src/signature.rs history 1
 crates/engine/src/signature.rs restatement 1
 crates/engine/src/snapshot.rs chain 1
 crates/engine/src/snapshot.rs characters 3
-crates/engine/src/snapshot.rs restatement 1
+crates/engine/src/snapshot.rs restatement 2
 crates/engine/src/sources.rs chain 1
 crates/engine/src/sources.rs characters 15
-crates/engine/src/sources.rs coinage 1
+crates/engine/src/sources.rs coinage 2
 crates/engine/src/sources.rs inverted 1
 crates/engine/src/sources.rs restatement 3
 crates/engine/src/srcfetch.rs chain 2
 crates/engine/src/srcfetch.rs restatement 3
 crates/engine/src/toolchain.rs chain 4
 crates/engine/src/toolchain.rs characters 2
-crates/engine/src/toolchain.rs coinage 2
+crates/engine/src/toolchain.rs coinage 1
 crates/engine/src/toolchain.rs contrast_and 1
 crates/engine/src/toolchain.rs heading 1
 crates/engine/src/toolchain.rs inverted 2
-crates/engine/src/toolchain.rs restatement 7
+crates/engine/src/toolchain.rs restatement 8
 crates/engine/src/toolchain.rs self_assessment 1
 crates/engine/src/tryboot.rs chain 3
 crates/engine/src/tryboot.rs characters 10
@@ -449,7 +452,8 @@ crates/cli/src/commands/shell.rs inverted 2
 crates/cli/src/commands/support_matrix.rs characters 1
 crates/cli/src/commands/update.rs characters 1
 crates/cli/src/commands/verify_image.rs chain 3
-crates/cli/src/commands/verify_image.rs restatement 1
+crates/cli/src/commands/verify_image.rs rebuttal 1
+crates/cli/src/commands/verify_image.rs restatement 2
 crates/cli/src/commands/verify_image.rs self_assessment 1
 crates/cli/src/commands/verify_packages.rs inverted 1
 crates/cli/src/commands/verify_patches.rs characters 1
@@ -466,8 +470,8 @@ crates/cli/src/sandboxes.rs chain 1
 crates/cli/src/timing.rs chain 1
 crates/cli/src/timing.rs contrast_and 1
 crates/cli/src/timing.rs self_assessment 1
-crates/cli/src/args.rs chain 16
-crates/cli/src/args.rs characters 40
+crates/cli/src/args.rs chain 17
+crates/cli/src/args.rs characters 37
 crates/cli/src/args.rs coinage 2
 crates/cli/src/args.rs correction 3
 crates/cli/src/args.rs inverted 1
@@ -479,6 +483,7 @@ socs/rk3566.toml restatement 1
 socs/rk3576.toml inverted 1
 boot-methods/rockchip-rkbin.toml restatement 1
 devices/asus-c201.toml restatement 2
+devices/h96-max-m9.toml contrast_and 1
 devices/radxa-zero-3e.toml restatement 1
 devices/rk3576-evb1-v10.toml restatement 1
 features/avs-decode.toml chain 1

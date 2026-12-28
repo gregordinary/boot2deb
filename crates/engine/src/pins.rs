@@ -48,14 +48,14 @@ pub struct UpdateOptions<'a> {
     /// `ref`. The caller seeds it from the previous lock (inheritance) or a flag.
     pub kmod_refs: &'a [(String, String)],
     /// The previous lock's rkbin pin, when there is one. Its commit is kept while it
-    /// is from the same repository and ref and contains every file the build names
+    /// is from the same repository and ref and contains every file the build needs
     /// ([`blobrepo::resolve`]). An update that moves another axis then leaves the rkbin
     /// pin where it was.
     pub previous_blobs: Option<&'a BlobsPin>,
     /// The previous lock's GPU firmware pin, when there is one, kept by the same rule.
     pub previous_gpu_firmware: Option<&'a GpuFirmwarePin>,
     /// Checkout of the `patches` repo whose HEAD pins the series. Consulted only when
-    /// the resolved kernel names a patch series. A build that applies no patches
+    /// the resolved kernel lists a patch series. A build that applies no patches
     /// leaves this unread and locks no `[patches]` table, so it needs no checkout.
     pub patches_path: &'a Path,
     /// Path recorded for the solved package manifest the rootfs stage writes
@@ -98,7 +98,7 @@ pub struct AppTreePins<'a> {
 /// for the one it cannot compute itself.
 pub trait NugetResolver {
     /// Restore `app`'s package set from `pins`, write it as the sidecar the returned
-    /// pin names, and return that pin.
+    /// pin refers to, and return that pin.
     fn resolve(&self, app: &App, pins: &AppTreePins) -> Result<NugetPin, EngineError>;
 }
 
@@ -196,7 +196,7 @@ pub fn uboot_config_digest(build: &ResolvedBuild) -> Option<String> {
 /// `digest` is [`uboot_config_digest`] over the build as it resolves now, or `None` for
 /// a build that compiles no u-boot. A lock whose
 /// [`config_sha256`](UbootPin::config_sha256) differs would archive another package
-/// under the version it names. Running `update` records the new digest and moves the
+/// under the same version. Running `update` records the new digest and moves the
 /// [revision](UbootPin::revision) on. The lock's presence of a u-boot is
 /// [`check_lock_consistency`]'s to compare.
 pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), EngineError> {
@@ -216,7 +216,7 @@ pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engin
 }
 
 /// Resolve a build to an exact [`Lock`] by consulting upstream and the vendored
-/// blobs. This is the only function that reaches the network.
+/// blobs. This is the only function that uses the network.
 ///
 /// The patches checkout is pinned first. A missing one
 /// ([`EngineError::PatchesCheckoutMissing`]) or a dirty one
@@ -611,13 +611,13 @@ fn assemble_lock(
 ///
 /// A mismatch means the config drifted since `update` (a device/recipe/suite/feature
 /// change), so the lock's pins no longer describe the point the recipe now resolves
-/// to. `build` calls this up front and hard-errors with the drifted axes named, rather
+/// to. `build` calls this up front and hard-errors with the drifted axes listed, rather
 /// than building a hybrid of newly resolved axes and stale pins. A hybrid would also
 /// leave the cache keyed inconsistently (some stages fold lock suite, runtime setup
 /// uses resolved suite). The source-repo comparisons are what keep a commit pin
 /// meaningful. A boot-method or SoC-layer flip to a different repo would otherwise
 /// fetch that repo at the old commit. That commit need not exist there, or worse,
-/// names an unrelated object.
+/// identifies an unrelated object.
 ///
 /// Deliberately *not* checked: the refs, commits, and hashes (they come from
 /// `update`'s refs plus upstream resolution, so they have no fresh-resolve
@@ -988,7 +988,7 @@ fn blob_pin_file(pin: &str) -> &str {
 
 /// How a `patches` checkout departs from a lock's pin, or `None` when it sits on the
 /// pin with a clean worktree. That is the one state in which a series read from that
-/// checkout is exactly the series the lock names.
+/// checkout is exactly the series the lock pins.
 ///
 /// Read-only and non-enforcing, for the survey commands. They verify the *working
 /// tree* on purpose, because that is what patch co-development needs. They therefore
@@ -1032,7 +1032,7 @@ pub(crate) fn describe_patches_drift(
     format!("patches checkout {root} is at {head}{dirt}, but the lock pins {expected}")
 }
 
-/// Upstream URL for a kernel source. A known named tree resolves to a git.kernel.org
+/// Upstream URL for a kernel source. A known tree name resolves to a git.kernel.org
 /// URL, and an explicit `{ git, ref }` uses its URL directly. Also the default
 /// clone source for the kernel build stage when `--kernel-src` is not given.
 pub fn kernel_source_url(source: &KernelSource) -> Result<String, EngineError> {
@@ -1055,7 +1055,7 @@ fn named_tree_url(name: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// Pin the GPU firmware an `rpi-firmware` image's boot volume holds: the commit
+/// Pin the GPU firmware an `rpi-firmware` image's boot volume contains: the commit
 /// [`blobrepo::resolve`] picks and each file's `"<filename>@sha256:<hex>"`, in the SoC
 /// layer's order. The image stage fetches and verifies exactly these
 /// ([`blobrepo::ensure_files`]).
@@ -1082,7 +1082,7 @@ fn pin_gpu_firmware(
 }
 
 /// Pin the rkbin blobs a u-boot build consumes: the commit [`blobrepo::resolve`] picks
-/// and each named file's `"<filename>@sha256:<hex>"`, hashed from the bytes at that
+/// and each listed file's `"<filename>@sha256:<hex>"`, hashed from the bytes at that
 /// commit. The u-boot stage fetches and verifies exactly these
 /// ([`blobrepo::ensure_files`]).
 fn pin_blobs(
@@ -1124,7 +1124,7 @@ mod tests {
     const CONFIG_SHA256: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
     /// The digest moves with every input it covers, including where an input sits in
-    /// the merge order and what it is called, and holds still otherwise.
+    /// the merge order and what it is called, and stays the same otherwise.
     #[test]
     fn the_kernel_config_digest_covers_contents_order_and_names() {
         let a: (&str, &[u8]) = ("soc/rk3588", b"CONFIG_A=y\n");
@@ -1145,7 +1145,7 @@ mod tests {
         }
     }
 
-    /// `build` refuses a lock whose recorded configuration is not the tree's, names the
+    /// `build` refuses a lock whose recorded configuration is not the tree's, states the
     /// axis, and says to re-run `update`. A matching tree, and a build with no compiled
     /// kernel, pass.
     #[test]
@@ -1164,7 +1164,7 @@ mod tests {
     }
 
     /// The u-boot digest moves with every unpinned input the package is built from,
-    /// holds still for a resolved value the package does not read, and does not exist
+    /// stays the same for a resolved value the package does not read, and does not exist
     /// for a board whose boot method compiles no u-boot.
     #[test]
     fn the_uboot_config_digest_covers_what_the_package_reads_and_no_more() {

@@ -10,7 +10,7 @@
 //! compiler, packaging tool and build-dependency a build runs is a *package of a
 //! provisioned Debian root* ([`crate::sandbox`]). It is resolved from the build's own
 //! mirror list and sha256-pinned in that root's manifest. It is therefore an input the
-//! lock names rather than a fact about the machine. What is asked of the host is what
+//! lock pins rather than a fact about the machine. What is asked of the host is what
 //! no root can provide:
 //!
 //! - **Every build:** unprivileged user namespaces, and a seccomp filter. Each root a
@@ -18,7 +18,7 @@
 //!   library, which needs the capability and no binary at all. That covers the OS
 //!   rootfs, the target-arch build sandbox, the host-arch cross root and the packaging
 //!   root. No `dpkg`, no `fakeroot`, no external sandbox helper. Every launch into one
-//!   holds a network namespace of its own and installs the library's network filter,
+//!   has a network namespace of its own and installs the library's network filter,
 //!   which is a seccomp program.
 //! - **A build that compiles**
 //!   ([`compiles_from_source`](boot2deb_core::model::ResolvedBuild::compiles_from_source)):
@@ -89,7 +89,7 @@ pub enum PkgManager {
     Pacman,
     /// macOS (`brew`).
     Brew,
-    /// Unrecognized host — remediation names the package generically.
+    /// Unrecognized host — remediation gives the package's generic name.
     Unknown,
 }
 
@@ -241,7 +241,7 @@ pub fn tool_checks(needs: &ToolNeeds) -> Vec<Check> {
 }
 
 /// The requirements **every** build has, whatever board it targets — the answerable
-/// half of a `doctor` with no target named.
+/// half of a `doctor` with no target given.
 ///
 /// Membership is decided by one question: does the answer change with the recipe? Host
 /// `git` does (a board installing Debian's kernel and booting its own firmware clones
@@ -261,7 +261,7 @@ pub fn host_checks() -> Vec<Check> {
 
 /// [`host_checks`] against an explicit host.
 ///
-/// The shared set happens not to consult the host today. Every check it holds is a
+/// The shared set happens not to consult the host today. Every check in it is a
 /// kernel capability, and kernels do not have package managers. The parameter stays
 /// because the seam is what [`tool_checks_on`] composes this through. A shared check
 /// that *did* need a per-manager install hint would otherwise have to change this
@@ -445,17 +445,17 @@ fn exe(
 /// `user.max_user_namespaces=0` — and a plain `--map-root-user` probe misses absent
 /// `/etc/subuid` ranges, so the actual syscall + mapping is the authoritative check.
 ///
-/// **Two namespaces, not one**, because that is what a launch holds: the sandbox's own,
+/// **Two namespaces, not one**, because that is what a launch uses: the sandbox's own,
 /// and the nested one its command enters so the kernel locks the sandbox's mount flags.
 /// They are charged against `user.max_user_namespaces` at every level, so a host with a
 /// limit of 1 satisfies a single-namespace probe and then fails every build at launch.
 /// The probe's whole premise is that it performs the sequence a build performs.
 ///
-/// The probe answers *whether*, and [`userns_blocker_detail`] answers *why* — but a
+/// The probe says *whether*, and [`userns_blocker_detail`] says *why* — but a
 /// blocker is consulted even when the probe passes, because the probe is necessary and
 /// not sufficient. A limit this process fits under is not one every build fits under:
 /// a host allowing four namespaces with three already live passes here and exhausts its
-/// budget at launch. Where the library names a condition, that condition is the answer
+/// budget at launch. Where the library reports a condition, that condition is the result
 /// regardless of what one successful `unshare` proved.
 fn userns_check() -> Check {
     let status = match Command::new("unshare")
@@ -494,7 +494,7 @@ fn userns_check() -> Check {
 /// consulted in the order the kernel needs them:
 ///
 ///  1. **The namespaces can be created at all** — three sysctls, one of them
-///     Ubuntu-specific, and the limit read against the *two* a launch holds rather
+///     Ubuntu-specific, and the limit read against the *two* a launch uses rather
 ///     than against zero ([`userns_blocker`](ferroday_cage::host::userns_blocker)).
 ///  2. **A subordinate *range* can be mapped into it**
 ///     ([`range_map_blocker`](ferroday_cage::host::range_map_blocker)). An
@@ -527,7 +527,7 @@ fn userns_blocker_detail() -> String {
 /// Whether this process can install the seccomp filter every sandbox launch installs.
 ///
 /// Every launch, whether a maintainer script the rootfs bootstrap runs or a build step
-/// in a build root, holds a network namespace of its own. ferroday-cage closes the
+/// in a build root, has a network namespace of its own. ferroday-cage closes the
 /// routes out of the host that such a namespace does not cover with a seccomp filter,
 /// and a launch whose filter cannot be installed fails. So a kernel built without
 /// `CONFIG_SECCOMP_FILTER`, or a seccomp policy this process already runs under that
@@ -536,7 +536,7 @@ fn userns_blocker_detail() -> String {
 ///
 /// The probe is the library's
 /// [`seccomp_available`](ferroday_cage::host::seccomp_available). It forks a child that
-/// installs the filter a launch installs, so it answers what a launch would meet rather
+/// installs the filter a launch installs, so it reports what a launch would meet rather
 /// than what the kernel was configured with.
 fn seccomp_check() -> Check {
     let status = if ferroday_cage::host::seccomp_available() {
@@ -683,7 +683,7 @@ fn is_executable(p: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
-    /// The overlay check answers about a directory the first build has not created yet,
+    /// The overlay check reports on a directory the first build has not created yet,
     /// and its report has to name the directory it actually asked about — an operator
     /// whose work dir is on another volume has no other way to see that the probe went
     /// somewhere else.
@@ -787,9 +787,9 @@ mod tests {
         }
     }
 
-    /// The seccomp probe answers for this host either way, and its answer decides
-    /// whether a build can start: a host that cannot install the filter blocks, with a
-    /// remedy, rather than failing at the first launch.
+    /// The seccomp probe returns a result for this host either way, and that result
+    /// decides whether a build can start: a host that cannot install the filter blocks,
+    /// with a remedy, rather than failing at the first launch.
     #[test]
     fn the_seccomp_check_blocks_exactly_when_the_filter_cannot_install() {
         let check = seccomp_check();
@@ -870,7 +870,7 @@ mod tests {
     /// The whole of what a build that compiles asks of its host, asserted as a set.
     ///
     /// A membership test would pass while a retired requirement quietly came back, and
-    /// the set is small enough for the exact list to be the assertion — so this names
+    /// the set is small enough for the exact list to be the assertion — so this lists
     /// every check the most demanding build emits, and a new one has to be added here
     /// deliberately.
     #[test]

@@ -41,7 +41,7 @@ pub enum EngineError {
     /// [`build_root_trees`](crate::sandbox::build_root_trees) is the set that has to go.
     ///
     /// `RECIPE` in the message is a placeholder. The engine knows the stage that staged
-    /// the layer, not the build point the caller named it under.
+    /// the layer, not the build point the caller gave for it.
     #[error(
         "the {stage} build root does not satisfy its own dependencies — the cached base \
          and the freshly resolved layer describe different archive states:\n{}\n\
@@ -113,7 +113,7 @@ pub enum EngineError {
         reference: String,
     },
 
-    /// A named kernel source has no known upstream URL mapping.
+    /// A kernel source given by name has no known upstream URL mapping.
     #[error("unknown kernel source tree '{name}' (no URL mapping)")]
     UnknownSourceTree {
         /// The unmapped tree name.
@@ -122,7 +122,7 @@ pub enum EngineError {
 
     /// The committed lock disagrees with a fresh resolution on one or more axes the
     /// lock records from the resolved build. The config drifted since `update`, so the
-    /// pins no longer describe the requested point. Each listed axis names its
+    /// pins no longer describe the requested point. Each listed axis states its
     /// mismatch, and the fix is to re-run `update`. Refused up front so a build never
     /// mixes newly resolved axes with stale pins.
     #[error(
@@ -153,7 +153,7 @@ pub enum EngineError {
 
     /// The `patches` checkout's HEAD is not the locked `patches.commit`. The build
     /// reads the series from this checkout, so a drifted tree would silently apply a
-    /// *different* series than the lock names. An explicit `--patches-path`
+    /// *different* series than the lock pins. An explicit `--patches-path`
     /// override downgrades this to a warning for patch co-development.
     ///
     /// Only raised when the commits genuinely differ. A checkout sitting *on* the pin
@@ -161,7 +161,7 @@ pub enum EngineError {
     /// which is a different problem and must not be reported as a commit mismatch.
     ///
     /// The remedy depends on *which side* moved. A checkout ahead of the pin (or
-    /// dirty) holds work the lock has to include. The fix is to commit and re-run
+    /// dirty) contains work the lock has to include. The fix is to commit and re-run
     /// `boot2deb update`, not to discard the work by re-checking-out the pin. Only
     /// a stale checkout is fixed by checking out the locked commit. The `relation`
     /// field ([`PinRelation`]) passes that distinction into the message.
@@ -184,7 +184,7 @@ pub enum EngineError {
     },
 
     /// The `patches` checkout is on the locked commit but its worktree is not clean.
-    /// The lock names a *commit*, so uncommitted work is not part of the series the
+    /// The lock pins a *commit*, so uncommitted work is not part of the series the
     /// lock describes — building would apply something unreproducible.
     ///
     /// Separate from [`PatchesPinMismatch`](EngineError::PatchesPinMismatch) because
@@ -306,7 +306,7 @@ pub enum EngineError {
     /// a failed bootstrap would name a stage the command never ran.
     ///
     /// The plan format is versioned, and a mismatch is refused rather than guessed at.
-    /// The provisioner's own message, which names both versions, is kept verbatim.
+    /// The provisioner's own message, which states both versions, is kept verbatim.
     #[error("cannot read the plan document {path}: {message}")]
     PlanDocument {
         /// The document that could not be read.
@@ -319,8 +319,8 @@ pub enum EngineError {
     /// entry the generated one cannot be placed through or over.
     ///
     /// Generated config is placed beneath the staging tree one path component at a time,
-    /// and no symlink is followed at any of them. A layer's symlink names a path on the
-    /// target. Followed on the build host, it leads anywhere the builder can write.
+    /// and no symlink is followed at any of them. A layer's symlink points to a path on
+    /// the target. Followed on the build host, it leads anywhere the builder can write.
     /// Replacing it rewrites that layer's tree instead.
     ///
     /// The stage refuses a symlink or other non-directory where the generated path needs
@@ -396,16 +396,16 @@ pub enum EngineError {
         stderr: String,
     },
 
-    /// The blob-repository commit being pinned or fetched has no file a layer names.
-    /// Either the layer names a file the repository has since replaced with a newer
-    /// version (`outdated` lists what rkbin has now), or the name is misspelled.
+    /// The blob-repository commit being pinned or fetched lacks a file that a layer
+    /// lists. Either the layer lists a file the repository has since replaced with a
+    /// newer version (`outdated` lists what rkbin has now), or the name is misspelled.
     #[error(
         "blob {file} is not in {dir}/ of {repo} at {commit} — name a file that commit \
          has in the layer's [rkbin] or [gpu_firmware] (`boot2deb outdated` lists newer \
          rkbin ones)"
     )]
     BlobFileMissing {
-        /// The filename the resolved build names.
+        /// The filename the resolved build needs.
         file: String,
         /// The upstream's `dir` it was looked for in.
         dir: String,
@@ -484,7 +484,7 @@ pub enum EngineError {
     KeyringFingerprintMismatch {
         /// The keyring whose contents were rejected.
         keyring: String,
-        /// The manifest it was held to.
+        /// The manifest it was checked against.
         manifest: String,
         /// Fingerprints present in the keyring but absent from the manifest.
         unexpected: Vec<String>,
@@ -492,10 +492,11 @@ pub enum EngineError {
         missing: Vec<String>,
     },
 
-    /// A vetted certificate holds no key the bootstrap's signature verifier can use. Its
-    /// keys are of an algorithm the verifier does not verify with (DSA, ECDSA, Ed448), or
-    /// RSA under 2048 bits. Such a trust anchor can never vouch for a release. A keyring
-    /// that pins one is refused here, not at the first bootstrap it was meant to verify.
+    /// A vetted certificate contains no key the bootstrap's signature verifier can use.
+    /// Its keys are of an algorithm the verifier does not verify with (DSA, ECDSA,
+    /// Ed448), or RSA under 2048 bits. Such a trust anchor can never vouch for a
+    /// release. A keyring that pins one is refused here, not at the first bootstrap it
+    /// was meant to verify.
     #[error(
         "keyring {keyring} pins certificates no signature can be verified with{}\n  \
          the bootstrap verifies with RSA keys of 2048 bits or more and Ed25519 keys \
@@ -526,7 +527,7 @@ pub enum EngineError {
     /// shallow-fetchable by SHA nor reachable from any branch or tag after a
     /// full-history fetch. This happens when the upstream branch it was on has been
     /// rebased, force-pushed, or deleted. Only a local checkout (or a durable mirror)
-    /// still holds it, and the fetch mechanism cannot conjure a commit the remote no
+    /// still has it, and the fetch mechanism cannot conjure a commit the remote no
     /// longer advertises.
     #[error(
         "{what} commit {commit} is not reachable from {url} \
@@ -625,7 +626,7 @@ pub enum EngineError {
     /// cmdline is baked into its vboot signature, so a wrong value cannot be repaired
     /// after the fact. On a board with no serial console every variant of "wrong"
     /// looks the same from the outside: it powers up, finds no root, and reboots. So
-    /// each is caught here, at build time, with the reason named.
+    /// each is caught here, at build time, with the reason stated.
     #[error("the signed kernel partition is not bootable for this image: {detail}")]
     KpartInvalid {
         /// What is wrong with it, and why that would fail to boot.
@@ -649,8 +650,8 @@ pub enum EngineError {
     /// it cannot rewrite.
     ///
     /// Either a file the press rewrites does not contain them the way the build writes
-    /// them, or another file under `/etc` or `/boot` names them. Both leave the pressed
-    /// image naming a disk it is not.
+    /// them, or another file under `/etc` or `/boot` contains them. Both leave the
+    /// pressed image naming a disk it is not.
     #[error("cannot give the pressed image a fresh identity: {detail}")]
     IdentityRewrite {
         /// Which file, and what was found in it.
@@ -663,7 +664,7 @@ pub enum EngineError {
     /// `initramfs-tools` drops such a name without a word, and dracut logs it and still
     /// exits 0, so the build is where it surfaces. A listed module is one a board needs before its root mounts. On a
     /// board without a display stack, a missing one looks like a boot that never
-    /// reaches its root and says nothing. The decision is
+    /// finds its root and says nothing. The decision is
     /// [`coverage`](boot2deb_core::initramfs::coverage).
     #[error(
         "the initramfs built for kernel {kernel} lacks {} listed module(s), each neither \
@@ -680,7 +681,7 @@ pub enum EngineError {
     },
 
     /// The built initramfs lacks firmware a driver built into the kernel declares and the
-    /// image holds.
+    /// image contains.
     ///
     /// The driver probes while the initrd is the root filesystem, so its firmware
     /// request fails and the device never appears. Both generators install such a file:
@@ -756,7 +757,7 @@ pub enum EngineError {
         mode: &'static str,
     },
 
-    /// A snapshot mode was requested for a pocket whose distro layer names no
+    /// A snapshot mode was requested for a pocket whose distro layer has no
     /// point-in-time archive, so there is nowhere to take the captured moment from.
     #[error(
         "a snapshot was requested, but the distro layer serving '{suite}' names no \
@@ -787,12 +788,12 @@ pub enum EngineError {
         detail: String,
     },
 
-    /// The named path is not an image artifact this engine reads or writes. It has an
+    /// The given path is not an image artifact this engine reads or writes. It has an
     /// extension outside the set a build produces, or it is a compressed stream whose
     /// container does not parse.
     #[error("cannot read {target} as an image: {detail}")]
     ImageFileInvalid {
-        /// The path as the caller named it.
+        /// The path as the caller gave it.
         target: String,
         /// Why it is not a readable image.
         detail: String,
@@ -830,14 +831,14 @@ pub enum EngineError {
         actual: String,
     },
 
-    /// The GPU firmware handed to the rootfs stage is not the set the build names. An
+    /// The GPU firmware handed to the rootfs stage is not the set the build needs. An
     /// `rpi-firmware` build needs each file its SoC lists, in that order. Any other build
-    /// has no boot volume to hold one. A caller defect, named rather than staged.
+    /// has no boot volume to hold one. A caller defect, reported rather than staged.
     #[error(
         "the rootfs stage was handed GPU firmware {supplied:?}, and the build names {named:?}"
     )]
     GpuFirmwareSet {
-        /// The files the build names, in order: empty off `rpi-firmware`.
+        /// The files the build needs, in order: empty off `rpi-firmware`.
         named: Vec<String>,
         /// The paths the caller supplied.
         supplied: Vec<std::path::PathBuf>,
@@ -854,12 +855,12 @@ pub enum EngineError {
     },
 
     /// A `press` tree addition cannot be placed. The cause is an invalid destination
-    /// path, a destination the image holds a directory at, an unreadable source file,
-    /// or two additions claiming one path. Named per destination so a multi-flag
+    /// path, a destination where the image has a directory, an unreadable source file,
+    /// or two additions claiming one path. Reported per destination so a multi-flag
     /// press fails pointing at the flag that is wrong.
     #[error("cannot add {dest} to the image: {detail}")]
     PressAddition {
-        /// The in-image destination path the addition named.
+        /// The in-image destination path the addition gave.
         dest: String,
         /// Why it cannot be placed.
         detail: String,
@@ -913,7 +914,7 @@ pub enum EngineError {
         what: String,
         /// The URL it came from.
         url: String,
-        /// The sha512 the pin names.
+        /// The sha512 in the pin.
         expected: String,
         /// The sha512 of the bytes received.
         actual: String,
@@ -977,7 +978,7 @@ pub enum EngineError {
     /// The `patches` repo could not be auto-fetched at the lock-pinned commit,
     /// because a clone/checkout via `gix` failed (offline, a bad URL, or the pinned
     /// commit not reachable from the fetched history). Patches are never silently
-    /// skipped, so an unfetchable series is a hard error. The message names the
+    /// skipped, so an unfetchable series is a hard error. The message gives the
     /// fetch URL and pinned commit, so the user can retry or point `--patches-path`
     /// at a local checkout.
     #[error("failed to fetch patches from {url} at {commit}: {detail}")]
@@ -996,7 +997,7 @@ pub enum EngineError {
     /// fetch the series manually.
     ///
     /// The pin's `source` is written by `update` from the resolved config, so the
-    /// durable fix names the axis that lost its URL. `patches_url` lives on the
+    /// durable fix identifies the axis that lost its URL. `patches_url` lives on the
     /// kernel definition for a kernel series, and on `boot-methods/rockchip-rkbin.toml`
     /// for a u-boot one. A `deliverable = "uboot"` recipe has no kernel definition at
     /// all, which is why the message must not name only that one.
@@ -1076,12 +1077,12 @@ pub enum EngineError {
         message: String,
     },
 
-    /// The group named to read a credential document cannot be given one. It is
+    /// The group chosen to read a credential document cannot be given one. It is
     /// malformed or unknown on the build host, or the builder is not in it, or the
     /// lookup could not run. Raised before a build or press writes anything.
     #[error("cannot give the credential document to group '{group}': {why}")]
     CredentialGroup {
-        /// The group as it was named.
+        /// The group as it was given.
         group: String,
         /// Why it cannot have the document.
         why: String,
@@ -1105,16 +1106,16 @@ pub enum EngineError {
 /// work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinRelation {
-    /// The pin is an ancestor of HEAD: the checkout holds commits the lock has
+    /// The pin is an ancestor of HEAD: the checkout has commits the lock has
     /// not pinned yet (e.g. a committed `patch import`). Remedy: re-pin with
     /// `boot2deb update`.
     Ahead,
     /// HEAD is an ancestor of the pin: the checkout is stale — behind the series
-    /// the lock names. Remedy: check out the locked commit.
+    /// the lock pins. Remedy: check out the locked commit.
     Behind,
     /// The histories diverged, or the relationship could not be determined (one
     /// of the commits is absent from the local checkout). Remedy: both options,
-    /// spelled out.
+    /// written out.
     Unknown,
 }
 

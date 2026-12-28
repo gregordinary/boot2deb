@@ -10,7 +10,7 @@ This page explains what each layer is for and how they combine. For step-by-step
 
 ## The choices in a build
 
-A recipe names a device. It can also set any of these *axes*, and each one that it leaves out
+A recipe is for one device. It can also set any of these *axes*, and each one that it leaves out
 takes a default:
 
 | Axis | What it decides | Default from |
@@ -94,7 +94,7 @@ the copies agree, and `boot2deb new-device` writes them for a new board.
 
 ## Suites and distributions
 
-A recipe names a suite and never a distribution. Resolution finds the one `distros/` layer that
+A recipe gives a suite and never a distribution. Resolution finds the one `distros/` layer that
 lists the suite and the board's architecture:
 
 | Layer | Suites | Architectures |
@@ -215,7 +215,7 @@ compiles them. Series are in the separate `patches` repository. To add to one, s
 
 Several layers can name series:
 
-| Named in | Field | Patches |
+| Set in | Field | Patches |
 | --- | --- | --- |
 | Kernel definition | `patch_series` | The kernel, FFmpeg and the media libraries |
 | Device | `device_patch_series` | The same |
@@ -295,7 +295,7 @@ The layer contains the u-boot source and version, the offsets of the bootloader 
 partition. The device sets `uboot_defconfig`.
 
 The board also needs files from Rockchip: the DDR blob that sets up its RAM, and the
-[BL31](#the-bl31) if it uses Rockchip's. The SoC layer names them, and the repository they come
+[BL31](#the-bl31) if it uses Rockchip's. The SoC layer lists them, and the repository they come
 from:
 
 ```toml
@@ -331,10 +331,10 @@ boot, the firmware goes back to the old one. See
 ### rpi-firmware
 
 A Raspberry Pi loads its GPU firmware from a FAT partition on the disk. The firmware reads
-`config.txt`, then starts the kernel that it names, with the command line in `cmdline.txt`.
+`config.txt`, then starts the kernel that it specifies, with the command line in `cmdline.txt`.
 
 The layer sets the size of that partition and the first lines of `config.txt`. The SoC layer
-names the firmware files, which are pinned and checked the same way as the Rockchip ones:
+lists the firmware files, which are pinned and checked the same way as the Rockchip ones:
 
 ```toml
 [gpu_firmware]
@@ -405,7 +405,7 @@ default_uboot_series   = "rk3576-display"
 ```
 
 A recipe selects one with `uboot_series`. The series comes from the `patches` repository that
-the boot method names, and the lock records it in `[uboot_patches]`.
+the boot method specifies, and the lock records it in `[uboot_patches]`.
 
 A device with no `supported_uboot_series`, such as the Radxa ZERO 3E, uses u-boot without
 patches. On a device that has some, `uboot_series = "none"` does the same. A device that lists
@@ -434,7 +434,7 @@ The BL31 is firmware that keeps running beneath Linux on a Rockchip board. It st
 cores, handles power-off and restart, and controls some of the clocks. It comes from one of two
 places:
 
-| `bl31` | Source | Where it's named |
+| `bl31` | Source | Where it's set |
 | --- | --- | --- |
 | `rkbin` | Rockchip's prebuilt file | `atf` in the SoC layer's `[rkbin]` table |
 | `tfa` | Trusted Firmware-A, compiled from source | The SoC layer's `[tfa]` table |
@@ -463,7 +463,7 @@ A recipe selects one with `bl31 = "tfa"`. These rules apply:
 - A board whose boot method does not compile u-boot cannot set `bl31`.
 - After you change it in a recipe, run `update`. `build` refuses the old lock.
 
-The version of the u-boot package names its BL31, as in `2026.10+rkbin1.56-1` or
+The version of the u-boot package includes its BL31, as in `2026.10+rkbin1.56-1` or
 `2026.10+tfa2.16.0-1`. The number at the end is its
 [revision](reproducibility.md#the-u-boot-packages-revision-and-configuration).
 
@@ -545,7 +545,7 @@ explanation.
 
 ### Device trees
 
-`kernel_dtb` names the board's device tree in the kernel source. If the kernel does not have one
+`kernel_dtb` is the path of the board's device tree in the kernel source. If the kernel does not have one
 yet, the device can supply it with `device_dts`:
 
 ```toml
@@ -699,7 +699,7 @@ an error.
 
 ### Capabilities and conflicts
 
-A feature can need something that several others provide. It names the *capability* and not the
+A feature can need something that several others provide. It asks for the *capability* and not the
 feature:
 
 ```toml
@@ -727,7 +727,7 @@ one of the two features has to declare it.
 
 ### Media sources
 
-The media features compile FFmpeg and its libraries from source. The *SoC* layer names those
+The media features compile FFmpeg and its libraries from source. The *SoC* layer lists those
 sources, because they depend on the hardware. A build uses them only if a selected feature has
 `requires_media_accel = true`, and that feature is an error on a SoC without them.
 
@@ -783,7 +783,7 @@ links = ["libdavs2-16", "libdavs2-dev"]
 `targets` says where a package is available: to the image, to the FFmpeg build, or to both. The
 runtime library needs both, and its `-dev` package needs only `ffmpeg`.
 
-`links` names the runtime library first and then its `-dev` package. The build fails if the
+`links` lists the runtime library first and then its `-dev` package. The build fails if the
 finished FFmpeg package does not depend on the first one.
 
 An `extra_debs` package is available to `apt` during the build, but it is not installed by
@@ -893,7 +893,7 @@ If two features add an apt source with the same name, the settings have to be id
 
 ## Recipes and locks
 
-A **recipe**, `recipes/<device>/<name>.toml`, names a device and the choices for one build. You
+A **recipe**, `recipes/<device>/<name>.toml`, contains a device and the choices for one build. You
 refer to it without the extension, as in `turing-rk1/media-accel-forky`.
 
 Its **lock**, `recipes/<device>/<name>.lock`, records the exact version of everything that the
@@ -939,7 +939,7 @@ the image, and [Reproducibility](reproducibility.md) explains how to use it agai
 
 ### Moving a pin
 
-A layer names a version to follow, such as `uboot_ref = "v2026.10"`, and the lock pins the commit
+A layer sets a version to follow, such as `uboot_ref = "v2026.10"`, and the lock pins the commit
 it stands for. If you change the layer, the next `update` moves every recipe that uses it, and
 says so:
 
@@ -980,7 +980,7 @@ The claim is optional, and every recipe that ships with boot2deb has one. The
 [support matrix](support-matrix.md) shows them all, beside the versions in each lock.
 
 A claim is only true of the versions that were tested. `update` warns you when it moves the pins
-of a `validated` recipe. [`affected --claims`](cli.md#what-a-change-reaches) finds the ones whose
+of a `validated` recipe. [`affected --claims`](cli.md#what-a-change-affects) finds the ones whose
 config has changed since.
 
 ### Caveats

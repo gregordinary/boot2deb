@@ -2,10 +2,10 @@
 //!
 //! Its own module because two layers enforce it and they must not drift:
 //!
-//! - A device's `hostname`, which reaches the image.
+//! - A device's `hostname`, which goes into the image.
 //! - The device **slug**, which is the default that `hostname` falls back to.
 //!
-//! A slug held to a looser rule than the name derived from it would put the
+//! A slug checked against a looser rule than the name derived from it would put the
 //! generator's own default outside what the image accepts.
 //!
 //! Pure and host-independent. Nothing here touches the filesystem.

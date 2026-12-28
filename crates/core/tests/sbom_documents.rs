@@ -184,8 +184,8 @@ fn both_formats_render_from_the_shipped_configuration() {
         "2026-01-01T00:00:00Z",
     );
 
-    // Every package reaches the document, plus the image, the source pins and the
-    // blobs — a renderer that dropped a component would still produce valid JSON.
+    // Every package is in the document, plus the image, the source pins and the blobs —
+    // a renderer that dropped a component would still produce valid JSON.
     assert!(sbom.components.len() > packages.len());
 
     let dir = out_dir();
@@ -195,7 +195,7 @@ fn both_formats_render_from_the_shipped_configuration() {
     std::fs::write(dir.join("spdx.json"), &spdx).expect("write the SPDX document");
     std::fs::write(dir.join("cyclonedx.json"), &cdx).expect("write the CycloneDX document");
 
-    // Both parse back as JSON, and each names the package set — the minimum the CI
+    // Both parse back as JSON, and each lists the package set — the minimum the CI
     // schema check builds on.
     for (name, text) in [("spdx", &spdx), ("cyclonedx", &cdx)] {
         let value: serde_json::Value = serde_json::from_str(text).expect("valid JSON");

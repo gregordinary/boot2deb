@@ -1,7 +1,7 @@
 //! Typed configuration errors.
 //!
 //! Every failure of loading or resolving config is one of these variants. The whole
-//! "is this build well-formed?" question is therefore answered, with an actionable
+//! "is this build well-formed?" question is therefore decided, with an actionable
 //! message, *before* any build work starts.
 
 /// An error from loading a config layer or resolving a build.
@@ -74,10 +74,10 @@ pub enum ConfigError {
         chain: String,
     },
 
-    /// A device's `extends` is present but not a string, so it names no parent
+    /// A device's `extends` is present but not a string, so it identifies no parent
     /// device. Caught while walking the chain, before deserialization, which is
     /// where the key's own type would otherwise be checked. The message therefore
-    /// names the device rather than a merged value's field.
+    /// reports the device rather than a merged value's field.
     #[error("device '{device}': extends must be a device name (a string), found {found}")]
     InvalidDeviceExtends {
         /// The device whose file contains the bad value.
@@ -91,12 +91,12 @@ pub enum ConfigError {
     /// not an array.
     ///
     /// Caught while walking the `extends` chain rather than at deserialization, so the
-    /// message names the file that holds it. That attribution is the whole point. The
+    /// message gives the file that contains it. That attribution is the whole point. The
     /// merge is last-wins, so a malformed value in an ancestor that the child overrides
     /// would deserialize cleanly and never be reported.
     #[error("{path}: {field} must be an array, found {found}")]
     InvalidDeviceField {
-        /// The device file that holds the bad value.
+        /// The device file that contains the bad value.
         path: String,
         /// The key whose value is not an array.
         field: &'static str,
@@ -237,10 +237,10 @@ pub enum ConfigError {
     /// `deliverable = "uboot"` recipe resolves no kernel, suite, or rootfs, so a rootfs
     /// axis such as `--suite` or `--feature` has nothing to apply to.
     ///
-    /// Named rather than dropped. An inapplicable *stage* is already a user error worth
-    /// naming rather than a silent skip. An inapplicable *axis* is the same mistake one
-    /// level up. Silently discarding it would accept a misspelled feature name, or
-    /// an `--image-size` that is a hard error on every other path, and exit 0.
+    /// Reported rather than dropped. An inapplicable *stage* is already a user error
+    /// worth reporting rather than a silent skip. An inapplicable *axis* is the same
+    /// mistake one level up. Silently discarding it would accept a misspelled feature
+    /// name, or an `--image-size` that is a hard error on every other path, and exit 0.
     #[error(
         "{flag} does not apply to a u-boot-only build of '{device}': the deliverable is \
          the bootloader alone, so it resolves no kernel, suite, or rootfs for that axis \
@@ -250,8 +250,8 @@ pub enum ConfigError {
     OverrideNotApplicable {
         /// The device being resolved.
         device: String,
-        /// The offending axis as its flag spells it (e.g. `--suite`, `--image-size`),
-        /// or as its recipe key spells it for an axis that has no flag
+        /// The offending axis as its flag is written (e.g. `--suite`, `--image-size`),
+        /// or as its recipe key is written for an axis that has no flag
         /// (`ssh_authorized_keys`).
         flag: &'static str,
     },
@@ -302,7 +302,7 @@ pub enum ConfigError {
         device: String,
         /// The boot method that builds no bootloader.
         boot_method: String,
-        /// Which selection named a provider (`bl31`, `default_bl31`).
+        /// Which selection asked for a provider (`bl31`, `default_bl31`).
         what: &'static str,
     },
 
@@ -377,7 +377,7 @@ pub enum ConfigError {
     /// The device omits a field the *resolved boot method* requires. The
     /// requirement is method-scoped, not universal. A board that boots depthcharge
     /// has no `uboot_defconfig`, because it compiles no u-boot, and one that boots
-    /// rkbin has no `[depthcharge]` block. The error therefore names the method that
+    /// rkbin has no `[depthcharge]` block. The error therefore gives the method that
     /// wants it, rather than implying every device must contain it.
     #[error("device '{device}' boots via '{boot_method}', which requires `{what}` — add it to devices/{device}.toml")]
     MissingBootField {
@@ -437,7 +437,7 @@ pub enum ConfigError {
     },
 
     /// A loader was selected under a boot method whose firmware loads the kernel
-    /// itself. Named rather than ignored, because nothing in the image would act on it.
+    /// itself. Refused rather than ignored, because nothing in the image would act on it.
     #[error(
         "device '{device}' boots by '{boot_method}', whose firmware loads the kernel \
          itself: there is no loader to select ('{loader}' was asked for)"
@@ -574,7 +574,7 @@ pub enum ConfigError {
         why: &'static str,
     },
 
-    /// A board lists `device_dts` sources, but none of them compiles the DTB named
+    /// A board lists `device_dts` sources, but none of them compiles the DTB given
     /// by `kernel_dtb`. The boot would look for a DTB the kernel never builds. The
     /// basenames must correspond (`rockchip/board.dtb` ← `.../board.dts`).
     #[error(
@@ -606,7 +606,7 @@ pub enum ConfigError {
         why: &'static str,
     },
 
-    /// A device's `device_kmods` names the same kmod twice. One kmod is one build node,
+    /// A device's `device_kmods` lists the same kmod twice. One kmod is one build node,
     /// one deb, and one lock pin. A repeat is a config mistake with no meaning, rather
     /// than a request to build it twice.
     #[error("device '{device}' names kmod '{kmod}' more than once")]
@@ -666,7 +666,7 @@ pub enum ConfigError {
         source: semver::Error,
     },
 
-    /// A kernel definition names one or more patch series but no `patches_url`. The
+    /// A kernel definition lists one or more patch series but no `patches_url`. The
     /// lock records the source beside the commit, and a commit id is meaningless
     /// outside the repo it came from. A series without a source cannot be pinned
     /// honestly.
@@ -678,7 +678,7 @@ pub enum ConfigError {
     MissingPatchesUrl {
         /// Kernel definition id.
         kernel: String,
-        /// The series it names, comma-joined.
+        /// The series it lists, comma-joined.
         series: String,
     },
 
@@ -687,7 +687,7 @@ pub enum ConfigError {
     /// publishes for.
     #[error("NuGet manifest {path}: {why}")]
     NugetManifestInvalid {
-        /// The manifest, as the caller names it.
+        /// The manifest, as the caller refers to it.
         path: String,
         /// What is wrong with it.
         why: String,
@@ -705,14 +705,14 @@ pub enum ConfigError {
         app: String,
         /// The feature declaring it.
         feature: String,
-        /// The series it names, comma-joined.
+        /// The series it lists, comma-joined.
         series: String,
     },
 
     /// A feature declares an app for a target architecture its toolchain cannot
     /// build for. A `dotnet-deb` app publishes a self-contained runtime, and .NET
     /// publishes one only for the architectures [`dotnet_rid`](crate::model::dotnet_rid)
-    /// names.
+    /// covers.
     #[error(
         "app '{app}' in feature '{feature}' cannot be built for {arch}: .NET publishes \
          no runtime for it"
@@ -822,7 +822,7 @@ pub enum ConfigError {
         why: String,
     },
 
-    /// A recipe's `[[data_volumes]]` `match` names something that cannot identify
+    /// A recipe's `[[data_volumes]]` `match` gives something that cannot identify
     /// a disk.
     #[error("data volume match '{value}' {why}")]
     DataVolumeMatch {
@@ -924,12 +924,12 @@ pub enum ConfigError {
     /// be parsed as line structure rather than content. A non-http(s) URI would point
     /// the bootstrap solve at an arbitrary transport.
     ///
-    /// `name` and `signed_by` are held to the tighter rule that they be portable
-    /// file-name stems (`[A-Za-z0-9._-]`, not `.` or `..`), because each names a file.
-    /// `name` is the rootfs's `sources.list.d` entry and keyring, and `signed_by` is
-    /// the vendored keyring the repo is verified against. A separator or dot segment
+    /// `name` and `signed_by` have the tighter rule that they be portable
+    /// file-name stems (`[A-Za-z0-9._-]`, not `.` or `..`), because each becomes a file
+    /// name. `name` is the rootfs's `sources.list.d` entry and keyring, and `signed_by`
+    /// is the vendored keyring the repo is verified against. A separator or dot segment
     /// in either would place a file — or read a trust anchor — outside the directory
-    /// that holds it.
+    /// that contains it.
     #[error("feature '{feature}': apt source '{name}' has an unusable {field}: {value:?}")]
     AptSourceBadField {
         /// The feature contributing the source.
@@ -949,7 +949,7 @@ pub enum ConfigError {
     ///
     /// Also raised when building a [`BuildPoint`](crate::buildpoint::BuildPoint),
     /// which rejects it earlier still. Folding a repeat there would make the
-    /// reference disagree with what was asked for. The reference is what names the
+    /// reference disagree with what was asked for. The reference is what identifies the
     /// lock, the solved manifest, and the build directory.
     #[error("feature '{feature}' selected more than once")]
     DuplicateFeature {
@@ -972,7 +972,7 @@ pub enum ConfigError {
     /// build is bootable but broken (`jellyfin` with no FFmpeg provider installs a
     /// server that exits at startup).
     ///
-    /// The message names the providers the config tree contains, because the fix is
+    /// The message lists the providers the config tree contains, because the fix is
     /// always to add one. The user cannot be expected to know which features declare
     /// the capability.
     #[error("feature '{feature}' requires capability '{capability}', which no selected feature provides{}", providers_hint(.providers))]
@@ -1010,12 +1010,12 @@ pub enum ConfigError {
     /// thing being rejected into the operator's terminal unescaped.
     ///
     /// Axes with more to say keep their own variant — [`InvalidKmod`](Self::InvalidKmod)
-    /// names the file, [`InvalidDeviceDts`](Self::InvalidDeviceDts) the device,
+    /// reports the file, [`InvalidDeviceDts`](Self::InvalidDeviceDts) the device,
     /// [`AptSourceBadField`](Self::AptSourceBadField) the feature and the source. What
     /// is collapsed here is what contained nothing the message did not already say.
     #[error("invalid {what} {value:?}: {why}")]
     InvalidField {
-        /// The axis, as the message names it: `locale`, `timezone`, `NTP server`,
+        /// The axis, as the message shows it: `locale`, `timezone`, `NTP server`,
         /// `hostname`, `suite`, `kernel cmdline`, `board profile`, or `keymap <field>`.
         what: &'static str,
         /// The offending value.
@@ -1040,8 +1040,8 @@ pub enum ConfigError {
         supported: String,
     },
 
-    /// A device's `supported_suites` mixes the `*` wildcard with named codenames.
-    /// The wildcard already admits everything, so the named entries can only be a
+    /// A device's `supported_suites` mixes the `*` wildcard with specific codenames.
+    /// The wildcard already allows everything, so the other entries can only be a
     /// narrowing the list does not perform. They are two incompatible claims in one
     /// field.
     #[error(
@@ -1056,7 +1056,7 @@ pub enum ConfigError {
         supported: String,
     },
 
-    /// A device declares an empty `supported_suites`, which admits nothing. Every
+    /// A device declares an empty `supported_suites`, which allows nothing. Every
     /// suite, including its own `default_suite`, would be rejected, so no image
     /// could ever be built for it.
     #[error(
@@ -1077,7 +1077,7 @@ pub enum ConfigError {
          `suites` or `distros` list, or write the bare name to install it everywhere"
     )]
     PackageCondition {
-        /// The package the entry names.
+        /// The package the entry is for.
         package: String,
         /// The layer or feature the entry was read from, for a message that points at
         /// the file to edit.
@@ -1086,7 +1086,7 @@ pub enum ConfigError {
         problem: &'static str,
     },
 
-    /// A conditional package entry's `distros` list names no distro layer in the config
+    /// A conditional package entry's `distros` list matches no distro layer in the config
     /// tree. The entry would never apply, and the package would go missing from every
     /// image with nothing said.
     #[error(
@@ -1094,7 +1094,7 @@ pub enum ConfigError {
          defines (defined: {known})"
     )]
     UnknownPackageDistro {
-        /// The package the entry names.
+        /// The package the entry is for.
         package: String,
         /// The layer or feature the entry was read from.
         layer: String,
@@ -1149,7 +1149,7 @@ pub enum ConfigError {
     BadHostDistro {
         /// The distro layer naming it.
         distro: String,
-        /// The host distro it names.
+        /// The host distro it asks for.
         host: String,
         /// The suite being built.
         suite: String,
@@ -1157,7 +1157,7 @@ pub enum ConfigError {
         why: &'static str,
     },
 
-    /// A Linux-libre kernel on a distribution whose layer names no free component set.
+    /// A Linux-libre kernel on a distribution whose layer has no free component set.
     /// The image's archive would offer the nonfree firmware that kernel has no loader
     /// for. Containing none of it is the one thing a libre image promises.
     #[error(
@@ -1243,7 +1243,7 @@ pub enum ConfigError {
     PatchNoDiff,
 
     /// A patch handed to `patch import` has no subject and none could be derived.
-    /// That is a bare diff whose changed file could not be named, or an mbox
+    /// That is a bare diff whose changed file could not be identified, or an mbox
     /// missing its `Subject:` header. Pass `--subject`.
     #[error("patch has no subject and none could be derived (pass --subject)")]
     PatchMissingSubject,
@@ -1327,7 +1327,7 @@ pub enum ConfigError {
         why: crate::crypthash::CryptHashError,
     },
 
-    /// A first-boot password length named for a point whose password is supplied. No
+    /// A first-boot password length given for a point whose password is supplied. No
     /// password is drawn there, so the length would change nothing, and a setting that
     /// changes nothing misleads whoever reads it.
     #[error(

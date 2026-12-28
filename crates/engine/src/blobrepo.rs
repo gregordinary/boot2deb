@@ -2,23 +2,23 @@
 //!
 //! Firmware blobs are fetched, never stored beside the config: the rkbin files a
 //! Rockchip u-boot packs and the GPU firmware a Raspberry Pi boots through. A layer
-//! names each file and the repository it comes from ([`BlobUpstream`]). The lock pins a
+//! lists each file and the repository it comes from ([`BlobUpstream`]). The lock pins a
 //! commit of that repository plus each file's sha256
 //! ([`BlobsPin`](boot2deb_core::lock::BlobsPin),
 //! [`GpuFirmwarePin`](boot2deb_core::lock::GpuFirmwarePin)). This module is the one
 //! place those files cross the network:
 //!
-//! - [`resolve`] is `update`'s half. It picks the commit to pin and returns the named
+//! - [`resolve`] is `update`'s half. It picks the commit to pin and returns the listed
 //!   files' bytes there, for [`blobs::pin`] to hash.
 //! - [`ensure_files`] is the build's half. It materializes the lock's files into a
 //!   commit-addressed cache and refuses any whose hash differs from its pin.
 //!   [`gpu_firmware`] is that half for a Raspberry Pi's boot volume, which also stages
 //!   the verified files for the rootfs stage.
 //!
-//! Both repositories are large: rkbin holds every Rockchip SoC's firmware, and
+//! Both repositories are large: rkbin contains every Rockchip SoC's firmware, and
 //! Raspberry Pi's firmware repository every kernel module it has shipped. Both halves
 //! therefore fetch the commit depth-1 with no file contents (`--filter=blob:none`),
-//! which costs a commit and its trees. They then read only the named files, which git
+//! which costs a commit and its trees. They then read only the listed files, which git
 //! fetches one object at a time. A server without partial-clone support sends the
 //! whole commit instead: slower, same bytes.
 //!
@@ -35,7 +35,7 @@ use boot2deb_core::model::{BlobUpstream, ResolvedBuild};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-/// The commit `update` pins and the named files' bytes at it, in the order asked for.
+/// The commit `update` pins and the listed files' bytes at it, in the order asked for.
 #[derive(Debug)]
 pub struct Resolved {
     /// The commit every file was read at.
@@ -47,7 +47,7 @@ pub struct Resolved {
 /// Pick the commit to pin for `files` and read each one there.
 ///
 /// `keep` is the commit the previous lock pinned from this same repository and ref.
-/// It is kept while it still contains every named file, so an `update` that moves an
+/// It is kept while it still contains every listed file, so an `update` that moves an
 /// unrelated axis leaves the blob pin where it was. Otherwise the head of
 /// `upstream.git_ref` is pinned (the tag's commit, for a tag). rkbin deletes a blob's
 /// older versions when it publishes a newer one. Following the branch on every update
@@ -57,8 +57,8 @@ pub struct Resolved {
 ///
 /// # Errors
 ///
-/// [`EngineError::BlobFileMissing`] when the pinned commit lacks a named file: the
-/// layer names a file the repository has deleted, or misspells one.
+/// [`EngineError::BlobFileMissing`] when the pinned commit lacks a listed file: the
+/// layer lists a file the repository has deleted, or misspells one.
 /// [`EngineError::GitFailed`] or [`EngineError::GitSpawn`] when the fetch fails.
 pub fn resolve(
     upstream: &BlobUpstream,
@@ -82,7 +82,7 @@ pub fn resolve(
 
 /// Make the files `pins` name, each `"<file>@sha256:<hex>"` at `commit`, available
 /// under `cache_root/<commit>/` and return that directory, ready for
-/// [`blobs::verify_to`]. `label` names the blob set in log lines (`rkbin`,
+/// [`blobs::verify_to`]. `label` identifies the blob set in log lines (`rkbin`,
 /// `gpu firmware`).
 ///
 /// The cache is durable and commit-addressed. A file is written there only after its
@@ -90,7 +90,7 @@ pub fn resolve(
 /// rename. A present file is therefore always a complete one some lock vouched for, and
 /// two builds that fill the same commit at once both succeed. A file already present is
 /// re-hashed and reused without touching the network, and a damaged one is fetched
-/// again. A build that names one more file of the same commit fetches only that file.
+/// again. A build that needs one more file of the same commit fetches only that file.
 ///
 /// `upstream` is the resolved upstream the files live in, whose URL the drift gate has
 /// already held equal to the lock's source.
@@ -98,7 +98,7 @@ pub fn resolve(
 /// # Errors
 ///
 /// - [`EngineError::BlobPinMalformed`] for a pin not in `"<file>@sha256:<hex>"` form.
-/// - [`EngineError::BlobFileMissing`] when the commit lacks a named file.
+/// - [`EngineError::BlobFileMissing`] when the commit lacks a listed file.
 /// - [`EngineError::BlobMismatch`] when the fetched bytes differ from the pin.
 /// - A git or I/O error from the fetch or the cache write.
 pub fn ensure_files(
@@ -155,7 +155,7 @@ pub fn ensure_files(
 
 /// An `rpi-firmware` build's GPU firmware: fetched at the lock's commit into
 /// `cache_root` ([`ensure_files`]), then verified again and copied into `stage_dir`.
-/// Returns one path per file the SoC names, in that order, which is what the rootfs
+/// Returns one path per file the SoC lists, in that order, which is what the rootfs
 /// stage takes
 /// ([`RootfsOptions::gpu_firmware`](crate::rootfs::RootfsOptions::gpu_firmware)).
 /// Empty under any other boot method.
@@ -166,7 +166,7 @@ pub fn ensure_files(
 /// # Errors
 ///
 /// [`EngineError::MissingPin`] when the lock pins no GPU firmware, or no file the SoC
-/// names. Otherwise what [`ensure_files`] and [`blobs::verify_to`] return.
+/// lists. Otherwise what [`ensure_files`] and [`blobs::verify_to`] return.
 pub fn gpu_firmware(
     build: &ResolvedBuild,
     lock: &Lock,
@@ -266,7 +266,7 @@ fn cached(path: &Path, hex: &str) -> bool {
     blobs::sha256_file(path).is_ok_and(|(_, actual)| actual == hex)
 }
 
-/// The error for a named file the commit does not contain.
+/// The error for a listed file the commit does not contain.
 fn missing(upstream: &BlobUpstream, commit: &str, file: &str) -> EngineError {
     EngineError::BlobFileMissing {
         file: file.to_string(),
@@ -326,7 +326,7 @@ impl Scratch {
         }
     }
 
-    /// Fetch `rev` of `url` with no file contents and return the commit it named.
+    /// Fetch `rev` of `url` with no file contents and return the commit it refers to.
     fn fetch(&self, url: &str, rev: &str, extra: &[&str]) -> Result<String, EngineError> {
         build::reject_optionlike("source", url)?;
         build::reject_optionlike("ref", rev)?;
@@ -577,9 +577,9 @@ mod tests {
         .is_err());
     }
 
-    /// The GPU firmware comes back in the order the SoC names it, whatever order the
+    /// The GPU firmware comes back in the order the SoC lists it, whatever order the
     /// lock lists its pins in, each a verified copy in the stage directory. A board on
-    /// another boot method has none, and a lock without the pin is named.
+    /// another boot method has none, and a lock without the pin is reported.
     #[test]
     fn gpu_firmware_stages_the_files_the_soc_names_in_its_order() {
         let tmp = tempfile::tempdir().unwrap();

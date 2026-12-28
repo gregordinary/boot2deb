@@ -112,7 +112,7 @@ loader's files up to date after a kernel upgrade are in `loaders/<loader>/overla
 
 | Field | What it is |
 | --- | --- |
-| `description` | One line that names the board |
+| `description` | One line that says which board it is |
 | `soc`, `boot_method`, `supported_boot_methods` | The layers it builds on |
 | `kernel_dtb` | The board's device tree |
 | `supported_kernels`, `default_kernel` | The kernels it can use |
@@ -138,7 +138,7 @@ file from the rkbin repository:
 tpl = "<the rkbin DDR file for your memory>"
 ```
 
-With `depthcharge`, add a `[depthcharge]` block that names the board profile and the profiles
+With `depthcharge`, add a `[depthcharge]` block that sets the board profile and the profiles
 the board supports. Don't set `uboot_defconfig`.
 
 #### Kernel options
@@ -176,7 +176,7 @@ A kmod builds a driver that isn't in any kernel tree. To see the ones there are,
 device_kmods = ["aic8800"]
 ```
 
-If it isn't, write `kmods/<name>.toml`. It names the driver's repository and `ref`, the
+If it isn't, write `kmods/<name>.toml`. It gives the driver's repository and `ref`, the
 directory to build in, and the modules to install. Your own patches for it go in
 `kmods/<name>/patches/`.
 
@@ -222,7 +222,7 @@ Don't write these files yourself, because boot2deb generates them from the confi
 
 - **Signing keys** go in `blobs/keyrings/`, with a list of their fingerprints. You only need one
   if you add an apt repository.
-- **Kernel config fragments** go in `fragments/<name>.config`. A kernel or device names them.
+- **Kernel config fragments** go in `fragments/<name>.config`. A kernel or device lists them.
 - **Kernel patches** go in the separate `patches` repository. See
   [Adding a patch](adding-a-patch.md).
 - **A device tree** of your own goes beside the device, if the board's
@@ -234,7 +234,7 @@ You also need a recipe, in `recipes/<device>/<leaf>.toml`. See
 ## Values to look up
 
 `resolve` catches most mistakes, such as a missing fragment or an image size that doesn't fit.
-It can't check these two, so a typo only shows up when the build reaches them:
+It can't check these two, so a typo only shows up when the build gets to them:
 
 | Field | What it is | Fails in |
 | --- | --- | --- |

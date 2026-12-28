@@ -1,5 +1,5 @@
 //! The NuGet package pins of an app's restore: the sidecar file a `dotnet-deb` app's
-//! lock entry names ([`NugetPin`](crate::lock::NugetPin)).
+//! lock entry refers to ([`NugetPin`](crate::lock::NugetPin)).
 //!
 //! A .NET build restores its packages from a feed. boot2deb's builds run with no
 //! network, so the feed is a folder the engine fills before the build starts. This
@@ -165,8 +165,8 @@ impl NugetManifest {
         Ok(format!("{BANNER}{body}"))
     }
 
-    /// Parse and validate a committed manifest. `path` names the file in errors and
-    /// is not read from.
+    /// Parse and validate a committed manifest. `path` is the file to report in errors,
+    /// and is not read from.
     ///
     /// # Errors
     ///

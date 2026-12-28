@@ -79,8 +79,8 @@ const LOCAL_REPO_NAME: &str = crate::repo::POOL_LABEL;
 /// of the `file://` URL the resolve used.
 ///
 /// The real URL is a path on the build host, under a per-run directory that the node
-/// deletes before the build ends. It therefore names nothing a reader of the artifact
-/// can open, on that machine or any other, while naming the build user, the checkout
+/// deletes before the build ends. It therefore points to nothing a reader of the artifact
+/// can open, on that machine or any other, while showing the build user, the checkout
 /// and the process that ran — the same reason the provenance manifest drops it from
 /// `[[archives]]` and the sandbox record contains no working or artifact path.
 ///
@@ -88,7 +88,7 @@ const LOCAL_REPO_NAME: &str = crate::repo::POOL_LABEL;
 /// is what [`archive_records`] reads to mark it one. `/nonexistent` is Debian's own
 /// idiom for a path that is deliberately not there.
 ///
-/// Nothing dereferences it. A plan's package names its archive **by index** into the
+/// Nothing dereferences it. A plan's package refers to its archive **by index** into the
 /// repository list the bootstrap is configured with, so a `reproduce` run replaying
 /// this document fetches through the pool that run assembles for itself.
 const PUBLISHED_POOL_URL: &str = "file:///nonexistent/boot2deb-local";
@@ -454,7 +454,7 @@ pub struct PlanWeights {
 ///
 /// A copy rather than an edit of the plan the node goes on to install from, so what is
 /// redacted is the *record* and not the run. The install is unaffected either way — a
-/// package names its archive by index — but a build whose behavior depended on which
+/// package refers to its archive by index — but a build whose behavior depended on which
 /// of the two values it held would be a build that reads its own provenance.
 fn published_plan(plan: &Plan) -> Plan {
     let mut published = plan.clone();
@@ -549,7 +549,7 @@ const PROVISIONED_PREFIX: &str = "prov-rootfs-";
 ///
 /// Best-effort and quiet. A tree that resists removal is not a reason to fail the
 /// operation that called this. A live concurrent build's own tree is skipped
-/// naturally, because `provision::remove` on a directory another process still holds
+/// naturally, because `provision::remove` on a directory another process still has open
 /// fails and leaves it alone. Called at the start of the rootfs node and by `clean`,
 /// so the user-facing rule is simply that the work dir is always removable.
 pub fn sweep_provisioned(scratch_dir: &Path) {
@@ -597,7 +597,7 @@ impl Drop for PoolDir {
 /// - **Resolving.** The base seeds the `important` variant — a full base system, unlike
 ///   the build sandbox's minimal one — the resolved package set and the build's
 ///   `extra_packages` are the includes, and the resolved excludes are dropped.
-/// - **Installing.** A pinned [`Plan`] already names every package, so the selectors
+/// - **Installing.** A pinned [`Plan`] already lists every package, so the selectors
 ///   that would shape a resolution contradict it and are refused at `build()` with a
 ///   configuration error; they are omitted here rather than passed and rejected. The
 ///   bootstrap then fetches exactly the plan's packages by the digests it records,
@@ -605,7 +605,7 @@ impl Drop for PoolDir {
 ///   happened.
 ///
 /// Both modes configure the same repositories in the same order, which is what lets a
-/// plan resolved by the first be installed by the second: a planned package names its
+/// plan resolved by the first be installed by the second: a planned package refers to its
 /// archive as an index into that list.
 ///
 /// The provisioner borrows nothing from the caller — its progress sink is bound
@@ -895,13 +895,13 @@ fn customize(
 }
 
 /// The target-side initrd report program: one committed POSIX `sh` file, like
-/// [`CUSTOMIZE`], that prints what the built initrd holds in the tagged-line grammar
+/// [`CUSTOMIZE`], that prints what the built initrd contains in the tagged-line grammar
 /// [`InitrdReport`] parses. It reports and
 /// never judges. The rules are [`coverage`](boot2deb_core::initramfs::coverage) and
 /// [`missing_builtin_firmware`](boot2deb_core::initramfs::missing_builtin_firmware).
 const INITRD_REPORT: &str = include_str!("customize/initrd-report.sh");
 
-/// Fail the build unless the initrd the customize step built holds what the kernel
+/// Fail the build unless the initrd the customize step built contains what the kernel
 /// needs from it before the root mounts.
 ///
 /// It runs after [`CUSTOMIZE`], which built the initrd and, on a depthcharge board,
@@ -909,11 +909,11 @@ const INITRD_REPORT: &str = include_str!("customize/initrd-report.sh");
 /// neither of which a generator makes:
 ///
 /// - **Built-in drivers' firmware**, on every image. A file a built-in driver declares
-///   and the image holds has to be in the initrd, since the driver probes from it.
+///   and the image contains has to be in the initrd, since the driver probes from it.
 ///   Both generators install such a file, so its absence is a generator that skipped
 ///   it, which otherwise shows only on hardware.
 /// - **The image's [`initramfs_modules`](ResolvedImage::initramfs_modules)**, where it
-///   names any. `initramfs-tools` drops a listed name it cannot find without a word,
+///   lists any. `initramfs-tools` drops a listed name it cannot find without a word,
 ///   and dracut logs it as an error and still exits 0. A module in the initrd that
 ///   declares firmware the initrd does not hold is reported as a warning, since a
 ///   driver's declarations name alternatives. An empty list leaves the generator to
@@ -975,7 +975,7 @@ fn check_initrd(
     Ok(())
 }
 
-/// What the initrd built in `rootfs` holds: [`run_initrd_report`]'s output, parsed.
+/// What the initrd built in `rootfs` contains: [`run_initrd_report`]'s output, parsed.
 pub(crate) fn initrd_report(
     rootfs: &Path,
     generator: InitramfsGenerator,
@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     /// The build resolves once and installs what it resolved, which the provisioner
-    /// library enforces rather than trusts: a pinned plan already names every package,
+    /// library enforces rather than trusts: a pinned plan already lists every package,
     /// so `include`, `exclude`, and `base_priority` contradict it and are refused at
     /// `build()`. Constructing the installing provisioner successfully is therefore the
     /// assertion that [`build_debian`] omits all three — and moving any of them out of
@@ -1472,7 +1472,7 @@ mod tests {
     /// minutes in.
     ///
     /// The resolving provisioner is built from the same options in the same test, so the
-    /// two modes are held to differ *only* in that: a change that broke the resolving
+    /// two modes have to differ *only* in that: a change that broke the resolving
     /// configuration would fail here too.
     #[test]
     fn the_installing_provisioner_drops_the_selectors_its_pinned_plan_replaces() {
@@ -1605,7 +1605,7 @@ mod tests {
     /// repository is the build host's own, so its path must not reach the record; an
     /// unsigned repository must read as unsigned rather than as unrecorded; and the
     /// certificate and the key that signed under it are recorded as the two separate
-    /// answers they are.
+    /// facts they are.
     #[test]
     fn the_archive_rows_drop_a_build_host_path_and_keep_an_empty_signer() {
         let plan = Plan::parse_document(&format!(
@@ -1670,9 +1670,9 @@ mod tests {
         );
     }
 
-    /// The digest recorded is of the file, not of a re-rendering of the plan it holds —
-    /// which is what keeps it comparable against a document written by a library version
-    /// that had fields this one would re-emit elsewhere.
+    /// The digest recorded is of the file, not of a re-rendering of the plan it
+    /// contains — which is what keeps it comparable against a document written by a
+    /// library version that had fields this one would re-emit elsewhere.
     #[test]
     fn the_plan_record_digests_the_published_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1825,7 +1825,7 @@ mod tests {
     ///
     /// Both directions matter: a `B2D_*` the program reads and the environment does not
     /// set is an unbound variable under `set -u`, and one the environment sets and the
-    /// program does not read is a value that silently reaches nothing.
+    /// program does not read is a value that is silently unused.
     #[test]
     fn every_value_the_program_reads_comes_from_the_environment() {
         let env = customize_env(image_of(&rk1()), &inputs(None));
@@ -1953,7 +1953,7 @@ mod tests {
 
     /// The initramfs placeholders are removed *before* the hooks run, so the one
     /// initrd the image ships is the one built here — after the overlay and after the
-    /// depmod hook, which is the first point it can be built right. The script names
+    /// depmod hook, which is the first point it can be built right. The script lists
     /// none of them: the list is the generator's, one path per line.
     #[test]
     fn the_placeholders_are_dropped_before_the_kernel_hooks_run() {
@@ -1990,7 +1990,7 @@ mod tests {
 
     /// Every image enables its time client's wait unit, so `time-sync.target` means what
     /// the distribution's maintenance jobs already assume it means. Without it nothing
-    /// reaches that target, and the `After=time-sync.target` ordering on apt-daily,
+    /// starts that target, and the `After=time-sync.target` ordering on apt-daily,
     /// logrotate and e2scrub is inert — they run against whatever the clock says at
     /// boot, which on an RTC-less board is stale.
     #[test]
@@ -2041,7 +2041,7 @@ mod tests {
         }
     }
 
-    /// The account policy reaches the image as resolved: the sudoers spec the build
+    /// The account policy is in the image as resolved: the sudoers spec the build
     /// chose, and the keys the config authorized, in order.
     #[test]
     fn the_customize_env_contains_the_resolved_account_policy() {
@@ -2106,7 +2106,7 @@ mod tests {
 
     /// The keys, written by the program's own line. What has to hold is that the file
     /// `sshd` reads contains the authored bytes **verbatim** — no expansion, no
-    /// word-splitting, nothing executed — whatever a key's comment holds.
+    /// word-splitting, nothing executed — whatever a key's comment contains.
     ///
     /// The line is lifted out of the committed program rather than restated here, so
     /// this exercises the bytes that ship. It is the one place the old generated form

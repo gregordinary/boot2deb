@@ -1,4 +1,4 @@
-//! What upstream holds beyond a pin — the pure half of the `outdated` survey.
+//! What upstream has beyond a pin — the pure half of the `outdated` survey.
 //!
 //! Pure and deterministic: given a pin and what its upstream lists, decide whether
 //! anything newer exists and what it is. Fetching the listing is the engine's job
@@ -23,13 +23,13 @@
 //! reports read the same ref advertisement and answer separately.
 //!
 //! The policy in one line: **the pin states its own naming scheme, and only tags
-//! spelled the same way are candidates.** No per-axis table of version patterns is
+//! written the same way are candidates.** No per-axis table of version patterns is
 //! needed. [`TagShape`] reads the scheme off the pinned tag, so the kernel axis
 //! compares `v7.1.6` against other `vX.Y.Z` tags. The Linux-libre axis compares
-//! `sources/v7.1.6-gnu` only against other deblobbed trees, and u-boot's `vYYYY.MM`
-//! and FFmpeg's `nX.Y.Z` fall out of the same rule. A release pin is never offered a
-//! prerelease. A file pin follows the same rule: its name, read around the version,
-//! is the only scheme a candidate is compared under.
+//! `sources/v7.1.6-gnu` only against other deblobbed trees, and u-boot's `vYYYY.MM` and
+//! FFmpeg's `nX.Y.Z` fall out of the same rule. A release pin is never offered a
+//! prerelease. A file pin follows the same rule: its name, read around the version, is
+//! the only scheme a candidate is compared under.
 
 use crate::sources::PinForm;
 use crate::version::{parse_tag, TagShape};
@@ -54,7 +54,7 @@ pub struct RemoteRef<'a> {
 /// A release newer than the pin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Newer {
-    /// The release as upstream spells it: a tag (`v7.1.9`), a file name
+    /// The release as upstream writes it: a tag (`v7.1.9`), a file name
     /// (`rk3588_bl31_v1.56.elf`, `libicu76_76.1-4+b1_arm64.deb`), or a version
     /// (`10.0.402`).
     pub tag: String,
@@ -69,15 +69,15 @@ pub struct Newer {
     pub count: usize,
 }
 
-/// What the remote holds beyond one pin.
+/// What the remote has beyond one pin.
 ///
 /// Serialized internally-tagged (`{"status": "behind", ...}`) so the `--json` form
 /// of a row is one flat object a caller can switch on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum Upgrade {
-    /// Nothing newer: the pinned tag is the newest comparable release upstream, or
-    /// the branch the pin names is still at the pinned commit.
+    /// Nothing newer: the pinned tag is the newest comparable release upstream, or the
+    /// branch the pin follows is still at the pinned commit.
     Current,
     /// Newer releases exist.
     Behind {
@@ -90,7 +90,7 @@ pub enum Upgrade {
         /// [`line`](Self::Behind::line) when the newest release is in the pin's line.
         latest: Newer,
     },
-    /// The pin names a branch whose tip has moved.
+    /// The pin follows a branch whose tip has moved.
     ///
     /// Deliberately not "N commits behind": counting needs the repo's history, and
     /// this survey deliberately gets its whole answer from one `ls-remote` per
@@ -100,7 +100,7 @@ pub enum Upgrade {
         commit: String,
     },
     /// No comparison was possible, with the reason — a bare-commit pin, a ref the
-    /// remote no longer advertises, or a ref that names no version.
+    /// remote no longer advertises, or a ref that contains no version.
     Unknown {
         /// Why nothing could be said, phrased for an operator.
         why: String,
@@ -135,10 +135,10 @@ impl Upgrade {
 /// advertisement of the pin's configured URL. Total: every input yields a verdict,
 /// because a survey across every recipe must not fail on one repo with an odd tag.
 ///
-/// The three pin forms are answered differently, and which one this is comes from
-/// the advertisement rather than from guessing at the string:
+/// The three pin forms are compared differently, and which one this is comes from the
+/// advertisement rather than from guessing at the string:
 ///
-/// - A **tag** pin is compared by version against the tags spelled like it
+/// - A **tag** pin is compared by version against the tags written like it
 ///   ([`TagShape`]), excluding prereleases unless the pin is itself one.
 /// - A **branch** pin is compared by commit against the branch's current tip.
 /// - A **bare-commit** pin ([`PinForm::BareCommit`]) has no upstream ref to follow,
@@ -285,14 +285,13 @@ fn split_file_version(name: &str) -> Option<(&str, Vec<u64>, &str)> {
     found
 }
 
-/// Compare a pinned file against the names an upstream directory lists.
+/// Compare a pinned file against the files an upstream directory lists.
 ///
-/// The pinned name states its own scheme, as a pinned tag does: only names with the
-/// same text around the version are candidates. So `rk3588_bl31_v1.51.elf` is
-/// compared with `rk3588_bl31_v1.56.elf` and never with
-/// `rk3588_bl31_primary_v1.60.elf`, a different file that happens to share a family.
-/// A file's line is its major version. `listed_at` is the commit the listing was read
-/// at, recorded on every candidate.
+/// The pinned file name shows its own scheme, as a pinned tag does: only files with the
+/// same text around the version are candidates. So `rk3588_bl31_v1.51.elf` is compared
+/// with `rk3588_bl31_v1.56.elf` and never with `rk3588_bl31_primary_v1.60.elf`, a
+/// different file that happens to share a family. A file's line is its major version.
+/// `listed_at` is the commit the listing was read at, recorded on every candidate.
 pub fn compare_file(pinned: &str, listing: &[&str], listed_at: Option<&str>) -> Upgrade {
     let Some((prefix, version, suffix)) = split_file_version(pinned) else {
         return Upgrade::Unknown {
@@ -403,8 +402,8 @@ pub fn compare_dotnet_sdk(pinned: &str, released: &[&str]) -> Upgrade {
     verdict(newer, |v| band(v) == band(&pin))
 }
 
-/// The channel a .NET SDK version belongs to (`10.0.401` is in `10.0`), which names
-/// the release metadata that lists its siblings.
+/// The channel a .NET SDK version belongs to (`10.0.401` is in `10.0`), which
+/// identifies the release metadata that lists its siblings.
 pub fn dotnet_channel(version: &str) -> Option<String> {
     let v = Version::parse(version).ok()?;
     Some(format!("{}.{}", v.major, v.minor))
@@ -441,7 +440,7 @@ pub fn dotnet_sdk_versions(releases_json: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The file names an HTTP directory index links to: every `href` that names a plain
+/// The files an HTTP directory index links to: every `href` that points to a plain
 /// entry of the directory itself, percent-decoded. A link with a `/`, `?` or `#` is a
 /// subdirectory, a sort control or an anchor, and is not one.
 pub fn index_names(html: &str) -> Vec<String> {

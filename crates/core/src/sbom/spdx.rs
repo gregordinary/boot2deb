@@ -10,7 +10,7 @@
 //!   SPDX has no other container for "a thing with a name, a version and a digest".
 //!   `files` would claim a file-level analysis that never happened, and
 //!   `filesAnalyzed` is `false` throughout for the same reason.
-//! - **Identifiers are positional** (`SPDXRef-Package-0`), because an SPDX id admits
+//! - **Identifiers are positional** (`SPDXRef-Package-0`), because an SPDX id allows
 //!   only `[a-zA-Z0-9.-]` and Debian package names do not (`libstdc++6`).
 
 use super::{Component, ComponentKind, Relation, Sbom};
@@ -52,7 +52,7 @@ pub struct Document {
 pub struct CreationInfo {
     /// RFC 3339 UTC creation timestamp.
     pub created: String,
-    /// Creators, each `Tool: <name>-<version>`. SPDX admits no more than a name and a
+    /// Creators, each `Tool: <name>-<version>`. SPDX allows no more than a name and a
     /// version there, so the builder's commit is recorded in [`comment`](Self::comment).
     pub creators: Vec<String>,
     /// The builder in full, including the commit and whether its checkout was dirty.
@@ -98,7 +98,7 @@ pub struct SpdxPackage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checksum {
-    /// `SHA256` or `SHA512` — SPDX spells them without a separator.
+    /// `SHA256` or `SHA512` — SPDX writes them without a separator.
     pub algorithm: &'static str,
     /// Lowercase-hex digest.
     pub checksum_value: String,

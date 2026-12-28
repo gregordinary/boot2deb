@@ -14,7 +14,7 @@
 //! else, since a login against an expired account is allowed to set the new password.
 //! That is what the length is for. It is also why the length is a validated config
 //! value rather than a preference. An unguessable secret is the only thing between
-//! the board and whoever else reaches it first.
+//! the board and whoever else connects to it first.
 //!
 //! Both the draw and the hash are in-process. Nothing on the credential path shells
 //! out to a host binary. What is written to the image's `/etc/shadow` therefore does not
@@ -137,7 +137,7 @@ pub(crate) struct FirstBootSecret {
 /// every image a build or a press assembles gets its own. A supplied source passes the
 /// operator's hash through as given: resolution already checked its shape
 /// ([`CryptHash::parse`](boot2deb_core::crypthash::CryptHash::parse)), and the image has
-/// to hold the string the config names, byte for byte.
+/// to contain the string in the config, byte for byte.
 pub(crate) fn first_boot_secret(
     password: &FirstBootPassword,
 ) -> Result<FirstBootSecret, EngineError> {
@@ -420,7 +420,7 @@ mod tests {
     }
 
     /// The length the config asked for is the length that comes out, across the range
-    /// resolution admits and at both of its ends — the generator refills its random
+    /// resolution allows and at both of its ends — the generator refills its random
     /// buffer in 64-byte blocks, so a length near or above one block is a distinct case
     /// from a short one.
     /// A group is one argument `getent` reads as a key: never empty, never an option,

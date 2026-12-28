@@ -2,13 +2,13 @@
 //! holding `devices/`, `socs/`, `arches/`, `boot-methods/`, `loaders/`, `distros/`,
 //! `kernels/`, `kmods/`, `features/`, `recipes/`).
 //!
-//! **Layer search path & overlays.** A [`ConfigRoot`] holds an *ordered*
-//! search path: the shipped root first, then zero or more out-of-tree overlay
-//! directories (`--overlay <dir>`), later ones winning. A layer file present only
-//! in an overlay adds a new target. A file present under a shipped name is
-//! **deep-merged last-wins** over the shipped one. Tables merge key-by-key with
-//! the overlay winning, while a scalar or array key is replaced wholesale (the
-//! simplest predictable last-wins).
+//! **Layer search path & overlays.** A [`ConfigRoot`] has an *ordered* search path: the
+//! shipped root first, then zero or more out-of-tree overlay directories
+//! (`--overlay <dir>`), later ones winning. A layer file present only in an
+//! overlay adds a new target. A file present under a shipped name is **deep-merged
+//! last-wins** over the shipped one. Tables merge key-by-key with the overlay winning,
+//! while a scalar or array key is replaced wholesale (the simplest predictable
+//! last-wins).
 //!
 //! Each layer file is parsed to a [`toml::Value`]. The values are merged across the
 //! path, and the merged value is deserialized into the strict
@@ -142,12 +142,11 @@ impl ConfigRoot {
     /// the lock and the files beside it. A missing candidate is recorded as much as a present one,
     /// because a file that appears there later changes what the lookup finds.
     ///
-    /// What is recorded is therefore every file and directory whose presence or
-    /// content decided a resolution and the lookups made from it. A directory is
-    /// recorded as itself and stands for everything under it. An inventory listing
-    /// (the names in `devices/`, a "did you mean" hint) decides nothing a build reads,
-    /// and records nothing. This is how `affected` knows which build points a change
-    /// reaches.
+    /// What is recorded is therefore every file and directory whose presence or content
+    /// decided a resolution and the lookups made from it. A directory is recorded as
+    /// itself and stands for everything under it. An inventory listing (the names in
+    /// `devices/`, a "did you mean" hint) decides nothing a build reads, and records
+    /// nothing. This is how `affected` knows which build points a change affects.
     pub fn record_probes(&self) {
         *self.probes.lock().expect("probe record poisoned") = Some(BTreeSet::new());
     }
@@ -512,11 +511,11 @@ impl ConfigRoot {
     /// Load a recipe by its `<device>/<leaf>` reference
     /// (`recipes/<device>/<leaf>.toml`). The one config key that contains a directory
     /// separator. A recipe lives under its device's folder, and the reference is the
-    /// path to it (minus the extension). The leaf therefore drops the redundant
-    /// device prefix: `turing-rk1/media-accel-forky`, not
-    /// `turing-rk1-media-accel-forky`. The reference admits at most one interior
-    /// `/`, both halves bare identifiers with no `.`/`..`, absolute, or repeated
-    /// separator. It therefore cannot traverse out of `recipes/`.
+    /// path to it (minus the extension). The leaf therefore drops the redundant device
+    /// prefix: `turing-rk1/media-accel-forky`, not `turing-rk1-media-accel-forky`. The
+    /// reference allows at most one interior `/`, both halves bare identifiers with no
+    /// `.`/`..`, absolute, or repeated separator. It therefore cannot traverse out of
+    /// `recipes/`.
     pub fn recipe(&self, name: &str) -> Result<Recipe, ConfigError> {
         validate_recipe_ref(name)?;
         let rel = format!("recipes/{name}.toml");
@@ -535,15 +534,15 @@ impl ConfigRoot {
         self.load("kmod", "kmods", name)
     }
 
-    /// Load `base.toml` — the distro-generic rootfs substrate. Unlike the
-    /// other layers it is a single file at each root, not a named file in a subdir.
-    /// It deep-merges across the search path like the rest.
+    /// Load `base.toml` — the distro-generic rootfs substrate. Unlike the other layers
+    /// it is a single file at each root, not one file per name in a subdir. It
+    /// deep-merges across the search path like the rest.
     pub fn base(&self) -> Result<BaseLayer, ConfigError> {
         self.load_merged("base", "base", "base.toml")
     }
 
     /// Load `distros/<name>.toml` and [validate](crate::distro::DistroLayer::validate)
-    /// it, so a caller never holds a layer whose URLs or components a bootstrap could
+    /// it, so a caller never gets a layer whose URLs or components a bootstrap could
     /// not use.
     pub fn distro(&self, name: &str) -> Result<crate::distro::DistroLayer, ConfigError> {
         let layer: crate::distro::DistroLayer = self.load("distro", "distros", name)?;
@@ -559,7 +558,7 @@ impl ConfigRoot {
     /// resolves, never what it builds, which is the rule the feature-capability scan
     /// in resolution follows too.
     ///
-    /// The suite's shape is checked first, so a malformed string is named as
+    /// The suite's shape is checked first, so a malformed string is reported as
     /// malformed. A pair no layer lists is [`ConfigError::UnknownSuite`], naming what
     /// each layer does serve. One that two layers list is
     /// [`ConfigError::AmbiguousSuite`]. Only the layer returned is validated in full.
@@ -609,9 +608,8 @@ impl ConfigRoot {
     /// of `suite` from `distro` (stem `name`): its
     /// [`host_distro`](crate::distro::DistroLayer::host_distro), else itself.
     ///
-    /// A host distro is held to serve the same suite, since the roots it provisions
-    /// compile what the image installs. It is also held to name no host distro of its
-    /// own.
+    /// A host distro must serve the same suite, since the roots it provisions compile
+    /// what the image installs. It must also have no host distro of its own.
     pub fn host_distro_for(
         &self,
         name: &str,
@@ -686,16 +684,17 @@ impl ConfigRoot {
 
     /// Filesystem path of `filename` beside the lock of build point `name`, whether or
     /// not it exists. The files a lock pins by name live there: the committed solved
-    /// package manifest (`<leaf>.pkgs.lock`) and an app's NuGet sidecar. Both are named
-    /// for the point's leaf, so a variant's sit beside the variant's own lock.
+    /// package manifest (`<leaf>.pkgs.lock`) and an app's NuGet sidecar. Both take
+    /// their name from the point's leaf, so a variant's sit beside the variant's own
+    /// lock.
     ///
     /// Anchored to the root that *contains* the recipe, as [`lock_path`](Self::lock_path)
     /// is. An overlay recipe's files therefore go into that overlay, not in the primary
-    /// root. `name` is validated as `lock_path` validates it, which admits a variant's
-    /// feature suffix. `filename` is held to a bare filename: no separator, not `.` or
-    /// `..`, and not option-like. A variant's leaf contains `+`, which a bare identifier
-    /// would refuse. This is a *write* target: an unchecked `../` or absolute component
-    /// would let `build --save-manifest` write outside `recipes/`.
+    /// root. `name` is validated as `lock_path` validates it, which allows a variant's
+    /// feature suffix. `filename` must be a bare filename: no separator, not `.` or `..`,
+    /// and not option-like. A variant's leaf contains `+`, which a bare identifier would
+    /// refuse. This is a *write* target: an unchecked `../` or absolute component would
+    /// let `build --save-manifest` write outside `recipes/`.
     pub fn lock_sibling(&self, name: &str, filename: &str) -> Result<PathBuf, ConfigError> {
         let bare = !filename.is_empty()
             && !filename.contains('/')
@@ -2024,16 +2023,16 @@ packages = [
 pub struct UnreachableSuite {
     /// The layer or feature the entry was read from.
     pub layer: String,
-    /// The package the entry names.
+    /// The package in the entry.
     pub package: String,
-    /// The suite the entry names that no recipe in this tree builds.
+    /// The suite in the entry that no recipe in this tree builds.
     pub suite: String,
 }
 
 impl ConfigRoot {
     /// Conditional package entries naming a suite no recipe in this tree builds.
     ///
-    /// Walks the layers every recipe reaches:
+    /// Walks the layers that every recipe uses:
     ///
     /// - Base
     /// - Its SoC
@@ -2042,7 +2041,7 @@ impl ConfigRoot {
     /// - Its features
     ///
     /// Each `suites` name that appears in none of the tree's recipes is reported. A
-    /// layer no recipe reaches is not walked. It contributes to no image, so a suite
+    /// layer that no recipe uses is not walked. It contributes to no image, so a suite
     /// name in it is a different kind of dead config.
     ///
     /// A report is advice, not a verdict. A tree that legitimately contains a layer

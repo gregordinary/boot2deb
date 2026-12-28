@@ -40,7 +40,7 @@
 //! machine's state at the moment of failure is thereby recorded rather than inferred.
 //!
 //! The report is written through the stage's read-write bind, so it survives the cage
-//! that produced it. It is also echoed to the command's own output, so it reaches the
+//! that produced it. It is also echoed to the command's own output, so it is in the
 //! build log unprompted.
 //!
 //! It re-tests against the **compiler's own default search path**, asked of the
@@ -50,7 +50,7 @@
 //!
 //! Both headers that have gone missing here came from a `-dev` package under
 //! `/usr/include`, which is on that path. A `STILL-MISSING` for a header the build
-//! reaches only through its own `-I` says nothing. The recorded search list is
+//! finds only through its own `-I` says nothing. The recorded search list is
 //! printed, so a reader can tell the two apart.
 //!
 //! Each re-test is a real `open`, not a stat. The fault under investigation is a
@@ -58,14 +58,14 @@
 //! keeping.
 //!
 //! It deliberately does not wrap the *compiler*. `./configure` writes `CC` into
-//! `config.mak`, so an environment `CC` never reaches the compile. Reaching it through
+//! `config.mak`, so an environment `CC` never affects the compile. Reaching it through
 //! `--cc=` instead would change the toolchain string the produced `.deb` records. The
 //! command is wrapped so the build's own shape stays exactly what it was.
 
 use std::path::Path;
 
 /// The probe's own scratch inside the cage. `/tmp` is the cage's tmpfs, so this is
-/// never the overlay under investigation and never reaches the host.
+/// never the overlay under investigation and is never written to the host.
 const CAPTURE: &str = "/tmp/boot2deb-probe";
 
 /// How many times a missing path is re-opened before it is called durably absent.
@@ -101,7 +101,7 @@ pub(crate) fn wrap(argv: &[String], report: &Path) -> Vec<String> {
     wrapped
 }
 
-/// The probe, as POSIX `sh` — no `bash`, so it holds on any Debian base.
+/// The probe, as POSIX `sh` — no `bash`, so it runs on any Debian base.
 ///
 /// The exit status travels through a file rather than `PIPESTATUS`, which is a
 /// `bash`-ism, and the command's output still streams while it is captured.

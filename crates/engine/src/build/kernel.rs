@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 /// A constant because the two have to be the *same string*. The store is keyed by
 /// `(node, signature)`. A prediction computed under a different node name would
 /// answer a question about an entry no build ever wrote. It is the counterpart of the
-/// path helper above — one names where the tree is, this names where the artifacts are.
+/// path helper above — one says where the tree is, this says where the artifacts are.
 pub const NODE: &str = "kernel";
 
 /// Stage-recipe version for the kernel tree signature: bump when the
@@ -90,7 +90,7 @@ pub struct KernelOptions<'a> {
     /// Git URL or local path to clone the kernel from, at the locked ref. A local
     /// clone (e.g. `../linux`) makes the shallow clone near-instant.
     pub source: &'a str,
-    /// The patch series to apply, or `None` when the resolved kernel names no patch
+    /// The patch series to apply, or `None` when the resolved kernel lists no patch
     /// series. The tree is then compiled exactly as cloned, and the `patches` repo is
     /// never read.
     pub patches: Option<PatchSource<'a>>,
@@ -342,7 +342,7 @@ pub fn ensure_module_tree(
 /// `device_dts` install on a stale or absent tree, reuse on a fresh one) and
 /// regenerates the `.config`, which kbuild needs before it will build any DTB.
 /// It then compiles the one DTB instead of the whole kernel. An edit to the board
-/// `.dts` therefore reaches a flashable DTB in seconds rather than a full kernel
+/// `.dts` therefore gives a flashable DTB in seconds rather than a full kernel
 /// build. Neither artifact cache tier applies: the output is a single small file whose
 /// only input is a source the developer is actively editing.
 pub fn build_dtb(
@@ -845,7 +845,7 @@ const CHANGELOG_DATE_HOOK: &str = include_str!("kernel-changelog-date.sh");
 const CHANGELOG_DATE_HOOK_NAME: &str = "boot2deb-changelog-date.sh";
 
 /// Write [`CHANGELOG_DATE_HOOK`] into `dir` as an executable, where [`dpkg_flags`]
-/// names it.
+/// refers to it.
 fn write_changelog_hook(dir: &Path) -> Result<(), EngineError> {
     use std::os::unix::fs::PermissionsExt;
     let hook = dir.join(CHANGELOG_DATE_HOOK_NAME);
@@ -895,7 +895,8 @@ fn collect(opts: &KernelOptions, step: &Step) -> Result<KernelArtifacts, EngineE
 
 /// The Debian `LOCALVERSION` suffix, `-<revision>-<arch>` (`-1-arm64`), from the lock's
 /// [`KernelPin::revision`](boot2deb_core::lock::KernelPin::revision). The release it
-/// completes names the kernel's packages, so a new revision installs beside the last.
+/// completes is part of the kernel's package names, so a new revision installs beside
+/// the last.
 fn localversion(build: &ResolvedBuild, revision: u32) -> String {
     format!("-{revision}-{}", build.arch)
 }

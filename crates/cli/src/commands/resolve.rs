@@ -7,7 +7,7 @@
 //! It accepts a wider override set than any command that can *build* the result,
 //! deliberately. The point of the command is to see what a choice resolves to before
 //! committing it to config. [`unbuildable_note`] closes the gap that opens, by saying
-//! so at the moment a resolution names a point only config can reach.
+//! so at the moment a resolution describes a point only config can build.
 
 use crate::config::{kernel_config_sha256, preflight_config, resolve};
 use crate::render::print_build;

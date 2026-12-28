@@ -12,7 +12,7 @@
 //!
 //! The store is durable. It is a build-host cache outside the per-recipe work dir.
 //! Cleaning one leaves it, and the build "no longer depends on [the source] staying
-//! put". `clean --all-caches` is what reaches it.
+//! put". `clean --all-caches` is what removes it.
 
 use crate::blobs::sha256_hex;
 use crate::error::EngineError;
@@ -40,7 +40,7 @@ impl DebStore {
         self.dir.join(format!("{sha256}.deb"))
     }
 
-    /// Whether the store already holds the deb with hash `sha256`.
+    /// Whether the store already has the deb with hash `sha256`.
     pub fn has(&self, sha256: &str) -> bool {
         self.path_for(sha256).is_file()
     }

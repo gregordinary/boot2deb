@@ -269,7 +269,7 @@ pub struct RecordChange {
 impl RecordChange {
     /// A one-line human summary of the change, for `why-rebuild` output. A scalar
     /// change reads `label: old → new`. A list change reads the removed (`-`) and
-    /// added (`+`) items. An add or a remove names the values.
+    /// added (`+`) items. An add or a remove lists the values.
     pub fn summary(&self) -> String {
         match self.kind {
             ChangeKind::Changed if self.old.len() == 1 && self.new.len() == 1 => {

@@ -1,7 +1,7 @@
 //! Host detection for preflight (`doctor`) and the build's cross decisions. The
 //! build host is x86_64 or arm64 Linux, or a non-Linux client.
 //!
-//! The host answers two questions, and they are not the same question:
+//! The host decides two questions, and they are not the same question:
 //!
 //! - Whether a **cross toolchain** is needed to *produce* target binaries. See
 //!   [`needs_cross_toolchain`](HostInfo::needs_cross_toolchain).
@@ -50,10 +50,10 @@ impl HostInfo {
     /// compiler from the host at all. This decides which package a provisioned root
     /// contains, rather than which package the operator installs.
     ///
-    /// Decided on the Debian architecture, which names the compiler package a root is
-    /// given. An aarch64 compiler cannot emit armhf, even though the same CPU executes
-    /// armhf fine. An armhf compiler emits both 32-bit Arm targets, since the kernel and
-    /// u-boot pass their own `-march`.
+    /// The check uses the Debian architecture, since that decides which compiler package
+    /// a root is given. An aarch64 compiler cannot emit armhf, even though the same CPU
+    /// executes armhf fine. An armhf compiler emits both 32-bit Arm targets, since the
+    /// kernel and u-boot pass their own `-march`.
     pub fn needs_cross_toolchain(&self, target: Arch) -> bool {
         self.debian_arch() != Some(target.debian_arch())
     }
@@ -66,7 +66,7 @@ impl HostInfo {
     /// binaries natively, because every Debian arm64 kernel is built with
     /// `CONFIG_COMPAT=y`. So an arm64 host building an armhf (RK3288/Veyron) image
     /// genuinely compiles through `arm-linux-gnueabihf-` and genuinely needs no
-    /// `qemu-arm-static`. That is the one case where the two answers differ.
+    /// `qemu-arm-static`. That is the one case where the two results differ.
     ///
     /// Conflating them makes `doctor` report qemu-user and the arm binfmt handler as
     /// *blocking* on such a host, for tooling the build never invokes. It is necessary
@@ -93,8 +93,8 @@ impl HostInfo {
     /// ([`PackagingSandbox`](../../boot2deb_engine/sandbox/struct.PackagingSandbox.html))
     /// to be provisioned at, since archiving a `.deb` is arch-independent work.
     ///
-    /// `None` rather than a guess. The name reaches an archive as the architecture a
-    /// root is provisioned for. A wrong one there resolves the wrong packages rather
+    /// `None` rather than a guess. The name is passed to an archive as the architecture
+    /// a root is provisioned for. A wrong one there resolves the wrong packages rather
     /// than failing.
     pub fn debian_arch(&self) -> Option<&'static str> {
         match self.arch {
@@ -223,8 +223,8 @@ mod tests {
             assert_eq!(h.as_target_arch(), Some(target));
         }
 
-        // Unmodelled: no guess. The name reaches an archive as the architecture a root
-        // is provisioned for, and a wrong one resolves rather than fails.
+        // Unmodelled: no guess. The name is passed to an archive as the architecture a
+        // root is provisioned for, and a wrong one resolves rather than fails.
         assert_eq!(host("powerpc64").debian_arch(), None);
     }
 }

@@ -44,7 +44,7 @@ Raspbian layer has no kernel for a virtual machine.
 
 A run boots the same disk twice. Each boot must pass all of these checks:
 
-1. **The system starts.** systemd reaches the `running` state, with no failed unit.
+1. **The system starts.** systemd gets to the `running` state, with no failed unit.
 2. **The account logs in.** `try` logs in on the serial console with the first-boot
    password. A password that is set to expire must force a change at the first login, and
    one that is not must not (`first_boot_password_expire`).

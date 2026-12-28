@@ -8,22 +8,21 @@
 //! lays into the rootfs, in the same manifest-plus-ordered-files spirit as a
 //! patch series.
 //!
-//! Pure: parsing plus compatibility checks — the SoC/arch gates, pairwise
-//! conflicts, and capability requirements. The last two are the *composition*
-//! gates, and they are opposites. `conflicts` rejects a selection holding two
-//! features that cannot coexist, while
-//! [`requires_capability`](Feature::requires_capability) rejects one missing a
-//! feature it needs. Both validate what the recipe named. Neither adds to it.
+//! Pure: parsing plus compatibility checks — the SoC/arch gates, pairwise conflicts,
+//! and capability requirements. The last two are the *composition* gates, and they are
+//! opposites. `conflicts` rejects a selection holding two features that cannot coexist,
+//! while [`requires_capability`](Feature::requires_capability) rejects one missing a
+//! feature it needs. Both validate what the recipe selected. Neither adds to it.
 //!
-//! A feature reaches the kernel as well as the rootfs. Alongside its packages,
-//! overlay, and third-party apt sources, it can contribute
+//! A feature affects the kernel as well as the rootfs. Alongside its packages, overlay,
+//! and third-party apt sources, it can contribute
 //! [`config_fragments`](Feature::config_fragments) and
-//! [`patch_series`](Feature::patch_series) — because a capability is often not
-//! purely userspace. A hardware-accel provider whose driver is out-of-tree has to
-//! patch and configure the kernel to exist at all. Pinning that on the kernel or
-//! device layer would force it on every build of that SoC or board. That includes
-//! builds which never selected the capability. Contributing it from the feature
-//! keeps the opt-in and the thing opted into in one place.
+//! [`patch_series`](Feature::patch_series) — because a capability is often not purely
+//! userspace. A hardware-accel provider whose driver is out-of-tree has to patch and
+//! configure the kernel to exist at all. Pinning that on the kernel or device layer
+//! would force it on every build of that SoC or board. That includes builds which never
+//! selected the capability. Contributing it from the feature keeps the opt-in and the
+//! thing opted into in one place.
 
 use crate::error::ConfigError;
 use crate::model::{AptSource, Arch, Soc};
@@ -36,15 +35,14 @@ use serde::Deserialize;
 ///
 /// Features come in two conventional shapes, distinguished by naming and
 /// gate, not by a type field:
-/// - **Capability features** provide a platform-specific stack (a HW accel
-///   provider such as `media-accel-rockchip`). Named `<capability>-<provider>`
-///   and gated by hardware compat — [`requires_soc`](Feature::requires_soc) for
-///   SoC-integrated accel, [`requires_arch`](Feature::requires_arch) for a
-///   discrete-GPU stack.
-/// - **Application features** install an app/service (e.g. `jellyfin`). Named for
-///   the app, portable (no HW gate), and often containing an
-///   [`apt_sources`](Feature::apt_sources) entry because the app ships from its
-///   own repo rather than the Debian mirror.
+/// - **Capability features** provide a platform-specific stack (a HW accel provider
+///   such as `media-accel-rockchip`). The name is `<capability>-<provider>`, gated by
+///   hardware compat — [`requires_soc`](Feature::requires_soc) for SoC-integrated
+///   accel, [`requires_arch`](Feature::requires_arch) for a discrete-GPU stack.
+/// - **Application features** install an app/service (e.g. `jellyfin`). The name is the
+///   app's. Portable (no HW gate), and often containing an
+///   [`apt_sources`](Feature::apt_sources) entry because the app ships from its own
+///   repo rather than the Debian mirror.
 ///
 /// The "accelerated Jellyfin" *use case* is not a feature. It is a recipe
 /// composing an app feature with the matching capability feature. There is
@@ -86,12 +84,12 @@ pub struct Feature {
     /// mirror or the local repo.
     #[serde(default)]
     pub apt_sources: Vec<AptSource>,
-    /// Pre-built `.deb`s this feature pulls from outside the Debian mirror
-    /// — a content-pinned vendor download or on-disk file. Provides the
-    /// *bytes* into the local apt repo, the way [`apt_sources`](Feature::apt_sources)
-    /// provides a *source*. The feature's [`packages`](Feature::packages) (or another
-    /// package's dependency) is what names them for install. Unioned across all
-    /// layers + features and de-duplicated by sha256 at resolution.
+    /// Pre-built `.deb`s this feature pulls from outside the Debian mirror — a
+    /// content-pinned vendor download or on-disk file. Provides the *bytes* into the
+    /// local apt repo, the way [`apt_sources`](Feature::apt_sources) provides a
+    /// *source*. The feature's [`packages`](Feature::packages) (or another package's
+    /// dependency) is what selects them for install. Unioned across all layers +
+    /// features and de-duplicated by sha256 at resolution.
     #[serde(default)]
     pub extra_debs: Vec<crate::model::ExtraDeb>,
     /// Libraries the ffmpeg build links that Debian does not package, supplied by this
@@ -112,10 +110,10 @@ pub struct Feature {
     /// capability gate is about the *selection* and this is about what gets built.
     #[serde(default)]
     pub apps: Vec<crate::model::App>,
-    /// Other features, by name, that cannot be combined with this one. The check
-    /// is symmetric: resolution rejects a selection holding this feature and any
-    /// it names, or that names it. Declaring the conflict on either side is
-    /// therefore enough.
+    /// Other features, by name, that cannot be combined with this one. The check is
+    /// symmetric: resolution rejects a selection that contains this feature and any it
+    /// lists, or any that lists it. Declaring the conflict on either side is therefore
+    /// enough.
     #[serde(default)]
     pub conflicts: Vec<String>,
     /// Capabilities this feature supplies to the rest of the selection — free-form
@@ -137,9 +135,9 @@ pub struct Feature {
     /// running with transcoding disabled. `jellyfin` alone is therefore a bootable
     /// image with a dead service. The gate turns that into a resolve-time error.
     ///
-    /// This validates a composition. It does not complete one. Nothing is added to
-    /// the selection to satisfy a requirement — the recipe still names every
-    /// feature explicitly (non-goal: no provider auto-resolution).
+    /// This validates a composition. It does not complete one. Nothing is added to the
+    /// selection to satisfy a requirement — the recipe still lists every feature
+    /// explicitly (non-goal: no provider auto-resolution).
     #[serde(default)]
     pub requires_capability: Vec<String>,
     /// This feature's packages are produced by building the SoC's media-accel
@@ -162,8 +160,8 @@ pub struct Feature {
     ///
     /// It is a *license* gate rather than a library switch, and the distinction is
     /// FFmpeg's own. `./configure` refuses a GPL build linking such an encoder unless
-    /// the flag is present. The flag and the encoders it admits therefore move
-    /// together in both directions.
+    /// the flag is present. The flag and the encoders it allows therefore move together
+    /// in both directions.
     ///
     /// Setting it makes the resulting binary undistributable. The combination can be
     /// built and used, not passed on. That is why it is opt-in per build rather than
@@ -174,9 +172,10 @@ pub struct Feature {
     /// `requires_capability = ["ffmpeg"]`. Selecting it without a provider to
     /// re-flavor is therefore a resolution error rather than a silent no-op.
     ///
-    /// Reaches the build as [`ResolvedImage::ffmpeg_nonfree`](crate::model::ResolvedImage::ffmpeg_nonfree),
-    /// which decides both the `./configure` flags and the build root's package set.
-    /// The free build therefore does not include the nonfree encoder's headers either.
+    /// Passed to the build as
+    /// [`ResolvedImage::ffmpeg_nonfree`](crate::model::ResolvedImage::ffmpeg_nonfree),
+    /// which decides both the `./configure` flags and the build root's package set. The
+    /// free build therefore does not include the nonfree encoder's headers either.
     #[serde(default)]
     pub ffmpeg_nonfree: bool,
     /// Kconfig fragments this feature merges into the kernel build, by fragment
@@ -358,9 +357,9 @@ pub fn first_contributing_kernel_input(
 /// Validate a selected feature set for pairwise conflicts.
 ///
 /// `selected` pairs each chosen feature's name with its loaded manifest. Returns
-/// [`ConfigError::ConflictingFeatures`] for the first pair where either feature
-/// names the other in its `conflicts`. The check is symmetric, so declaring the
-/// conflict on one side suffices.
+/// [`ConfigError::ConflictingFeatures`] for the first pair where either feature lists
+/// the other in its `conflicts`. The check is symmetric, so declaring the conflict on
+/// one side suffices.
 pub fn ensure_no_conflicts(selected: &[(String, Feature)]) -> Result<(), ConfigError> {
     for (i, (a_name, a)) in selected.iter().enumerate() {
         for (b_name, b) in &selected[i + 1..] {
@@ -379,7 +378,7 @@ pub fn ensure_no_conflicts(selected: &[(String, Feature)]) -> Result<(), ConfigE
 ///
 /// `selected` pairs each chosen feature's name with its loaded manifest. Returns
 /// [`ConfigError::MissingCapability`] for the first requirement no selected feature
-/// [`provides`](Feature::provides). It names the providers the shipped tree does
+/// [`provides`](Feature::provides). It lists the providers the shipped tree does
 /// contain, so the message says what to add rather than only what is missing.
 ///
 /// A feature can satisfy its own requirement. That is a provider that also consumes

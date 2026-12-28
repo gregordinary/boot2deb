@@ -49,7 +49,7 @@ const NAMESPACE: &str = "image.";
 /// so instead.
 pub const MAX_TEMPLATE_BYTES: u64 = 1 << 20;
 
-/// One name the `image.` namespace admits.
+/// One name the `image.` namespace allows.
 ///
 /// Every variant resolves from the image's own identity. See [`ImageFacts::new`]
 /// for which document each is read out of.
@@ -59,8 +59,8 @@ pub const MAX_TEMPLATE_BYTES: u64 = 1 << 20;
 /// broken config that only fails on the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageValue {
-    /// The hostname this unit will answer to: the `--hostname` seed key when
-    /// the press names one, else the recipe's. The seed wins because it is what
+    /// The hostname this unit will use: the `--hostname` seed key when
+    /// the press gives one, else the recipe's. The seed wins because it is what
     /// the booted system ends up with. A template that baked the recipe's
     /// default would ship a file disagreeing with the machine reading it.
     Hostname,
@@ -94,7 +94,7 @@ pub enum ImageValue {
 }
 
 impl ImageValue {
-    /// Every admitted name, in the order the error message lists them.
+    /// Every allowed name, in the order the error message lists them.
     pub const ALL: &'static [ImageValue] = &[
         ImageValue::Hostname,
         ImageValue::Device,
@@ -112,7 +112,7 @@ impl ImageValue {
         ImageValue::DiskGuid,
     ];
 
-    /// The name as a template spells it, without the `image.` namespace.
+    /// The name as a template writes it, without the `image.` namespace.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -177,7 +177,7 @@ impl ImageFacts {
     /// the entry list being merged. A template therefore sees what the image says
     /// about itself, rather than a second copy of the build's opinion. `image`
     /// contains the identifiers that exist only in the GPT and the superblock.
-    /// `recipe` names the build point, which the identity document does not
+    /// `recipe` is the build point, which the identity document does not
     /// record (it states the axes the reference resolves to instead).
     ///
     /// `seed_hostname` is the press's `--hostname`, and supersedes the identity
@@ -265,7 +265,7 @@ impl Template {
     /// # Errors
     ///
     /// [`EngineError::PressAddition`] naming `dest` when a reference opens and
-    /// never closes, or names something outside the vocabulary.
+    /// never closes, or refers to something outside the vocabulary.
     pub fn parse(text: &str, dest: &str) -> Result<Template, EngineError> {
         let bad = |detail: String| EngineError::PressAddition {
             dest: dest.to_string(),
@@ -489,7 +489,7 @@ mod tests {
     }
 
     /// The seed's hostname is the one a template bakes: it is what the booted
-    /// unit will answer to, and the identity document still holds the recipe's.
+    /// unit will use, and the identity document still contains the recipe's.
     #[test]
     fn the_seed_hostname_supersedes_the_recipes() {
         let doc = identity_doc();

@@ -1,4 +1,4 @@
-//! `affected`: which build points a change to the tree reaches.
+//! `affected`: which build points a change to the tree affects.
 //!
 //! Two questions, one mechanism:
 //!
@@ -6,7 +6,7 @@
 //!   and the working tree. The question a CI job asks of a branch (`origin/main`), so
 //!   it builds and verifies only what the branch changed.
 //! - `affected --claims`: which `validated` support claims rest on inputs that have
-//!   changed since the commit the claim names. A lock re-pin is not the only way to
+//!   changed since the commit the claim records. A lock re-pin is not the only way to
 //!   change an image. An edited fragment, overlay file or package list changes it too,
 //!   and no lock records that. This is the check that sees it.
 //!
@@ -17,7 +17,7 @@
 //!
 //! The builder's own source is reported apart from the inputs. A change under
 //! `crates/` alters what every build runs. Which images it moves is not decidable from
-//! the files, so it is named once rather than charged to every point.
+//! the files, so it is reported once rather than charged to every point.
 //!
 //! Both forms are surveys: they exit zero whatever they find, and a caller gates on
 //! the `--json` document.

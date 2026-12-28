@@ -1,5 +1,5 @@
 //! An operator-supplied crypt hash for the first-boot password, and the structural check
-//! that admits one.
+//! that accepts one.
 //!
 //! A config root can choose an image's first-boot password by naming its hash
 //! (`first_boot_password = "supplied"` with `first_boot_password_hash`). The build
@@ -10,7 +10,7 @@
 //! Two schemes are accepted. Debian's and Ubuntu's `passwd` write yescrypt (`$y$`), as
 //! does `mkpasswd -m yescrypt`. `openssl passwd -6` and `mkpasswd -m sha-512` write
 //! sha512crypt (`$6$`). libxcrypt reads both on every suite boot2deb builds. Every other
-//! scheme is refused, and the refusal names the two commands.
+//! scheme is refused, and the refusal gives the two commands.
 //!
 //! The check is on the hash's shape, not on what it decodes to. It refuses anything that
 //! would change the shadow line around it: a `:`, whitespace, or a control character. It
@@ -67,7 +67,7 @@ pub enum CryptScheme {
 }
 
 impl CryptScheme {
-    /// The scheme's name as boot2deb's output spells it.
+    /// The scheme's name as boot2deb's output writes it.
     pub fn as_str(self) -> &'static str {
         match self {
             CryptScheme::Yescrypt => "yescrypt",
@@ -102,9 +102,9 @@ pub enum CryptHashError {
     /// The value does not start with `$`, so it is no modern crypt hash: plaintext, or
     /// the 13-character DES form.
     NotAHash,
-    /// The value names a scheme boot2deb does not accept.
+    /// The value uses a scheme boot2deb does not accept.
     Scheme(&'static str),
-    /// The value names an accepted scheme but does not have its shape.
+    /// The value uses an accepted scheme but does not have its shape.
     Malformed(CryptScheme, &'static str),
 }
 
@@ -210,9 +210,9 @@ impl CryptHash {
     /// the first 16 hex digits of the sha256 of the hash string.
     ///
     /// It tells two hashes apart. A record can then say which one an image has, and a
-    /// check can say whether the image still has the one the config names. It is no help
-    /// to an attacker: testing a guessed password against it needs the salt, which only
-    /// the hash contains.
+    /// check can say whether the image still has the one the config specifies. It is no
+    /// help to an attacker: testing a guessed password against it needs the salt, which
+    /// only the hash contains.
     pub fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.text.as_bytes());
         let hex: String = digest

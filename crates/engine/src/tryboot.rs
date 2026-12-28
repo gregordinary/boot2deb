@@ -4,7 +4,7 @@
 //! This tests the **userland**, not the board. The guest machine is `-M virt`, so no
 //! board device exists in it. What it proves is:
 //!
-//! - Systemd reaches `multi-user.target` with no failed unit.
+//! - Systemd starts `multi-user.target` with no failed unit.
 //! - The first-boot password authenticates, and the first login forces a change exactly
 //!   when the image is configured to expire it.
 //! - `first-boot` ran to completion.
@@ -29,7 +29,7 @@
 //! its firmware onwards, with the image's own kernel, until the board's hardware matters.
 //!
 //! The userland boots do not boot the board kernel. It is configured from the board's
-//! fragments, for the board's console and devices, and nothing guarantees it reaches a
+//! fragments, for the board's console and devices, and nothing guarantees it gets to a
 //! login under `-M virt`. Changing it to serve the test would change what ships. The
 //! guest instead boots the suite's own generic kernel ([`fixture_kernel`]) — the kernel
 //! is a fixture, the userland is what is under test. No bootloader is in the loop
@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-/// Names the fixture harvest: the step a `try` run reports it under, and the label
+/// Labels the fixture harvest: the step a `try` run reports it under, and the label
 /// its transient root has in the work dir.
 pub const FIXTURE_STAGE: &str = "try-fixture";
 
@@ -83,7 +83,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// Wi-Fi enables `wpa_supplicant`, which exits when the kernel has no `nl80211`, and
 /// `cfg80211` is what provides it. No wireless device is needed.
 ///
-/// They are named rather than left to `initramfs-tools`' `MODULES=most`. That setting
+/// They are listed rather than left to `initramfs-tools`' `MODULES=most`. That setting
 /// selects a driver by asking `dracut-install` for a whole directory, and a 32-bit
 /// `dracut-install` under `qemu-user` finds nothing in one. The 64-bit host kernel hands
 /// it ext4 directory offsets its `fts` cannot hold, so the walk ends early, and it exits
@@ -112,7 +112,7 @@ pub fn fixture_package(distro: &ResolvedDistro, arch: Arch) -> Result<&str, Engi
 
 /// Whether `try` can boot an image of `distro` on `arch`. QEMU has to have a machine
 /// for the architecture ([`qemu_system`]), and the distribution has to name a generic
-/// kernel for the guest ([`fixture_package`]). Raspbian names none, and no machine
+/// kernel for the guest ([`fixture_package`]). Raspbian has none, and no machine
 /// serves ARMv6.
 pub fn can_boot(distro: &ResolvedDistro, arch: Arch) -> bool {
     qemu_system(arch).is_ok() && fixture_package(distro, arch).is_ok()
@@ -132,7 +132,7 @@ pub fn qemu_system(arch: Arch) -> Result<&'static str, EngineError> {
 }
 
 /// The UEFI firmware a guest boots an `efi` image's EFI system partition under. It
-/// names the distribution package that ships it, and the image QEMU loads with `-bios`.
+/// records the distribution package that ships it, and the image QEMU loads with `-bios`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UefiFirmware {
     /// The package, from the image's own archive.
@@ -165,7 +165,7 @@ pub struct FixtureKernel {
     /// The kernel image (`vmlinuz`).
     pub kernel: PathBuf,
     /// The matching initramfs, built by `initramfs-tools` inside a target-arch
-    /// root at harvest time. The harvest names the drivers the guest boots with and
+    /// root at harvest time. The harvest lists the drivers the guest boots with and
     /// fails when the initramfs lacks one ([`fixture_kernel`]).
     pub initrd: PathBuf,
     /// The UEFI firmware ([`uefi_firmware`]), harvested when the spec asked for it
@@ -194,7 +194,7 @@ pub struct FixtureKernel {
 /// ([`crate::rootfs`]). It is a plain directory under the subordinate map, where the
 /// postinst's real ids exist.
 pub struct FixtureSpec<'a> {
-    /// The guest architecture, which names the emulator.
+    /// The guest architecture, which determines the emulator.
     pub arch: Arch,
     /// The generic kernel package the guest boots, from [`fixture_package`].
     pub kernel: &'a str,
@@ -206,7 +206,7 @@ pub struct FixtureSpec<'a> {
     /// The archive keyring verifying every pocket's `Release` signature.
     pub keyring: &'a Path,
     /// Where downloaded `.deb`s are cached, shared with the build's own provisioner
-    /// runs so a `try` after a `build` refetches nothing it already holds.
+    /// runs so a `try` after a `build` refetches nothing it already has.
     pub deb_cache: &'a Path,
     /// The work dir the transient root is provisioned under. Not `TMPDIR`: the tree is
     /// a Debian userland with real ownership, and `clean` reclaims it from here.
@@ -224,8 +224,8 @@ pub struct FixtureSpec<'a> {
 /// initramfs inside a real userland of the pinned suite, so this needs no host `dpkg`.
 ///
 /// The drivers the guest boots with are listed for `initramfs-tools` before that postinst
-/// runs. The built initramfs is then held to the list by the check an image's own is held
-/// to ([`coverage`](boot2deb_core::initramfs::coverage)). A fixture that could not find
+/// runs. The built initramfs is then checked against the list, as an image's own is
+/// ([`coverage`](boot2deb_core::initramfs::coverage)). A fixture that could not find
 /// its disk fails here, naming the module, and is never cached.
 ///
 /// The root is a plain directory under the subordinate identity map, and is removed
@@ -491,7 +491,7 @@ fn fixture_overlay(scratch: &Path) -> Result<tempfile::TempDir, EngineError> {
 }
 
 /// Fail unless the initramfs built in the fixture `root` covers [`GUEST_MODULES`], each
-/// as a module it holds or one the kernel builds in.
+/// as a module it contains or one the kernel builds in.
 fn check_fixture_initrd(root: &Path, step: &Step) -> Result<(), EngineError> {
     let report = initrd_report(root, InitramfsGenerator::InitramfsTools, false)?;
     let verdict = boot2deb_core::initramfs::coverage(&GUEST_MODULES.map(String::from), &report);
@@ -519,7 +519,7 @@ fn check_fixture_initrd(root: &Path, step: &Step) -> Result<(), EngineError> {
 /// `required`-priority base. `overlay` is [`fixture_overlay`]'s directory, in place
 /// before the kernel's postinst builds the initramfs.
 ///
-/// `busybox` is named outright because Debian's `initramfs-tools` only Recommends it,
+/// `busybox` is listed explicitly because Debian's `initramfs-tools` only Recommends it,
 /// and Recommends are never installed — an initramfs built without it has no rescue
 /// shell. Ubuntu's depends on its own `busybox-initramfs`, and `busybox` beside it
 /// changes nothing. `firmware` is the UEFI firmware's package, where the run needs it.
@@ -559,7 +559,7 @@ pub struct TryOptions<'a> {
     pub build: &'a ResolvedBuild,
     /// The image half of that build: the sudo policy, which decides how root is
     /// reached in the guest. `try` boots an image, so a deliverable without one never
-    /// reaches here.
+    /// gets here.
     pub resolved_image: &'a ResolvedImage,
     /// The built image artifact (`.img`, or its `.xz`/`.gz` compression).
     /// Never mutated: the run boots a decompressed copy.
@@ -602,7 +602,7 @@ pub struct BootReport {
 /// What the UEFI phase established ([`try_boot`] on an `efi` image).
 pub struct UefiReport {
     /// The kernel release GRUB's default entry loaded, as its `Loading Linux` line
-    /// names it.
+    /// gives it.
     pub kernel: String,
     /// The CPU state the QEMU monitor read once the kernel was running: its program
     /// counter and exception level.
@@ -641,7 +641,7 @@ fn kvm_usable(arch: Arch) -> bool {
 /// partition index varies by boot method (a seed partition precedes the rootfs
 /// everywhere, and ChromeOS kernel slots precede it on depthcharge);
 /// `systemd.mask=systemd-modules-load.service` because the image's
-/// `modules-load.d` names board-kernel modules the fixture kernel cannot have —
+/// `modules-load.d` lists board-kernel modules the fixture kernel cannot have —
 /// masking it here keeps that a property of the try boot, not of the image. `masks`
 /// are the further units the image's fstab would have the fixture kernel fail on
 /// ([`fixture_masks`]).
@@ -663,7 +663,7 @@ fn append_line(rootfs_partuuid: &str, masks: &[&str]) -> String {
 /// Under the `efi` loader that is the EFI system partition's mount. Its filesystem
 /// driver is a module of the fixture kernel's, which the image's `/lib/modules` (the
 /// board kernel's) cannot provide, so the mount would fail and leave a failed unit.
-/// The image mounts it `nofail`, so the masked unit holds nothing else back. The
+/// The image mounts it `nofail`, so the masked unit delays nothing else. The
 /// partition is tested by the UEFI phase instead, and the selftest reports its files
 /// not applicable in userland mode.
 fn fixture_masks(image: &ResolvedImage) -> Vec<&'static str> {
@@ -769,7 +769,7 @@ const MAX_SEQUENCE: usize = 4096;
 /// and the guest's shell then announces the command with an OSC marker and a
 /// bracketed-paste `CSI`. So the byte after the newline is a carriage return or an
 /// escape, and against a raw stream none of the sentinels ever matches. Stripping is
-/// also what keeps a marker's payload from matching by accident: it names the user,
+/// also what keeps a marker's payload from matching by accident: it contains the user,
 /// the host and the command, which are the words the login conversation looks for.
 ///
 /// Dropping `\r` outright is what a driver reading line-oriented output wants. A
@@ -1022,8 +1022,8 @@ const P_SHELL_ROOT: &str = ":~#";
 /// change (`chage -d 0` semantics: an image can ship the password expired).
 /// Returns the password that is active once a shell is reached.
 ///
-/// `expect_change` is whether the image must force that change, and the login holds the
-/// guest to it in both directions. An image configured to expire the password that lets
+/// `expect_change` is whether the image must force that change, and the login checks the
+/// guest for it in both directions. An image configured to expire the password that lets
 /// the account straight in fails, and so does one configured with a standing password
 /// that demands a new one. Either way the setting did not reach the image, which is
 /// what `try` exists to catch before a board is flashed.
@@ -1509,10 +1509,10 @@ fn read_registers(socket: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// The longest path a UNIX socket address holds (`sun_path`, less its terminator).
+/// The longest path a UNIX socket address allows (`sun_path`, less its terminator).
 const MAX_SOCKET_PATH: usize = 107;
 
-/// Boot the disk through UEFI firmware and assert the boot path reaches the image's
+/// Boot the disk through UEFI firmware and assert the boot path gets to the image's
 /// kernel — see the module docs. The guest is stopped as soon as the kernel is seen
 /// running, so the disk is left exactly as it was.
 ///
@@ -1929,8 +1929,8 @@ mod tests {
         );
     }
 
-    /// A cached fixture is reused only when its record names the modules a guest needs: one
-    /// with no record, or with another list, is harvested again.
+    /// A cached fixture is reused only when its record lists the modules a guest needs:
+    /// one with no record, or with another list, is harvested again.
     #[test]
     fn a_fixture_built_with_other_modules_is_not_reused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2074,7 +2074,7 @@ mod tests {
     }
 
     /// `try` boots an image whose architecture QEMU has a machine for and whose
-    /// distribution names a fixture kernel, and no other.
+    /// distribution has a fixture kernel, and no other.
     #[test]
     fn try_boots_only_where_a_machine_and_a_fixture_kernel_exist() {
         let resolve = |recipe: &str| {
@@ -2115,7 +2115,7 @@ mod tests {
         image
     }
 
-    /// A PE image whose one section, `.linux`, holds `linux`, its raw data padded to
+    /// A PE image whose one section, `.linux`, contains `linux`, its raw data padded to
     /// a 512-byte file alignment.
     fn pe_with_linux(linux: &[u8]) -> Vec<u8> {
         let mut image = vec![0u8; 0x200];
@@ -2202,7 +2202,7 @@ mod tests {
     }
 
     /// The fixture kernel is the image's distribution's own, by architecture, from the
-    /// shipped distro layers. An architecture a layer names none for is refused before
+    /// shipped distro layers. An architecture a layer has none for is refused before
     /// anything is provisioned, naming the layer.
     #[test]
     fn the_fixture_kernel_is_the_distributions_own() {
@@ -2227,7 +2227,7 @@ mod tests {
     }
 
     /// A scripted guest on the far end of a socketpair: reads what the driver
-    /// sends, answers as a Debian serial console would. `expired` ships the
+    /// sends, responds as a Debian serial console would. `expired` ships the
     /// account with the password expired, forcing the change-and-relogin path.
     fn fake_guest(mut sock: UnixStream, password: String, expired: bool) {
         std::thread::spawn(move || {
@@ -2449,7 +2449,7 @@ mod tests {
         assert!(e.contains("first-boot password"), "{e}");
     }
 
-    /// The login holds the guest to the expiry setting both ways: a configured expiry
+    /// The login checks the guest's expiry setting both ways: a configured expiry
     /// the guest does not enforce fails, and so does a forced change on an image whose
     /// password is meant to stand.
     #[test]

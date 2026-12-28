@@ -20,16 +20,16 @@
 //!
 //! Both halves batch. [`Fetch::fetch_all`]'s default body would serve one job at a
 //! time, and the provisioner's package prefetch chunks in plan order across every
-//! configured repository. A chunk therefore holds whichever schemes those repositories
+//! configured repository. A chunk therefore contains whichever schemes those repositories
 //! happen to use. [`ArchiveFetch::fetch_all`] partitions a batch by scheme:
 //!
 //! - The plain half goes to [`HttpFetch`] as a batch of its own.
 //! - The `https://` half is served here through a bounded pool of its own.
 //!
-//! The two halves run at once, and both are held to the same clocks. A connection has
+//! The two halves run at once, and both have the same time limits. A connection has
 //! the connect bound, each read or write two minutes, and the whole fetch an hour. Both
 //! halves ask for the resource's own bytes, `Accept-Encoding: identity`. A body a server
-//! compressed on the way out anyway is refused, since a digest names the resource
+//! compressed on the way out anyway is refused, since a digest identifies the resource
 //! rather than a coding of it.
 
 use crate::netfetch::{agent_config, content_coding, CONNECT_TIMEOUT, MAX_REDIRECTS};
@@ -56,8 +56,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(120);
 /// an hour is far above any index or package a mirror serves.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// The rustls agent the `https://` half fetches through, held to `io` for each read and
-/// write and to `request` for the whole fetch.
+/// The rustls agent the `https://` half fetches through, limited to `io` for each read
+/// and write and to `request` for the whole fetch.
 ///
 /// Redirects are followed by the agent rather than by hand, and bounded for the reason
 /// `netfetch` bounds them: a mirror that redirects in a loop must fail rather than hang a
@@ -74,7 +74,7 @@ fn tls_agent(io: Duration, request: Duration) -> ureq::Agent {
 
 /// The provisioner transport: rustls for `https://`, the library's client for the rest.
 ///
-/// Constructed per bootstrap and moved into the provisioner, which owns it for the run.
+/// Constructed per bootstrap and moved into the provisioner, which keeps it for the run.
 pub struct ArchiveFetch {
     /// The library's own client, for `http://` and `file://`.
     plain: HttpFetch,
@@ -101,7 +101,7 @@ impl Default for ArchiveFetch {
     }
 }
 
-/// Whether `request` names the one scheme this transport serves itself.
+/// Whether `request` uses the one scheme this transport serves itself.
 ///
 /// Compared case-insensitively, because a scheme is (RFC 3986 §3.1) and the library's
 /// client reads its own that way: routing `HTTPS://` to the plain client would have it
@@ -409,7 +409,7 @@ mod tests {
     }
 
     /// The common batch: one repository's packages sit together in the plan's order, so
-    /// nothing in the chunk names TLS and the whole slice reaches the library's client
+    /// nothing in the chunk uses TLS and the whole slice goes to the library's client
     /// as a batch — which is the point of overriding the seam at all.
     #[test]
     fn a_batch_naming_no_tls_is_served_whole_by_the_librarys_own_client() {

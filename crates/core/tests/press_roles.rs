@@ -1,11 +1,11 @@
-//! Resolve every shipped recipe — and every device under both layouts — and hold
-//! [`boot2deb_core::press::roles`] to a well-formed answer for each.
+//! Resolve every shipped recipe — and every device under both layouts — and check that
+//! [`boot2deb_core::press::roles`] gives a well-formed result for each.
 //!
 //! An integration test because the property is totality over the *shipped*
-//! configuration: the mapping in `press.rs` is small and its unit tests pin the
-//! shapes, but only resolving the real config tree proves no build point reaches
-//! `press` with the wrong artifact set — the failure that would otherwise live in
-//! board-page prose ("split is two files") and must be an error.
+//! configuration: the mapping in `press.rs` is small and its unit tests pin the shapes,
+//! but only resolving the real config tree proves no build point gets to `press` with
+//! the wrong artifact set — the failure that would otherwise live in board-page prose
+//! ("split is two files") and must be an error.
 
 use boot2deb_core::model::{Layout, Overrides};
 use boot2deb_core::press::{roles, ArtifactRole};

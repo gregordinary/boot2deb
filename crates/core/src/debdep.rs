@@ -15,11 +15,11 @@
 //!
 //! # What "satisfied" means here
 //!
-//! [`unsatisfied`] answers the question `dpkg` would answer about an already-unpacked
-//! set, not the question a resolver answers about a candidate one. It checks
-//! `Depends` and `Pre-Depends` of every installed package against the installed set,
-//! honoring alternatives (`a | b`), virtual packages (`Provides`), and architecture
-//! qualifiers. `Recommends` and `Suggests` are not dependencies and are not checked.
+//! [`unsatisfied`] makes the check that `dpkg` would make on an already-unpacked set,
+//! not the one a resolver makes on a candidate set. It checks `Depends` and
+//! `Pre-Depends` of every installed package against the installed set, honoring
+//! alternatives (`a | b`), virtual packages (`Provides`), and architecture qualifiers.
+//! `Recommends` and `Suggests` are not dependencies and are not checked.
 //!
 //! Version ordering is dpkg's own algorithm ([`compare_versions`]) rather than
 //! `sort -V`. It splits epoch, upstream and revision. It orders `~` *before* the empty
@@ -38,7 +38,7 @@ pub struct Package {
     /// `Depends` and `Pre-Depends` joined. Both are hard requirements, and neither can
     /// be unsatisfied in a usable root, so they are checked identically.
     pub depends: String,
-    /// The `Provides` field verbatim. These are the virtual names a dependency can name
+    /// The `Provides` field verbatim. These are the virtual names a dependency can use
     /// instead.
     pub provides: String,
 }

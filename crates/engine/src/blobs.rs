@@ -82,11 +82,11 @@ pub fn parse_pin(pin: &str) -> Option<(&str, &str)> {
     Some((filename, rest))
 }
 
-/// Verify the blob named by `expected_pin` inside `dir` against its recorded
+/// Verify the blob that `expected_pin` identifies inside `dir` against its recorded
 /// hash, returning the blob's path on success.
 ///
 /// The filename comes from the pin itself, so this checks exactly the file the
-/// lock names. A malformed pin is [`EngineError::BlobPinMalformed`]. A hash
+/// lock pins. A malformed pin is [`EngineError::BlobPinMalformed`]. A hash
 /// mismatch is [`EngineError::BlobMismatch`].
 pub fn verify(dir: &Path, expected_pin: &str) -> Result<PathBuf, EngineError> {
     let (filename, _) = read_verified(dir, expected_pin)?;

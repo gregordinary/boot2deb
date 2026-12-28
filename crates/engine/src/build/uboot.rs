@@ -6,7 +6,7 @@
 //! The BL31 is the rkbin blob, verified like the TPL, or the `bl31.elf` the
 //! [`tfa`](crate::build::tfa) stage builds. This stage runs that one itself, after
 //! its own artifact-cache probe misses, so a cached u-boot never builds TF-A. Either
-//! way the BL31 reaches `make` as `BL31=`.
+//! way the BL31 is passed to `make` as `BL31=`.
 //!
 //! RK3588 u-boot builds with the aarch64 toolchain (`CROSS_COMPILE` on a
 //! non-arm64 host) and `CONFIG_ARM64=y` from the defconfig, so no `ARCH=` is
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 /// `(node, signature)`. A prediction computed under a different node name would
 /// therefore answer a question about an entry no build ever wrote. It is the
 /// counterpart of the
-/// path helper above: one names where the tree is, this names where the artifacts are.
+/// path helper above: one says where the tree is, this says where the artifacts are.
 pub const NODE: &str = "uboot";
 
 /// Stage-recipe version for the u-boot tree signature: bump when the
@@ -94,7 +94,7 @@ pub enum BlobSource<'a> {
     /// durable, commit-addressed cache ([`blobrepo::ensure_files`](crate::blobrepo::ensure_files)).
     Fetch(&'a Path),
     /// Read them from this local directory (`--blobs-dir`), for an offline build or a
-    /// blob under test. The files are named as the lock names them.
+    /// blob under test. The files have the names the lock gives them.
     Dir(&'a Path),
 }
 
@@ -103,7 +103,7 @@ pub struct UbootOptions<'a> {
     /// Git URL or local path to clone u-boot from, at the locked ref. Defaults to
     /// the boot method's `uboot_source`. A local clone speeds the shallow clone.
     pub source: &'a str,
-    /// The patch series to apply, or `None` when the resolved kernel names no patch
+    /// The patch series to apply, or `None` when the resolved kernel lists no patch
     /// series. u-boot is then compiled exactly as cloned.
     pub patches: Option<PatchSource<'a>>,
     /// Where the rkbin blobs the lock pins come from. Read only after the Tier-2
@@ -146,7 +146,7 @@ pub struct UbootOptions<'a> {
     pub store: Option<&'a Path>,
 }
 
-/// The raw-gap payloads as the u-boot build names them in its tree. Published under
+/// The raw-gap payloads as the u-boot build calls them in its tree. Published under
 /// the build point's stem (`<stem>-idbloader.img`) by [`publish`], and stored in the
 /// artifact cache under these canonical names so one entry serves every point.
 const IDBLOADER: &str = "idbloader.img";
@@ -814,7 +814,7 @@ fn rk_chip_code(tree: &Path) -> Option<[u8; 4]> {
 /// The maskrom images sitting in `dir` under their canonical names, or `None` when
 /// this board's build produced none.
 ///
-/// Read from the Tier-2 restore's private staging dir, which holds exactly the
+/// Read from the Tier-2 restore's private staging dir, which contains exactly the
 /// artifacts one signature stored — so "this entry has no maskrom images" cannot be
 /// answered by another build's leftovers.
 fn maskrom_in(dir: &Path) -> Option<MaskromImages> {
@@ -882,7 +882,7 @@ struct Payloads<'a> {
     uboot_itb: &'a Path,
 }
 
-/// What names the produced `.deb`: its package name, its version, its architecture.
+/// What identifies the produced `.deb`: its package name, its version, its architecture.
 ///
 /// A struct for the same reason [`Payloads`] is one: three `&str`s in a row that a
 /// swap would silently reorder into a package nobody can install.
@@ -896,7 +896,7 @@ struct DebIdentity<'a> {
 }
 
 /// The BL31 inside `u-boot.itb`, as the u-boot deb describes it: its `README.Debian`
-/// line and its `copyright` entry. The deb version names it too, read from the lock
+/// line and its `copyright` entry. The deb version includes it too, read from the lock
 /// ([`Lock::uboot_deb_upstream`]).
 enum DebBl31<'a> {
     /// Rockchip's prebuilt BL31.
@@ -922,7 +922,7 @@ fn pin_file(pin: &str) -> &str {
 ///
 /// The deb stages `idbloader.img` + `u-boot.itb` under `/usr/lib/u-boot/<device>/`
 /// with an `install.conf` recording their raw byte offsets and BL31 provider,
-/// documents the manual `dd` in `README.Debian`, and names every component the two
+/// documents the manual `dd` in `README.Debian`, and lists every component the two
 /// payloads contain, with its license, in `copyright`. It contains **no** maintainer
 /// script: the bootloader lives in a raw gap outside any filesystem, so flashing is
 /// the image build's job (or a documented manual step), never an `apt` side effect
@@ -1066,7 +1066,7 @@ fn write_file(path: &Path, contents: &str) -> Result<(), EngineError> {
 /// The lock rather than the resolved build is what it is read from, so `update`, which
 /// moves the revision, and this stage, which writes it into the package, read one
 /// version. A lock that reaches here pins its u-boot and its BL31, both of which the
-/// stage has already read. The BL31 pin is the one the error names, since a lock with
+/// stage has already read. The BL31 pin is the one the error reports, since a lock with
 /// no u-boot pin fails on that first.
 fn deb_version(lock: &Lock) -> Result<String, EngineError> {
     build::uboot_pin(lock)?;
@@ -1992,7 +1992,7 @@ mod tests {
         ));
     }
 
-    /// The u-boot stage names a disagreement between u-boot's default fdtfile and the
+    /// The u-boot stage reports a disagreement between u-boot's default fdtfile and the
     /// DTB name the efi image uses, and says nothing when they agree.
     #[test]
     fn a_default_fdtfile_other_than_the_esp_dtb_is_named() {

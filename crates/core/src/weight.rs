@@ -14,8 +14,8 @@
 //! - Anything the image gains after `dpkg`, such as the kernel `/boot` artifacts an
 //!   install hook produces, the initramfs, and the ext4 metadata.
 //!
-//! So a report here answers "what did the package set contribute", never "how large is
-//! the image", and everything it renders says so.
+//! So a report here says what the package set contributed, never how large the image
+//! is, and everything it renders says so.
 //!
 //! Policy also *permits* a stanza to omit the field. An omission is recorded as
 //! [`None`] and counted separately, rather than folded in as zero. A total that
@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 /// for the archive rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedWeight {
-    /// Binary package name, as the plan names it.
+    /// Binary package name, as in the plan.
     pub name: String,
     /// The exact version installed.
     pub version: String,
@@ -53,9 +53,9 @@ pub struct PlannedWeight {
 ///
 /// Three, because three are answerable from a plan document. A fourth, which config
 /// layer asked for a package, is not. The plan records the *repository* a package was
-/// fetched from, and most of an image is transitive dependencies no layer named. Any
-/// per-layer figure would therefore be a confident answer to a question the data
-/// cannot support.
+/// fetched from, and most of an image is transitive dependencies no layer listed. Any
+/// per-layer figure would therefore be a confident answer to a question the data cannot
+/// support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Grouping {
@@ -79,7 +79,7 @@ impl Grouping {
         }
     }
 
-    /// [`noun`](Self::noun) in the plural, spelled out rather than suffixed — one of
+    /// [`noun`](Self::noun) in the plural, written out rather than suffixed — one of
     /// the three does not take a bare `s`.
     pub fn plural(self) -> &'static str {
         match self {
@@ -125,7 +125,7 @@ pub struct WeightReport {
 impl WeightReport {
     /// Roll `weights` up on `grouping`.
     ///
-    /// `archive_labels` names the repositories by index, for [`Grouping::Archive`]. An
+    /// `archive_labels` gives the repositories by index, for [`Grouping::Archive`]. An
     /// index it does not cover falls back to `archive <n>`. A plan containing more
     /// stanzas than the caller resolved therefore still produces a complete report,
     /// rather than dropping rows.

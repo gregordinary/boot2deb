@@ -158,7 +158,7 @@ pub fn effective_reference(
 
 /// The config-parity check: generate the fragment-merged config and the
 /// effective reference config on the same tree, and diff them over the normalized
-/// `CONFIG_*` set. `work_dir` holds the two out-of-tree builds (`gen/`,
+/// `CONFIG_*` set. `work_dir` contains the two out-of-tree builds (`gen/`,
 /// `reference/`), left in place so a failing check can be inspected.
 pub fn check_parity(
     inputs: &ConfigInputs,

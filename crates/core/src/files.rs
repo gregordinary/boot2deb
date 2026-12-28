@@ -1,4 +1,4 @@
-//! Image file manifests — every file an image's root filesystem holds, in the UAPI.16
+//! Image file manifests — every file in an image's root filesystem, in the UAPI.16
 //! "File Manifest" format, and the comparison of two of them.
 //!
 //! Pure: the model, the writer, a strict reader for the manifests boot2deb writes, and the
@@ -8,8 +8,8 @@
 //!
 //! UAPI.16 is a draft, not a published specification: uapi-group/specifications pull
 //! request 213, version 0.1, at head `8c732b1` (2026-09-23). This module implements that
-//! revision, named by [`DRAFT`]. The draft is still moving, so read the pull request again
-//! before changing anything here.
+//! revision, which [`DRAFT`] identifies. The draft is still moving, so read the pull
+//! request again before changing anything here.
 //!
 //! A manifest is an RFC 7464 JSON text sequence: each object is preceded by an ASCII record
 //! separator (`0x1e`) and followed by a line feed. The sequence is:
@@ -33,9 +33,9 @@
 //! - Every name of a hard-linked inode contains the same `inodeToken`, counted from 1 in
 //!   manifest order.
 //! - Extended attributes go in [`XATTRS_FIELD`], an object from attribute name to base64
-//!   value. The draft names attributes only as future work, and its extension rule is what
-//!   this field follows. File capabilities (`security.capability`) ship in an image, and a
-//!   comparison has to see them.
+//!   value. The draft mentions attributes only as future work, and its extension rule is
+//!   what this field follows. File capabilities (`security.capability`) ship in an image,
+//!   and a comparison has to see them.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,8 +51,8 @@ pub const MEDIA_TYPE: &str = "application/vnd.uapi.16.manifest";
 /// makes the manifest invalid.
 pub const TRAILER_MEDIA_TYPE: &str = "application/vnd.uapi.16.trailer";
 
-/// The vendor field containing an entry's extended attributes, named by the draft's
-/// `x<Vendor><Field>` extension rule.
+/// The vendor field containing an entry's extended attributes, with a name that follows
+/// the draft's `x<Vendor><Field>` extension rule.
 pub const XATTRS_FIELD: &str = "xBoot2debXattrs";
 
 /// A name the draft reserves for the manifest itself. The writer refuses an entry with
@@ -61,7 +61,7 @@ pub const RESERVED_NAME: &str = "Uapi16Manifest";
 
 /// The paths whose content differs between two images built from one lock by design.
 ///
-/// `/etc/shadow` holds the first-boot password, spliced in after the rootfs is cached.
+/// `/etc/shadow` contains the first-boot password, spliced in after the rootfs is cached.
 /// A generated password is drawn fresh for every image. Two builds of one lock that agree
 /// everywhere else have reproduced each other. A comparison of their manifests sets this
 /// set aside to say so ([`FilesDiff::without_per_image`]). Which paths the password
@@ -81,7 +81,7 @@ pub const PER_IMAGE_FIELDS: &[&str] = &["mtime", "size", "sha256"];
 /// The record separator RFC 7464 puts before each object.
 const RS: u8 = 0x1e;
 
-/// An inode's type, spelled the way the draft's `type` field spells it.
+/// An inode's type, written the way the draft's `type` field writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileType {
@@ -185,8 +185,8 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    /// The entry's path as the booted system names it: `/` for the root, `/<name>`
-    /// otherwise. The form a report and [`PER_IMAGE_PATHS`] use.
+    /// The entry's path on the booted system: `/` for the root, `/<name>` otherwise.
+    /// The form a report and [`PER_IMAGE_PATHS`] use.
     pub fn path(&self) -> String {
         format!("/{}", self.name)
     }
@@ -852,7 +852,7 @@ pub struct FilesDiff {
 /// One path whose entry differs between two manifests, and what differs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangedFile {
-    /// The path, as the booted system names it.
+    /// The path, as on the booted system.
     pub path: String,
     /// The fields that differ, in a fixed order: `type`, `mode`, `uid`, `gid`, `mtime`,
     /// `size`, `sha256`, `target`, `device`, `hardlinks`, `xattrs`.

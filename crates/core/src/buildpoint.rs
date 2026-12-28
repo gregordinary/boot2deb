@@ -1,6 +1,6 @@
 //! Build points — a recipe plus the feature selection a build was asked for.
 //!
-//! A [`Recipe`](crate::model::Recipe) names one curated point across the build axes
+//! A [`Recipe`](crate::model::Recipe) describes one curated point across the build axes
 //! and contains a support claim. The feature axis, though, is a *list*, and the set a
 //! caller wants is often not one anybody curated. "The shipped H96 image, plus
 //! transcode, plus Jellyfin" is a legal selection with no recipe behind it. A
@@ -55,10 +55,10 @@ pub struct BuildPoint {
 impl BuildPoint {
     /// Pair `recipe` with `features`.
     ///
-    /// `recipe` is held to the recipe-reference rule (at most one interior `/`, both
+    /// `recipe` must follow the recipe-reference rule (at most one interior `/`, both
     /// halves bare identifiers) and each feature to the bare-identifier rule, because
-    /// the resulting [reference](Self::reference) is joined into filesystem paths.
-    /// A repeated feature is [`ConfigError::DuplicateFeature`].
+    /// the resulting [reference](Self::reference) is joined into filesystem paths. A
+    /// repeated feature is [`ConfigError::DuplicateFeature`].
     pub fn new(
         recipe: impl Into<String>,
         features: impl IntoIterator<Item = String>,
@@ -136,21 +136,23 @@ impl BuildPoint {
         (!self.features.is_empty()).then(|| self.features.clone())
     }
 
-    /// The stem every artifact this point publishes is named for — the whole
+    /// The stem of every artifact this point publishes — the whole
     /// [reference](Self::reference) with its `/` flattened:
     /// `turing-rk1/media-accel-forky` → `turing-rk1-media-accel-forky`.
     ///
     /// Artifacts land in one flat output directory, so the separator has to go — but
     /// the *device* half cannot go with it. A recipe leaf is unique only within its
     /// device folder. The leaves that repeat are exactly the ones a reader most needs
-    /// told apart. `forky.img` names both `asus-c201/forky` (Debian's armmp kernel)
-    /// and `turing-rk1/forky`, and sits one letter from `asus-c201/mainline-forky`.
+    /// told apart. `forky.img` could be either `asus-c201/forky` (Debian's armmp
+    /// kernel) or `turing-rk1/forky`, and sits one letter from
+    /// `asus-c201/mainline-forky`.
     ///
     /// An image outlives the directory it was built in, getting copied to a flashing
     /// host and kept beside three others. Its name therefore has to contain the whole
     /// point on its own.
     ///
-    /// **Every artifact the build point produces is named for this**, `.deb`s aside:
+    /// **Every artifact the build point produces has a name that starts with this**,
+    /// `.deb`s aside:
     ///
     /// - The image.
     /// - The rootfs tarball.

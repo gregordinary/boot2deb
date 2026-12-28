@@ -42,7 +42,7 @@ pub const CONSOLE_LOGLEVEL_ARG: &str = "loglevel=4";
 /// `[A-Za-z0-9._-]`, so `*` can never name a real suite, and a device can never mean
 /// this by accident.
 ///
-/// It is the whole list or none of it. A device that admits everything has nothing
+/// It is the whole list or none of it. A device that accepts everything has nothing
 /// more to say, and `["*", "forky"]` would state two incompatible claims at once.
 pub const ANY_SUITE: &str = "*";
 
@@ -52,7 +52,7 @@ pub const ANY_SUITE: &str = "*";
 /// stem of the file under `arches/`. New architectures are added as variants so
 /// the compiler flags every match that must handle them.
 ///
-/// The variant names the ISA a target's binaries must run on, not the archive that
+/// The variant is the ISA a target's binaries must run on, not the archive that
 /// serves them. Two variants can share a Debian architecture name: [`Armv6`](Arch::Armv6)
 /// and [`Armv7`](Arch::Armv7) are both `armhf`, at different baselines. A distro layer
 /// states which of them its archive serves
@@ -94,7 +94,7 @@ impl Arch {
     /// both the interpreter binary and its `binfmt_misc` handler.
     ///
     /// A property of the ISA rather than of any layer, hence here and not in config.
-    /// qemu names 32-bit Arm `arm` and 64-bit Arm `aarch64`. That matches neither
+    /// qemu calls 32-bit Arm `arm` and 64-bit Arm `aarch64`. That matches neither
     /// [`as_str`](Arch::as_str) nor [`debian_arch`](Arch::debian_arch).
     ///
     /// On a cross host this interpreter executes every target binary a package build
@@ -135,8 +135,8 @@ impl Arch {
                 grub_file: "grubaa64.efi",
                 grub_package: "grub-efi-arm64",
             },
-            // The UEFI specification names one removable file for 32-bit Arm, whatever
-            // the ISA version, and GRUB one platform.
+            // The UEFI specification gives one removable file for 32-bit Arm, whatever
+            // the ISA version, and GRUB has one platform.
             Arch::Armv7 | Arch::Armv6 => EfiArch {
                 removable_file: "BOOTARM.EFI",
                 grub_platform: "arm-efi",
@@ -156,7 +156,7 @@ impl Arch {
 /// What an ISA fixes about booting it through UEFI with GRUB ([`Arch::efi`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EfiArch {
-    /// The file the UEFI specification names for this ISA under `\EFI\BOOT\` on
+    /// The file the UEFI specification gives for this ISA under `\EFI\BOOT\` on
     /// removable media (`BOOTAA64.EFI`). Firmware with no boot entry of its own loads
     /// it. Every firmware these images boot under is one, since none keeps a variable a
     /// running Linux wrote.
@@ -174,7 +174,7 @@ pub struct EfiArch {
 }
 
 /// System-on-chip. Selects the shared SoC layer (`socs/<soc>.toml`) that in turn
-/// names the [`Arch`], device-tree directory, and accel module list.
+/// gives the [`Arch`], device-tree directory, and accel module list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Soc {
@@ -211,7 +211,7 @@ pub enum BootMethod {
     Depthcharge,
     /// Raspberry Pi VideoCore firmware: the SoC's boot ROM loads the GPU firmware from a
     /// FAT partition. That firmware loads the kernel, the initramfs and the device tree
-    /// its `config.txt` names. The medium has an MBR, since the boot ROM reads no
+    /// its `config.txt` lists. The medium has an MBR, since the boot ROM reads no
     /// GPT. Nothing is compiled: the firmware is fetched at a pinned commit.
     RpiFirmware,
 }
@@ -241,7 +241,7 @@ pub enum Layout {
 #[serde(rename_all = "kebab-case")]
 pub enum Loader {
     /// u-boot's distro boot reads `/boot/extlinux/extlinux.conf` off the rootfs and
-    /// starts the kernel it names, with the board DTB beside it on `/boot`.
+    /// starts the kernel it lists, with the board DTB beside it on `/boot`.
     Extlinux,
     /// UEFI. The firmware starts GRUB from an EFI system partition, at the
     /// removable-media path, and GRUB reads `/boot/grub/grub.cfg` off the rootfs. The
@@ -288,8 +288,8 @@ impl SudoPolicy {
 ///
 /// A selector rather than "a hash present means supplied". A recipe can then return to
 /// [`Generated`](Self::Generated) beneath an overlay that supplies a hash.
-/// [`Supplied`](Self::Supplied) with no hash anywhere is an error that names the missing
-/// key, never a quiet fallback to a generated password.
+/// [`Supplied`](Self::Supplied) with no hash anywhere is an error that reports the
+/// missing key, never a quiet fallback to a generated password.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PasswordSourceKind {
@@ -297,7 +297,7 @@ pub enum PasswordSourceKind {
     /// to the image's private credential document ([`crate::credential`]). The default.
     #[default]
     Generated,
-    /// The config names the password's crypt hash (`first_boot_password_hash`), and the
+    /// The config gives the password's crypt hash (`first_boot_password_hash`), and the
     /// build splices it in as given. The build never sees the plaintext and writes no
     /// credential document, so an image built by another account (a service account, CI)
     /// has nothing to hand over.
@@ -332,7 +332,7 @@ pub enum PasswordSource {
         /// Its length in characters.
         length: u8,
     },
-    /// The operator's own, named by its hash. Serialized as the hash's scheme and
+    /// The operator's own, known by its hash. Serialized as the hash's scheme and
     /// fingerprint only ([`CryptHash`](crate::crypthash::CryptHash)).
     Supplied {
         /// The hash spliced into `/etc/shadow`.
@@ -371,7 +371,7 @@ impl FirstBootPassword {
 ///
 /// The image stage's inventory entry contains it. That is how `try` and `press` tell that
 /// the image does not have the password the recipe resolves to now. The provenance
-/// manifest's `[credentials]` holds the same three facts.
+/// manifest's `[credentials]` records the same three facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordRecord {
@@ -395,7 +395,7 @@ impl PasswordRecord {
     }
 
     /// Why an image whose password this record describes is not the image `now`
-    /// describes, or `None` when they agree. The message names both sides, so a stale
+    /// describes, or `None` when they agree. The message describes both sides, so a stale
     /// image reads as such rather than as a login that fails for no stated reason.
     pub fn mismatch(&self, now: &PasswordRecord) -> Option<String> {
         (self != now).then(|| {
@@ -584,7 +584,7 @@ pub struct GitSource {
 pub struct UserspaceTree {
     /// The tree's name. It is its directory under `<work>/userspace/`, its
     /// `userspace:<name>` artifact-cache node, and its label in logs. It is also the key
-    /// `--userspace-ref` and the lock address it by. Resolution holds it to a bare
+    /// `--userspace-ref` and the lock address it by. Resolution requires a bare
     /// identifier, since it becomes a path component and a cache key.
     pub name: String,
     /// Clone URL of the fork.
@@ -603,7 +603,7 @@ pub struct UserspaceTree {
     /// The runtime library and its `-dev`, in that order — what a *consumer* of this
     /// tree links against, and a subset of [`debs`](Self::debs).
     ///
-    /// Named separately because the vendor packaging does not relate the two.
+    /// A separate list because the vendor packaging does not relate the two.
     /// `librockchip-mpp-dev` declares `Depends: librockchip-mpp1`, but `librga-dev`
     /// declares nothing at all.
     ///
@@ -827,7 +827,7 @@ pub struct FfmpegSources {
 
 /// The initramfs a layer asks for (`[initramfs]` at the SoC and device layers).
 ///
-/// A layer names the modules its hardware needs before the root filesystem mounts.
+/// A layer lists the modules its hardware needs before the root filesystem mounts.
 /// Those are the drivers between the kernel and the root device, plus whatever a rescue
 /// shell needs to be usable. Each entry's reason is a TOML comment beside it, because
 /// the reason is what a later editor needs before removing one.
@@ -843,7 +843,7 @@ pub struct FfmpegSources {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitramfsLayer {
-    /// Kernel modules the initramfs must contain, as `modules.order` spells them.
+    /// Kernel modules the initramfs must contain, as written in `modules.order`.
     ///
     /// Unioned across the SoC and device layers into
     /// [`ResolvedImage::initramfs_modules`]. The rootfs stage writes the union into a
@@ -924,11 +924,11 @@ pub struct SocLayer {
     /// other layer's `exclude`. Any name in that union is removed from the include
     /// set (exclude wins). Empty for the RK1.
     ///
-    /// Plain names, where every *include* list is a [`PackageEntry`] that can name the
+    /// Plain names, where every *include* list is a [`PackageEntry`] that can list the
     /// suites it applies to. The difference is not an oversight.
     ///
-    /// An include has to name a package the archive contains, so which suite is being
-    /// built decides whether the name is right. An exclude names something that must not
+    /// An include has to be a package the archive contains, so which suite is being
+    /// built decides whether the name is right. An exclude is something that must not
     /// be installed, and is satisfied just as well by a suite that never had it.
     ///
     /// Excluding a name a suite does not include is already a no-op, so there is nothing
@@ -1118,7 +1118,7 @@ pub struct RockchipRkbinLayer {
     /// extlinux reader and a UEFI implementation, so a board on this method can boot
     /// either way.
     pub loaders: Vec<Loader>,
-    /// The loader a build gets when its recipe names none. Must be one of
+    /// The loader a build gets when its recipe selects none. Must be one of
     /// [`loaders`](Self::loaders).
     pub default_loader: Loader,
     /// Boot-method-specific rootfs packages added to the base set. Empty here,
@@ -1126,8 +1126,8 @@ pub struct RockchipRkbinLayer {
     #[serde(default)]
     pub packages: Vec<PackageEntry>,
     /// Supplementary groups this boot method adds to the default account. Empty on
-    /// both methods: the boot wiring reaches no device the account opens. Present so
-    /// the merge has one shape across every layer that can hold packages.
+    /// both methods: the account opens no device for the boot wiring. Present so
+    /// the merge has one shape across every layer that can have packages.
     #[serde(default)]
     pub groups: Vec<String>,
     /// Packages this boot method drops from the merged rootfs set.
@@ -1175,7 +1175,7 @@ impl LoaderLayer {
         }
     }
 
-    /// Rootfs packages this loader needs beyond the one the architecture names
+    /// Rootfs packages this loader needs beyond the one the architecture gives
     /// ([`EfiArch::grub_package`], which resolution adds itself).
     pub fn packages(&self) -> &[PackageEntry] {
         match self {
@@ -1225,7 +1225,7 @@ pub struct ExtlinuxLayer {
 /// The `efi` loader (`loaders/efi.toml`): GRUB on an EFI system partition, started by
 /// the firmware from the removable-media path.
 ///
-/// The partition is FAT32 and holds three things. The first is GRUB's EFI binary at
+/// The partition is FAT32 and contains three things. The first is GRUB's EFI binary at
 /// the removable path. The second is the same binary under the distribution's own
 /// directory, where `grub-install` keeps it. The third is the board DTB under `\dtb\`,
 /// where u-boot's UEFI boot reads it ([`ResolvedEfi::dtb`]).
@@ -1321,8 +1321,8 @@ pub struct DepthchargeLayer {
     #[serde(default)]
     pub packages: Vec<PackageEntry>,
     /// Supplementary groups this boot method adds to the default account. Empty on
-    /// both methods: the boot wiring reaches no device the account opens. Present so
-    /// the merge has one shape across every layer that can hold packages.
+    /// both methods: the account opens no device for the boot wiring. Present so
+    /// the merge has one shape across every layer that can have packages.
     #[serde(default)]
     pub groups: Vec<String>,
     /// Packages this boot method drops from the merged rootfs set.
@@ -1343,7 +1343,7 @@ pub struct DepthchargeLayer {
 ///
 /// The boot ROM reads the first partition of an MBR partition table and loads the SoC's
 /// GPU firmware from it ([`GpuFirmwareLayer`]). The firmware reads `config.txt` there.
-/// That names the kernel, the initramfs and the DTB, all on the same volume, and
+/// That file lists the kernel, the initramfs and the DTB, all on the same volume, and
 /// `cmdline.txt` contains the kernel's arguments. Nothing here is compiled: the
 /// firmware is fetched at a pinned commit. A kernel hook in the rootfs writes the
 /// kernel's files and both text files. It runs at image time and on every kernel upgrade
@@ -1358,9 +1358,9 @@ pub struct RpiFirmwareLayer {
     /// Human-readable description.
     pub description: String,
     /// Where the boot volume starts (authored string, e.g. `4MiB`). The region ahead of
-    /// it holds only the partition table. Resolution requires a whole number of MiB.
+    /// it contains only the partition table. Resolution requires a whole number of MiB.
     pub partition_offset: String,
-    /// Size of the FAT32 boot volume (e.g. `256MiB`). It holds the GPU firmware and
+    /// Size of the FAT32 boot volume (e.g. `256MiB`). It contains the GPU firmware and
     /// every installed kernel's image, initramfs and DTB, so it bounds how many kernels
     /// the board can keep. Resolution requires a whole number of MiB, and the image node
     /// requires it to hold a conformant FAT32 volume.
@@ -1396,7 +1396,7 @@ pub struct RpiFirmwareLayer {
 /// apt can *resolve* the app and its dependencies during the bootstrap solve. The
 /// alternative is a post-install `dpkg -i` that resolves nothing.
 ///
-/// Fields mirror a deb822 `.sources` stanza. `signed_by` names the repository's
+/// Fields mirror a deb822 `.sources` stanza. `signed_by` is the repository's
 /// signing keyring, as a filename resolved against the build host's vendored keyring
 /// set. That is the same convention as the Debian archive keyring.
 ///
@@ -1435,7 +1435,7 @@ pub struct AptSource {
 ///
 /// Most packages are the same in every suite and are written as a bare string. A few
 /// are not. Debian splits, renames and drops binary packages between releases. A layer
-/// that names one unconditionally is wrong on every suite but the ones it was written
+/// that lists one unconditionally is wrong on every suite but the ones it was written
 /// against.
 ///
 /// `nmtui` is the worked example. It left `network-manager` for a
@@ -1453,9 +1453,9 @@ pub struct AptSource {
 /// It also means this type needs no ordering over suite names. There is no release
 /// sequence to maintain here, and no special case for `sid`.
 ///
-/// A package that differs between distributions rather than between releases names
+/// A package that differs between distributions rather than between releases lists
 /// the [distro layers](crate::distro::DistroLayer) instead. The Debian firmware
-/// packages and Ubuntu's are the case. Each name holds for every release of its own
+/// packages and Ubuntu's are the case. Each name is right for every release of its own
 /// distribution, and listing suites would restate every codename for no information.
 ///
 /// A conditional entry that matches no suite in the config tree is almost certainly a
@@ -1465,7 +1465,7 @@ pub struct AptSource {
 pub enum PackageEntry {
     /// Installed on every suite. The common case, and the only one most layers use.
     Plain(String),
-    /// Installed only where its condition holds.
+    /// Installed only if its condition is true.
     Conditional(ConditionalPackage),
 }
 
@@ -1479,7 +1479,7 @@ pub enum PackageEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalPackage {
-    /// The package name, as the archive spells it.
+    /// The package name, as written in the archive.
     pub name: String,
     /// The suites that include this package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1498,7 +1498,7 @@ impl PackageEntry {
         }
     }
 
-    /// The suites this entry is restricted to, or `None` where it names none.
+    /// The suites this entry is restricted to, or `None` if it lists none.
     pub fn suites(&self) -> Option<&[String]> {
         match self {
             PackageEntry::Plain(_) => None,
@@ -1506,7 +1506,7 @@ impl PackageEntry {
         }
     }
 
-    /// The distro layers this entry is restricted to, or `None` where it names none.
+    /// The distro layers this entry is restricted to, or `None` if it lists none.
     pub fn distros(&self) -> Option<&[String]> {
         match self {
             PackageEntry::Plain(_) => None,
@@ -1532,10 +1532,10 @@ impl PackageEntry {
     }
 
     /// Refuses an entry whose condition is malformed: neither list, both, or an empty
-    /// one. `layer` names the file the entry came from, so the failure points at what to
+    /// one. `layer` is the file the entry came from, so the failure points at what to
     /// edit.
     ///
-    /// Whether a `distros` entry names a layer that exists is checked at resolution,
+    /// Whether a `distros` entry is a layer that exists is checked at resolution,
     /// which knows the tree's layers. This check is the shape alone.
     pub fn validate(&self, layer: &str) -> Result<(), ConfigError> {
         let PackageEntry::Conditional(c) = self else {
@@ -1593,7 +1593,7 @@ impl std::fmt::Display for PackageEntry {
 /// rather than a silent swap.
 ///
 /// The pin gives *integrity*, not *authenticity*. An arbitrary-HTTP deb has no
-/// signed `Release` chain. It reaches the image only through the local apt repo the
+/// signed `Release` chain. It gets into the image only through the local apt repo the
 /// engine assembles, which is its trust boundary. Never through a `dpkg -i`.
 ///
 /// Declared on any hardware layer or feature. The union across all of them is
@@ -1623,7 +1623,7 @@ pub struct ExtraDeb {
     /// Where these bytes are wanted. Defaults to [`ExtraDebTarget::Image`] alone —
     /// the local apt repo the rootfs solves against.
     ///
-    /// A deb a compile stage build-depends on names that stage instead of, or as
+    /// A deb a compile stage build-depends on lists that stage instead of, or as
     /// well as, the image: a `-dev` package belongs in the ffmpeg build root and
     /// nowhere near the rootfs, while the runtime library it depends on belongs in
     /// both. Listing the destinations rather than inferring them from the package
@@ -1680,13 +1680,13 @@ pub struct FfmpegLib {
 /// archive's build of it, because the archive's build lacks patches this build
 /// applies.
 ///
-/// Jellyfin's own `jellyfin-server` has no acceleration type that reaches a V4L2
+/// Jellyfin's own `jellyfin-server` has no acceleration type that uses a V4L2
 /// request-API decoder. The patched server is built here from Jellyfin's source and
 /// Jellyfin's own packaging, and replaces the archive's package.
 ///
 /// Declared by a *feature*, never by a hardware layer. Which silicon is present
 /// decides what the accelerated FFmpeg can do. Whether an image contains an
-/// application is a capability someone asked for. The feature names what it needs
+/// application is a capability someone asked for. The feature declares what it needs
 /// through [`requires_capability`](crate::feature::Feature::requires_capability), so
 /// it composes with any provider of it without naming one.
 ///
@@ -1697,8 +1697,8 @@ pub struct FfmpegLib {
 #[serde(deny_unknown_fields)]
 pub struct App {
     /// The application's name. It is its directory under `<work>/app/`, its
-    /// `app:<name>` artifact-cache node, and its key in the lock. Resolution holds it
-    /// to a bare identifier, since it becomes a path component and a cache key.
+    /// `app:<name>` artifact-cache node, and its key in the lock. Resolution requires it
+    /// to be a bare identifier, since it becomes a path component and a cache key.
     pub name: String,
     /// Clone URL of the upstream tree.
     pub git: String,
@@ -1724,7 +1724,7 @@ pub struct App {
     #[serde(default)]
     pub patch_series: Vec<String>,
     /// Clone URL of the `patches` repo the series come from. Required when
-    /// [`patch_series`](Self::patch_series) names any, and resolution refuses a series
+    /// [`patch_series`](Self::patch_series) lists any, and resolution refuses a series
     /// without one.
     #[serde(default)]
     pub patches_url: Option<String>,
@@ -1770,7 +1770,7 @@ pub struct DotnetDebBuild {
     /// app. Resolution refuses an absolute path or a parent reference.
     pub source_dir: String,
     /// The project the packaging publishes, as a path relative to
-    /// [`source_dir`](Self::source_dir). The NuGet restore at `update` time names it
+    /// [`source_dir`](Self::source_dir). The NuGet restore at `update` time gives it
     /// identically, so the pinned package set is the one the build needs.
     pub project: String,
     /// The .NET SDK the restore and the build run.
@@ -1788,7 +1788,7 @@ pub struct DotnetDebBuild {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DotnetSdk {
-    /// The SDK release, e.g. `10.0.401`. It names the tarball
+    /// The SDK release, e.g. `10.0.401`. It decides the tarball
     /// ([`dotnet_sdk_url`]).
     pub version: String,
     /// The sha512 of each host architecture's tarball, keyed by the Debian
@@ -1958,11 +1958,11 @@ pub struct RkbinLayer {
 /// ```
 ///
 /// The build fetches every blob from here. The lock pins a commit of this repository
-/// and each named file's sha256 ([`BlobsPin`](crate::lock::BlobsPin),
+/// and each listed file's sha256 ([`BlobsPin`](crate::lock::BlobsPin),
 /// [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin)), and the build fetches exactly
 /// those files at that commit. `outdated` lists the directory at `ref` for a newer file
-/// spelled like each pinned rkbin one. A firmware release upstream is then as visible as
-/// a kernel tag.
+/// with a name like each pinned rkbin one's. A firmware release upstream is then as
+/// visible as a kernel tag.
 ///
 /// Resolution guarantees a non-empty `git` and `ref`, neither option-like. It also
 /// guarantees a `dir` relative to the repository root that never steps through `.` or
@@ -1972,12 +1972,12 @@ pub struct RkbinLayer {
 pub struct BlobUpstream {
     /// The repository's clone URL.
     pub git: String,
-    /// The branch or tag `update` resolves to a commit when the locked one lacks a named
+    /// The branch or tag `update` resolves to a commit when the locked one lacks a listed
     /// file (TOML key `ref`). rkbin publishes on `master` and has no tags, while
     /// Raspberry Pi tags each firmware release.
     #[serde(rename = "ref")]
     pub git_ref: String,
-    /// The directory that holds the blobs, relative to the repository root
+    /// The directory that contains the blobs, relative to the repository root
     /// (`bin/rk35`, `boot`).
     pub dir: String,
 }
@@ -2000,7 +2000,7 @@ pub struct BlobUpstream {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuFirmwareLayer {
-    /// The files the boot volume holds, by name under
+    /// The files the boot volume contains, by name under
     /// [`upstream.dir`](BlobUpstream::dir). Resolution requires a non-empty list of bare
     /// file names, none repeated.
     pub files: Vec<String>,
@@ -2009,11 +2009,11 @@ pub struct GpuFirmwareLayer {
 }
 
 /// The resolved GPU firmware of an `rpi-firmware` build: the files, in the order the
-/// layer named them, and the repository they come from. Resolution guarantees every name
+/// layer lists them, and the repository they come from. Resolution guarantees every name
 /// is a bare file name and the upstream is usable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GpuFirmware {
-    /// The files the boot volume holds at its root.
+    /// The files the boot volume contains at its root.
     pub files: Vec<String>,
     /// The repository `update` pins a commit of and the build fetches the files from.
     pub upstream: BlobUpstream,
@@ -2035,7 +2035,7 @@ pub struct Rkbin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bl32: Option<String>,
     /// The repository the blobs are fetched from. `update` pins a commit of it, the
-    /// u-boot stage fetches the named files at that commit, and `outdated` lists it
+    /// u-boot stage fetches the listed files at that commit, and `outdated` lists it
     /// for newer files.
     pub upstream: BlobUpstream,
 }
@@ -2054,7 +2054,7 @@ pub struct Rkbin {
 /// The ref is a constraint, and the exact commit is pinned in the lock's `[tfa]`
 /// table. Where the `tfa` provider is selected, resolution guarantees a non-empty
 /// `git` and a non-empty `ref` that is not option-like. It also guarantees `plat` is
-/// a bare `[a-z0-9_]` platform name, since it reaches `make PLAT=`.
+/// a bare `[a-z0-9_]` platform name, since it is passed to `make PLAT=`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TfaSource {
@@ -2065,12 +2065,12 @@ pub struct TfaSource {
     #[serde(rename = "ref")]
     pub git_ref: String,
     /// TF-A's `PLAT=` name for the SoC (`rk3588`, `rk3576`), the directory under
-    /// `plat/rockchip/` that holds its port.
+    /// `plat/rockchip/` that contains its port.
     pub plat: String,
     /// The git submodules the build reads, by path in the TF-A tree
-    /// (`contrib/dtc`, which holds libfdt). TF-A declares more than a BL31 build
+    /// (`contrib/dtc`, which contains libfdt). TF-A declares more than a BL31 build
     /// uses, so the build fetches only these, each at the commit the pinned TF-A tree
-    /// records for it. Empty, the default, fetches none. Resolution holds each to a
+    /// records for it. Empty, the default, fetches none. Resolution requires each to be a
     /// relative path that does not step through `.` or `..`.
     #[serde(default)]
     pub submodules: Vec<String>,
@@ -2192,17 +2192,17 @@ pub struct DeviceLayer {
     /// or supplying the running system* and *selecting a build input*.
     ///
     /// A variant is the same hardware, so it is bound by everything its parent said about
-    /// that hardware. A caveat cannot be un-said, a runtime check that held on the parent
-    /// holds here, and a radio that needed firmware still needs it. A root device the
-    /// parent's initramfs had to reach is one this board's has to reach too.
+    /// that hardware. A caveat cannot be un-said, a runtime check that applies to the
+    /// parent applies here, and a radio that needed firmware still needs it. A root
+    /// device the parent's initramfs had to reach is one this board's has to reach too.
     ///
     /// By contrast [`device_kmods`](Self::device_kmods),
     /// [`device_patch_series`](Self::device_patch_series),
     /// [`extra_debs`](Self::extra_debs) and every `supported_*` list *choose* among
     /// alternatives, and a variant makes its own choice. A value that is not an array at
     /// any level of the chain is
-    /// [`InvalidDeviceField`](crate::error::ConfigError::InvalidDeviceField), named
-    /// against the file that holds it.
+    /// [`InvalidDeviceField`](crate::error::ConfigError::InvalidDeviceField), reported
+    /// against the file that contains it.
     ///
     /// The parent's *assets* come too. Its `overlay/` tree is laid in before this
     /// device's, so a variant inherits the parent's runtime config and can override any
@@ -2235,7 +2235,7 @@ pub struct DeviceLayer {
     /// Read under the [`Efi`](Loader::Efi) loader alone. u-boot's UEFI boot reads
     /// `dtb/<fdtfile>` from the EFI system partition and hands it to the kernel. The
     /// image therefore places the kernel's own DTB under this name there. A board booted
-    /// any other way names its DTB to the loader directly. DT-output-dir-relative,
+    /// any other way gives the loader its DTB's path directly. DT-output-dir-relative,
     /// ending in `.dtb`.
     #[serde(default)]
     pub uboot_fdtfile: Option<String>,
@@ -2285,9 +2285,10 @@ pub struct DeviceLayer {
     /// [`device_patch_series`](Self::device_patch_series), so a driver only one board
     /// has is never built for its siblings.
     ///
-    /// The driver's own declaration is shared, so a second board with the same chip names
-    /// it rather than copying it. A distro-package kernel compiles nothing, so naming any
-    /// here is a typed error. Empty/absent for a board that has no out-of-tree module.
+    /// The driver's own declaration is shared, so a second board with the same chip lists
+    /// it rather than copying it. A distro-package kernel compiles nothing, so listing
+    /// any here is a typed error. Empty/absent for a board that has no out-of-tree
+    /// module.
     ///
     /// This array replaces wholesale across [`extends`](Self::extends), because it
     /// *selects* which drivers a kernel is built with rather than describing the board.
@@ -2341,7 +2342,7 @@ pub struct DeviceLayer {
     /// [`default_suite`](Self::default_suite) is checked like any other selection, so
     /// a device whose default is missing from its own list fails at resolve.
     pub supported_suites: Vec<String>,
-    /// Debian suite used when none is specified (RK1: `forky`). Must be admitted by
+    /// Debian suite used when none is specified (RK1: `forky`). Must be allowed by
     /// [`supported_suites`](Self::supported_suites).
     pub default_suite: String,
     /// Image layout used when none is specified.
@@ -2419,9 +2420,9 @@ pub struct DeviceLayer {
     pub extra_debs: Vec<ExtraDeb>,
     /// Runtime checks **this board** must pass on the booted image (`[[expect]]`),
     /// compiled into `/etc/boot2deb/selftest.d/` for `boot2deb-selftest`. Here
-    /// when the expectation is the board's, such as a sound card its DT names or a node
-    /// its radio presents. At the SoC layer ([`SocLayer::expect`]) when it holds for
-    /// every board on the part. The mechanically checkable counterpart of
+    /// when the expectation is the board's, such as a sound card its DT describes or a
+    /// node its radio presents. At the SoC layer ([`SocLayer::expect`]) when it is true
+    /// of every board on the part. The mechanically checkable counterpart of
     /// [`caveats`](Self::caveats).
     ///
     /// Accumulates across [`extends`](Self::extends): a variant inherits its parent's
@@ -2462,7 +2463,7 @@ pub struct BaseLayer {
     /// still read — forky's `tzdata` deletes `/etc/timezone` outright.
     #[serde(default = "default_timezone")]
     pub timezone: String,
-    /// NTP servers the image's time client reaches for first, as hostnames or IP
+    /// NTP servers the image's time client tries first, as hostnames or IP
     /// addresses. Deployment policy rather than a hardware property, so it lives here.
     /// A recipe or `--ntp-server` overrides it.
     ///
@@ -2533,7 +2534,7 @@ pub struct BaseLayer {
     /// each, validated by [`check_authorized_key`](crate::authkeys::check_authorized_key).
     ///
     /// Public key material is not secret, so entries are the keys themselves rather than
-    /// paths to them. A recipe that named a path would resolve differently on another
+    /// paths to them. A recipe that gave a path would resolve differently on another
     /// machine. The point of writing a key down is that every build of that recipe contains
     /// it. Empty by default, so an image authorizes nobody unless a config root says
     /// who.
@@ -2677,7 +2678,8 @@ fn default_xkb_model() -> String {
 // a device author writes 95% of the time, but an untagged enum ignores unknown fields
 // regardless of `deny_unknown_fields`, so a table with a misspelled `varient` would be
 // silently dropped. Dispatching on the TOML value kind — string → layout-only, table →
-// a `deny_unknown_fields` helper — keeps both shapes and makes the typo a named error.
+// a `deny_unknown_fields` helper — keeps both shapes and makes the typo an error that
+// shows the key.
 impl<'de> Deserialize<'de> for Keymap {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -2890,20 +2892,20 @@ pub struct CompiledKernelDef {
     pub config_fragments: Vec<String>,
     /// Patch series in the `patches` repo, applied to the kernel tree in listed
     /// order. An empty list for a kernel that applies no series — a fully-upstream
-    /// SoC or a pre-patched vendor tree. Every series a kernel names comes from the
+    /// SoC or a pre-patched vendor tree. Every series a kernel lists comes from the
     /// one [`patches_url`](Self::patches_url) checkout at one pinned commit, so
     /// composing them (e.g. a SoC-fix series plus an out-of-tree driver series) adds
     /// series *names*, not sources. A kernel with an empty list never reads the
-    /// `patches` repo. Each named series' declared kernel range is gated at build
+    /// `patches` repo. Each listed series' declared kernel range is gated at build
     /// time. Authored explicitly (`patch_series = []` states "no series" on purpose,
     /// so it cannot be forgotten).
     pub patch_series: Vec<String>,
     /// Clone URL of the `patches` repo the series live in. Used to auto-fetch the
     /// series at the lock-pinned commit when no local checkout is present. It is also
-    /// recorded in the lock, so the pin names the repo its commit is meaningful in.
+    /// recorded in the lock, so the pin gives the repo its commit is meaningful in.
     ///
     /// Required whenever [`patch_series`](Self::patch_series) is non-empty —
-    /// resolution rejects named series without one — and omitted only by a kernel
+    /// resolution rejects a list of series without one — and omitted only by a kernel
     /// that applies no series. An explicit `--patches-path`/`--patches-url` overrides
     /// it for a given run without changing what the lock records.
     #[serde(default)]
@@ -2921,7 +2923,7 @@ pub struct CompiledKernelDef {
     /// removed, so no driver it builds can load a blob.
     ///
     /// A property of the *source*, with a consequence for the whole image. That is why
-    /// it is declared here and reaches [`ResolvedImage::libre`], rather than being
+    /// it is declared here and is copied to [`ResolvedImage::libre`], rather than being
     /// restated per device.
     ///
     /// Resolution drops the hardware layers'
@@ -2940,7 +2942,7 @@ pub struct CompiledKernelDef {
     pub expect: Vec<crate::expect::Expectation>,
 }
 
-/// The `patches` ref recorded when a kernel definition names none.
+/// The `patches` ref recorded when a kernel definition gives none.
 ///
 /// A patches release marks a validation event ("this series is validated against
 /// kernel X on these boards"), not a commit, so tags are rare and there is a real
@@ -3033,7 +3035,7 @@ pub struct Support {
     pub caveats: Vec<String>,
 }
 
-/// A `[support]` table as written, before the cross-field rule [`Support`] holds is
+/// A `[support]` table as written, before the cross-field rule of [`Support`] is
 /// checked.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3050,8 +3052,8 @@ struct SupportDoc {
 impl TryFrom<SupportDoc> for Support {
     type Error = String;
 
-    /// A validated claim names its commit and no other claim does, and the commit is
-    /// held to the shape a provenance record writes.
+    /// A validated claim gives its commit and no other claim does, and the commit is
+    /// checked against the shape a provenance record writes.
     fn try_from(doc: SupportDoc) -> Result<Self, Self::Error> {
         match (doc.status, &doc.commit) {
             (SupportStatus::Validated, None) => {
@@ -3091,7 +3093,7 @@ impl TryFrom<SupportDoc> for Support {
 /// Deserialize a caveat list, holding each entry to the shape a published sentence
 /// has to have: non-empty, and no leading or trailing whitespace.
 ///
-/// Enforced at the parse boundary rather than at render time because a caveat reaches
+/// Enforced at the parse boundary rather than at render time because a caveat gets to
 /// a reader through three renderers, and a rule applied by one of them is a rule the
 /// other two do not have.
 fn de_caveats<'de, D>(d: D) -> Result<Vec<String>, D::Error>
@@ -3179,7 +3181,7 @@ fn check_iso_date(s: &str) -> Result<(), String> {
 #[serde(rename_all = "kebab-case")]
 pub enum Deliverable {
     /// A full image: a kernel (compiled or distro), a rootfs, and the assembled
-    /// `.img`. The default when a recipe names none.
+    /// `.img`. The default when a recipe selects none.
     #[default]
     Image,
     /// The bootloader alone, meaning the u-boot node's artifacts. Such a recipe resolves
@@ -3188,7 +3190,7 @@ pub enum Deliverable {
 }
 
 /// A recipe (`recipes/<name>.toml`): a named, buildable point across the
-/// device, kernel, suite, features, and image-option axes. Holds *constraints*, and
+/// device, kernel, suite, features, and image-option axes. Contains *constraints*, and
 /// the exact resolution is written to the sibling lock. Every axis but `device`
 /// is optional and falls back to the device default.
 #[derive(Debug, Clone, Deserialize)]
@@ -3269,7 +3271,7 @@ pub struct Recipe {
     pub timezone: Option<String>,
     /// NTP-server override. `None` → base `ntp_servers`. `Some` **replaces** the base
     /// list rather than adding to it. `Some([])` is how a recipe drops servers the base
-    /// names and returns to the distribution's own servers.
+    /// lists and returns to the distribution's own servers.
     #[serde(default)]
     pub ntp_servers: Option<Vec<String>>,
     /// Keymap override. `None` → device `keymap`.
@@ -3287,8 +3289,8 @@ pub struct Recipe {
     #[serde(default)]
     pub first_boot_password_length: Option<u8>,
     /// Supplied password hash override. `None` keeps the base `first_boot_password_hash`. A
-    /// recipe that names one belongs in a private overlay, for the reason the base key's
-    /// documentation gives.
+    /// recipe that supplies one belongs in a private overlay, for the reason the base
+    /// key's documentation gives.
     #[serde(default)]
     pub first_boot_password_hash: Option<String>,
     /// First-boot password expiry override. `None` keeps the base
@@ -3303,9 +3305,9 @@ pub struct Recipe {
     #[serde(default)]
     pub ssh_authorized_keys: Option<Vec<String>>,
     /// Supplementary-group override. `None` → base `groups`. `Some` **replaces** the base
-    /// list, so a recipe that wants the base groups plus one names all of them. That keeps
-    /// the recipe a complete statement of what the account can reach, rather than a diff
-    /// against a default that might move.
+    /// list, so a recipe that wants the base groups plus one lists all of them. That
+    /// keeps the recipe a complete statement of what the account can reach, rather than
+    /// a diff against a default that might move.
     #[serde(default)]
     pub groups: Option<Vec<String>>,
     /// Second disks this image mounts for data, kept whole across reimaging.
@@ -3502,8 +3504,8 @@ pub struct ResolvedCompiledKernel {
     /// Clone URL of the `patches` repo, for auto-fetching the series at the
     /// lock-pinned commit when no local checkout is present, and for the lock's
     /// `[patches] source`. Resolution guarantees this is `Some` exactly when
-    /// [`patch_series`](Self::patch_series) is non-empty. A series always names the repo
-    /// it comes from, and a kernel with no series has nothing to fetch.
+    /// [`patch_series`](Self::patch_series) is non-empty. A series always has a
+    /// repo to come from, and a kernel with no series has nothing to fetch.
     pub patches_url: Option<String>,
     /// The `patches` ref the lock pins the series at — the definition's
     /// `patches_ref`, or [`DEFAULT_PATCHES_REF`].
@@ -3631,13 +3633,13 @@ pub enum PartitionTable {
     /// and depthcharge board reads one.
     Gpt,
     /// An MBR (DOS) partition table of primary entries, which is all a Raspberry Pi's
-    /// boot ROM reads. Its partitions are named by a 32-bit disk signature and an entry
-    /// number (`PARTUUID=<signature>-<nn>`) rather than a GUID.
+    /// boot ROM reads. Its partitions are identified by a 32-bit disk signature and an
+    /// entry number (`PARTUUID=<signature>-<nn>`) rather than a GUID.
     Mbr,
 }
 
 impl std::fmt::Display for PartitionTable {
-    /// The table's usual abbreviation, `GPT` or `MBR`, as a message names it.
+    /// The table's usual abbreviation, `GPT` or `MBR`, as a message shows it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             PartitionTable::Gpt => "GPT",
@@ -3648,7 +3650,7 @@ impl std::fmt::Display for PartitionTable {
 
 /// The resolved `rpi-firmware` boot configuration. Resolution guarantees both sizes
 /// parse as whole numbers of MiB, the `config_txt` lines are safe to write, and the SoC
-/// names its GPU firmware.
+/// lists its GPU firmware.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedRpiBoot {
     /// Where the boot volume starts (from the boot method).
@@ -3657,7 +3659,7 @@ pub struct ResolvedRpiBoot {
     pub boot_size: String,
     /// The authored `config.txt` lines (from the boot method), in order.
     pub config_txt: Vec<String>,
-    /// The SoC's GPU firmware: the files the boot volume holds and their repository.
+    /// The SoC's GPU firmware: the files the boot volume contains and their repository.
     pub gpu_firmware: GpuFirmware,
 }
 
@@ -3720,7 +3722,7 @@ pub enum InitramfsCompress {
 
 /// Kernel-slot size from which the payload budget stops choosing the compressor.
 ///
-/// A 32 MiB slot holds an image of the shape these boards build with room to spare.
+/// A 32 MiB slot fits an image of the shape these boards build with room to spare.
 /// There is nothing left for `xz` to save, and its decompression time is pure boot
 /// latency.
 const ROOMY_KPART_BYTES: u64 = 32 * 1024 * 1024;
@@ -3783,8 +3785,8 @@ pub struct ResolvedDepthchargeBoot {
 /// with no default (e.g. blobs) are guaranteed present because resolution
 /// validated them.
 ///
-/// **What is here holds for every deliverable.** The hardware, the packaging root's
-/// suite, and the limitations the silicon and the board impose hold for a bootloader as
+/// **What is here applies to every deliverable.** The hardware, the packaging root's
+/// suite, and the limitations the silicon and the board impose apply to a bootloader as
 /// much as for an image. Hardware here means device, SoC, arch and boot method.
 ///
 /// Everything an image alone has is in [`image`](Self::image). A [`Deliverable::Uboot`]
@@ -3825,8 +3827,8 @@ pub struct ResolvedBuild {
     /// suite, and also the one its image builds resolve. A bootloader-only build therefore
     /// reuses their cached packaging root instead of provisioning a second one.
     ///
-    /// It reaches the output. `dpkg-deb`'s version and `liblzma` decide the archive bytes,
-    /// so this names an input to them and is folded into the u-boot and kmod output
+    /// It affects the output. `dpkg-deb`'s version and `liblzma` decide the archive
+    /// bytes, so this is an input to them and is folded into the u-boot and kmod output
     /// signatures.
     pub packaging_suite: String,
     /// The distribution serving [`packaging_suite`](Self::packaging_suite) for this
@@ -3838,7 +3840,7 @@ pub struct ResolvedBuild {
     pub distro: crate::distro::ResolvedDistro,
     /// The distribution the host-architecture roots are provisioned from: the cross
     /// root the kernel, u-boot and modules compile in, and the packaging root that
-    /// archives `.deb`s. It is [`distro`](Self::distro) itself unless that layer names a
+    /// archives `.deb`s. It is [`distro`](Self::distro) itself unless that layer gives a
     /// [`host_distro`](crate::distro::DistroLayer::host_distro), as an archive that
     /// publishes no build host's architecture does. Either way it serves
     /// [`packaging_suite`](Self::packaging_suite), so the compiler and the archiver come
@@ -3855,7 +3857,7 @@ pub struct ResolvedBuild {
     /// Config-root-relative device-tree sources the kernel stage copies into the
     /// in-tree DT dir before `make` (from the device). Empty when the board's DTB is
     /// already upstream. Resolution guarantees each path is contained (relative, no
-    /// `..`), names a `.dts`/`.dtsi`, and that [`kernel_dtb`](Self::kernel_dtb) is
+    /// `..`), ends in `.dts`/`.dtsi`, and that [`kernel_dtb`](Self::kernel_dtb) is
     /// compiled from one of them.
     pub device_dts: Vec<String>,
     /// Extra kernel command-line arguments (from the device), space-separated and
@@ -3962,21 +3964,21 @@ pub struct ResolvedImage {
     pub user: String,
     /// The program that builds this image's initramfs. The distro layer's default
     /// unless the recipe picked the other one. Its package is in
-    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and named
+    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and listed
     /// by no layer.
     pub initramfs_generator: crate::distro::InitramfsGenerator,
     /// The NTP client this image runs, from the distro layer's
     /// [`time_client`](crate::distro::DistroLayer::time_client). It decides where
     /// [`ntp_servers`](Self::ntp_servers) is written and which unit bounds the wait for
     /// the first synchronization. Its package is in
-    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and named
+    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and listed
     /// by no layer.
     pub time_client: crate::distro::TimeClient,
     /// What finds the kernel on this image and starts it, or `None` under a boot
     /// method whose firmware loads the kernel itself (`depthcharge`). Resolution
     /// guarantees the loader is one the boot method lists. Under
     /// [`Efi`](ResolvedLoader::Efi) the architecture's GRUB package is in
-    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and named
+    /// [`rootfs_packages`](Self::rootfs_packages), placed there by resolution and listed
     /// by no layer.
     pub loader: Option<ResolvedLoader>,
     /// Image size.
@@ -4051,12 +4053,12 @@ pub struct ResolvedImage {
     /// nothing downstream can write it anywhere.
     pub first_boot_password: FirstBootPassword,
     /// SSH public keys written to the default account's `~/.ssh/authorized_keys`, in
-    /// the order the config named them. Empty when no config root authorizes anyone.
+    /// the order the config lists them. Empty when no config root authorizes anyone.
     /// Resolution guarantees each entry is a single well-formed `authorized_keys` line
     /// containing a public key ([`crate::authkeys::check_authorized_key`]).
     pub ssh_authorized_keys: Vec<String>,
     /// Supplementary groups the default account is added to, in the order the config
-    /// named them and with duplicates removed. Resolution guarantees each is a name
+    /// lists them and with duplicates removed. Resolution guarantees each is a name
     /// `usermod` accepts, and that the set is non-empty of nothing. An empty list is legal
     /// and means the account gets its login group only.
     pub groups: Vec<String>,
@@ -4066,12 +4068,12 @@ pub struct ResolvedImage {
     ///
     /// Resolution guarantees each name passes
     /// [`check_module_name`](crate::initramfs::check_module_name). Empty on a board
-    /// that names none, where `initramfs-tools` selects modules on its own. The rootfs
+    /// that lists none, where `initramfs-tools` selects modules on its own. The rootfs
     /// stage then writes no drop-in and makes no landing check. Non-empty, the
     /// build fails unless every name is in the built initrd or built into the kernel,
     /// judged by [`coverage`](crate::initramfs::coverage).
     pub initramfs_modules: Vec<String>,
-    /// Out-of-tree kernel-module sets, in the order the device named them: each
+    /// Out-of-tree kernel-module sets, in the order the device lists them: each
     /// `kmods/<name>.toml` loaded and validated, built against this build's kernel tree
     /// and staged into `/lib/modules/<kver>/updates/`. Empty for a board that has
     /// none. Resolution guarantees each name is unique and dpkg-safe, each
@@ -4144,14 +4146,14 @@ pub struct ResolvedImage {
     /// order — SoC, boot method, device, kernel, features (selection order), then
     /// each kmod. The rootfs stage writes each group as its own
     /// `/etc/boot2deb/selftest.d/<scope>-<name>.checks` file, so a failing check
-    /// on the device names the layer whose contract it is. Groups whose layer
+    /// on the device shows the layer whose contract it is. Groups whose layer
     /// declares nothing are omitted. Empty means no layer expects anything —
     /// which, like an empty [`caveats`](ResolvedBuild::caveats), is a statement about the
     /// config, not the hardware.
     pub expectations: Vec<crate::expect::ExpectationGroup>,
     /// Enable the shipped `boot2deb-selftest.service` so the selftest runs once
     /// per boot ([`Recipe::selftest_on_boot`], and false for a direct device build,
-    /// which names no recipe). The unit ships either way — this decides only the
+    /// which has no recipe). The unit ships either way — this decides only the
     /// enable symlink the rootfs stage lays in.
     pub selftest_on_boot: bool,
 }
@@ -4186,7 +4188,7 @@ impl ResolvedLoader {
 }
 
 /// The resolved [`Efi`](Loader::Efi) loader: the partition the image lays down and
-/// what the architecture names in it.
+/// what the architecture decides in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedEfi {
     /// Size of the EFI system partition, from the loader layer's
@@ -4222,7 +4224,7 @@ pub enum BootVolume {
     /// loader at its removable-media path.
     Esp,
     /// The `rpi-firmware` boot volume. The boot ROM loads the GPU firmware from it, and
-    /// the firmware loads the kernel, initramfs and DTB `config.txt` names.
+    /// the firmware loads the kernel, initramfs and DTB `config.txt` lists.
     Firmware,
 }
 
@@ -4236,7 +4238,7 @@ impl BootVolume {
         }
     }
 
-    /// How a message names the volume: `EFI system partition` or `boot volume`.
+    /// How a message refers to the volume: `EFI system partition` or `boot volume`.
     pub fn describe(self) -> &'static str {
         match self {
             BootVolume::Esp => "EFI system partition",
@@ -4287,7 +4289,7 @@ impl<'a> ImageBuild<'a> {
     }
 }
 
-/// One stated limitation, and how widely it holds.
+/// One stated limitation, and how widely it applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Caveat {
     /// The sentence, as authored.
@@ -4324,8 +4326,8 @@ impl CaveatScope {
 /// Which layer a [`Caveat`] came from.
 ///
 /// Recorded because a flat list loses the one thing a reader most wants from it. A
-/// limitation of the silicon holds for every board on it, and for every recipe for those
-/// boards. One from a recipe holds for that recipe alone.
+/// limitation of the silicon applies to every board on it, and to every recipe for those
+/// boards. One from a recipe applies to that recipe only.
 ///
 /// It is also what lets a rendering group them, instead of repeating a board's
 /// limitations under each of its recipes.
@@ -4649,7 +4651,7 @@ mod tests {
 
     /// A caveat is published — into the support matrix and after every build of the
     /// recipe — so the two ways it can be malformed have to fail at load, where the
-    /// file that holds it is still known.
+    /// file that contains it is still known.
     #[test]
     fn a_caveat_must_be_a_non_empty_sentence_without_ragged_edges() {
         let claim: Support = toml::from_str(
@@ -4791,7 +4793,7 @@ mod tests {
         assert!(!entry.applies_to("debian", "forky-backports"));
     }
 
-    /// A distro condition holds for every release of that distribution and for none
+    /// A distro condition is true for every release of that distribution and for none
     /// of another's.
     #[test]
     fn a_distro_entry_applies_to_every_suite_of_its_distro() {
@@ -4836,7 +4838,7 @@ mod tests {
                 .validate("soc 'rk3288'")
                 .expect_err("a malformed condition is refused");
             assert!(matches!(err, ConfigError::PackageCondition { .. }));
-            // The failure names both the package and where to edit it.
+            // The failure reports both the package and where to edit it.
             let message = err.to_string();
             assert!(message.contains("nmtui"), "{message}");
             assert!(message.contains("rk3288"), "{message}");

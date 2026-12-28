@@ -39,7 +39,7 @@ network with internet access. Set your own if:
 
 - **The board's network has no internet access.** Without a server that it can reach, the
   board never gets the right time.
-- **You have a time server on your network.** It answers faster, so the clock is right sooner.
+- **You have a time server on your network.** It replies faster, so the clock is right sooner.
 
 Set `ntp_servers` in `base.toml` for every image, or in a recipe for just that one:
 
@@ -66,7 +66,7 @@ ntp servers  : ntp.lan
 ```
 
 If you haven't set any, that line says
-`(distribution default, through systemd-timesyncd)`, or names `chrony` on Ubuntu. `build`
+`(distribution default, through systemd-timesyncd)`, with `chrony` instead on Ubuntu. `build`
 doesn't take the flag. It uses the config that the recipe's lock was resolved against.
 
 ### Accepted entries

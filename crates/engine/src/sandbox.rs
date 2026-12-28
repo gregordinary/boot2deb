@@ -67,7 +67,7 @@
 //! instead of compiling against a leftover.
 //!
 //! The packaging root needs none of that machinery, because it never acquires a package
-//! after its base is published. What it holds is fixed at bootstrap, so there is
+//! after its base is published. What it contains is fixed at bootstrap, so there is
 //! nothing for a declaration to get wrong.
 //!
 //! That is also where the host requirement for an unprivileged overlay comes from. It
@@ -134,7 +134,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// set, per stage, by [`BuildSandbox::build_root`].
 ///
 /// No `fakeroot`, which is the one absence a reader of a Debian build environment would
-/// question. `dpkg-buildpackage` reaches for it only when it is *not* already uid 0, and
+/// question. `dpkg-buildpackage` uses it only when it is *not* already uid 0, and
 /// in here it always is (see the [module docs](self)) — so it takes the no-gain-root
 /// branch and the package would never be executed. Leaving it in the set would state a
 /// dependency the build does not have, in the manifest that records what compiled the
@@ -159,7 +159,7 @@ const BASE_DEPS: &[&str] = &[
 /// `build-essential` is stated alongside the cross toolchain rather than assumed from
 /// it: kbuild and u-boot both compile *host* programs during a cross build (`objtool`,
 /// `mkimage`, `dtc`, the `scripts/` tree), so the root needs a working native compiler
-/// as well as a cross one, and which of the two a build reaches for is not something
+/// as well as a cross one, and which of the two a build uses is not something
 /// the base should leave to a transitive dependency.
 const CROSS_DEPS: &[&str] = &[
     "build-essential",
@@ -176,7 +176,7 @@ const CROSS_DEPS: &[&str] = &[
 /// since nothing is ever layered over this base.
 ///
 /// `dpkg` for `dpkg-deb`, and `xz-utils` for the compressor
-/// [`DEB_COMPRESSOR`](crate::build::DEB_COMPRESSOR) names. Deliberately neither compile
+/// [`DEB_COMPRESSOR`](crate::build::DEB_COMPRESSOR) selects. Deliberately neither compile
 /// set: archiving a staged tree compiles nothing, so a toolchain, `debhelper` and
 /// `pkg-config` in here would be a few hundred megabytes of tree that no packaging step
 /// can reach for. No set includes `fakeroot`, for the reason the [module docs](self)
@@ -184,7 +184,7 @@ const CROSS_DEPS: &[&str] = &[
 const PACKAGING_DEPS: &[&str] = &["dpkg", "xz-utils"];
 
 /// What a [`RootlessSandbox`] is *for*: which architecture it is provisioned at, which
-/// packages its base contains, and which token names its tree.
+/// packages its base contains, and which token is in its tree's name.
 ///
 /// One type serves both because a compile root is a compile root — same bootstrap, same
 /// layering, same cage. What differs is which side of the compile the root stands on.
@@ -211,7 +211,7 @@ pub enum SandboxRole {
         /// Debian architecture the toolchain in this root emits for — the *build's*
         /// target, not the root's own.
         ///
-        /// It picks the toolchain package, and it reaches the tree name through that, so
+        /// It picks the toolchain package, and it affects the tree name through that, so
         /// two targets never share a cross root. Where it equals the root's own
         /// architecture there is no cross toolchain to add: the base's own
         /// `build-essential` — included for the *host* programs kbuild and u-boot build
@@ -358,7 +358,7 @@ pub struct BuildRootSpec<'a> {
     /// contributes nothing, and an empty delta stages no increment at all.
     pub packages: &'a [&'a str],
     /// A trusted `file://` repository the increment resolves against **in addition**
-    /// to the suite mirrors. It holds the build's own `.deb`s, fed forward from an
+    /// to the suite mirrors. It contains the build's own `.deb`s, fed forward from an
     /// earlier stage
     /// ([`LocalDistsRepo::file_url`](crate::repo::LocalDistsRepo::file_url)).
     ///
@@ -367,7 +367,7 @@ pub struct BuildRootSpec<'a> {
     /// pulls the package and its transitive dependencies through one resolution. The
     /// `.deb` is not pushed into the tree behind the resolver's back.
     pub pool: Option<&'a str>,
-    /// The stage this root belongs to (`userspace`, `ffmpeg`) — names the overlay
+    /// The stage this root belongs to (`userspace`, `ffmpeg`) — determines the overlay
     /// upper's directory and appears in log lines. One root serves a whole stage: the
     /// packages a stage declares are its own, and distinct stages get distinct roots.
     pub stage: &'a str,
@@ -415,7 +415,7 @@ impl BuildRoot {
     /// pins, and only a restore that talks to the feed can resolve a `dotnet-deb` app's
     /// NuGet package set. That restore runs here, and its result becomes a pinned
     /// manifest. The build then restores offline, from a folder the engine fills from
-    /// those pins. What reaches an image is still fetched by the engine and verified
+    /// those pins. What goes into an image is still fetched by the engine and verified
     /// against a pin. The posture the provenance records for every build command is
     /// unchanged.
     ///
@@ -436,8 +436,8 @@ impl BuildRoot {
         baseline_overlay(&self.base, self.layer.path())
     }
 
-    /// The increment's resolved plan: what this root holds over the base, sha256-pinned
-    /// per package.
+    /// The increment's resolved plan: what this root contains over the base,
+    /// sha256-pinned per package.
     ///
     /// The layered counterpart of the base's own manifest
     /// ([`BuildSandbox::base_manifest`]). Together they state the whole of what compiled
@@ -549,7 +549,7 @@ struct SandboxBase {
 /// A struct rather than six positional arguments, because four of them are
 /// `String`/`Option<PathBuf>`-shaped. A transposed `suite`/`arch` pair would bootstrap a
 /// tree for a suite named `arm64`, and would compile. One value also states that the
-/// three sandbox kinds are provisioned from *the same* set of answers. Only their
+/// three sandbox kinds are provisioned from *the same* set of values. Only their
 /// role and their package set differ.
 pub struct SandboxSpec {
     /// The tree's own directory, keyed by everything below it. The caller derives it
@@ -654,7 +654,7 @@ impl SandboxBase {
     }
 
     /// Bootstrap this base with `packages` if it is not already published, and record
-    /// what it holds in a manifest headed `header`. Idempotent across builds.
+    /// what it contains in a manifest headed `header`. Idempotent across builds.
     ///
     /// The package set is the caller's because it is the one thing that makes a base a
     /// *build sandbox* or a *packaging root*; everything else about provisioning one is
@@ -809,8 +809,8 @@ impl SandboxBase {
     ///
     /// The predicate is the *solved set*, not the archive's `Release` date. A suite's
     /// `Release` is republished several times a day and almost never touches the
-    /// handful of packages a base holds, so expiring on it would re-bootstrap for
-    /// nothing; the manifest states exactly which packages the tree holds, and
+    /// handful of packages a base contains, so expiring on it would re-bootstrap for
+    /// nothing; the manifest states exactly which packages the tree contains, and
     /// [`diverged`](crate::manifest::diverged) asks about exactly those. Under
     /// `--snapshot pin` the archive does not move at all, so this never fires.
     ///
@@ -899,7 +899,7 @@ pub struct RootlessSandbox {
     ///
     /// Supplied rather than derived from the base's tree, because it is a *host
     /// requirement*. An unprivileged overlay records whiteouts in `user.*`
-    /// extended attributes, which not every filesystem holds, and
+    /// extended attributes, which not every filesystem supports, and
     /// [`overlay_check`](crate::checks::overlay_check) probes this exact directory
     /// before a build starts. Passing it in is what keeps the directory `doctor`
     /// cleared and the directory a build uses the same one, since both come from
@@ -1213,11 +1213,11 @@ pub(crate) fn build_cage(
     })
 }
 
-/// Run one command per `spec` in the root `profile` names, streaming its output to
-/// `step`.
+/// Run one command per `spec` in the root that `profile` describes, streaming its
+/// output to `step`.
 ///
 /// Pairing [`build_cage`] with [`run_cage`] is what "run a command in a root" means
-/// here, and every root that runs one reaches it through this: a [`BuildRoot`]'s
+/// here, and every root that runs one does it through this: a [`BuildRoot`]'s
 /// overlay, a [`PackagingSandbox`], and the fixture root [`crate::tryboot`] harvests
 /// in. A caller supplies only the profile, which is the one thing that differs
 /// between them.
@@ -1255,7 +1255,7 @@ fn run_cage(cage: Cage, spec: &SandboxRun, step: &Step) -> Result<(), EngineErro
 /// Whether a reclaim also takes the `<path>.lock` a provisioned rootfs has beside
 /// it.
 ///
-/// Only the caller knows which of the two kinds of directory it named. The provisioner
+/// Only the caller knows which of the two kinds of directory it gave. The provisioner
 /// writes that lock beside a rootfs it publishes. A published tree and a directory
 /// *holding* published trees are both just directories, so the path cannot be asked.
 ///
@@ -1272,7 +1272,7 @@ pub enum PublicationLock {
     Keep,
 }
 
-/// Remove a tree the sandbox wrote, whatever it holds — the single route by which a
+/// Remove a tree the sandbox wrote, whatever it contains — the single route by which a
 /// build's scratch is always removable.
 ///
 /// A plain `remove_dir_all` runs as the caller and fails on two things the sandbox
@@ -1309,7 +1309,7 @@ pub fn reclaim_tree(path: &Path, lock: PublicationLock) -> Result<(), EngineErro
 /// increment occupies, and the fresh `stage_layer` that follows reports any real problem
 /// with the directory.
 ///
-/// A stage directory holds an overlay upper and the work area beside it; nothing
+/// A stage directory contains an overlay upper and the work area beside it; nothing
 /// published it, so [`PublicationLock::Keep`] — `<stage_dir>.lock` would be a sibling
 /// in the uppers directory that no build ever wrote.
 fn discard_upper(stage_dir: &Path) {
@@ -1318,7 +1318,7 @@ fn discard_upper(stage_dir: &Path) {
     }
 }
 
-/// Remove a base tree standing without the manifest that records what it holds,
+/// Remove a base tree standing without the manifest that records what it contains,
 /// reporting whether one was removed.
 ///
 /// A base and its manifest are published together: only the bootstrap that installs
@@ -1605,7 +1605,7 @@ fn base_tree_name<S: AsRef<str>>(
 /// attributes, which a tmpfs older than Linux 6.6 cannot hold. An upper placed in a
 /// tmpfs `TMPDIR` therefore fails on a host whose work dir would have supported it.
 ///
-/// Which filesystem holds this directory is a host requirement, and
+/// Which filesystem this directory is on is a host requirement, and
 /// [`overlay_check`](crate::checks::overlay_check) probes this directory rather than
 /// `/tmp` for exactly that reason.
 pub fn build_root_uppers(work_dir: &Path) -> PathBuf {
@@ -1653,7 +1653,7 @@ fn is_packaging_root(name: &str) -> bool {
 /// "what is that" is to leave it standing.
 ///
 /// Every path returned exists. They are sorted, since `read_dir` yields whatever order
-/// the filesystem holds and a preview lists the same paths the same way twice. A
+/// the filesystem has and a preview lists the same paths the same way twice. A
 /// work dir with no sandbox directory yields none.
 pub fn build_root_trees(work_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(work_dir.join("sandbox")) else {
@@ -1684,7 +1684,7 @@ pub fn build_root_trees(work_dir: &Path) -> Vec<PathBuf> {
 /// [`Cage::resolved_inputs`](ferroday_cage::Cage::resolved_inputs) reports any of them.
 ///
 /// The profile is a function of the builder configuration alone, since no mount in it
-/// names the root. It therefore resolves against an empty stand-in root. That is what
+/// refers to the root. It therefore resolves against an empty stand-in root. That is what
 /// makes the record the same for every build. A base image bootstraps no build-sandbox
 /// rootfs at all, and its provenance still has to state the profile its rootfs
 /// customize ran under.
@@ -1697,7 +1697,7 @@ pub fn build_root_trees(work_dir: &Path) -> Vec<PathBuf> {
 /// The root therefore contributes its *kind* and nothing else, and the mounts omit it
 /// entirely. What matters is that the two rooting modes agree on everything this
 /// function does record, which
-/// `an_overlay_root_runs_under_the_same_profile_as_a_plain_one` holds.
+/// `an_overlay_root_runs_under_the_same_profile_as_a_plain_one` checks.
 ///
 /// A run's own additions are outside the record for the same reason. Its working and
 /// artifact binds are per-build paths. The subordinate identity map the rootfs
@@ -1750,7 +1750,7 @@ fn project(inputs: ferroday_cage::ResolvedInputs) -> SandboxProvenance {
 /// paths were.
 ///
 /// The library's resolved types are `#[non_exhaustive]`, so a field it adds compiles
-/// here unread. What holds this projection to the whole record instead is
+/// here unread. What checks this projection against the whole record instead is
 /// `the_projection_decides_every_resolved_key`, which pins every key the library
 /// serializes for the profile boot2deb records. A key the library adds fails it until
 /// this function records the key or the test states why the record leaves it out.
@@ -1863,7 +1863,7 @@ fn project_posture(inputs: &ferroday_cage::ResolvedInputs) -> SandboxPosture {
 
 /// Project the three standard streams onto the manifest's `[sandbox.streams]`.
 ///
-/// A kind per stream and nothing more: [`ResolvedStdio::Fd`] names a descriptor the
+/// A kind per stream and nothing more: [`ResolvedStdio::Fd`] refers to a descriptor the
 /// launch supplied, which is a live resource of this run's and not something a record
 /// can keep — the same rule the root and the identity map are recorded under.
 fn project_streams(streams: &ResolvedStreams) -> SandboxStreams {
@@ -1874,7 +1874,7 @@ fn project_streams(streams: &ResolvedStreams) -> SandboxStreams {
     }
 }
 
-/// One stream's disposition as the manifest spells it.
+/// One stream's disposition as the manifest writes it.
 fn stdio_kind(stdio: ResolvedStdio) -> String {
     match stdio {
         ResolvedStdio::Inherit => "inherit",
@@ -2250,7 +2250,7 @@ mod tests {
     /// What is simulated is only the *cause*. Waiting for Debian to move a package
     /// would make the test unrunnable on demand, so the divergence is created by
     /// rewriting the manifest the published tree contains. That substitution is exact:
-    /// the manifest is the **only** record of what a tree holds, so a tree whose
+    /// the manifest is the **only** record of what a tree contains, so a tree whose
     /// manifest disagrees with the archive is indistinguishable — to this code and to
     /// an operator — from one the archive genuinely moved past. That indistinguishability
     /// is the defect being fixed.
@@ -2520,7 +2520,7 @@ mod tests {
     /// path, which is the stand-in tree this resolved against, and so a property of the
     /// machine. `env` is a map read whole, so its variable names are values here rather
     /// than keys. `cgroup`, `present-as`, `mount-filter` and `process-filter` are `null`
-    /// under this profile, which names no cgroup, presents no identity, mounts nothing
+    /// under this profile, which has no cgroup, presents no identity, mounts nothing
     /// inside a writable bind and keeps its own PID namespace. Setting any of them would
     /// bring keys beneath it that fail this test.
     #[test]
@@ -2622,11 +2622,11 @@ mod tests {
     /// version reach the path alongside the mirrors.
     ///
     /// `ensure_ready` fast-paths on an existing directory and never inspects its
-    /// contents, so anything that changes what a base *holds* has to change where it
+    /// contents, so anything that changes what a base *contains* has to change where it
     /// lives. Adding to `BASE_DEPS` otherwise leaves every existing tree standing
     /// without the new package, and a version bump otherwise cannot retire a tree at all
     /// — which is what v2 needs, since a v1 tree was mutated in place by the stage that
-    /// used it and holds an unrecorded superset of its own manifest.
+    /// used it and contains an unrecorded superset of its own manifest.
     #[test]
     fn the_base_recipe_reaches_the_tree_name() {
         let mirrors = crate::bootstrap::test_archive("forky").0.identity();
@@ -2679,11 +2679,11 @@ mod tests {
         );
     }
 
-    /// A cross base names exactly one compiler for the target, and the choice of it is
+    /// A cross base has exactly one compiler for the target, and the choice of it is
     /// what keeps two targets — and a native root — in trees of their own.
     ///
     /// Asserted through [`build_sandbox_dir`] as well as the set, because the set only
-    /// matters here insofar as it reaches the tree name: that is what decides whether a
+    /// matters here insofar as it affects the tree name: that is what decides whether a
     /// build re-provisions or silently compiles in the wrong root.
     #[test]
     fn a_cross_base_names_one_compiler_for_its_target() {
@@ -2799,7 +2799,7 @@ mod tests {
     }
 
     /// The base's manifest is a sibling of the tree it describes, sharing its cache
-    /// key — so a base and the record of what it holds move together, and a second
+    /// key — so a base and the record of what it contains move together, and a second
     /// suite or arch in one work dir gets its own record rather than overwriting one.
     #[test]
     fn the_base_manifest_sits_beside_the_tree_it_describes() {
@@ -2876,7 +2876,7 @@ mod tests {
         assert!(!discard_unrecordable_base(&rootfs, &manifest).unwrap());
     }
 
-    /// A base the *work dir* holds is not a base the *build* used, and only the
+    /// A base the *work dir* contains is not a base the *build* used, and only the
     /// second belongs in the image's provenance. A leftover tree from an unrelated
     /// command satisfies the manifest-on-disk half and must still report nothing.
     #[test]
@@ -3145,7 +3145,7 @@ mod tests {
     }
 
     /// The recorded profile is what the manifest claims it is: the declared environment
-    /// entire, and a mount set that names nothing belonging to the build host — so two
+    /// entire, and a mount set that contains nothing belonging to the build host — so two
     /// manifests differing here differ because the *builder* changed, not because the
     /// machines did.
     #[test]

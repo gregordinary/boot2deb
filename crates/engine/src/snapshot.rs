@@ -43,7 +43,7 @@ pub fn snapshot_mirror(base: &str, timestamp: &str) -> String {
 /// - [`Fallback`](SnapshotMode::Fallback): the live mirror, with the snapshot as its
 ///   [`snapshot_fallback`](PocketMirrors::snapshot_fallback), so a version that
 ///   rotated off the live mirror is fetched from the snapshot. The live mirror's
-///   release is still held to its `Valid-Until`.
+///   release is still checked against its `Valid-Until`.
 /// - [`Pin`](SnapshotMode::Pin): the snapshot only — a fully deterministic userland.
 ///
 /// A `Fallback`/`Pin` mode with no captured timestamp is
@@ -90,7 +90,7 @@ pub fn pocket_mirrors(
 /// Format a Unix timestamp (whole seconds) as a snapshot timestamp
 /// `YYYYMMDDTHHMMSSZ` in UTC, the form `snapshot.debian.org` and `snapshot.ubuntu.com`
 /// both take. `--save-snapshot` passes `SystemTime::now()` through
-/// here, so the captured timestamp names a snapshot that contains the versions the
+/// here, so the captured timestamp identifies a snapshot that contains the versions the
 /// build just solved.
 ///
 /// The calendar conversion is

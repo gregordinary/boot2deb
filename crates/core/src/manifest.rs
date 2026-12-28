@@ -16,8 +16,8 @@ use crate::error::ConfigError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-/// The filename suffix every solved manifest has: `<stem>.pkgs.lock`, written
-/// beside the `<recipe>.lock` that names it.
+/// The filename suffix every solved manifest has: `<stem>.pkgs.lock`, written beside
+/// the `<recipe>.lock` that refers to it.
 ///
 /// Part of the format this module defines, so a writer and a reader cannot disagree
 /// about which files are manifests. Code beyond the parser depends on that distinction.
@@ -25,9 +25,8 @@ use std::fmt::Write as _;
 /// consumer that walks `recipes/` by extension alone therefore reads one as the other.
 pub const MANIFEST_SUFFIX: &str = ".pkgs.lock";
 
-/// The manifest filename for a recipe `stem` — the name `update` and `build` write,
-/// and the value a lock's [`RootfsPin::manifest`](crate::lock::RootfsPin::manifest)
-/// holds.
+/// The manifest filename for a recipe `stem` — the name `update` and `build` write, and
+/// the value of a lock's [`RootfsPin::manifest`](crate::lock::RootfsPin::manifest).
 pub fn manifest_name(stem: &str) -> String {
     format!("{stem}{MANIFEST_SUFFIX}")
 }
@@ -40,8 +39,8 @@ pub fn is_manifest_name(name: &str) -> bool {
 
 /// One package in a solved manifest.
 ///
-/// The four fields a manifest line holds, and no more: this is the projected form of
-/// an installed package, not a package's full archive metadata.
+/// The four fields of a manifest line, and no more: this is the projected form of an
+/// installed package, not a package's full archive metadata.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Package {
     /// Binary package name (`libc6`).
@@ -131,9 +130,9 @@ pub struct Moved {
     /// Debian architecture, matched on alongside the name: `libc6:arm64` and
     /// `libc6:armhf` are different packages that a multi-arch set can hold at once.
     pub architecture: String,
-    /// What the first set holds, or `None` if it does not hold this package.
+    /// What the first set contains, or `None` if it does not have this package.
     pub before: Option<Package>,
-    /// What the second set holds, or `None` if it does not hold this package.
+    /// What the second set contains, or `None` if it does not have this package.
     pub after: Option<Package>,
 }
 
@@ -168,7 +167,7 @@ impl Moved {
 ///
 /// Packages are matched on `name` + `architecture` and compared on the *whole* row. A
 /// set that agrees on every version but records one different sha256 still reports.
-/// That pair names different bytes, which is the case a name-and-version comparison
+/// That pair means different bytes, which is the case a name-and-version comparison
 /// would call equal.
 ///
 /// An empty result is the decisive answer that the two sets are the same set. That is

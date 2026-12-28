@@ -13,7 +13,7 @@
 //! differently is refused, so the members the rules see are the ones `dpkg` lays down.
 //!
 //! Every package boot2deb produces passes through [`check`] before the build records
-//! it as local-repository input. That is the one place a produced package is admitted,
+//! it as local-repository input. That is the one place a produced package is accepted,
 //! whether it was compiled on this run or restored from the artifact cache.
 
 use crate::error::EngineError;
@@ -109,7 +109,7 @@ pub fn read(path: &Path) -> Result<DebContents, EngineError> {
     Ok(contents)
 }
 
-/// Wrap one tar member in the decompressor its suffix names (`""`, `.xz`, `.gz`,
+/// Wrap one tar member in the decompressor its suffix indicates (`""`, `.xz`, `.gz`,
 /// `.zst`).
 fn decompress<'a, R: Read + 'a>(
     member: R,

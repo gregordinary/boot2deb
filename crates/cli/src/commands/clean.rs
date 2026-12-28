@@ -18,7 +18,7 @@
 //! The **root-scoped** selectors name stores under the config root that every recipe
 //! shares:
 //!
-//! - `--artifacts`, the Tier-2 artifact store, pruned to what some lock reaches.
+//! - `--artifacts`, the Tier-2 artifact store, pruned to what some lock uses.
 //! - `--verify-trees`, the auto-fetched source checkouts and firmware blobs, pruned to
 //!   what some lock pins.
 //! - `--kconfig`, `verify-config`'s scratch tree.
@@ -36,13 +36,13 @@
 //! only route that gets past the mode-`0` work area an overlay leaves and past a
 //! subuid-owned tree.
 //!
-//! Each target names its own [`PublicationLock`]. The removal can take the
+//! Each target has its own [`PublicationLock`]. The removal can take the
 //! `<target>.lock` a published rootfs has beside it, and only this module knows
-//! which targets are such trees. `--build-roots` names base trees, so its targets are
-//! [`PublicationLock::Take`], and it names each lock as a target in its own right
+//! which targets are such trees. `--build-roots` selects base trees, so its targets are
+//! [`PublicationLock::Take`], and it makes each lock a target in its own right
 //! besides.
 //!
-//! Every other selector names a directory that merely *contains* published trees: a
+//! Every other selector is for a directory that merely *contains* published trees: a
 //! work dir, one of its subtrees (`cache/`, `sandbox/`), or a shared store. There the
 //! `.lock` sibling is an unrelated path the caller never asked about. For the
 //! whole-tree default it sits outside the stamped directory the ownership guard
@@ -52,7 +52,7 @@
 //! because both stores are addressed by something a lock decides:
 //!
 //! - The three fetch caches (verify trees, `patches` checkouts, firmware blobs) are
-//!   commit-addressed. An entry whose commit no lock in the config tree names can only
+//!   commit-addressed. An entry whose commit no lock in the config tree pins can only
 //!   be re-fetched, never read back from, and is dead.
 //! - The artifact store is addressed by each node's output signature. An entry whose
 //!   key no lock's build predicts ([`live_artifacts`]) is never restored, and is dead.

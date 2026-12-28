@@ -63,7 +63,7 @@ field of the `credential` event.
 ### What the password protects
 
 A new board joins the network and starts its SSH server before anyone logs in. The same
-password opens SSH and answers `sudo`. Anyone who can reach the board and knows the
+password opens SSH and works for `sudo`. Anyone who can reach the board and knows the
 password has root on it.
 
 Expiry doesn't change that. It makes sure the password gets replaced, but whoever logs in
@@ -180,7 +180,7 @@ boot2deb build turing-rk1/forky --credentials-group flashers
 ```
 
 The file is then readable by you and by the group, and by nobody else. The end of the build
-names the group:
+shows the group:
 
 ```
 first-boot pw : .../turing-rk1-forky.credentials.toml (user debian, readable by you and group flashers; ...)

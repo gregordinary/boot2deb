@@ -21,7 +21,7 @@
 //! build's recorded password must still be the one the recipe resolves to. A re-assembly
 //! splices the recipe's. That is a generated password of its own, written to
 //! `<output stem>.credentials.toml` readable by its owner only (and by the group
-//! `--credentials-group` names), or the supplied hash. An
+//! `--credentials-group` gives), or the supplied hash. An
 //! output with no password document of its own has that name removed when it publishes.
 //! A document from an earlier press then never sits beside an image it does not open.
 //!
@@ -32,8 +32,8 @@
 //!
 //! A streamed image is checked twice on the way through, as stored and as the disk it
 //! decompresses to. Both checks are against digests the build recorded, not
-//! ones the press computed. A file named like an artifact that the inventory does not
-//! list is never pressed.
+//! ones the press computed. A file that looks like an artifact but is not in the
+//! inventory is never pressed.
 //!
 //! **What a press writes is checked as one set** before anything is written:
 //!
@@ -41,7 +41,7 @@
 //!   `--overwrite` replaces one that exists.
 //! - No two of them name the same file.
 //! - None of them is, or links to, anything the press reads, or one of the build's own
-//!   names in its artifact directory.
+//!   files in its artifact directory.
 //!
 //! Each is produced under a temporary name in its own directory. Every one is renamed into
 //! place only once all of them are produced, verified and personalized. A failed press

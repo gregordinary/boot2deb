@@ -1,5 +1,5 @@
-//! The rootfs file manifest: every file the formatted rootfs filesystem holds, read back
-//! from the ext4 image and written as a UAPI.16 manifest ([`boot2deb_core::files`]).
+//! The rootfs file manifest: every file the formatted rootfs filesystem contains, read
+//! back from the ext4 image and written as a UAPI.16 manifest ([`boot2deb_core::files`]).
 //!
 //! Read from the filesystem that ships rather than from the tar it was formatted from, so
 //! the manifest describes the bytes on the partition. It lists `/lost+found`, and the
@@ -26,8 +26,8 @@ pub fn manifest_name(stem: &str) -> String {
 ///
 /// # Errors
 ///
-/// [`EngineError::Ext4Format`] when the image cannot be read, or holds a name or a time
-/// the manifest format cannot contain.
+/// [`EngineError::Ext4Format`] when the image cannot be read, or contains a name or a
+/// time the manifest format cannot contain.
 pub fn manifest_of(ext4: &Path) -> Result<FileManifest, EngineError> {
     let file = std::fs::File::open(ext4).map_err(|s| EngineError::io(ext4, s))?;
     let reader = Reader::open(std::io::BufReader::new(file)).map_err(|e| read_failed(ext4, e))?;
@@ -37,13 +37,13 @@ pub fn manifest_of(ext4: &Path) -> Result<FileManifest, EngineError> {
 /// Read the rootfs file manifest back out of a finished image: the partition `part`,
 /// walked where it sits.
 ///
-/// The reader is held to the partition's extent, as `inspect` opens it. Which partition
-/// is the rootfs is the caller's to establish, by the PARTUUID the image's
+/// The reader is limited to the partition's extent, as `inspect` opens it. Which
+/// partition is the rootfs is the caller's to establish, by the PARTUUID the image's
 /// identity gives it ([`inspect::DiskTable::by_partuuid`](super::inspect::DiskTable::by_partuuid)).
 ///
 /// # Errors
 ///
-/// [`EngineError`] when the image cannot be read, or holds a tree the manifest format
+/// [`EngineError`] when the image cannot be read, or contains a tree the manifest format
 /// cannot contain.
 pub fn manifest_of_image(
     image: &super::inspect::RawImage,

@@ -8,13 +8,13 @@
 //!
 //! The entries come from the geometry's disk-order list
 //! ([`BootRegion::entries`](super::geometry::BootRegion::entries)): the boot volume,
-//! the seed, the rootfs. The kernel names each partition by the table's 32-bit disk
+//! the seed, the rootfs. The kernel identifies each partition by the table's 32-bit disk
 //! signature and the entry's number, `PARTUUID=<signature>-<nn>`. The signature comes
 //! from the image's derived identity ([`ImageIdentity::mbr_signature`]). The table is
 //! therefore a function of the lock, and the rootfs knows its own PARTUUID before the
 //! table exists.
 //!
-//! The reader holds a table to what the writer can produce, and turns every failure
+//! The reader checks a table against what the writer can produce, and turns every failure
 //! into a sentence, as the GPT reader does. The signature has to be present and every
 //! status byte `00` or `80`. An extended or protective entry is refused. A used entry
 //! has to start past sector 0, be non-empty, and overlap no other. It reads one sector.

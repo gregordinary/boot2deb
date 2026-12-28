@@ -42,8 +42,8 @@ pub struct LocalDistsRepo {
     /// Absolute repo root — the `file://` mirror URL base the provisioner fetches
     /// `dists/<suite>/…` and `pool/…` under.
     dir: PathBuf,
-    /// The mirror URL naming [`dir`](Self::dir), as the [`Pool`] that defines the layout
-    /// spells it. Taken from the pool rather than composed here, so the base the
+    /// The mirror URL of [`dir`](Self::dir), as the [`Pool`] that defines the layout
+    /// writes it. Taken from the pool rather than composed here, so the base the
     /// provisioner is pointed at and the tree the pool wrote cannot disagree.
     mirror_url: String,
 }
@@ -58,8 +58,8 @@ const POOL_ORIGIN: &str = "boot2deb";
 
 /// The emitted `Release`'s `Label`: a short name for the archive itself.
 ///
-/// Where [`POOL_ORIGIN`] names who produced the archive, this names the archive, and it
-/// pins as `Pin: release l=boot2deb-local`.
+/// Where [`POOL_ORIGIN`] says who produced the archive, this identifies the archive,
+/// and it pins as `Pin: release l=boot2deb-local`.
 ///
 /// It is also the name the rootfs registers this repository under — see
 /// `rootfs`'s `LOCAL_REPO_NAME`, which is this constant — so the
@@ -145,12 +145,12 @@ impl LocalDistsRepo {
     /// [`ferroday_cage`](crate::sandbox) `Repository::builder(...).mirror(...)`.
     ///
     /// It is the pool's own URL, percent-encoded. Every byte outside the unreserved set
-    /// and `/` is escaped, so a path holding a space, a `#` or a non-UTF-8 byte names one
-    /// URL. The mirror base is concatenated with a pool-relative suffix and handed to
-    /// `HttpFetch`, which decodes it back to the path. A build under
+    /// and `/` is escaped, so a path containing a space, a `#` or a non-UTF-8 byte
+    /// gives one URL. The mirror base is concatenated with a pool-relative suffix and
+    /// handed to `HttpFetch`, which decodes it back to the path. A build under
     /// `/home/me/My Projects/…` therefore finds its own `.deb`s. Every consumer hands it
     /// to the provisioner, and nothing in boot2deb opens it as a path itself.
-    /// `escaped_paths_reach_the_provisioners_fetcher` holds this to the fetcher's
+    /// `escaped_paths_reach_the_provisioners_fetcher` checks this against the fetcher's
     /// actual behavior rather than to an assumption about URL syntax.
     pub fn file_url(&self) -> &str {
         &self.mirror_url
@@ -175,7 +175,7 @@ mod tests {
     ///
     /// Through the root rather than a host `dpkg-deb`, so the whole of this module's
     /// coverage runs on a host with no dpkg installed — which is the same thing the
-    /// build itself now claims. `--nocheck` because the fixture's control stanza names
+    /// build itself now claims. `--nocheck` because the fixture's control stanza has
     /// only the fields the pool layout reads.
     fn make_deb(
         root: &PackagingSandbox,

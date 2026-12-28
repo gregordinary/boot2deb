@@ -1,4 +1,4 @@
-//! The rules every `.deb` boot2deb produces is held to before it becomes apt input.
+//! The rules every `.deb` boot2deb produces must pass before it becomes apt input.
 //!
 //! A build makes its own packages several ways. `dpkg-buildpackage` makes the media
 //! userspace, the kernel's `bindeb-pkg` makes the kernel's, and boot2deb assembles the
@@ -11,7 +11,7 @@
 //! Every rule is about the package's own structure, with no knowledge of what the
 //! package is for:
 //!
-//! - [`Rule::ControlField`]: the control file names the package, its version, its
+//! - [`Rule::ControlField`]: the control file gives the package, its version, its
 //!   architecture, a maintainer and a description.
 //! - [`Rule::Architecture`]: the package is `all` or the build's target architecture,
 //!   which is what a cross build that picked up the host's comes out as.
@@ -34,7 +34,7 @@ use crate::model::Arch;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// The control fields [`Rule::ControlField`] requires, in the order a finding names them.
+/// The control fields [`Rule::ControlField`] requires, in the order a finding lists them.
 pub const REQUIRED_FIELDS: &[&str] = &[
     "Package",
     "Version",
@@ -168,7 +168,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    /// The rule's kebab-case id, as a finding names it.
+    /// The rule's kebab-case id, as a finding prints it.
     pub fn id(&self) -> &'static str {
         match self {
             Rule::ControlField => "control-field",
@@ -198,8 +198,8 @@ pub struct Finding {
 
 /// Hold one package to every rule, for a build whose target is `arch`.
 ///
-/// Returns every finding rather than the first, so one run names everything a
-/// producer has to fix. An empty result admits the package to the local repository.
+/// Returns every finding rather than the first, so one run lists everything a producer
+/// has to fix. An empty result means the package can go into the local repository.
 pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
     let mut out = Vec::new();
     for field in REQUIRED_FIELDS {
@@ -313,8 +313,7 @@ pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
 
 /// Parse a control file into its fields. A line that starts with whitespace continues
 /// the field before it, joined with a newline as deb822 reads it. A line with no `:`
-/// that does not continue a field is skipped, since the rules ask only after named
-/// fields.
+/// that does not continue a field is skipped, since the rules ask only about fields.
 pub fn parse_control(text: &str) -> BTreeMap<String, String> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last: Option<String> = None;

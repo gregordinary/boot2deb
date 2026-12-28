@@ -2,18 +2,17 @@
 //! does. That is the modules a board lists, and the firmware the kernel's built-in
 //! drivers need from it.
 //!
-//! Pure: the name rule, the parse of what a built initrd holds, and the verdicts. The
-//! rootfs stage runs a target-side report program over the finished rootfs and hands
-//! its output to [`InitrdReport::parse`]. [`coverage`] and [`missing_builtin_firmware`]
-//! then decide.
+//! Pure: the name rule, the parse of what a built initrd contains, and the verdicts.
+//! The rootfs stage runs a target-side report program over the finished rootfs and
+//! hands its output to [`InitrdReport::parse`]. [`coverage`] and
+//! [`missing_builtin_firmware`] then decide.
 //!
 //! The check exists because neither generator makes one. `initramfs-tools` hands each
 //! listed name to `dracut-install` with `-o` (`--optional`). A name it cannot find is
 //! logged below the default warning threshold and skipped with exit 0. Under dracut the
 //! same miss is logged as an error, and dracut still exits 0, having written the initrd
-//! without it.
-//! Either way a board whose list names a module its kernel does not build gets an
-//! initrd without it. The first sign is a boot that never reaches its root.
+//! without it. Either way a board whose list has a module its kernel does not build
+//! gets an initrd without it. The first sign is a boot that never mounts its root.
 //!
 //! A listed name is **covered** when the built initrd contains its `.ko`, under any
 //! compression suffix, or when the kernel builds it in (`modules.builtin`). Names match
@@ -25,14 +24,14 @@
 //!
 //! The firmware check needs no config. A driver built into the kernel probes while the
 //! initrd is still the root filesystem, and its firmware request reads the initrd. Both
-//! generators install each firmware file a built-in driver declares and the image holds.
-//! `initramfs-tools` does it in `add_builtin_firmware`, and dracut through the module
-//! boot2deb installs for it.
+//! generators install each firmware file that a built-in driver declares and the image
+//! contains. `initramfs-tools` does it in `add_builtin_firmware`, and dracut through the
+//! module boot2deb installs for it.
 //!
-//! A declared file the image holds and the initrd lacks therefore means a generator
-//! skipped it. On the RK3588 that is panthor's CSF firmware, and the GPU never appears.
-//! Nothing else catches it before hardware, since `boot2deb try` boots a different
-//! kernel.
+//! A declared file that the image contains and the initrd lacks therefore means a
+//! generator skipped it. On the RK3588 that is panthor's CSF firmware, and the GPU
+//! never appears. Nothing else catches it before hardware, since `boot2deb try` boots a
+//! different kernel.
 
 use crate::error::ConfigError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +45,7 @@ const COMPRESSION_SUFFIXES: [&str; 3] = [".xz", ".zst", ".gz"];
 
 /// Reject a module name the generated drop-in and the landing check cannot hold.
 ///
-/// A name is what `modules.order` spells: the `.ko` basename without its suffix, from
+/// A name is written as in `modules.order`: the `.ko` basename without its suffix, from
 /// ASCII letters, digits, `-` and `_`. It becomes one line of a `modules.d` drop-in,
 /// which `mkinitramfs` reads word by word. A name containing a `.ko` suffix, a path or
 /// whitespace would match no module, and that failure is silent until boot.
@@ -152,7 +151,7 @@ fn firmware_matches(pattern: &str, name: &str) -> bool {
         .any(|i| firmware_matches(rest, &after_head[i..]))
 }
 
-/// What a built initrd holds, and what the kernel beside it builds in, as the
+/// What a built initrd contains, and what the kernel beside it builds in, as the
 /// target-side report program describes them.
 ///
 /// The program prints one fact per line, each tagged by its first word:
@@ -172,11 +171,11 @@ fn firmware_matches(pattern: &str, name: &str) -> bool {
 pub struct InitrdReport {
     /// The kernel release the initrd belongs to, as `uname -r` reports it.
     pub kernel: String,
-    /// Every path the initrd holds, in listing order.
+    /// Every path in the initrd, in listing order.
     pub initrd: Vec<String>,
     /// The kernel's `modules.builtin` lines, in file order.
     pub builtin: Vec<String>,
-    /// `(module path, declared firmware)` pairs for the modules the initrd holds. Empty
+    /// `(module path, declared firmware)` pairs for the modules in the initrd. Empty
     /// unless the program was asked for them, which a build with an initramfs module
     /// list does.
     pub firmware: Vec<(String, String)>,
@@ -184,8 +183,8 @@ pub struct InitrdReport {
     /// in `modules.builtin.modinfo` order.
     pub builtin_firmware: Vec<(String, String)>,
     /// The declared files of [`builtin_firmware`](Self::builtin_firmware) that the
-    /// image holds, in any firmware directory the kernel's loader searches and under
-    /// any compression suffix. Each is named as its driver declares it.
+    /// image contains, in any firmware directory the kernel's loader searches and under
+    /// any compression suffix. Each has the name its driver declares.
     pub image_firmware: Vec<String>,
 }
 
@@ -265,7 +264,7 @@ impl InitrdReport {
 ///
 /// For a module in the initrd ([`Coverage::missing_firmware`]) it lists every file the
 /// module declares. For a built-in driver ([`missing_builtin_firmware`]) it lists the
-/// declared files the image holds.
+/// declared files that the image contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingFirmware {
     /// The module, as its [`module_key`].
@@ -276,18 +275,18 @@ pub struct MissingFirmware {
 
 /// The verdict on one initrd against the resolved module list.
 ///
-/// Each listed name goes into exactly one of the three name lists, in the order the list
-/// named them.
+/// Each listed name goes into exactly one of the three name lists, in the list's own
+/// order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Coverage {
-    /// Listed names whose `.ko` the initrd contains.
+    /// Listed modules whose `.ko` the initrd contains.
     pub in_initrd: Vec<String>,
-    /// Listed names the kernel builds in, so no `.ko` exists to include.
+    /// Listed modules the kernel builds in, so no `.ko` exists to include.
     pub built_in: Vec<String>,
-    /// Listed names in neither. Non-empty means the initrd cannot do what the list
+    /// Listed modules in neither. Non-empty means the initrd cannot do what the list
     /// says it must, and the build fails naming these.
     pub missing: Vec<String>,
-    /// Modules in the initrd that declare firmware, none of which the initrd holds.
+    /// Modules in the initrd that declare firmware, none of which is in the initrd.
     ///
     /// Reported rather than enforced. A driver's declarations name alternatives, one
     /// per chip revision or configuration, and a board needs at most one of them. A
@@ -343,14 +342,14 @@ pub fn coverage(listed: &[String], report: &InitrdReport) -> Coverage {
     verdict
 }
 
-/// The firmware built-in drivers declare that the image holds and the initrd does not,
-/// grouped by driver in the order the kernel lists them.
+/// The firmware built-in drivers declare that the image contains and the initrd does
+/// not, grouped by driver in the order the kernel lists them.
 ///
 /// Empty is the only passing answer. A declaration the image does not hold is not
 /// counted, since a driver declares one file per chip it supports. The image installs
-/// the firmware packages its board needs. Both generators install every declaration the
-/// image holds. Its absence from the initrd is therefore a generator that skipped it,
-/// and the driver's probe from the initrd fails.
+/// the firmware packages its board needs. Both generators install every declared file
+/// that the image contains. Its absence from the initrd is therefore a generator that
+/// skipped it, and the driver's probe from the initrd fails.
 pub fn missing_builtin_firmware(report: &InitrdReport) -> Vec<MissingFirmware> {
     let in_initrd = report.initrd_firmware();
     let in_image: BTreeSet<&str> = report.image_firmware.iter().map(String::as_str).collect();

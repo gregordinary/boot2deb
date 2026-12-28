@@ -1,6 +1,6 @@
 //! Asking the configured archives about a recipe's package set, before a build.
 //!
-//! Two questions, answered separately because they fail differently.
+//! Two questions, asked separately because they fail differently.
 //!
 //! [`available`] is the read half of a resolve and nothing more. It downloads the
 //! release and the package indexes, projects the names out of them, and stops. No
@@ -9,16 +9,16 @@
 //! many names are asked about, where a resolve per name would re-fetch that index every
 //! time.
 //!
-//! It exists because a top-level include naming nothing fails the *whole* resolve. A
-//! batch of names would otherwise report that they were not all there, and never which
-//! were not.
+//! It exists because a top-level include that matches nothing fails the *whole*
+//! resolve. A batch of names would otherwise report that they were not all there, and
+//! never which were not.
 //!
 //! [`closure`] then asks what the names *depend* on. A name being in the archive says
 //! nothing about its dependencies being there, and that gap is not hypothetical. A
 //! package can be present, install, and leave the rootfs unable to configure anything.
 //! The cause is a versioned dependency of its own, absent from the suite. Only a
 //! resolve sees that, and the resolver reports every refusal it meets rather than the
-//! first. One pass therefore names the whole list a user has to correct.
+//! first. One pass therefore reports the whole list a user has to correct.
 //!
 //! Both are read-only and network-only, and both run before anything is built.
 
@@ -82,8 +82,8 @@ fn bootstrap_failure() -> impl Fn(&str) -> Box<dyn Fn(DebianError) -> EngineErro
 /// one the other question asks — or than the build itself resolves from — would not be a
 /// verification.
 ///
-/// The build's **local** `.deb` pool is not among them. It holds what a build produces,
-/// and nothing has been produced yet.
+/// The build's **local** `.deb` pool is not among them. It contains what a build
+/// produces, and nothing has been produced yet.
 fn archives<'a>(
     ib: ImageBuild<'a>,
     archive: &Archive,
@@ -116,7 +116,7 @@ fn archives<'a>(
 /// backstop, plus every repository the selected features contribute. A package that exists only
 /// in a feature's own repository (Jellyfin's, say) is therefore found where the recipe
 /// expects it. The build's **local** `.deb` pool is deliberately not among them: it
-/// holds what a build produces, and nothing has been produced yet.
+/// contains what a build produces, and nothing has been produced yet.
 ///
 /// `archive` is the build's resolved [`Archive`], and `keyring` the distribution's
 /// vendored archive keyring.
@@ -207,7 +207,7 @@ pub struct Conflict {
     /// The entry as its field states it: `Conflicts: mail-transport-agent`, or
     /// `Breaks: libfoo1 (<< 2.0)`.
     pub relation: String,
-    /// The package the entry names, as `name version`.
+    /// The package the entry applies to, as `name version`.
     pub against: String,
 }
 
@@ -219,7 +219,7 @@ pub struct ClosureReport {
     /// An `Option` rather than a zero. A resolution that refused something never
     /// finished selecting, so it has no size. A count of nothing would read as a set
     /// that closed empty. The caller renders the two differently because they are
-    /// different answers.
+    /// different results.
     pub installed: Option<usize>,
     /// Every dependency the resolution refused, in the order it met them.
     pub refusals: Vec<Refusal>,
@@ -229,7 +229,7 @@ pub struct ClosureReport {
 }
 
 impl ClosureReport {
-    /// Whether the package set closes. Every dependency of everything it names is
+    /// Whether the package set closes. Every dependency of everything in it is
     /// satisfiable from the archives this build resolves against. Nothing it would
     /// select clashes with anything else it would select.
     pub fn is_complete(&self) -> bool {
@@ -247,7 +247,7 @@ impl ClosureReport {
 ///
 /// Nothing is downloaded past the indexes: the resolution is computed from them and
 /// stopped before the first `.deb`. So this costs what [`available`] costs plus the
-/// closure, and answers before any node has compiled.
+/// closure, and returns before any node has compiled.
 ///
 /// A refused resolve is reported, not raised: the refusals and conflicts *are* the
 /// answer, and a caller wants all of them rather than the first. Anything else that goes

@@ -8,7 +8,7 @@
 //!
 //! So every vendored keyring ships a sibling `<name>.fingerprints` manifest naming
 //! the primary keys it is allowed to contain. [`verify`] fails closed unless the
-//! keyring holds exactly that set. Swapping a key now shows up in review as a line
+//! keyring contains exactly that set. Swapping a key now shows up in review as a line
 //! of text. The trusted set is a list anyone can check against `debian.org` without
 //! trusting this repo.
 //!
@@ -19,12 +19,12 @@
 //!
 //! The keyring is read by [`irongall`], the OpenPGP implementation the bootstrap's
 //! own signature verifier is built on. It reads as a sequence of certificates, each
-//! named by its primary key's fingerprint. A certificate irongall refuses, or packet
+//! identified by its primary key's fingerprint. A certificate irongall refuses, or packet
 //! framing it cannot follow, is an error rather than a skipped certificate. A keyring
 //! this module cannot fully account for is therefore never declared verified.
 //!
-//! A vetted certificate must also hold a key the verifier can use, judged by the
-//! same policy the bootstrap judges a signature under. One that holds none is a
+//! A vetted certificate must also contain a key the verifier can use, judged by the
+//! same policy the bootstrap judges a signature under. One that contains none is a
 //! trust anchor that can never vouch for a release. [`verify`] refuses it, rather
 //! than leaving it to fail the first bootstrap that needed it.
 //!
@@ -130,7 +130,7 @@ pub struct Key {
     /// Uppercase hex fingerprint, 40 digits for a version 4 key and 64 for a version 6
     /// one — the identity actually enforced.
     pub fingerprint: String,
-    /// Human label for review and `doctor` output. Not enforced: it names the key,
+    /// Human label for review and `doctor` output. Not enforced: it labels the key,
     /// it does not authenticate it.
     pub label: String,
 }
@@ -174,7 +174,7 @@ impl std::fmt::Display for Lapse {
 /// A vetted key and how long it can still be relied on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyHorizon {
-    /// The key, as its manifest names it.
+    /// The key, as its manifest lists it.
     pub key: Key,
     /// When the last signature by the certificate would still be accepted. For one that
     /// signs with a subkey that is the subkey's lapse, where it comes first.
@@ -188,9 +188,9 @@ impl KeyHorizon {
     /// What is wrong with relying on this key at `now` (seconds since the Unix epoch), or
     /// `None` while nothing is.
     ///
-    /// A signing key is named once it has lapsed, and from [`LAPSE_WARNING_DAYS`] before.
-    /// The keyring does not say which of its keys an archive signs with, so every signing
-    /// key is held to the same rule.
+    /// A signing key is reported once it has lapsed, and from [`LAPSE_WARNING_DAYS`]
+    /// before. The keyring does not say which of its keys an archive signs with, so
+    /// every signing key follows the same rule.
     pub fn warning(&self, now: i64) -> Option<String> {
         let Lapse::At(at) = self.lapse else {
             return None;
@@ -311,7 +311,7 @@ pub fn fingerprints(bytes: &[u8]) -> Result<Vec<String>, String> {
 struct Certificate {
     /// Its primary key's fingerprint, uppercase hex.
     fingerprint: String,
-    /// Whether it holds a key, primary or subkey, the bootstrap's verifier can use.
+    /// Whether it contains a key, primary or subkey, the bootstrap's verifier can use.
     usable: bool,
 }
 
@@ -626,7 +626,7 @@ mod tests {
     }
 
     /// The warning starts [`LAPSE_WARNING_DAYS`] ahead, changes once the key has lapsed,
-    /// and never names a key whose expiry nothing rests on.
+    /// and never reports a key whose expiry nothing rests on.
     #[test]
     fn a_signing_key_is_named_as_its_lapse_comes_near() {
         const DAY: i64 = 86_400;

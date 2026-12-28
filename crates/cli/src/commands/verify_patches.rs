@@ -22,7 +22,7 @@
 //! A local checkout is read as it stands, so that a patch being written can be gated
 //! before it is committed. When that checkout is not the pinned commit, the run says
 //! so. Its verdict is then about the working tree rather than about the series the
-//! lock names.
+//! lock pins.
 
 use crate::args::VerifyArgs;
 use crate::config::{fetch_verify_tree, resolve_patches_source, verify_trees_cache};

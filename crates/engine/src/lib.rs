@@ -198,7 +198,7 @@ pub(crate) mod test_support {
 use boot2deb_core::host::HostInfo;
 use boot2deb_core::model::Arch;
 
-/// Host identity + the two cross-arch answers for a given target arch.
+/// Host identity + the two cross-arch facts for a given target arch.
 ///
 /// This is the coarse "can this host build this target at all" summary. The concrete
 /// tool/capability checks (`git`, user namespaces, an overlay, `qemu-user` binfmt, the

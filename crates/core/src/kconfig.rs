@@ -141,8 +141,8 @@ impl FragmentSet {
     /// config, recording for each symbol the name of the fragment that last set it.
     ///
     /// `name` is whatever the caller wants a reader to see. The fragment's path
-    /// relative to the config root reads best, since that is how the kernel
-    /// definition names it.
+    /// relative to the config root reads best, since that is how the kernel definition
+    /// writes it.
     pub fn merge<'a>(fragments: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut set = FragmentSet::default();
         for (name, text) in fragments {

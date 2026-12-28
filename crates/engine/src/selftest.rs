@@ -2,10 +2,10 @@
 //! overlay ships.
 //!
 //! The runner itself is POSIX sh (`base/overlay/usr/lib/boot2deb/selftest`). It
-//! executes on the device, where no boot2deb Rust code runs. This module holds the paths
-//! the engine and `boot2deb try` address it by. It also holds the harness tests that
-//! drive every check kind through a fixture root. The shell's contract is therefore
-//! pinned by `cargo test` like any other stage's.
+//! executes on the device, where no boot2deb Rust code runs. This module contains the
+//! paths the engine and `boot2deb try` address it by. It also contains the harness
+//! tests that drive every check kind through a fixture root. The shell's contract is
+//! therefore pinned by `cargo test` like any other stage's.
 //!
 //! The split of responsibilities is the reason the runner can stay parser-free:
 //!

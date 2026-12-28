@@ -21,7 +21,7 @@ use std::path::Path;
 /// copy that backs that mirror up, as the snapshot mode decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PocketMirrors {
-    /// The suite as the archive names the pocket: `forky`, `forky-updates`.
+    /// The suite as the archive calls the pocket: `forky`, `forky-updates`.
     pub suite: String,
     /// The mirror the pocket is fetched from: the live mirror, or its point-in-time
     /// copy when the archive is [pinned](Archive::point_in_time) to one.
@@ -30,10 +30,10 @@ pub struct PocketMirrors {
     /// serves a file the live mirror does not, such as a version that rotated off its
     /// pool.
     ///
-    /// Its release alone is accepted past its `Valid-Until`, and is held to the moment
-    /// its URL names. The live mirror's release is still held to its own `Valid-Until`.
-    /// Neither the live mirror nor whatever answers in its place can deliver an expired
-    /// release.
+    /// Its release alone is accepted past its `Valid-Until`, and is checked against the
+    /// moment in its URL. The live mirror's release is still checked against its own
+    /// `Valid-Until`. Neither the live mirror nor whatever responds in its place can
+    /// deliver an expired release.
     pub snapshot_fallback: Option<String>,
 }
 
@@ -57,7 +57,7 @@ pub struct Archive {
     /// copy (snapshot `pin`), whose release is past its `Valid-Until` by design.
     ///
     /// Every provisioner over this archive then accepts a signed but stale release on
-    /// every pocket. ferroday-cage holds each release to the moment its URL names. A
+    /// every pocket. ferroday-cage checks each release against the moment in its URL. A
     /// copy can therefore serve only the release current when it was taken. A live
     /// archive with a [`snapshot_fallback`](PocketMirrors::snapshot_fallback) is not
     /// point-in-time.
@@ -69,7 +69,7 @@ impl Archive {
     ///
     /// `snapshot` is the lock's captured pin, if any. Each pocket's mirrors come from
     /// [`snapshot::pocket_mirrors`](crate::snapshot::pocket_mirrors), so every pocket is
-    /// held to the same point in time.
+    /// at the same point in time.
     pub fn resolve(
         distro: &ResolvedDistro,
         snapshot: Option<&SnapshotPin>,
@@ -91,7 +91,7 @@ impl Archive {
         &self.pockets[0]
     }
 
-    /// The suite the archive serves, as its release pocket names it.
+    /// The suite the archive serves, as its release pocket calls it.
     pub fn suite(&self) -> &str {
         &self.release().suite
     }
@@ -190,7 +190,7 @@ pub(crate) fn test_distro(suite: &str) -> ResolvedDistro {
     layer.resolve(&name, suite)
 }
 
-/// The shipped config tree's archive for `suite` on an arm64 board, held to snapshot
+/// The shipped config tree's archive for `suite` on an arm64 board, at snapshot
 /// `timestamp` under `mode`: what a test comparing a pinned build's roots with a live
 /// one's needs.
 #[cfg(test)]
@@ -294,7 +294,7 @@ mod tests {
 
     /// A snapshot backstop leaves the archive live: each pocket keeps its own mirror
     /// first, so only the backstop is excused a stale release. The identity still
-    /// names the backstop, since a root that could draw on it is a different root.
+    /// includes the backstop, since a root that could draw on it is a different root.
     #[test]
     fn a_fallback_archive_stays_live_with_every_pocket_backed_by_its_snapshot() {
         let pin = SnapshotPin {

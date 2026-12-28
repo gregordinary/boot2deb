@@ -77,7 +77,7 @@ Some pages had findings when a check was added. Two files record how many, and t
 can only go down:
 
 - `voice-pending.txt` has a count for each page and `ratchet` family. If you fix some, lower
-  the count, and delete the line when it reaches zero.
+  the count, and delete the line when it gets to zero.
 - `prose-pending.txt` does the same for the first command. It's empty, so every page has to
   pass in full.
 

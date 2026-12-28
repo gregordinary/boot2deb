@@ -1,20 +1,19 @@
-//! How an upstream tag is spelled, and the version read out of it.
+//! How an upstream tag is written, and the version read out of it.
 //!
 //! Pure string handling over `semver`, with no I/O anywhere in it.
 //!
 //! One place decides what `sources/v7.1.6-gnu`, `v2026.04`, `n8.1.3`, and `v7.2-rc1`
-//! mean.
-//! Two places deciding it differently is a silent wrong answer. One example is a
-//! range gate that admits a tag an upgrade survey calls incomparable, or the reverse.
+//! mean. Two places deciding it differently is a silent wrong answer. One example is a
+//! range gate that accepts a tag an upgrade survey calls incomparable, or the reverse.
 //!
 //! Three questions live here:
 //!
 //! - **What version is this tag?** [`parse_tag`], used by the patch-series range
 //!   gate ([`crate::series`]) to decide whether a series claims a kernel, and by the
 //!   upgrade survey ([`crate::outdated`]) to order releases.
-//! - **Is this tag spelled like that one?** [`TagShape`], used only by the survey.
-//!   A repo advertises tags from several naming schemes at once, and only the ones
-//!   spelled like the pin are candidates to upgrade it to.
+//! - **Is this tag written like that one?** [`TagShape`], used only by the survey. A
+//!   repo advertises tags from several naming schemes at once, and only the ones
+//!   written like the pin are candidates to upgrade it to.
 //! - **How is this version written for Debian?** [`sanitize_deb_version`], used by
 //!   every package boot2deb versions itself.
 
@@ -99,7 +98,7 @@ pub fn parse_tag(s: &str) -> Result<Version, ConfigError> {
     })
 }
 
-/// How a tag is spelled, apart from its numbers: the namespace it sits under, the
+/// How a tag is written, apart from its numbers: the namespace it sits under, the
 /// release prefix (`v`, or FFmpeg's `n`), and the Linux-libre `-gnu` marker.
 ///
 /// A repo advertises tags from more than one scheme at once. `linux-stable` contains
@@ -107,9 +106,9 @@ pub fn parse_tag(s: &str) -> Result<Version, ConfigError> {
 /// beside upstream's own. An upgrade survey that compared every parseable tag would
 /// offer a deblobbed tree to a build that pinned an ordinary one, or the reverse.
 ///
-/// Comparing only tags spelled like the pin keeps the candidate set to the release
-/// line the pin actually came from. No per-axis table of patterns is needed, because
-/// the pin states its own scheme.
+/// Comparing only tags written like the pin keeps the candidate set to the release line
+/// the pin actually came from. No per-axis table of patterns is needed, because the pin
+/// states its own scheme.
 ///
 /// The component *count* is deliberately not part of the shape. Upstream drops the
 /// patch component on a `.0` release (`v7.2`, then `v7.2.1`), and u-boot publishes
@@ -149,7 +148,7 @@ impl TagShape {
         }
     }
 
-    /// Whether `tag` is spelled this way — same namespace, same release prefix, same
+    /// Whether `tag` is written this way — same namespace, same release prefix, same
     /// `-gnu` marker.
     pub fn matches(&self, tag: &str) -> bool {
         &TagShape::of(tag) == self

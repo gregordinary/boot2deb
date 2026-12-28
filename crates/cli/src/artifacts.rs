@@ -1,10 +1,10 @@
-//! The packages the compile stages publish for the rootfs, the rules they are held to,
+//! The packages the compile stages publish for the rootfs, the rules they are checked against,
 //! and the record of every artifact a build emitted.
 //!
 //! The rootfs stage stands up a `[trusted=yes]` local apt repo from the `.deb`s the
 //! compile stages produced. Its input set is what those stages published in the point's
 //! artifact inventory ([`boot2deb_core::inventory`]) under the current lock, each file
-//! held to its recorded digest. It is never a scan of the output directory. A stray, a
+//! checked against its recorded digest. It is never a scan of the output directory. A stray, a
 //! half-written `.deb`, or one an earlier build left behind therefore cannot become
 //! trusted apt input.
 

@@ -1,13 +1,13 @@
 //! Distro layers: which archive serves a suite, how its releases are verified, and
 //! what an image of that distribution adds to the shared base set.
 //!
-//! A `distros/<name>.toml` layer states one distribution's archive facts. A recipe
-//! never names it. The recipe names a suite and the board names an architecture.
-//! Resolution finds the one layer whose [`suites`](DistroLayer::suites) contain that
-//! suite and whose [`arches`](DistroLayer::arches) contain that architecture. Debian and
-//! Raspbian both publish a `forky`, for different instruction sets, so the pair is the
-//! key. [`ConfigRoot::distro_for_suite`] refuses a pair that two layers claim, so the
-//! answer is enforced rather than assumed.
+//! A `distros/<name>.toml` layer states one distribution's archive facts. A recipe never
+//! states it. The recipe states a suite and the board states an architecture. Resolution
+//! finds the one layer whose [`suites`](DistroLayer::suites) contain that suite and
+//! whose [`arches`](DistroLayer::arches) contain that architecture. Debian and Raspbian
+//! both publish a `forky`, for different instruction sets, so the pair is the key.
+//! [`ConfigRoot::distro_for_suite`] refuses a pair that two layers claim, so the answer
+//! is enforced rather than assumed.
 //!
 //! The layer is the one place the build learns where a suite lives:
 //!
@@ -30,12 +30,12 @@ use std::fmt;
 /// The program that builds an image's initramfs. One is installed per image, because
 /// the two packages conflict.
 ///
-/// A distro layer names its default in
+/// A distro layer sets its default in
 /// [`initramfs_generator`](DistroLayer::initramfs_generator), and a recipe can pick the
 /// other one. The resolved choice is
 /// [`ResolvedImage::initramfs_generator`](crate::model::ResolvedImage::initramfs_generator).
-/// Its package joins the rootfs set from the axis, never from a layer's package list,
-/// so an image cannot end up asking for both.
+/// Its package joins the rootfs set from the axis, never from a layer's package list, so an
+/// image cannot end up asking for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InitramfsGenerator {
@@ -66,11 +66,10 @@ impl fmt::Display for InitramfsGenerator {
 /// each has its own unit that waits for the first synchronization. The build therefore
 /// has to know which one an image has.
 ///
-/// A distro layer names it in [`time_client`](DistroLayer::time_client), and the
-/// resolved value is
-/// [`ResolvedImage::time_client`](crate::model::ResolvedImage::time_client). Its package
-/// joins the rootfs set from there, as the [`InitramfsGenerator`]'s does, so the
-/// client the build configures is the one the image installs.
+/// A distro layer sets it in [`time_client`](DistroLayer::time_client), and the resolved
+/// value is [`ResolvedImage::time_client`](crate::model::ResolvedImage::time_client).
+/// Its package joins the rootfs set from there, as the [`InitramfsGenerator`]'s does, so
+/// the client the build configures is the one the image installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TimeClient {
@@ -109,7 +108,7 @@ impl fmt::Display for TimeClient {
 pub struct DistroLayer {
     /// The distribution's name for a person, such as `Debian`.
     pub description: String,
-    /// The suites this layer's archive facts hold for: codenames, and symbolic names
+    /// The suites this layer's archive facts apply to: codenames, and symbolic names
     /// where the archive publishes them.
     ///
     /// Enumerated, never a pattern. Whether a suite exists, and whether it is served
@@ -157,7 +156,7 @@ pub struct DistroLayer {
     #[serde(default)]
     pub free_components: Option<Vec<String>>,
     /// The keyring verifying each release during the build: a file name under
-    /// `blobs/keyrings/`, held to the fingerprint manifest beside it.
+    /// `blobs/keyrings/`, checked against the fingerprint manifest beside it.
     ///
     /// Resolved from the shipped tree only. An overlay copy of an archive keyring would
     /// be a swap of the anchor every package is trusted through.
@@ -211,7 +210,7 @@ pub struct DistroPocket {
 /// One archive pocket a build resolves against and an image's apt sources offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Pocket {
-    /// The suite as the archive names this pocket: `forky`, `forky-updates`.
+    /// The suite as the archive writes it for this pocket: `forky`, `forky-updates`.
     pub suite: String,
     /// The archive serving it.
     pub mirror: String,
@@ -227,8 +226,8 @@ pub struct Pocket {
 /// archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedDistro {
-    /// The layer's stem, such as `debian`. It also names the image's apt sources file,
-    /// `/etc/apt/sources.list.d/<name>.sources`.
+    /// The layer's stem, such as `debian`. It is also the stem of the image's apt
+    /// sources file, `/etc/apt/sources.list.d/<name>.sources`.
     pub name: String,
     /// The pockets the suite publishes, the release pocket first. Never empty.
     pub pockets: Vec<Pocket>,
@@ -254,7 +253,7 @@ impl ResolvedDistro {
     }
 
     /// The generic kernel package a QEMU `virt` guest of `arch` boots, or `None` when
-    /// the distribution names none for it.
+    /// the distribution has none for it.
     pub fn virt_kernel(&self, arch: Arch) -> Option<&str> {
         self.virt_kernels
             .get(arch.debian_arch())
@@ -295,7 +294,7 @@ impl DistroLayer {
             .collect()
     }
 
-    /// The resolved form for a build of `suite`, named `name`.
+    /// The resolved form for a build of `suite`, with `name` as its name.
     ///
     /// Call it on a layer that passed [`validate`](Self::validate) and serves `suite`.
     /// Resolution does both through
@@ -322,7 +321,7 @@ impl DistroLayer {
     }
 
     /// Refuse a layer whose facts a bootstrap or an apt sources file could not hold.
-    /// `name` is the layer's stem, which every failure names.
+    /// `name` is the layer's stem, which every failure reports.
     ///
     /// The checks catch the typos that would otherwise surface as a bootstrap failure or
     /// on a board whose `apt update` errors:

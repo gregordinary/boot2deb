@@ -27,7 +27,7 @@ entry for tools rather than to a board. They build only a bootloader
 
 `h96-max-m9/util` adds the H96 MAX M9's Ethernet port. In a rescue session you can then
 download an image with `dhcp` and `tftp`. The port has been tested on the board, where it
-got a DHCP lease and answered `ping`. Its settings are specific to that board:
+got a DHCP lease and replied to `ping`. Its settings are specific to that board:
 
 | Setting | Value |
 |---|---|

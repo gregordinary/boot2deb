@@ -7,8 +7,8 @@
 //! would then vouch for an image the newest build did not produce. The record is what
 //! says it.
 //!
-//! `build` writes the record beside the artifacts as soon as it is admitted, marked
-//! [`Outcome::Running`]. When the run ends the record changes to
+//! `build` writes the record beside the artifacts as soon as the build is accepted,
+//! marked [`Outcome::Running`]. When the run ends the record changes to
 //! [`Succeeded`](Outcome::Succeeded) or [`Failed`](Outcome::Failed). A run that never
 //! ends, killed or crashed, leaves it `running`, which is the truth.
 //!
@@ -30,11 +30,11 @@ pub fn record_name(stem: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
-    /// The build was admitted and has not ended, or ended without settling its record.
+    /// The build was accepted and has not ended, or ended without settling its record.
     Running,
     /// Every stage the build ran finished.
     Succeeded,
-    /// A stage failed, or the build was refused after it was admitted.
+    /// A stage failed, or the build was refused after it was accepted.
     Failed,
 }
 
@@ -48,7 +48,7 @@ pub struct BuildRecord {
     pub stage: String,
     /// How it ended.
     pub outcome: Outcome,
-    /// When it was admitted, RFC 3339 UTC.
+    /// When it was accepted, RFC 3339 UTC.
     pub started: String,
     /// When it ended, RFC 3339 UTC. Absent while [`Running`](Outcome::Running).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +59,11 @@ pub struct BuildRecord {
 }
 
 /// The stage name of a whole build: the only stage whose success vouches for every
-/// artifact the directory holds.
+/// artifact in the directory.
 pub const WHOLE_BUILD: &str = "all";
 
 impl BuildRecord {
-    /// A record of a build admitted at `started`, not yet ended.
+    /// A record of a build accepted at `started`, not yet ended.
     pub fn started(point: &str, stage: &str, started: String) -> Self {
         Self {
             point: point.to_string(),
@@ -88,7 +88,7 @@ impl BuildRecord {
     }
 
     /// Whether the artifacts beside this record are the ones the newest build wrote,
-    /// for a check that holds them all at once.
+    /// for a check that needs all of them at once.
     ///
     /// Only a whole build that succeeded vouches for them. A failed or unfinished build
     /// can have replaced some files and not others. A succeeded partial build
@@ -126,7 +126,7 @@ impl BuildRecord {
         format!("# Written by `boot2deb build`: how the newest build of this point ended.\n{body}")
     }
 
-    /// Parse a record. `origin` names the file in an error.
+    /// Parse a record. `origin` is the file to report in an error.
     ///
     /// # Errors
     ///

@@ -1,10 +1,10 @@
-//! Which build points a change to the tree reaches — the pure half of `affected`.
+//! Which build points a change to the tree affects — the pure half of `affected`.
 //!
 //! A build reads its inputs from the config tree through [`ConfigRoot`] lookups. Those
 //! lookups can be recorded ([`ConfigRoot::record_probes`]). The record is each build
-//! point's set of inputs: every file it read and every directory it walked, by path.
-//! A change reaches a point when a changed path is one of those inputs, or lies under
-//! one of the directories.
+//! point's set of inputs: every file it read and every directory it walked, by path. A
+//! change affects a point when a changed path is one of those inputs, or lies under one
+//! of the directories.
 //!
 //! A change is a path whose content differs between two trees. For TOML that is too
 //! coarse: a comment or a re-wrapped line is a different file and the same config. So
@@ -71,7 +71,7 @@ pub fn toml_equivalent(path: &str, old: &str, new: &str) -> bool {
     }
 }
 
-/// Whether `path` names a file [`toml_equivalent`] compares: a layer, recipe or lock.
+/// Whether `path` is a file that [`toml_equivalent`] compares: a layer, recipe or lock.
 /// A solved package manifest shares the `.lock` extension and is not TOML, so the
 /// caller compares it as text.
 pub fn is_toml_input(path: &str) -> bool {

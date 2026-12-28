@@ -12,7 +12,7 @@
 //! - `outdated` asks whether something **newer** exists. Being behind is not a
 //!   failure, so this always exits zero. It is a survey, not a gate.
 //!
-//! Every pin a lock holds is surveyed against the listing its upstream gives
+//! Every pin in a lock is surveyed against the listing its upstream gives
 //! ([`Source`]):
 //!
 //! - A git source, against the refs its remote advertises. A Raspberry Pi's GPU

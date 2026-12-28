@@ -95,7 +95,7 @@ pub struct CdxComponent {
 /// A CycloneDX hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hash {
-    /// `SHA-256` or `SHA-512` — CycloneDX spells them with the separator SPDX omits.
+    /// `SHA-256` or `SHA-512` — CycloneDX writes them with the separator SPDX omits.
     pub alg: &'static str,
     /// Lowercase-hex digest.
     pub content: String,

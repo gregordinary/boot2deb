@@ -50,9 +50,9 @@ pub fn patch_series(authored: &str) -> Option<&str> {
 /// matched by nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeMatch {
-    /// Release-strict: a prerelease matches only a range that names one. This is
-    /// what a **build** uses. A series' declared envelope is a claim about released
-    /// kernels, and quietly building an RC against it would overstate it.
+    /// Release-strict: a prerelease matches only a range that includes one explicitly.
+    /// This is what a **build** uses. A series' declared envelope is a claim about
+    /// released kernels, and quietly building an RC against it would overstate it.
     Release,
     /// Candidate: a prerelease is matched as its base release (`7.2.0-rc3` is read
     /// as `7.2.0`). This is what **candidate verification** uses, where an RC is
@@ -73,7 +73,7 @@ pub enum RangeMatch {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchEntry {
-    /// A bare path: applies to every kernel the series' envelope admits.
+    /// A bare path: applies to every kernel the series' envelope allows.
     Always(String),
     /// A path narrowed to its own kernel range, intersected with the envelope.
     Ranged(RangedPatch),
@@ -129,7 +129,7 @@ pub struct RangedPatch {
 }
 
 impl PatchEntry {
-    /// The patches-repo-relative path, however the entry was spelled.
+    /// The patches-repo-relative path, whichever form the entry was written in.
     pub fn path(&self) -> &str {
         match self {
             PatchEntry::Always(p) => p,
@@ -148,7 +148,7 @@ impl PatchEntry {
     /// True when this entry is selected for `kernel_version`. A bare entry always is.
     /// A ranged one is selected when its range matches under `mode`.
     ///
-    /// `series` names the owner for the error message only.
+    /// `series` is the owner to report in the error message, and has no other use.
     pub fn selected(
         &self,
         series: &str,
@@ -194,7 +194,7 @@ pub struct PatchSeries {
     pub applies_to_uboot: Option<String>,
     /// Version range the `app` and `app_packaging` scopes target, matched against the
     /// application's own pinned ref (`v12.1`). An application is its own axis, just as
-    /// u-boot is. `None` means those scopes apply to any version of the app that names
+    /// u-boot is. `None` means those scopes apply to any version of the app that lists
     /// the series. Gated by [`ensure_applies_app`](Self::ensure_applies_app).
     #[serde(default)]
     pub applies_to_app: Option<String>,
@@ -227,8 +227,8 @@ impl PatchSeries {
     /// scopes and [`applies_to_uboot`](Self::applies_to_uboot) for `uboot`. The two app
     /// scopes read [`applies_to_app`](Self::applies_to_app).
     ///
-    /// `None` means the scope claims every version, so a report that names the
-    /// declared range spells that `*`.
+    /// `None` means the scope claims every version, so a report that prints the
+    /// declared range writes that as `*`.
     pub fn envelope(&self, scope: Scope) -> Option<&str> {
         match scope {
             Scope::Uboot => self.applies_to_uboot.as_deref(),
@@ -244,7 +244,7 @@ impl PatchSeries {
     /// envelope parses the same here as it does in a match. Otherwise the
     /// unreachable-entry lint would reject a range the gate accepts.
     ///
-    /// `series` names the owner for the error message only.
+    /// `series` is the owner to report in the error message, and has no other use.
     pub fn version_req(
         &self,
         series: &str,
@@ -324,17 +324,17 @@ impl PatchSeries {
     /// Entries the series can never select, as `(scope, entry)` pairs.
     ///
     /// An entry is unreachable when its own range shares no version with its scope's
-    /// envelope. No version the series admits for that scope can select it, so it is
+    /// envelope. No version the series allows for that scope can select it, so it is
     /// dead by construction rather than by judgment.
     ///
     /// Envelope `">=7.8, <8.0"` with an entry pinned `"<7.2"` is the shape this
     /// catches. That is typically a patch upstreamed long enough ago that the envelope
-    /// has moved past its cap. A scope with no declared envelope admits every version,
+    /// has moved past its cap. A scope with no declared envelope allows every version,
     /// so none of its entries is unreachable.
     ///
-    /// Deleting a reported entry (and its file) is safe for the same reason the
-    /// commit pin exists. An old lock names an old `patches` commit whose tree still
-    /// contains both.
+    /// Deleting a reported entry (and its file) is safe for the same reason the commit
+    /// pin exists. An old lock pins an old `patches` commit whose tree still contains
+    /// both.
     ///
     /// Conservative: an entry whose range or envelope this cannot bound is never
     /// reported, so a finding is always a real one. That covers an operator outside

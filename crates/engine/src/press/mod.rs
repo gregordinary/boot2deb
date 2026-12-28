@@ -8,8 +8,8 @@
 //!
 //! - [`mod@write`] streams a (compressed) artifact into a destination with a digest
 //!   tap.
-//! - [`verify`] re-reads what was written and holds it to the digest, and to the GPT
-//!   the artifact contains.
+//! - [`verify`] re-reads what was written and checks it against the digest, and against
+//!   the GPT the artifact contains.
 //! - [`seed`] regenerates the per-unit personalization partition inside the file.
 //!
 //! Re-assembly with tree additions is the other way `press` produces a file. It is

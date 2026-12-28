@@ -14,8 +14,8 @@
 //! - Device and recipe generation for `new-device` ([`scaffold`]).
 //! - Selftest expectations ([`expect`]), and [`size`] parsing.
 //! - Initramfs module coverage ([`initramfs`]), and image file manifests ([`files`]).
-//! - Which build points a change reaches ([`affected`]).
-//! - The rules a produced `.deb` is held to ([`debcheck`]), and the record of how the
+//! - Which build points a change affects ([`affected`]).
+//! - The rules a produced `.deb` must pass ([`debcheck`]), and the record of how the
 //!   newest build of a point ended ([`buildrecord`]).
 //! - What each stage of a point last published ([`inventory`]), the private
 //!   first-boot credential document ([`credential`]), and the check on a supplied

@@ -1,6 +1,6 @@
 # Authoring a recipe
 
-A recipe gives a name to something you can build. It names a device, and states anything you
+A recipe gives a name to something you can build. It says which device to use, and anything you
 want to be different from that device's defaults. Everything else, such as the hardware
 facts, the kernel and the boot chain, comes from the layers under it.
 
@@ -191,7 +191,7 @@ To add a recipe to boot2deb itself, do these as well:
    boot2deb support-matrix --markdown > docs/src/reference/support-matrix.md
    ```
 
-3. **Check that other people can fetch the pins.** If a lock names a commit that you haven't
+3. **Check that other people can fetch the pins.** If a lock pins a commit that you haven't
    pushed, it only builds for you:
 
    ```sh

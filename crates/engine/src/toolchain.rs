@@ -6,7 +6,7 @@
 //! supplies the kernel, u-boot and out-of-tree modules ([`crate::sandbox`]). Each
 //! root's identity is the name of the tree it was provisioned under, and its manifest
 //! states every package sha256-pinned. "Which compiler built this" is therefore
-//! answered by [`sandbox_identity`](crate::build::sandbox_identity) and
+//! determined from [`sandbox_identity`](crate::build::sandbox_identity) and
 //! [`cross_identity`](crate::build::cross_identity) rather than by a `--version` line.
 //!
 //! `qemu-user` is the exception, and it is a real one. It is registered with the host
@@ -17,18 +17,18 @@
 //!
 //! # The interpreter is the kernel's, not `PATH`'s
 //!
-//! What runs is whatever the kernel's binfmt registration names, and that is not
+//! What runs is whatever the kernel's binfmt registration points to, and that is not
 //! necessarily what a `PATH` lookup finds. Debian registers a wrapper path under
 //! `/usr/libexec/qemu-binfmt/` rather than the `qemu-<arch>-static` on `PATH`. The two
 //! normally resolve to one file, and nothing makes them. A build whose `PATH` contains no
-//! interpreter at all still runs every target binary, because binfmt reaches the
+//! interpreter at all still runs every target binary, because binfmt runs the
 //! registered path directly. A `PATH` probe can therefore report an absence that is not
 //! one, and can name a binary that never ran.
 //!
 //! The registration is read by [`foreign_interpreter`], the same reader the
 //! provisioner's own preflight uses. The rootfs bootstrap and this module ask one
 //! question of one `/proc` file. They cannot drift about whether a handler exists or
-//! which binary it names.
+//! which binary it uses.
 //!
 //! What this module adds on top is the **identity**: the content of the registered file
 //! rather than a version line. A digest survives a rebuild at an unchanged version, and
@@ -52,15 +52,15 @@ use std::process::Command;
 /// The interpreter a build's target-arch commands run under, identified by content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Interpreter {
-    /// The Debian architecture whose binaries this interprets, for a message that names
+    /// The Debian architecture whose binaries this interprets, for a message that says
     /// what was looked for when nothing was found.
     arch: String,
     /// The interpreter path exactly as the kernel recorded it, when a handler is
-    /// registered and names one. This is what [`sha256`](Self::sha256) is taken over.
+    /// registered and has a path. This is what [`sha256`](Self::sha256) is taken over.
     path: Option<PathBuf>,
     /// That path with symlinks resolved, when it resolves. A separate fact worth keeping:
-    /// the registration usually names a wrapper symlink, and repointing it changes the
-    /// interpreter without changing the registration.
+    /// the registration usually points to a wrapper symlink, and repointing it changes
+    /// the interpreter without changing the registration.
     resolved: Option<PathBuf>,
     /// sha256 of the interpreter's bytes, lowercase hex.
     sha256: Option<String>,
@@ -172,20 +172,20 @@ impl HostToolchain {
     /// - Its digest
     /// - Its version line, where it could be run
     ///
-    /// `None` where nothing is interpreted, and where the registration named nothing
+    /// `None` where nothing is interpreted, and where the registration points to nothing
     /// readable — the honest absence rather than
     /// [`qemu_identity`](Self::qemu_identity)'s total-for-a-cache-key fallback.
     ///
     /// Both paths are recorded because they are two facts. The registered one is what
-    /// the kernel holds. The resolved one is the file it reaches. On the common Debian
+    /// the kernel has. The resolved one is the file it leads to. On the common Debian
     /// layout, repointing the wrapper symlink between them changes the interpreter
     /// without changing the registration.
     ///
-    /// The digest is taken at plan time from the path the registration names. The `F`
-    /// flag means the kernel opened and holds the interpreter at *registration* time. A
-    /// file replaced since is one this digest describes and the kernel is not running.
-    /// That is the assumption. It is stated rather than defended, and no better one is
-    /// available to a process that is not the kernel.
+    /// The digest is taken at plan time from the path in the registration. The `F`
+    /// flag means the kernel opened the interpreter and kept it open at *registration*
+    /// time. A file replaced since is one this digest describes and the kernel is not
+    /// running. That is the assumption. It is stated rather than defended, and no
+    /// better one is available to a process that is not the kernel.
     pub fn qemu(&self) -> Option<boot2deb_core::provenance::QemuProvenance> {
         let qemu = self.qemu.as_ref()?;
         Some(boot2deb_core::provenance::QemuProvenance {

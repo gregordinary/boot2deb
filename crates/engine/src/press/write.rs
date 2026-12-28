@@ -5,10 +5,10 @@
 //! compressed it ([`Container::of`] reads the extension). The stream goes straight
 //! from the decoder into the destination, with no staged raw file and no temp space.
 //! Two SHA-256s are computed on the way through. One is of the artifact's own bytes as
-//! read, which the caller holds to the digest the build recorded for the file. The other
-//! is of the *decompressed* bytes, which the caller holds to the recorded disk digest.
-//! [Verification](super::verify) re-reads the destination against it, at the cost of one
-//! re-read rather than a second decompress.
+//! read, which the caller checks against the digest the build recorded for the file.
+//! The other is of the *decompressed* bytes, which the caller checks against the
+//! recorded disk digest. [Verification](super::verify) re-reads the destination against
+//! it, at the cost of one re-read rather than a second decompress.
 //!
 //! Progress is reported from the compressed input's consumption against its file
 //! length. That is the honest coordinate. It advances at the rate the operation
@@ -201,7 +201,7 @@ pub fn decompressed_prefix(artifact: &Path, len: usize) -> Result<Vec<u8>, Engin
     Ok(out)
 }
 
-/// `inner` read through the decoder `container` names, yielding the image's own bytes.
+/// `inner` read through the decoder for `container`, yielding the image's own bytes.
 ///
 /// A build writes one stream, but concatenated streams are legal xz and `xz -T` produces
 /// them; accepting both means any file `xzcat` accepts.

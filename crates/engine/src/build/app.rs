@@ -185,7 +185,7 @@ pub struct OutputKeyInputs<'a> {
 /// Tier-2 output signature of an app's `.deb`. On a hit the store restores the deb
 /// rather than rebuilding.
 ///
-/// It folds the tree signature as a dependency, then everything else that reaches the
+/// It folds the tree signature as a dependency, then everything else that affects the
 /// bytes:
 ///
 /// - The SDK release, and the tarball this host runs.
@@ -817,7 +817,7 @@ mod tests {
         .to_string()
     }
 
-    /// Every input that reaches the deb's bytes moves its key: the patches, the NuGet
+    /// Every input that affects the deb's bytes moves its key: the patches, the NuGet
     /// set, the SDK release. A new packaging commit moves it through the tree. The
     /// build host's architecture moves it too, since it selects the SDK tarball.
     #[test]

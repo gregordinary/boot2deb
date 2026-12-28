@@ -15,7 +15,7 @@
 //!   hop from `https` to `http` is refused — a MITM cannot strip TLS by redirecting.
 //! - **Bounded redirects.** At most `MAX_REDIRECTS` hops before giving up.
 //! - **Direct connections.** Proxy variables in the environment are not read. The
-//!   fetch connects to the host its URL names.
+//!   fetch connects to the host in its URL.
 //! - **The resource's own bytes.** Every request asks for `Accept-Encoding: identity`,
 //!   and a response that applies a content coding anyway is refused. A body a server
 //!   or CDN compressed on the way out is a different byte sequence from the resource.
@@ -31,7 +31,7 @@ use std::time::Duration;
 pub(crate) const MAX_REDIRECTS: u32 = 5;
 
 /// How long one connection attempt may take, TLS handshake included, before the fetch
-/// fails. The archive transport holds the sandbox library's own client to it as well
+/// fails. The archive transport applies it to the sandbox library's own client as well
 /// ([`ArchiveFetch`](crate::archfetch::ArchiveFetch)), so an unreachable host fails every
 /// fetch on one clock rather than on the kernel's SYN-retry span.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,7 +44,7 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// the sandbox library's own client beside them in
 /// [`ArchiveFetch`](crate::archfetch::ArchiveFetch) does. That client also asks for
 /// `Accept-Encoding: identity`, and so do these: ureq is built without a decoder, so
-/// identity is the one coding a body can be read in. [`content_coding`] names a
+/// identity is the one coding a body can be read in. [`content_coding`] detects a
 /// response that applies one regardless. TLS is ureq's default for the `rustls`
 /// feature: rustls, verifying against the bundled webpki roots and never the host's
 /// certificate store.

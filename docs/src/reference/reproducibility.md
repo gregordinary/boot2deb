@@ -88,7 +88,7 @@ differs, check out the commit in `[built_with]`, run `cargo build`, and try agai
 ### Recipes that compile packages
 
 The plan contains the sha256 of every package, including those that the build compiles, such as
-the kernel. A rebuilt package must match its digest, or the rebuild stops and names the package.
+the kernel. A rebuilt package must match its digest, or the rebuild stops and says which package.
 
 The compilers come from the [build roots](#build-roots), which the plan does not cover. If the
 original was built with `--snapshot pin`, pass it to `reproduce` too, and the rebuild gets the same
@@ -304,7 +304,7 @@ compilers.
 
 The download cache records the date and codename of the newest release that each mirror has
 served. If a mirror later offers an older release, or a different series, the build refuses it.
-The error for a different series names the files to delete to accept the change. Snapshots are
+The error for a different series lists the files to delete to accept the change. Snapshots are
 exempt from the date check.
 
 ## The builder
@@ -393,7 +393,7 @@ differently now, so it is being re-provisioned:
 ```
 
 Each root is also checked before anything compiles in it. If its packages do not fit together,
-the build stops and names the conflict. To fix that, delete the roots, and the next build makes
+the build stops and shows the conflict. To fix that, delete the roots, and the next build makes
 new ones:
 
 ```sh

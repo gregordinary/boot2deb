@@ -55,7 +55,7 @@ pub struct DataVolume {
     /// between images means the next boot sees an unlabeled foreign disk and
     /// refuses it. That is the safe outcome, but not the intended one.
     pub label: String,
-    /// Filesystem to create on a blank disk, and the type the fstab entry names.
+    /// Filesystem to create on a blank disk, and the type in the fstab entry.
     #[serde(default)]
     pub fstype: VolumeFs,
     /// Absolute path the volume is mounted at. Never `/`.
@@ -83,7 +83,7 @@ pub enum VolumeMatch {
     Device(String),
 }
 
-/// A disk transport, as [`VolumeMatch::Kind`] names it.
+/// A disk transport, as [`VolumeMatch::Kind`] specifies it.
 ///
 /// These name the bus, not the device-node spelling, because the spelling does not
 /// separate the cases that matter. A SATA disk and a USB disk are both `/dev/sd*`.
@@ -161,9 +161,9 @@ impl VolumeFs {
 
 /// Whether first boot can *create* a volume, or only adopt an existing one.
 ///
-/// Neither value permits touching a disk that already holds something. Adopting a
-/// labeled volume and refusing foreign content are unconditional. This only
-/// decides what happens to a disk that is genuinely blank.
+/// Neither value permits touching a disk that already contains something. Adopting a
+/// labeled volume and refusing foreign content are unconditional. This only decides
+/// what happens to a disk that is genuinely blank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CreatePolicy {
@@ -179,10 +179,10 @@ pub enum CreatePolicy {
 impl DataVolume {
     /// Validate one declaration, in isolation.
     ///
-    /// Checks what is knowable without a board. The mount path is absolute and is
-    /// not root. The label is non-empty, fits [`MAX_LABEL_BYTES`], and holds
-    /// nothing that would need quoting in `/etc/fstab` or in the generated
-    /// config's tab-separated lines.
+    /// Checks what is knowable without a board. The mount path is absolute and is not
+    /// root. The label is non-empty, fits [`MAX_LABEL_BYTES`], and contains nothing
+    /// that would need quoting in `/etc/fstab` or in the generated config's
+    /// tab-separated lines.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.mount.starts_with('/') {
             return Err(ConfigError::DataVolumeMount {

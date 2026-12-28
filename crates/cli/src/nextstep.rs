@@ -5,7 +5,7 @@
 //! inputs are the image files themselves and the layout that decided how many there
 //! are. The paths in it are therefore paths that exist, and the destinations match
 //! the layout. A `split`
-//! build names both media, since that layout exists precisely because they are two.
+//! build shows both media, since that layout exists precisely because they are two.
 //!
 //! The device node is a placeholder. Naming a real one would be a command that
 //! overwrites a disk if pasted on the wrong host. The build has no way to know which

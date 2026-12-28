@@ -5,13 +5,13 @@
 //! Reading the documents is the caller's job ([`Side`] is what it hands over), and
 //! deciding what changed is this module's.
 //!
-//! A side can be described by a [`Lock`], by a [`ProvenanceManifest`], or by both.
-//! The two contain overlapping but different facts: a lock has no toolchain, and a
-//! manifest has no patch-series `ref`. So both are normalized into one [`Side`]
-//! first, and a section neither side can answer reports itself
-//! [`Unavailable`](Section::Unavailable) rather than as "nothing changed". The
-//! distinction matters: "the blobs are identical" and "neither document records
-//! blobs" are different answers, and only one of them is evidence.
+//! A side can be described by a [`Lock`], by a [`ProvenanceManifest`], or by both. The
+//! two contain overlapping but different facts: a lock has no toolchain, and a manifest
+//! has no patch-series `ref`. So both are normalized into one [`Side`] first, and a
+//! section neither side can answer reports itself [`Unavailable`](Section::Unavailable)
+//! rather than as "nothing changed". The distinction matters: "the blobs are identical"
+//! and "neither document records blobs" are different results, and only one of them is
+//! evidence.
 //!
 //! Typed rather than a generic TOML-value diff, so a version bump renders as
 //! `linux-image-arm64 7.1.5 -> 7.1.6` and not as two opaque lines.
@@ -32,15 +32,15 @@ use std::collections::BTreeMap;
 /// [`packages`](Self::packages) and [`kconfig`](Self::kconfig), are set by the
 /// caller afterwards, which is what keeps this module pure.
 ///
-/// Every field is optional because every document answers a different subset. A
-/// `None` means "this document does not say", never "there is none". A build with no
-/// rkbin blobs and a document that does not record blobs both arrive here as `None`,
-/// and neither is a change.
+/// Every field is optional because every document supplies a different subset. A `None`
+/// means "this document does not say", never "there is none". A build with no rkbin
+/// blobs and a document that does not record blobs both arrive here as `None`, and
+/// neither is a change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Side {
     /// What to call this side in the report — a recipe name or a file path.
     pub label: String,
-    /// The kernel this build point names.
+    /// The kernel this build point uses.
     pub kernel: Option<KernelFacts>,
     /// The patch axes it pins, at most one per axis (`kernel`, `uboot`).
     pub patches: Vec<PatchAxis>,
@@ -56,21 +56,21 @@ pub struct Side {
     /// sha256. A lock and a provenance manifest both record the full set, so an empty
     /// list from either is evidence that the build pulls none.
     pub extra_debs: Option<Vec<crate::model::ExtraDeb>>,
-    /// The solved package set of its rootfs — read from the manifest the lock or the
-    /// provenance names, which is why the caller fills it.
+    /// The solved package set of its rootfs. The caller fills it, since it is read from
+    /// the manifest that the lock or the provenance refers to.
     pub packages: Option<Vec<Package>>,
     /// Its kernel's merged config fragments — read from the config tree, likewise.
     pub kconfig: Option<FragmentSet>,
     /// What built it. Recorded only by a provenance manifest: a lock describes a
     /// build point, and this is a property of a run.
     pub builder: Option<BuilderFacts>,
-    /// Every file its image's rootfs holds — read from the file manifest a provenance
-    /// manifest names, which is why the caller fills it. A lock describes no image, so
-    /// a side read from one never answers this.
+    /// Every file in its image's rootfs — read from the file manifest that a provenance
+    /// manifest refers to, which is why the caller fills it. A lock describes no image,
+    /// so a side read from one never has this.
     pub files: Option<crate::files::FileManifest>,
 }
 
-/// The kernel a build point names.
+/// The kernel a build point uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelFacts {
     /// Kernel definition id (`rk3588-mainline-7.1`).
@@ -102,7 +102,7 @@ pub struct KernelFacts {
 pub struct PatchAxis {
     /// Which axis (`kernel` or `uboot`) — the two pin independently.
     pub axis: String,
-    /// Series names, in application order.
+    /// The series, in application order.
     pub series: Vec<String>,
     /// The patches-repo ref. Absent from a provenance manifest, which records the
     /// commit alone, so an axis both sides pin compares its ref only where both
@@ -148,7 +148,7 @@ pub struct BlobFacts {
 
 /// What produced a build, as only a provenance manifest records it.
 ///
-/// The section that answers "nothing changed in the config but the output moved". It
+/// The section that explains "nothing changed in the config but the output moved". It
 /// contains the builder that ran, the host it cross-compiled from, and the archive
 /// state the rootfs resolved against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,10 +367,10 @@ impl Side {
 
     /// Normalize a [`ProvenanceManifest`] into a side.
     ///
-    /// Answers one section a lock cannot ([`builder`](Self::builder)), and answers two
-    /// others more thinly. It records the kernel's flavor but not its clone URL, and
-    /// the kernel patch series' commit but not its ref. It records nothing about the
-    /// u-boot patch axis at all. Each of those arrives as `None`, so comparing a
+    /// Fills one section a lock cannot ([`builder`](Self::builder)), and fills two
+    /// others with less detail. It records the kernel's flavor but not its clone URL,
+    /// and the kernel patch series' commit but not its ref. It records nothing about
+    /// the u-boot patch axis at all. Each of those arrives as `None`, so comparing a
     /// manifest against a lock reports them unavailable rather than as a change.
     pub fn from_provenance(label: impl Into<String>, prov: &ProvenanceManifest) -> Self {
         let s = &prov.sources;
@@ -521,7 +521,7 @@ impl Side {
     /// kernel pins no commit, so a lock records no `[kernel]` table at all and two
     /// boards' kernels would compare as absent.
     ///
-    /// Everything else a resolve holds is a *declaration*. The lock's pins are what a
+    /// Everything else in a resolve is a *declaration*. The lock's pins are what a
     /// build used, and those are what the other constructors record.
     ///
     /// Folded onto a lock's side with [`merge`](Self::merge), which keeps the lock's
@@ -544,7 +544,7 @@ impl Side {
 
     /// Fold `other`'s facts into this side wherever this one has none.
     ///
-    /// For the caller that holds both documents for one build. The lock supplies the
+    /// For the caller that has both documents for one build. The lock supplies the
     /// clone URLs, the patches ref, the u-boot patch axis and the package revisions.
     /// The manifest supplies the flavor and the builder. Taking this side's value
     /// wherever it has one makes the merge order the caller's declaration of which
@@ -590,9 +590,9 @@ impl Side {
 
 /// One section's result: either both sides could answer it, or they could not.
 ///
-/// The two are kept apart because "identical" and "not recorded" are different
-/// answers to the same question. Reporting the second as the first would state
-/// evidence that does not exist.
+/// The two are kept apart because "identical" and "not recorded" are different results
+/// for the same question. Reporting the second as the first would state evidence that
+/// does not exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Section<T> {
@@ -601,7 +601,7 @@ pub enum Section<T> {
         /// What is missing, in words, for the report to print in place of a diff.
         why: String,
     },
-    /// Both sides answered. `changes` is empty when they agree.
+    /// Both sides recorded it. `changes` is empty when they agree.
     Compared {
         /// What differs. Empty means the two sides state the same thing.
         changes: T,
@@ -686,7 +686,7 @@ pub struct Report {
     pub extra_debs: Section<Vec<ExtraDebChange>>,
     /// What built each side.
     pub builder: Section<BuilderChanges>,
-    /// The files each image's rootfs holds, path by path. Every difference is reported,
+    /// The files in each image's rootfs, path by path. Every difference is reported,
     /// the per-image password's `/etc/shadow` included, since this compares two images
     /// rather than judging a reproduction.
     pub files: Section<crate::files::FilesDiff>,
@@ -734,7 +734,7 @@ impl IsEmpty for PackageChanges {
     }
 }
 
-/// One package, as a manifest line names it.
+/// One package, as a manifest line gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PackageRef {
     /// Binary package name.
@@ -773,7 +773,7 @@ pub struct KernelChanges {
     pub reference: Option<Change>,
     /// The exact commit.
     pub commit: Option<Change>,
-    /// The package revision, which names the kernel's release and packages.
+    /// The package revision, which is part of the kernel's release and package names.
     pub revision: Option<Change>,
     /// The package a distro-package kernel installs.
     pub package: Option<Change>,
@@ -830,8 +830,8 @@ pub struct PatchAxisChange {
     pub series_removed: Vec<String>,
     /// The patches-repo ref.
     pub reference: Option<Change>,
-    /// The patches-repo commit. A move here is what the per-patch file delta
-    /// resolves into named files.
+    /// The patches-repo commit. A move here is what the per-patch file delta resolves
+    /// into a list of files.
     pub commit: Option<Change>,
 }
 
@@ -850,8 +850,8 @@ pub struct SourceChange {
     pub reference: Option<Change>,
     /// The exact commit.
     pub commit: Option<Change>,
-    /// The package revision, which with the ref names the `u-boot` package's version.
-    /// Compared only where both sides state one.
+    /// The package revision, which with the ref makes up the `u-boot` package's
+    /// version. Compared only where both sides state one.
     pub revision: Option<Change>,
 }
 
@@ -869,9 +869,9 @@ impl IsEmpty for Vec<Change> {
 
 /// How one pre-built `.deb` differs between the two sides.
 ///
-/// Keyed by where the deb comes from, since that is what names it in the config. A deb
-/// one side pulls and the other does not shows its sha256 against a `-`. A vendored file
-/// replaced at the same path, or a URL serving new bytes under the same name, is a
+/// Keyed by where the deb comes from, since that is what identifies it in the config. A
+/// deb one side pulls and the other does not shows its sha256 against a `-`. A vendored
+/// file replaced at the same path, or a URL serving new bytes under the same name, is a
 /// sha256 change on one row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExtraDebChange {
@@ -941,7 +941,7 @@ pub struct ArchiveChange {
 
 /// Compare two build points.
 ///
-/// Every section is answered independently, so a comparison between documents of
+/// Every section is compared independently, so a comparison between documents of
 /// different kinds still reports everything they have in common and marks the rest
 /// unavailable.
 pub fn compare(left: &Side, right: &Side) -> Report {

@@ -1,6 +1,6 @@
-//! Verify a written image file. It re-reads what was written and holds it to the
+//! Verify a written image file. It re-reads what was written and checks it against the
 //! digest computed during the write. It then re-reads the partition table, a GPT or an
-//! MBR, and holds it to the one the source artifact contains.
+//! MBR, and checks it against the one the source artifact contains.
 //!
 //! The two checks catch different faults with the same symptom. One is a truncated
 //! copy, from a filesystem that ran out of space mid-write. The other is a table
@@ -42,7 +42,7 @@ pub struct TableEntry {
     /// The entry's type: a GPT type GUID, lowercase hyphenated, or an MBR type byte as
     /// `0x` and two lowercase hex digits.
     pub part_type: String,
-    /// The PARTUUID, as [`PartUuid`](crate::image::PartUuid) spells it.
+    /// The PARTUUID, as [`PartUuid`](crate::image::PartUuid) writes it.
     pub partuuid: String,
     /// A GPT entry's 64-bit attribute word, or an MBR entry's status byte.
     pub flags: u64,
@@ -280,7 +280,7 @@ mod tests {
     }
 
     /// A target that hands back fewer bytes than were written is a short read,
-    /// named as such — the truncated-copy case.
+    /// reported as such — the truncated-copy case.
     #[test]
     fn a_short_target_is_a_short_read() {
         let tmp = tempfile::tempdir().unwrap();

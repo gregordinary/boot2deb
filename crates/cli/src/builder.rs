@@ -1,7 +1,7 @@
 //! The builder's own identity, and whether it still matches the checkout it is being
 //! run against.
 //!
-//! An image's `[built_with]` provenance names the boot2deb that produced it, and the
+//! An image's `[built_with]` provenance records the boot2deb that produced it, and the
 //! commit there is stamped at *compile* time by this crate's build script. That is
 //! the truthful capture point, because the binary is the builder. An installed
 //! `boot2deb` has no source tree to consult. Reading whatever checkout happened to
@@ -12,7 +12,7 @@
 //! `cargo build`, and the next image is stamped with the commit *before* yours. That
 //! wrong answer first becomes visible in a provenance file written at the end of the
 //! build, after the compiles are already paid for. Worse, an amended commit
-//! leaves the stamp naming an object no branch reaches, so the record points at
+//! leaves the stamp naming an object that is on no branch, so the record points at
 //! nothing anyone else can resolve.
 //!
 //! So the mismatch is detected up front instead, from three cheap `git` reads, and

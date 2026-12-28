@@ -4,15 +4,15 @@
 //!
 //! - A recipe's `.lock`.
 //! - A published `.provenance.toml`.
-//! - The solved package manifest each names.
-//! - The kernel fragments the config tree holds.
+//! - The solved package manifest that each refers to.
+//! - The kernel fragments in the config tree.
 //!
 //! It normalizes each side into a [`boot2deb_core::diff::Side`] and renders the
 //! comparison. All the deciding happens in [`boot2deb_core::diff`]. This module
 //! reads files and prints.
 //!
-//! The one section that reaches outside those documents is the per-patch file delta.
-//! It needs the `patches` repo to resolve a moved commit into named files. It
+//! The one section that uses anything outside those documents is the per-patch file delta.
+//! It needs the `patches` repo to resolve a moved commit into the files that changed. It
 //! degrades to a note rather than failing, since a comparison missing one section is
 //! worth more than no comparison.
 

@@ -9,7 +9,7 @@
 //! - `new-device`: scaffold a new device and recipe from the typed model.
 //! - `update`: resolve upstream refs into the lock.
 //! - `outdated`: survey, read-only, what has moved upstream since.
-//! - `affected`: name the build points a change to the tree reaches, and the validated
+//! - `affected`: list the build points a change to the tree affects, and the validated
 //!   support claims whose inputs have changed since their image was built.
 //! - `verify-patches`, `verify-config`, and `verify-sources`: the patch,
 //!   kernel-config, and source-durability gates.

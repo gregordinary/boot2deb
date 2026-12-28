@@ -24,7 +24,7 @@ it from a checkout instead, prefix each command with `cargo run -p boot2deb-cli 
 
 ## The config root
 
-`--root <dir>` names the directory that contains the config tree. The default is the current
+`--root <dir>` is the directory that contains the config tree. The default is the current
 directory, so run boot2deb from inside `boot2deb/` or pass the flag. These paths follow the
 config root:
 
@@ -334,7 +334,7 @@ here.
 | `image` | The disk image |
 
 A stage uses the files that earlier stages wrote. If one of those is missing, changed or built
-from another version of the lock, the error names the stage to run. A stage that the recipe
+from another version of the lock, the error says which stage to run. A stage that the recipe
 does not have is also an error.
 
 `--stage dtb` takes seconds, which suits work on a device tree. It takes longer if the work
@@ -564,7 +564,7 @@ boot2deb verify-packages turing-rk1/forky
 `verify-packages` checks the recipe's packages against the archives that a build would use. It
 downloads only their package lists. It checks two things:
 
-1. Every package that the recipe names is in an archive.
+1. Every package that the recipe lists is in an archive.
 2. Every dependency can be satisfied, with no conflict between packages.
 
 The second check runs only if the first one passes.
@@ -829,7 +829,7 @@ It checks these pins:
 | Pin | Where it looks |
 | --- | --- |
 | Git sources and Raspberry Pi firmware | The repository's tags and branches |
-| Rockchip firmware files | The directory of the firmware repository that the SoC layer names |
+| Rockchip firmware files | The directory of the firmware repository that the SoC layer specifies |
 | A package fetched by URL | The directory that the URL is in |
 | The .NET SDK | Microsoft's list of releases |
 
@@ -842,9 +842,9 @@ candidate, or a Linux-libre kernel with an ordinary one.
 
 `outdated` exits with status 0 even if pins are behind. To move the kernel, use
 `update --kernel-ref`. To move a firmware file, a package or an SDK, change the config that
-names it and then run `update`.
+sets it and then run `update`.
 
-## What a change reaches
+## What a change affects
 
 `affected` shows which builds a change to the config tree affects:
 
@@ -903,10 +903,10 @@ why-rebuild turing-rk1/forky (work build/turing-rk1/forky)
   uboot              reuse
 ```
 
-Each line has two answers:
+Each line says two things:
 
 - `reuse` or `rebuild` says whether the source tree can be used as it is. For `rebuild`, it
-  names the input that changed.
+  shows the input that changed.
 - `artifact cache hit` says that the compiled packages are in the [cache](#caches). The build
   does not compile them, even if the source tree has changed.
 
@@ -947,7 +947,7 @@ archive. The next build creates a new one.
 `clean` only removes a directory that `build` created. `--force` turns that check off.
 
 > [!CAUTION]
-> With `--force`, `clean` removes whatever directory `--work-dir` names. Check the path with
+> With `--force`, `clean` removes whatever directory `--work-dir` points to. Check the path with
 > `--dry-run` first.
 
 ### Sweeping the shared caches

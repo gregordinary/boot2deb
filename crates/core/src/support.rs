@@ -77,7 +77,7 @@ pub struct MatrixRow {
 /// the human-legible release it came from, and the exact commit under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchesCell {
-    /// Series names selecting the series, in apply order (comma-joined for display).
+    /// The selected series, in apply order (comma-joined for display).
     pub series: Vec<String>,
     /// The release tag or branch the pin was taken at.
     pub reference: String,
@@ -454,8 +454,8 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
 /// of them retires the evidence. The claim would otherwise transfer, silently, to a
 /// combination nobody booted.
 ///
-/// `update` holds both locks, which makes it the one place the drift can be caught as
-/// it is introduced rather than audited for later.
+/// `update` has both locks, which makes it the one place the drift can be caught as it
+/// is introduced rather than audited for later.
 ///
 /// An axis absent from one lock and present in the other is a change. Gaining or
 /// losing a patch series or a bootloader is exactly the kind of move that invalidates

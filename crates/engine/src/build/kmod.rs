@@ -1,6 +1,6 @@
 //! Out-of-tree kernel-module build stage.
 //!
-//! For each kmod the board named, this stage:
+//! For each kmod the board lists, this stage:
 //!
 //! - Fetches the pinned driver repo.
 //! - Applies its own quilt, plus any boot2deb-authored compat patches.
@@ -162,7 +162,7 @@ pub fn build_kmods(
 /// A struct because the three are one thing — "the driver this iteration builds" — and
 /// every signature in the stage folds all three. Splitting them across positional
 /// arguments would let a call site pass one kmod's patches with another's pin, which is
-/// a cache key that names a tree nobody built.
+/// a cache key for a tree nobody built.
 #[derive(Clone, Copy)]
 struct KmodTarget<'a> {
     /// The resolved `kmods/<name>.toml`: repo, subdir, modules, make args, firmware.
@@ -434,7 +434,7 @@ fn git_apply(tree: &Path, patch: &Path, step: &Step) -> Result<(), EngineError> 
 }
 
 /// The context every `make M=` invocation for one kmod shares: which kernel tree to build
-/// against, which subdir of the fetched driver tree holds the module sources, and the
+/// against, which subdir of the fetched driver tree contains the module sources, and the
 /// descriptors that shape the command line and its environment. Held together because the
 /// compile and the install are one `make` conversation against a single kernel tree —
 /// splitting the kernel tree from the subdir it is invoked over would let them disagree.
@@ -533,7 +533,7 @@ fn compile_module(mk: &ModuleMake, epoch: Option<u64>) -> Result<(), EngineError
 /// runs the real one on the installed kernel); `INSTALL_MOD_STRIP=1` strips debug info.
 /// Then prunes everything under `lib/modules/<kver>/` except `updates/` (the stray
 /// `modules.order`/`modules.builtin` the install writes would shadow the kernel deb's),
-/// and, when the device names a module set, verifies each is present and drops extras.
+/// and, when the device lists a module set, verifies each is present and drops extras.
 fn install_modules(mk: &ModuleMake, kver: &str, pkg_stage: &Path) -> Result<(), EngineError> {
     std::fs::create_dir_all(pkg_stage).map_err(|s| EngineError::io(pkg_stage, s))?;
     let mut argv = vec![
@@ -580,8 +580,8 @@ fn install_modules(mk: &ModuleMake, kver: &str, pkg_stage: &Path) -> Result<(), 
     prune_and_verify_modules(&updates, mk.k, mk.step)
 }
 
-/// When the device names a `modules` set, verify each named `.ko` was built and remove
-/// any the build produced that are not named (so the deb ships exactly the intended set,
+/// When the device lists a `modules` set, verify each listed `.ko` was built and remove
+/// any the build produced that are not listed (so the deb ships exactly the intended set,
 /// e.g. Wi-Fi without a Bluetooth helper that is out of scope). An empty set ships all.
 ///
 /// `modules_install` preserves each module's build-relative subdirectory, so a module
@@ -984,7 +984,7 @@ pub fn firmware_output_manifest(
     b.manifest()
 }
 
-/// The kernel release the built tree names (`7.1.3-1-arm64`) — the module's vermagic and
+/// The kernel release the built tree states (`7.1.3-1-arm64`) — the module's vermagic and
 /// the deb's package name and `Depends:` all key on it, read from the one tree the module
 /// is built against so they cannot drift.
 fn kernel_release(ktree: &Path) -> Result<String, EngineError> {

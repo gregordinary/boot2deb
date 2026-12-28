@@ -7,19 +7,19 @@
 //! - It asserts (panics) on an entry size other than 128.
 //! - It accepts either header when the other is damaged.
 //!
-//! This reader holds a table to everything the specification lets a reader check, and
-//! turns every failure into a sentence:
+//! This reader checks a table against everything the specification lets a reader check,
+//! and turns every failure into a sentence:
 //!
 //! - Each header has the signature, a header size between 92 and 512, and a matching
-//!   header CRC32. Its entries are 128 bytes, their count is bounded, and it names the LBA
-//!   it was read from as its own.
+//!   header CRC32. Its entries are 128 bytes, their count is bounded, and it gives the
+//!   LBA it was read from as its own.
 //! - The entry array lies inside the image and matches the header's array CRC32.
 //! - Each used entry starts no later than it ends, and lies inside the usable range.
 //! - The backup header sits on the image's last LBA, points back at the primary, and
 //!   describes the same disk and the same entries.
 //!
-//! Every offset is computed with checked arithmetic and held to the image's length before
-//! anything is read at it. The largest read is one entry array, of at most
+//! Every offset is computed with checked arithmetic and checked against the image's
+//! length before anything is read at it. The largest read is one entry array, of at most
 //! [`MAX_ENTRIES`] entries. A header that lies about its array cannot make the reader
 //! allocate more than that.
 
@@ -44,7 +44,7 @@ pub(crate) const MAX_ENTRIES: u32 = 1024;
 /// One validated GPT header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
-    /// The LBA the header names as its own, which is the LBA it was read from.
+    /// The LBA the header gives as its own, which is the LBA it was read from.
     pub(crate) current_lba: u64,
     /// The LBA of the other copy.
     pub(crate) other_lba: u64,
@@ -56,7 +56,7 @@ pub(crate) struct Header {
     pub(crate) disk_guid: Uuid,
     /// The LBA the entry array starts at.
     pub(crate) entries_lba: u64,
-    /// How many entries the array holds, used or not.
+    /// How many entries the array has, used or not.
     pub(crate) entry_count: u32,
     /// The CRC32 of the entry array.
     pub(crate) entries_crc: u32,

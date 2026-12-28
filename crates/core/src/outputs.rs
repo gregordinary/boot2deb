@@ -11,13 +11,13 @@
 //!   ([`per_image`](Output::per_image)) is compared through the two images instead
 //!   ([`ImageComparison`]). Their file manifests ([`crate::files`]) must agree, and the
 //!   disk around the rootfs must agree too. The password's own file
-//!   ([`PER_IMAGE_PATHS`](crate::files::PER_IMAGE_PATHS)) is held to what the two
+//!   ([`PER_IMAGE_PATHS`](crate::files::PER_IMAGE_PATHS)) is checked against what the two
 //!   builds' passwords allow ([`ShadowRule`]). A generated password is drawn per image, so
 //!   its content is set aside. A supplied hash is the same in both, so it is compared.
 //!
-//! [`CommittedOutputs`] is the same comparison held to a record committed beside a lock,
-//! `recipes/<recipe>.outputs`. It names the bytes a validated pin was flashed from, so a
-//! later build of that lock can prove it made the same image.
+//! [`CommittedOutputs`] is the same comparison, made against a record committed beside a
+//! lock, `recipes/<recipe>.outputs`. It records the digests of what a validated pin was
+//! flashed from. A later build of that lock can therefore prove it made the same image.
 
 use crate::files::FilesDiff;
 use serde::{Deserialize, Serialize};
@@ -169,7 +169,7 @@ pub struct Reproduction {
     /// One verdict per output the original recorded, in the original's order.
     pub outputs: Vec<OutputVerdict>,
     /// Outputs the reproduction wrote that the original did not record. They are not a
-    /// failure, since a record is judged on what it claims, but they are named so an
+    /// failure, since a record is judged on what it claims, but they are listed so an
     /// added artifact is not silent.
     pub unrecorded: Vec<String>,
     /// The per-image paths whose difference the image comparison set aside, when it ran.
@@ -275,8 +275,8 @@ const OUTPUTS_BANNER: &str = "\
 /// The committed record of what a build of one lock wrote: `recipes/<recipe>.outputs`,
 /// beside the lock, which `build --save-outputs` writes and `verify-image` checks.
 ///
-/// Keyed by build-host architecture, as the provenance manifest's `host_arch` names it.
-/// A cross build and a native build use different compilers, so a record from one host
+/// Keyed by build-host architecture, as in the provenance manifest's `host_arch`. A
+/// cross build and a native build use different compilers, so a record from one host
 /// says nothing about the other's bytes. Recording one host leaves the others' entries
 /// as they were.
 ///
@@ -295,7 +295,7 @@ pub struct CommittedOutputs {
 }
 
 /// One output in a [`CommittedOutputs`] record: an [`Output`] without the per-image flag,
-/// which is false for every output the record holds.
+/// which is false for every output in the record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommittedOutput {
@@ -317,7 +317,7 @@ impl CommittedOutputs {
     /// # Errors
     ///
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a record.
-    /// `path` names the file in that error and is not read from.
+    /// `path` is the file to report in that error, and is not read from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
         toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
             path: path.to_string(),
@@ -359,8 +359,8 @@ impl CommittedOutputs {
         self.hosts.insert(host_arch.to_string(), rows);
     }
 
-    /// Hold a build's outputs to `host_arch`'s entry, output by output, as [`judge`]
-    /// holds a reproduction to its original.
+    /// Check a build's outputs against `host_arch`'s entry, output by output, as
+    /// [`judge`] checks a reproduction against its original.
     ///
     /// `None` when the record has no entry for `host_arch`: a record from one host says
     /// nothing about another's bytes. The build's per-image outputs and disk images are

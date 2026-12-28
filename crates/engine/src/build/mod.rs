@@ -134,10 +134,11 @@ pub struct BuildEnv {
 /// ([`build_sandbox_dir`](crate::sandbox::build_sandbox_dir)), which is the identity of
 /// the base. Its digest covers the archive, the base package set and the base recipe
 /// version, and its prefix contains the arch and suite. Deriving the signature input from
-/// the function that *names the directory* is what keeps the two from disagreeing. A
-/// build keyed on one claim while compiling in a differently-provisioned tree is exactly
-/// the failure that digest exists to prevent. A package added to or removed from the base
-/// changes what `./configure` detects, so it has to change the key as well as the path.
+/// the function that *chooses the directory name* is what keeps the two from
+/// disagreeing. A build keyed on one claim while compiling in a differently-provisioned
+/// tree is exactly the failure that digest exists to prevent. A package added to or
+/// removed from the base changes what `./configure` detects, so it has to change the
+/// key as well as the path.
 ///
 /// The interpreter segment follows where the host cannot execute the target's binaries,
 /// because it then runs every compiler invocation. A build that runs them directly folds
@@ -174,10 +175,10 @@ pub fn sandbox_identity(
 /// [`SandboxRole::Cross`]), for the reason the other two identities are their trees'
 /// names. The compiler that produces the kernel, u-boot and module bytes *is* a package
 /// of that root. What the root resolved to therefore shapes the output. Deriving the
-/// key from the function that names the directory is what stops a claim and a tree
+/// key from the function that chooses the directory name is what stops a claim and a tree
 /// from disagreeing.
 ///
-/// `target` reaches the name through the toolchain package
+/// `target` is part of the name through the toolchain package
 /// (`crossbuild-essential-<target>`), so two targets never share a key any more than
 /// they share a root.
 ///
@@ -218,9 +219,9 @@ fn root_identity(dir: PathBuf) -> String {
 /// ([`packaging_root_dir`](crate::sandbox::packaging_root_dir)), which is the identity
 /// of the base. Its digest already covers the archive, the package set and the recipe
 /// version, and its prefix contains the arch and suite. Deriving the signature input from
-/// the same function that names the directory is what keeps the two from disagreeing.
-/// A claim keyed on one while the tree is provisioned under the other is exactly the
-/// failure the tree name's own digest exists to prevent.
+/// the same function that chooses the directory name is what keeps the two from
+/// disagreeing. A claim keyed on one while the tree is provisioned under the other is
+/// exactly the failure the tree name's own digest exists to prevent.
 ///
 /// No interpreter segment, unlike [`sandbox_identity`]. The packaging root is host-arch,
 /// so `qemu-user` is never in the path.
@@ -256,7 +257,7 @@ impl BuildEnv {
 /// pin — and the CLI schedules the compile nodes from the *resolved build*, which
 /// agrees. So a stage reaching here with no pin means the lock and the config have
 /// drifted apart (a lock written before the kernel's flavor changed), and re-running
-/// `update` is the fix. These accessors are where that mismatch is named, once,
+/// `update` is the fix. These accessors are where that mismatch is reported, once,
 /// instead of every field access having to cope with an absence that should not
 /// happen.
 pub(crate) fn kernel_pin(lock: &Lock) -> Result<&boot2deb_core::lock::KernelPin, EngineError> {
@@ -324,7 +325,7 @@ pub(crate) fn run_in_root(
 ///
 /// stdout and stderr are read on separate threads, so a chatty stage cannot
 /// deadlock on a full pipe. The sink is only touched on the calling thread, so it
-/// need not be `Send`. `tool` names the program for errors (`make`, `git`), and
+/// need not be `Send`. `tool` is the program's name for errors (`make`, `git`), and
 /// `context` describes the invocation.
 ///
 /// This is the single host-side command choke point. What still comes through it is
@@ -792,7 +793,7 @@ pub(crate) fn reject_optionlike(what: &'static str, value: &str) -> Result<(), E
 /// read as something other than a target: a leading `-` is parsed as an option,
 /// and an embedded `=` is a variable assignment (`CC=<cmd>` injects an arbitrary
 /// tool). Legitimate defconfig targets are bare identifiers, so both shapes are
-/// refused before the value reaches `make`; call sites additionally pass the target
+/// refused before the value is passed to `make`; call sites additionally pass the target
 /// after `--` so make cannot reinterpret it. Pure, so it is unit-testable.
 pub(crate) fn reject_unsafe_make_target(
     what: &'static str,
@@ -917,7 +918,7 @@ pub(crate) struct ClonePinned<'a> {
     /// Label for a [`EngineError::CommitMismatch`] (e.g. `"kernel"`, `"u-boot"`,
     /// `"ffmpeg base"`).
     pub what: &'a str,
-    /// The patch series to apply on top, or `None` when the resolved kernel names no
+    /// The patch series to apply on top, or `None` when the resolved kernel lists no
     /// patch series. The tree is then compiled exactly as cloned.
     pub patches: Option<PatchSource<'a>>,
     /// Which per-tree series to apply.
@@ -966,7 +967,7 @@ pub struct PatchSource<'a> {
 /// On **any** failure the partial `tree` is removed, so a resume's `tree.exists()`
 /// check never trusts a half-cloned or half-patched tree. This is the one
 /// place the patches pin is enforced: a drifted `patches` checkout would silently
-/// apply a different series than the lock names.
+/// apply a different series than the lock pins.
 pub(crate) fn clone_pinned(spec: &ClonePinned, step: &Step) -> Result<usize, EngineError> {
     let result = clone_pinned_inner(spec, step);
     if result.is_err() {
@@ -1025,7 +1026,7 @@ pub(crate) struct ApplyScope<'a> {
     /// The source tree to apply the series onto, in place. The caller has already
     /// checked it out at the locked commit and must have it clean.
     pub tree: &'a Path,
-    /// The series to apply, or `None` when the build's kernel names no patch series.
+    /// The series to apply, or `None` when the build's kernel lists no patch series.
     pub patches: Option<PatchSource<'a>>,
     /// Which per-tree series to apply.
     pub scope: PatchScope,
@@ -1043,7 +1044,7 @@ pub(crate) struct ApplyScope<'a> {
 /// already-checked-out `tree` in place — leaving the fully-patched source the build
 /// compiles. Returns the number of patches applied.
 ///
-/// A build whose kernel names no patch series (`spec.patches` is `None`) applies
+/// A build whose kernel lists no patch series (`spec.patches` is `None`) applies
 /// nothing and reads no `patches` checkout: it returns `0` before any pin check, so a
 /// fully-upstream board builds with the `patches` repo absent entirely.
 ///
@@ -1103,7 +1104,7 @@ pub(crate) fn apply_series_scope(spec: &ApplyScope, step: &Step) -> Result<usize
 
 /// Enforce the patches-checkout pin: its HEAD must equal the lock's
 /// `patches.commit` and its worktree must be clean, so the series read from it is
-/// exactly the one the lock names. `dev` (an explicit `--patches-path` override for
+/// exactly the one the lock pins. `dev` (an explicit `--patches-path` override for
 /// co-developing the patch series) downgrades a mismatch to a loud warning instead
 /// of an error, so a patch author can build against a working checkout.
 fn verify_patches_pin(
@@ -1159,7 +1160,7 @@ pub(crate) fn role_path(restored: &[(String, PathBuf)], role: &str) -> Option<Pa
 }
 
 /// Tier-2 early exit shared by the compile stages: restore `node`'s stored
-/// outputs into `out_dir` when the store holds signature `sig` with **every**
+/// outputs into `out_dir` when the store has signature `sig` with **every**
 /// role in `roles`, returning the restored paths in `roles` order. A miss, a
 /// partial entry (any role absent), or a disabled store (`None`) returns `None`
 /// — the caller then builds and stores.
@@ -1441,7 +1442,7 @@ fn stage_artifact(out_dir: &Path, src: &Path) -> Result<PathBuf, EngineError> {
 ///
 /// The published name is separate from the source's because the two answer different
 /// questions: a build tree names a file for what it *is* (`idbloader.img`), while the
-/// output dir names it for the build point it belongs to
+/// output dir calls it by the build point it belongs to
 /// ([`BuildPoint::artifact_stem`](boot2deb_core::buildpoint::BuildPoint::artifact_stem)),
 /// so several recipes can share one `--out-dir` without overwriting each other. The
 /// same split lets the artifact cache store one copy under the canonical name and
@@ -1573,7 +1574,7 @@ pub(crate) fn archive_deb(
 ///
 /// The umask is the one build-host setting no environment variable covers. It is a
 /// process attribute, so it passes through `base_env(false)`, through the cage, and
-/// into every `mkdir` a build makes. Left inherited it reaches the image.
+/// into every `mkdir` a build makes. Left inherited it affects the image.
 ///
 /// `mkdir -p` asks for `0777`, so a `002` umask (the Ubuntu/Pop!_OS default) creates
 /// `0775` directories. That is how a `make install` staging tree comes to ship
@@ -2382,7 +2383,7 @@ mod tests {
         verify_patches_pin(repo, &newer_head, true, &step).unwrap();
     }
 
-    /// `git init` + one commit of whatever `dir` already holds, returning its HEAD.
+    /// `git init` + one commit of whatever `dir` already contains, returning its HEAD.
     fn commit_all(dir: &Path) -> String {
         let git = |args: &[&str]| {
             assert!(
@@ -2602,7 +2603,7 @@ mod tests {
     /// The property that matters is the coupling, not the string: asserting a literal
     /// would pass just as well if the two functions computed it independently, which is
     /// the failure mode. So each is compared against the directory function it must
-    /// track — including the base package set, which reaches the digest and which
+    /// track — including the base package set, which affects the digest and which
     /// nothing else in either signature covers.
     #[test]
     fn each_identity_is_the_name_of_the_tree_it_describes() {

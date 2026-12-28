@@ -1,10 +1,10 @@
 //! Source-pin durability *form* — the offline classification of a git
 //! source pin from the lock's `(reference, commit)` alone.
 //!
-//! Pure: no network. A pin is re-fetchable from its URL only if the remote still
-//! holds the commit. The lock records both the `reference` a pin resolved from and
-//! the exact `commit`. Comparing them tells the pin's *form*, a named ref (tag or
-//! branch) against a bare commit.
+//! Pure: no network. A pin is re-fetchable from its URL only if the remote still has
+//! the commit. The lock records both the `reference` a pin resolved from and the exact
+//! `commit`. Comparing them tells the pin's *form*, a named ref (tag or branch) against
+//! a bare commit.
 //!
 //! That form is the offline half of durability. A bare-commit pin is undurable by
 //! construction, since nothing but the commit anchors it. A named ref is durable
@@ -23,20 +23,20 @@ pub enum PinForm {
     /// shallow-fetchable forever). An ephemeral branch tip is not. Which one it is
     /// needs the network probe (`verify-sources`).
     NamedRef,
-    /// Pinned by the bare commit — `reference` is the 40-hex commit itself, so no
-    /// tag or branch anchors it. Undurable: re-fetchable only while some ref still
-    /// reaches the commit, and unfetchable at all when it exists only in a local
-    /// checkout (the mpp anti-pattern). This is the form the durable-base
-    /// pattern exists to avoid.
+    /// Pinned by the bare commit — `reference` is the 40-hex commit itself, so no tag
+    /// or branch anchors it. Undurable: re-fetchable only while the commit is still in
+    /// some ref's history, and unfetchable at all when it exists only in a local
+    /// checkout (the mpp anti-pattern). This is the form the durable-base pattern
+    /// exists to avoid.
     BareCommit,
 }
 
 impl PinForm {
-    /// Classify a pin from its lock `reference` and exact `commit`. A pin
-    /// whose `reference` is the full commit sha is a [`BareCommit`](PinForm::BareCommit).
+    /// Classify a pin from its lock `reference` and exact `commit`. A pin whose
+    /// `reference` is the full commit sha is a [`BareCommit`](PinForm::BareCommit).
     /// Anything else resolved from a tag or branch, so it is a
     /// [`NamedRef`](PinForm::NamedRef). Pins are stored canonically lowercase
-    /// ([`normalize_ref`]), so within a lock `reference == commit` holds byte-for-byte
+    /// ([`normalize_ref`]), so within a lock `reference == commit` is true byte-for-byte
     /// for a bare-commit pin.
     pub fn classify(reference: &str, commit: &str) -> PinForm {
         if reference == commit && is_full_sha(reference) {
@@ -94,8 +94,8 @@ fn is_lower_hex(s: &str) -> bool {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Canonicalize a git reference for a pin. A full 40-hex sha is lowercased to git's
-/// own output form, so a later byte-for-byte `HEAD == pinned` check holds. A tag or
+/// Canonicalize a git reference for a pin. A full 40-hex sha is lowercased to git's own
+/// output form, so a later byte-for-byte `HEAD == pinned` check succeeds. A tag or
 /// branch name is returned unchanged.
 ///
 /// Applied where a user-supplied ref is ingested into a pin, so a lock only ever

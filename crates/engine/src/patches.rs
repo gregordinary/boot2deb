@@ -1,5 +1,5 @@
 //! The verify-applies gate: dry-run an ordered patch series against a source tree
-//! with `git am --3way`. When a patch does not apply, the gate names it and the
+//! with `git am --3way`. When a patch does not apply, the gate reports it and the
 //! target. Patches are never fuzzed in. The series' ranges are the declared intent,
 //! and this is the enforcement.
 //!

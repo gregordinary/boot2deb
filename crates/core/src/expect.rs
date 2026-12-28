@@ -26,12 +26,12 @@
 //! the build (see the rootfs stage). A layer restating the pinned kernel would
 //! drift from the lock that pins it.
 //!
-//! `single-kernel` and `unique-partuuid` take no argument at all and are not
-//! properties of any layer. The first states that the image contains one kernel.
-//! That is true of every image this builder produces, and is a claim only the build
-//! is in a position to make. The second states that every PARTUUID the running
-//! system mounts by names one attached partition. It holds until a second disk
-//! written from the same image is attached.
+//! `single-kernel` and `unique-partuuid` take no argument at all and are not properties
+//! of any layer. The first states that the image contains one kernel. That is true of
+//! every image this builder produces, and is a claim only the build is in a position to
+//! make. The second states that every PARTUUID the running system mounts by belongs to
+//! one attached partition. That is true until a second disk written from the same image
+//! is attached.
 //!
 //! `initramfs-module` is derived, one line per name, from the resolved
 //! [`initramfs_modules`](crate::model::ResolvedImage::initramfs_modules). The list
@@ -93,9 +93,9 @@ pub enum Expectation {
     /// point, [`ESP_MOUNT_POINT`](crate::model::ESP_MOUNT_POINT). `*` globs as in
     /// [`File`](Self::File).
     ///
-    /// The partition holds what the firmware reads before Linux exists: the loader and
-    /// the DTB. A file missing there is a board that does not boot, or one that boots on
-    /// the firmware's own device tree without saying so.
+    /// The partition contains what the firmware reads before Linux exists: the loader
+    /// and the DTB. A file missing there is a board that does not boot, or one that
+    /// boots on the firmware's own device tree without saying so.
     EspFile {
         /// Path from the partition's root, `*` allowed.
         path: String,
@@ -437,12 +437,12 @@ impl ExpectScope {
 /// One layer's expectations, resolved: the scope, the layer's name, and its
 /// checks in authored order.
 ///
-/// Groups are kept per layer rather than flattened, because the layer is the
-/// unit of authorship and of the generated file. A failing check names the
-/// layer that expected it, which is where the fix (or the stale expectation)
-/// lives. Identical checks declared by two layers run twice by design. Each
-/// layer's file states that layer's contract, and de-duplicating across files
-/// would make one layer's edit silently change another's.
+/// Groups are kept per layer rather than flattened, because the layer is the unit of
+/// authorship and of the generated file. A failing check reports the layer that
+/// expected it, which is where the fix (or the stale expectation) lives. Identical
+/// checks declared by two layers run twice by design. Each layer's file states that
+/// layer's contract, and de-duplicating across files would make one layer's edit
+/// silently change another's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExpectationGroup {
     /// The declaring layer kind.

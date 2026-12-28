@@ -1,6 +1,6 @@
 # Data volumes
 
-A data volume is a second disk that holds your data and nothing else. The operating system
+A data volume is a second disk for your data and nothing else. The operating system
 isn't on it, so you can reflash the board and keep your files. The new image finds the disk by
 its label and mounts it again.
 

@@ -13,9 +13,9 @@
 //! everything ahead of it.
 //!
 //! The table is read by this crate's strict readers (the `gptread` and `mbr` modules).
-//! Every partition extent is held to the image's length with checked arithmetic before
-//! anything is read inside it. The filesystems are read by ferrosys, the library that wrote
-//! them, each held to its partition's extent. A corrupt or truncated
+//! Every partition extent is checked against the image's length with checked arithmetic
+//! before anything is read inside it. The filesystems are read by ferrosys, the library
+//! that wrote them, each limited to its partition's extent. A corrupt or truncated
 //! artifact is an error that says what is wrong with it. It is never an allocation the
 //! size of a field's claim.
 //!
@@ -57,14 +57,14 @@ const MBR_ACTIVE: u64 = 0x80;
 /// A finished image, readable by offset.
 ///
 /// A raw `.img` is read where it is. A `.img.xz` or `.img.gz` cannot seek, so it is
-/// decompressed into a sparse temporary file in the scratch directory the caller names.
+/// decompressed into a sparse temporary file in the caller's scratch directory.
 /// The file has no name there, so the kernel frees its space when this is dropped and
 /// also when the process is killed. It stays proportional to the image's data rather
 /// than its length.
 pub struct RawImage {
     /// The open image bytes: the artifact itself, or the decompressed temporary file.
     file: File,
-    /// The image's length in bytes, which every read is held to.
+    /// The image's length in bytes, which every read is checked against.
     len: u64,
     /// The artifact this was opened from, for messages.
     artifact: PathBuf,
@@ -223,7 +223,7 @@ impl std::fmt::Display for PartType {
     }
 }
 
-/// One partition, its extent resolved and held to the image.
+/// One partition, its extent resolved and checked against the image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
     /// The entry's index (1-based).
@@ -242,7 +242,7 @@ pub struct Partition {
     /// U-Boot's `bootflow scan` narrows to the partitions marked with it as soon as any
     /// partition on the medium is. It scans partition 1 alone when none is, and
     /// partition 1 is the seed. An unmarked boot partition is therefore a board that
-    /// reaches its prompt and finds nothing to boot, which no filesystem-level check can
+    /// gets to its prompt and finds nothing to boot, which no filesystem-level check can
     /// see.
     pub bootable: bool,
 }
@@ -272,7 +272,7 @@ pub fn read_table(image: &RawImage) -> Result<DiskTable, EngineError> {
 }
 
 impl DiskTable {
-    /// The partition whose PARTUUID is `id`, its extent held to `image`.
+    /// The partition whose PARTUUID is `id`, its extent checked against `image`.
     ///
     /// # Errors
     ///
@@ -350,7 +350,7 @@ impl Superblock {
 
 /// Open the ext4 filesystem in `part`, where it sits in the image.
 ///
-/// The reader is ferrosys's, the library that wrote the filesystem. It is held to the
+/// The reader is ferrosys's, the library that wrote the filesystem. It is limited to the
 /// partition's extent as well as its start, so it reads what a kernel mounting the
 /// partition reads. A read past the partition's end fails, as one past the image's end
 /// does, rather than taking bytes from whatever follows.
@@ -387,7 +387,7 @@ pub fn superblock(image: &RawImage, part: &Partition) -> Result<Superblock, Engi
     })
 }
 
-/// What an image's boot volume holds, read back from the artifact.
+/// What an image's boot volume contains, read back from the artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeReport {
     /// Which volume it is.
@@ -553,7 +553,7 @@ mod tests {
         assert!(sb.free_blocks > 0 && sb.free_blocks < sb.blocks);
     }
 
-    /// The type GUIDs are the specification's, spelled the way the table reader
+    /// The type GUIDs are the specification's, written the way the table reader
     /// renders them.
     #[test]
     fn the_type_guids_are_the_specifications() {
@@ -675,7 +675,7 @@ mod tests {
     }
 
     /// An MBR entry reads back with its type byte, its active status as the bootable
-    /// flag, and the PARTUUID the kernel derives, and its type answers the Linux check.
+    /// flag, and the PARTUUID the kernel derives, and its type passes the Linux check.
     #[test]
     fn an_mbr_entry_reads_back_by_its_partuuid() {
         let dir = tempfile::tempdir().unwrap();

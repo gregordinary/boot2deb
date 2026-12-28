@@ -52,6 +52,20 @@ as coined.
 | lever, levers | optimization, option | |
 | knob, knobs | option, setting | |
 | load-bearing | required | |
+| answers, answered | returns, reports, gives | answers a question, answered questions |
+| /\b(?:it\|that\|layer\|lock\|pin) names\b\|\bnames(?= (?:the\|a\|an\|its\|it\|no\|one\|each\|every\|what\|which\|code)\b)/ | lists, gives, says which | |
+| /\bnamed(?= (?:file\|files\|tree\|them\|it\|by)\b)/ | listed, given, selected | |
+| holds, held to | contains, keeps, is checked against | |
+| reaches | can access, connects to | |
+| spells, spelled | is written as | |
+| sets out | explains, describes | |
+| admits, admitted | allows, accepts | |
+| in view, in reach | visible, accessible | |
+
+A cell between slashes is a regular expression, for a word that is a house word only in one
+use. `names` is one as a verb ("the lock names a commit") and not as a plural noun
+("package names"). `named` is one for a thing that the text selects ("the named file"), and
+not in "a file named `x`" or "a named ref".
 
 The list is never exhaustive. A word missing from it is not thereby approved, because
 Rule 2's test decides: would a developer who has read Debian's and the kernel's

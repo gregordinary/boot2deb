@@ -1,15 +1,15 @@
 //! Source-pin durability probe — a read-only network classification of
 //! whether a locked git pin is still re-fetchable from its *configured* URL.
 //!
-//! A commit is only re-fetchable if the remote still holds it. This probe
-//! answers, per pin, one of `durable | ephemeral | ORPHANED | skipped`:
+//! A commit is only re-fetchable if the remote still has it. This probe
+//! reports, per pin, one of `durable | ephemeral | ORPHANED | skipped`:
 //!
 //! - **`durable`** — the commit is a tag target on the remote (immutable,
 //!   shallow-fetchable forever). The target for every shipped pin.
 //! - **`ephemeral`** — the commit is fetchable now but not tag-anchored: a current
 //!   branch tip, or a past commit still reachable via history. A force-push, rebase
 //!   or delete can orphan it, so pin a tag for durability.
-//! - **`ORPHANED`** — no tag and no branch reaches the commit. It might exist only in
+//! - **`ORPHANED`** — no tag and no branch contains the commit. It might exist only in
 //!   a local checkout (the mpp anti-pattern), and is not re-fetchable from the URL.
 //! - **`skipped`** — the probe could not complete: a network error, or the bounded
 //!   ancestry check timed out on a huge-history repo (the FFmpeg base). Reported,
@@ -44,7 +44,7 @@ pub enum Durability {
     /// The commit is fetchable now but not tag-anchored (a branch tip, or a past
     /// commit still reachable via history) — a move upstream can orphan it.
     Ephemeral(String),
-    /// No tag and no branch reaches the commit, which might exist only in a local
+    /// No tag and no branch contains the commit, which might exist only in a local
     /// checkout. Not re-fetchable from the configured URL.
     Orphaned(String),
     /// The probe could not complete (network error, or the ancestry check exceeded
@@ -104,7 +104,7 @@ impl LsRef {
 }
 
 /// The ref-only verdict from the ls-remote advertisement, before any ancestry
-/// check. `NotAdvertised` records whether the pin's own `reference` still names a
+/// check. `NotAdvertised` records whether the pin's own `reference` is still a
 /// branch, which decides orphaned-vs-historical once ancestry is (or is not) shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefVerdict {
@@ -113,10 +113,10 @@ pub enum RefVerdict {
     /// The commit is the current tip of a branch — ephemeral.
     BranchTip(String),
     /// The commit is advertised by no tag and no current tip. `ref_branch` is the
-    /// still-present branch the pin's `reference` names (if any), used to phrase the
+    /// still-present branch in the pin's `reference` (if any), used to phrase the
     /// result after the ancestry check.
     NotAdvertised {
-        /// The branch the pin's `reference` still names on the remote, if it exists.
+        /// The branch in the pin's `reference` that is still on the remote, if it exists.
         ref_branch: Option<String>,
     },
 }
@@ -196,7 +196,7 @@ pub enum PinWarning {
     /// The commit is a tag target — durable, no warning.
     Durable,
     /// The commit is an ephemeral branch tip, which a force-push or rebase orphans.
-    /// The string names the branch. Warn (pin a tag).
+    /// The string is the branch name. Warn (pin a tag).
     Ephemeral(String),
     /// The commit is advertised by no tag and no current branch tip, which is a hard
     /// note. It might exist only in a local checkout (the mpp anti-pattern), and is
@@ -236,7 +236,7 @@ fn run_ls_remote(url: &str) -> Result<Vec<LsRef>, String> {
 ///
 /// The whole network cost of both read-only surveys over a remote. `verify-sources`
 /// incurs it through [`probe`], which can then follow up with an ancestry fetch.
-/// `outdated` incurs it here once per *URL*, and compares every pin that names that
+/// `outdated` incurs it here once per *URL*, and compares every pin that uses that
 /// URL against the one advertisement. Several recipes commonly share a kernel or
 /// patches repo.
 ///
@@ -583,7 +583,7 @@ fn kill_group(pgid: rustix::process::Pid) {
 /// Constructed from the raw wait status rather than by running a failing command: this
 /// is the error path of a probe that has already lost its child, and it must not
 /// depend on being able to spawn one more process to say so. `1 << 8` is the wait
-/// encoding of "exited normally with code 1" — the low byte holds the terminating
+/// encoding of "exited normally with code 1" — the low byte is the terminating
 /// signal, the next the exit code.
 fn exit_placeholder() -> std::process::ExitStatus {
     std::os::unix::process::ExitStatusExt::from_raw(1 << 8)

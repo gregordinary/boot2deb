@@ -224,7 +224,7 @@ impl DotnetCache {
     }
 
     /// Lay every package of `manifest` into `feed` as `<id>.<version>.nupkg`, fetching
-    /// and verifying each one the store lacks. `feed` is emptied first, so it holds
+    /// and verifying each one the store lacks. `feed` is emptied first, so it contains
     /// exactly the pinned set and a restore from it can resolve nothing else.
     pub fn materialize_feed(
         &self,

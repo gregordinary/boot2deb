@@ -8,7 +8,7 @@
 //!
 //! The roles are derived from the [`ResolvedBuild`] rather than from flags. That is
 //! what makes pressing a `split` build to one output path a resolution-shaped error.
-//! The error names both artifacts, where a board page would only contain prose about
+//! The error lists both artifacts, where a board page would only contain prose about
 //! them.
 //!
 //! The mapping is small because resolution has already narrowed the space. A
@@ -38,7 +38,7 @@ pub const SEED_PARTLABEL: &str = "b2d-seed";
 
 /// Which of a build's image artifacts one pressed output derives from.
 ///
-/// The role also names the artifact on disk: a build's images share one stem and
+/// The role also decides the artifact's file name. A build's images share one stem and
 /// differ only in the suffix this role has ([`file_name`](Self::file_name)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactRole {
@@ -108,8 +108,8 @@ impl ArtifactRole {
 /// - A `split` build is its boot image plus its rootfs image, boot half first. That
 ///   is the order the split image node emits them in.
 ///
-/// One role means the single positional output path names it. Two mean the caller
-/// must name both outputs (`--boot-out` + `--rootfs-out`), which is what turns "two
+/// One role means the single positional output path is for it. Two mean the caller must
+/// name both outputs (`--boot-out` + `--rootfs-out`), which is what turns "two
 /// artifacts, two files" from prose into an error.
 #[must_use]
 pub fn roles(build: &ResolvedBuild) -> Vec<ArtifactRole> {

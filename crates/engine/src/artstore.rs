@@ -14,7 +14,7 @@
 //! A hit is sound because the key covers every output-affecting input. The store
 //! lives outside any recipe work dir, so it outlives them and is shared across work
 //! dirs. A rebuilt or freshly-cloned checkout restores rather than recompiles.
-//! `clean --artifacts` prunes it to the entries some lock still reaches
+//! `clean --artifacts` prunes it to the entries some lock still uses
 //! ([`entries`] is what that sweep reads), and the
 //! `--all-caches` sweep of the tree it sits in empties it.
 //!
@@ -50,7 +50,7 @@ pub struct StoredArtifact {
 }
 
 /// The `manifest.toml` beside a stored node output: which node + output signature
-/// it is, and the ordered artifacts it holds. Serialized as TOML so a stale/foreign
+/// it is, and the ordered artifacts it contains. Serialized as TOML so a stale/foreign
 /// entry simply fails to parse and is treated as a miss.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoreManifest {
@@ -65,7 +65,7 @@ struct StoreManifest {
 /// The address of one store entry: the producing node and the output signature it is
 /// keyed by. Two keys name the same entry exactly when both fields match. A liveness
 /// sweep relies on that to compare the keys a build would ask for against the keys
-/// the store holds.
+/// the store contains.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreKey {
     /// The build node (e.g. `kernel`, `userspace:mpp`, `kmod-fw:aic8800`).
@@ -74,7 +74,7 @@ pub struct StoreKey {
     pub signature: String,
 }
 
-/// One directory the store holds, as [`entries`] finds it.
+/// One directory in the store, as [`entries`] finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreEntry {
     /// The entry directory.
@@ -82,7 +82,7 @@ pub struct StoreEntry {
     /// The key the entry's manifest records, or `None` when no restore can ever read
     /// it. That is a manifest that is missing or unparseable, or that records a
     /// signature other than the directory's name. [`ArtifactStore::restore`] treats
-    /// such an entry as a miss, so it holds bytes nothing will read.
+    /// such an entry as a miss, so it contains bytes nothing will read.
     pub key: Option<StoreKey>,
 }
 
@@ -115,7 +115,7 @@ impl ArtifactStore {
         self.node_dir(node).join(signature)
     }
 
-    /// Whether the store holds a complete entry for `(node, signature)`. This is a
+    /// Whether the store has a complete entry for `(node, signature)`. This is a
     /// cheap stat of its manifest, used to decide up front whether a stage needs to
     /// build anything at all (e.g. skip a sandbox bootstrap when every package is
     /// cached).
@@ -232,8 +232,8 @@ impl ArtifactStore {
     }
 }
 
-/// Every entry directory the store rooted at `root` holds, sorted by path, with the key
-/// each one's manifest records.
+/// Every entry directory the store rooted at `root` contains, sorted by path, with the
+/// key each one's manifest records.
 ///
 /// A read of the store and nothing else. It neither creates the store nor runs the
 /// stale-temp sweep that [`ArtifactStore::open`] does, so a `--dry-run` that lists it

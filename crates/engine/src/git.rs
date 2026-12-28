@@ -19,7 +19,7 @@ use std::process::{Command, Output};
 /// **Every** `git` the engine runs comes from here, because host config is build
 /// input. The one that decides it is `url.<base>.insteadOf`: it silently rewrites a
 /// remote URL, so a host with one would fetch the pinned commit from a *different
-/// remote than the lock names* — the precise input the lock exists to fix, redirected
+/// remote than the lock records* — the precise input the lock exists to fix, redirected
 /// with nothing in the build to report it. `core.hooksPath` (arbitrary code on
 /// `clone`/`checkout`), `am.threeWay` and `apply.whitespace` (which decide whether a
 /// patch applies and how), `core.attributesFile` and a system `gitattributes` (which
@@ -132,26 +132,26 @@ pub(crate) fn is_clean(repo: &Path) -> Result<bool, EngineError> {
 /// Whether `repo`'s tracked content under `paths` differs from `HEAD`, staged or not.
 /// `None` is a read that failed.
 ///
-/// This is the *identity* notion of dirty, asking whether a commit still names what
+/// This is the *identity* notion of dirty, asking whether a commit still describes what
 /// is on disk. It is deliberately narrower than this module's `is_clean`.
 ///
 /// Untracked files are not counted. A caller whose untracked files are input asks
 /// [`has_untracked`] or [`untracked_files`] as well, under the paths it reads. A scratch
 /// file beside a config tree must not make an otherwise-identified build report itself
-/// unidentifiable. `is_clean` answers a different question for a different caller. It
+/// unidentifiable. `is_clean` is for a different question for a different caller. It
 /// refuses untracked files and in-progress `am`/rebase state, because it guards a tree
 /// about to be patched and reset.
 ///
 /// `paths` narrows the question to the part of the tree the caller's identity depends
 /// on. An empty `paths` asks about the whole checkout. Scoping matters where one repo
-/// holds both a program and its data. Editing a device `.toml` does not change a
-/// compiled binary. A check about the binary that answered "dirty" for it would fire on
+/// contains both a program and its data. Editing a device `.toml` does not change a
+/// compiled binary. A check about the binary that returned "dirty" for it would fire on
 /// ordinary work.
 ///
 /// Three-valued because every caller records an identity, and a stamp that says "clean"
-/// because git failed names a commit nobody checked against the tree. `git diff --quiet`
-/// exits 1 for differences and 0 for none. Any other exit, such as 128 for "not a
-/// repository" or a corrupt index, is `None`, as is a git that does not spawn.
+/// because git failed records a commit nobody checked against the tree. `git diff
+/// --quiet` exits 1 for differences and 0 for none. Any other exit, such as 128 for
+/// "not a repository" or a corrupt index, is `None`, as is a git that does not spawn.
 pub fn tracked_changes(repo: &Path, paths: &[&str]) -> Option<bool> {
     let ctx = format!("diff --quiet HEAD in {}", repo.display());
     let mut args = vec!["diff", "--quiet", "HEAD"];
@@ -166,7 +166,7 @@ pub fn tracked_changes(repo: &Path, paths: &[&str]) -> Option<bool> {
     }
 }
 
-/// Whether `repo` holds a file under `paths` that git does not track and does not
+/// Whether `repo` has a file under `paths` that git does not track and does not
 /// ignore. `None` is a read that failed.
 ///
 /// The complement of [`tracked_changes`] for a tree whose untracked files are input.
@@ -208,13 +208,13 @@ pub fn untracked_files(repo: &Path, paths: &[&str]) -> Option<Vec<String>> {
     })
 }
 
-/// Whether `repo` holds `commit` as a commit object.
+/// Whether `repo` contains `commit` as a commit object.
 ///
 /// The question a read-only query over a *historical* pin has to ask first. A checkout
 /// at one commit need not contain another. Asking for a blob under a commit that is not
 /// there fails deep inside the read rather than at its premise.
 ///
-/// Best-effort: a path that is not a repository at all answers `false`, since from the
+/// Best-effort: a path that is not a repository at all returns `false`, since from the
 /// caller's side that is the same situation.
 pub fn has_commit(repo: &Path, commit: &str) -> bool {
     run(
@@ -267,7 +267,7 @@ pub fn toplevel(path: &Path) -> Option<std::path::PathBuf> {
 ///
 /// # Errors
 ///
-/// [`EngineError::GitFailed`] when `rev` names no commit, or `repo` is not a
+/// [`EngineError::GitFailed`] when `rev` matches no commit, or `repo` is not a
 /// repository.
 pub fn changed_paths(repo: &Path, rev: &str) -> Result<Vec<String>, EngineError> {
     let tracked = checked(
@@ -341,7 +341,7 @@ pub(crate) fn pin_relation(repo: &Path, expected: &str, actual: &str) -> PinRela
 /// Resolve a tag/branch/ref on a remote to its exact commit, peeling annotated
 /// tags. A value that is already a full 40-hex commit is canonicalized to lowercase
 /// and returned. That is the form git's own `rev-parse HEAD` emits, so the build
-/// stage's `HEAD == pinned` check holds even for an uppercase sha a user pins.
+/// stage's `HEAD == pinned` check passes even for an uppercase sha a user pins.
 pub fn resolve_ref(url: &str, reference: &str) -> Result<String, EngineError> {
     if boot2deb_core::sources::is_full_sha(reference) {
         return Ok(boot2deb_core::sources::normalize_ref(reference));

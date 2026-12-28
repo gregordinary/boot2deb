@@ -8,7 +8,7 @@
 //! `/boot/efi`. Under `/boot/firmware` it is the GPU firmware and each kernel's files,
 //! with `config.txt` and `cmdline.txt`. This module moves that subtree out of the tree
 //! the ext4 is formatted from and into a volume of its own. The directory stays behind,
-//! empty, as the mount point. The rootfs therefore holds one source of truth for the
+//! empty, as the mount point. The rootfs therefore contains one source of truth for the
 //! partition, written by the steps an on-device `grub-install` and kernel hook repeat.
 //!
 //! The pure-Rust `ferrosys` formatter writes the volume in-process, as it writes the
@@ -20,8 +20,8 @@
 //! partition that is the loader at the removable-media path, and the board DTB under
 //! `\dtb\`. The DTB is there because u-boot's UEFI boot reads it from the partition it
 //! started the loader from. On a firmware volume it is every GPU firmware file, `config.txt`,
-//! `cmdline.txt`, and each file `config.txt` names. A tree missing one fails the build
-//! here rather than a board at power-on.
+//! `cmdline.txt`, and each file `config.txt` refers to. A tree missing one fails the
+//! build here rather than a board at power-on.
 
 use crate::error::EngineError;
 use crate::event::Step;

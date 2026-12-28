@@ -7,12 +7,12 @@
 //!
 //! Left unchecked it is found at resolve time, after every compile node has already
 //! run. It is also found badly. A top-level include naming nothing fails the *whole*
-//! resolve, so the failure says the set was unsatisfiable and never which names were
+//! resolve, so the failure says the set was unsatisfiable and never which packages were
 //! the problem.
 //!
 //! This asks the question directly, per recipe, before anything is built. It runs the
-//! read half of a resolve: release, indexes, stop. One pass therefore answers every
-//! name at once, and nothing is downloaded, unpacked, or executed.
+//! read half of a resolve: release, indexes, stop. One pass therefore checks every
+//! package at once, and nothing is downloaded, unpacked, or executed.
 //!
 //! Read-only and network-only: no build, no sandbox, no hardware. A missing package
 //! exits non-zero, so CI can gate a board's recipes on it.

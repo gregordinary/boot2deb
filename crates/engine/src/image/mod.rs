@@ -145,7 +145,7 @@ impl std::fmt::Display for ImageCompression {
 
 /// One compressed artifact, and the raw image it came from.
 ///
-/// A build can ask for more than one container, so this names its `source`
+/// A build can ask for more than one container, so this states its `source`
 /// rather than relying on position. With two formats there is no longer one
 /// compressed file per raw image to pair index-wise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,14 +227,14 @@ pub enum BootPayload<'a> {
     /// `depthcharge` submodule for why that is the right place for it to be built).
     Depthcharge,
     /// `rpi-firmware`: nothing outside the partitions. The GPU firmware, and the kernel
-    /// it loads, are files the rootfs tree holds under the boot volume's mount point.
+    /// it loads, are files in the rootfs tree under the boot volume's mount point.
     RpiFirmware,
 }
 
 /// Filesystem inputs for the image node.
 pub struct ImageOptions<'a> {
     /// Rootfs as a `tar` archive — the artifact of the rootfs backend, staged
-    /// and formatted by the `ext4` submodule. It holds `./dev/` and nothing under
+    /// and formatted by the `ext4` submodule. It contains `./dev/` and nothing under
     /// it. The export filters the tree's `/dev` contents out, because the kernel
     /// mounts devtmpfs over the mount point at boot. Under `depthcharge` it also
     /// contains the signed kernel partition image.
@@ -247,7 +247,7 @@ pub struct ImageOptions<'a> {
     /// [artifact stem](boot2deb_core::buildpoint::BuildPoint::artifact_stem) — the
     /// finished images are `<stem>.img`, `<stem>-boot.img`, `<stem>-rootfs.img`. It is
     /// named for the point rather than the board. A board has several recipes, and
-    /// only one of their images can hold a given file name.
+    /// only one of their images can have a given file name.
     pub stem: &'a str,
     /// Scratch directory for the intermediate ext4 partition image.
     pub work_dir: &'a Path,
@@ -395,7 +395,7 @@ pub enum ImageOutput {
 
 impl ImageOutput {
     /// The raw image files, in a stable order — the inputs to compression, and the
-    /// order a consumer walks them in. Each is named as the `source` of any
+    /// order a consumer walks them in. Each is given as the `source` of any
     /// [`CompressedImage`] made from it.
     pub fn images(&self) -> Vec<&Path> {
         match self {
@@ -420,8 +420,8 @@ pub struct ImageArtifacts {
     pub raw_removed: bool,
     /// Each raw image's own length and sha256, in [`ImageOutput::images`] order, taken
     /// before anything was compressed from it. A consumer that decompresses a container
-    /// holds what comes out to these. The check is then against the build's record, not
-    /// against the bytes the consumer itself read.
+    /// checks what comes out against these. The check is then against the build's
+    /// record, not against the bytes the consumer itself read.
     pub disks: Vec<(PathBuf, DiskDigest)>,
     /// The image node's earlier outputs this run removed, because it did not write them
     /// again. They are the containers the run's `--compress` did not ask for, and the
@@ -447,7 +447,7 @@ pub struct ImageArtifacts {
     /// manifest's `[filesystem]`.
     pub rootfs_filesystem: FilesystemProvenance,
     /// The rootfs file manifest, `<stem>.rootfs.uapi16`: every file the formatted rootfs
-    /// holds, read back from the filesystem after the scan passed it ([`files`]). It
+    /// contains, read back from the filesystem after the scan passed it ([`files`]). It
     /// contains the spliced `/etc/shadow`, so under a generated password it is as unique
     /// to this image as the image.
     pub files_manifest: PathBuf,
@@ -460,7 +460,7 @@ pub struct ImageArtifacts {
     pub image_bytes: u64,
 }
 
-/// What the rootfs names of the partitions this node will write for `ib` under
+/// What the rootfs says about the partitions this node will write for `ib` under
 /// `identity`: their identifiers, and the rootfs partition's entry number.
 ///
 /// The rootfs node takes these as inputs ([`crate::rootfs::RootfsOptions::partitions`])
@@ -919,9 +919,9 @@ pub struct PressOptions<'a> {
     /// [`Boot`](ArtifactRole::Boot) image contains no filesystem, so it is never
     /// re-assembled.
     pub role: ArtifactRole,
-    /// The file to write — the caller's named output, not an artifact directory.
+    /// The file to write — the output the caller chose, not an artifact directory.
     pub output: &'a Path,
-    /// Where to write the pressed rootfs's file manifest. Named by the caller, which
+    /// Where to write the pressed rootfs's file manifest. Chosen by the caller, which
     /// publishes the image and its manifest together.
     pub files_manifest: &'a Path,
     /// Scratch directory for the intermediate ext4 partition image.
@@ -952,7 +952,7 @@ pub struct PressedImage {
     /// `image_size` it grows with the additions.
     pub image_bytes: u64,
     /// The pressed rootfs's file manifest, written where
-    /// [`PressOptions::files_manifest`] names. A press formats a new filesystem, so it
+    /// [`PressOptions::files_manifest`] says. A press formats a new filesystem, so it
     /// lists that one and not the build's.
     pub files_manifest: PathBuf,
 }
@@ -980,7 +980,7 @@ pub struct PressedImage {
 /// combined press without its boot payload. [`EngineError::PressAddition`] when
 /// an addition cannot be placed. Under a fresh identity, [`EngineError::KpartResign`]
 /// when the kernel cannot be re-signed, and [`EngineError::IdentityRewrite`] when the
-/// tree names the build's identifiers somewhere the press cannot rewrite. Otherwise
+/// tree contains the build's identifiers somewhere the press cannot rewrite. Otherwise
 /// the image node's own geometry, format, and I/O errors.
 pub fn press_image(
     ib: ImageBuild,
@@ -2575,7 +2575,7 @@ mod tests {
         }
     }
 
-    /// The efi loader end to end: the ESP at the partition offset holds the tree's
+    /// The efi loader end to end: the ESP at the partition offset contains the tree's
     /// `/boot/efi/` as FAT32, the rootfs behind it keeps only the empty mount point,
     /// and the table marks the ESP, not the rootfs, bootable.
     #[test]

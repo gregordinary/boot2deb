@@ -299,7 +299,7 @@ pub(crate) struct RootfsFilesystem {
     pub size_bytes: u64,
     /// The deterministic creation time the format stamped (the newest source
     /// mtime, already clamped to the lock's `SOURCE_DATE_EPOCH`). The seed
-    /// partition's FAT reuses it, so every timestamp on the image answers to the
+    /// partition's FAT reuses it, so every timestamp on the image uses the
     /// same clock.
     pub time_secs: i64,
     /// The on-disk contract, for the provenance manifest's `[filesystem]`.

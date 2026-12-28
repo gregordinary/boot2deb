@@ -11,7 +11,7 @@
 //! rejected patch leaves the repo untouched.
 //!
 //! A successful import is deliberately inert. Builds read the series at the lock's
-//! pinned commit. The patch therefore reaches a build only after a commit in the
+//! pinned commit. The patch therefore gets into a build only after a commit in the
 //! patches repo and a `boot2deb update` re-pin. The success output prints that exact loop (naming
 //! the recipes whose locks the import invalidates) rather than leaving it to surface
 //! as a build-time pin mismatch.

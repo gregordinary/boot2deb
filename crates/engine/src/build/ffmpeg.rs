@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 /// so the two sets must never meet on one search path — see [`rpath_ldflag`], which is
 /// what makes the separation hold at runtime.
 ///
-/// A caller reaches the programs either by absolute path under this prefix or through
+/// A caller runs the programs either by absolute path under this prefix or through
 /// the `-rk`-suffixed links [`stage_path_symlinks`] puts in `/usr/bin`.
 const INSTALL_PREFIX: &str = "/opt/ffmpeg-rk";
 
@@ -53,7 +53,7 @@ const INSTALL_PREFIX: &str = "/opt/ffmpeg-rk";
 /// A constant because the two have to be the *same string*. The store is keyed by
 /// `(node, signature)`. A prediction computed under a different node name would
 /// answer a question about an entry no build ever wrote. It is the counterpart of the
-/// path helper above — one names where the tree is, this names where the artifacts are.
+/// path helper above — one says where the tree is, this says where the artifacts are.
 pub const NODE: &str = "ffmpeg";
 
 /// Stage-recipe version for the ffmpeg tree signature: bump when the
@@ -376,7 +376,7 @@ const BASE_CONFIGURE_FLAGS: &[&str] = &[
 /// for a build whose selection asked for them
 /// ([`ResolvedImage::ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree)).
 ///
-/// The two are one flag, not two: `--enable-nonfree` is the license gate that admits
+/// The two are one flag, not two: `--enable-nonfree` is the license option that allows
 /// encoders whose terms cannot be combined with the GPL, and FFmpeg's own
 /// `./configure` *rejects* `--enable-libfdk-aac` against `--enable-gpl` without it. So
 /// they are added together and removed together, and a build including one and not the
@@ -399,7 +399,7 @@ const NONFREE_CONFIGURE_FLAGS: &[&str] = &["--enable-nonfree", "--enable-libfdk-
 /// resolution local to these binaries and leaves the system FFmpeg alone.
 ///
 /// It is spelled as an explicit linker flag rather than configure's `--enable-rpath`
-/// so the emitted tag does not depend on how a given tree spells that option.
+/// so the emitted tag does not depend on how a given tree writes that option.
 /// [`assert_runpath`] then proves it was emitted, rather than trusting that it was.
 fn rpath_ldflag() -> String {
     format!("--extra-ldflags=-Wl,-rpath,{INSTALL_PREFIX}/lib")
@@ -457,12 +457,12 @@ pub struct FfmpegOptions<'a> {
     /// FFmpeg tree makes the fetch near-instant.
     pub base_src: &'a str,
     /// The `ffmpeg` patch scope's checkout + pin — the materialized graft series plus
-    /// the NV15 fix. `None` when the resolved kernel names no patch series.
+    /// the NV15 fix. `None` when the resolved kernel lists no patch series.
     pub patches: Option<PatchSource<'a>>,
     /// The packages the [`userspace`](crate::build::userspace) stage published for this
-    /// build's lock, each already held to its recorded digest. ffmpeg build-depends on
-    /// some of them and takes those from this list, not from the output directory. It
-    /// therefore never compiles against another lock's libraries.
+    /// build's lock, each already checked against its recorded digest. ffmpeg
+    /// build-depends on some of them and takes those from this list, not from the
+    /// output directory. It therefore never compiles against another lock's libraries.
     pub userspace_debs: &'a [PathBuf],
     /// Build FFmpeg under `--enable-nonfree` — the resolution's
     /// [`ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree), passed through
@@ -2060,7 +2060,7 @@ mod tests {
         );
     }
 
-    /// A library supplied as pinned bytes reaches the same three places a compiled
+    /// A library supplied as pinned bytes goes to the same three places a compiled
     /// tree does: the configure surface, the build root, and the produced deb's
     /// runtime `Depends`.
     #[test]

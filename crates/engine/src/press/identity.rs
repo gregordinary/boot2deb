@@ -20,8 +20,8 @@
 //! | `/boot/depthcharge/*.img` | `depthchargectl`, from fstab, on a `depthcharge` board | replaces it with the kernel re-signed for the new root |
 //!
 //! Under an MBR every PARTUUID is the disk signature and an entry number, so a fresh
-//! signature changes each of them. The press rewrites each where the tree names it.
-//! An EFI system partition's files name no identifier: GRUB's core image finds the
+//! signature changes each of them. The press rewrites each where the tree contains it.
+//! An EFI system partition's files contain no identifier: GRUB's core image finds the
 //! rootfs as a partition number on the disk it was loaded from. The press formats the
 //! boot volume afresh, under the fresh PARTUUID and serial.
 //!
@@ -47,8 +47,8 @@ pub enum PressIdentity {
     /// the build's in the GPT, the superblock, the seed volume, and the tree. Only a
     /// re-assembly can write them.
     Fresh {
-        /// The identifiers the build derived. The kept rootfs names them, and the press
-        /// replaces them.
+        /// The identifiers the build derived. The kept rootfs contains them, and the
+        /// press replaces them.
         built: ImageIdentity,
         /// The identifiers this medium contains instead.
         fresh: ImageIdentity,
@@ -99,13 +99,13 @@ const FIRMWARE_CMDLINE: &[u8] = b"/boot/firmware/cmdline.txt";
 /// the boot payloads and bootloader menu in the second.
 const CHECKED_PREFIXES: [&[u8]; 2] = [b"/etc/", b"/boot/"];
 
-/// How often a rewritten file names the build's root PARTUUID.
+/// How often a rewritten file contains the build's root PARTUUID.
 #[derive(Debug, Clone, Copy)]
 enum Occurrences {
     /// Exactly once, as the one root line of `/etc/fstab`.
     Once,
     /// One or more times: one per boot entry of a menu, and more where GRUB's menu
-    /// names the filesystem it searches for.
+    /// identifies the filesystem it searches for.
     AtLeastOnce,
 }
 
@@ -118,12 +118,12 @@ enum Occurrences {
 #[derive(Debug)]
 pub(crate) struct TreeRekey {
     /// The identifiers the build derived, and the PARTUUIDs they give the image's
-    /// partitions, which the tree names.
+    /// partitions, which the tree contains.
     built: (ImageIdentity, PartUuids),
     /// The identifiers and PARTUUIDs that replace them.
     fresh: (ImageIdentity, PartUuids),
-    /// The image's loader, which decides the menu that names the root. `None` under a
-    /// boot method whose firmware loads the kernel itself.
+    /// The image's loader, which decides the menu that identifies the root. `None`
+    /// under a boot method whose firmware loads the kernel itself.
     loader: Option<Loader>,
     /// Whether the image boots through `rpi-firmware`, whose kernel hook writes the root
     /// PARTUUID into the boot volume's `cmdline.txt`.
@@ -260,18 +260,18 @@ impl TreeRekey {
         Ok(log)
     }
 
-    /// Refuse a tree in which a file under `/etc` or `/boot` still names one of the build's
-    /// identifiers.
+    /// Refuse a tree in which a file under `/etc` or `/boot` still contains one of the
+    /// build's identifiers.
     ///
     /// It runs over the merged tree, additions included, so it also catches a copied file
-    /// that names the build's root. It reads every regular file under the two prefixes,
-    /// and matches each identifier as the build spells it (a hyphenated UUID, or an MBR
-    /// PARTUUID), in either case.
+    /// that contains the build's root identifier. It reads every regular file under the
+    /// two prefixes, and matches each identifier as the build writes it (a hyphenated
+    /// UUID, or an MBR PARTUUID), in either case.
     ///
     /// # Errors
     ///
-    /// [`EngineError::IdentityRewrite`] naming each file found and the identifier it names.
-    /// [`EngineError::Ext4Format`] when a file's content cannot be read.
+    /// [`EngineError::IdentityRewrite`] giving each file found and the identifier it
+    /// contains. [`EngineError::Ext4Format`] when a file's content cannot be read.
     pub(crate) fn check(&self, entries: &[SourceEntry]) -> Result<(), EngineError> {
         let names = identifier_names(&self.built.0, &self.built.1);
         let mut found = Vec::new();
@@ -368,7 +368,7 @@ fn regular_file<'a>(
 type Identifiers = Vec<(usize, HashMap<Vec<u8>, &'static str>)>;
 
 /// Each of `identity`'s identifiers in lowercase hyphenated form, and each PARTUUID in
-/// `ids` as the kernel spells it, mapped to its name.
+/// `ids` as the kernel writes it, mapped to its name.
 fn identifier_names(identity: &ImageIdentity, ids: &PartUuids) -> Identifiers {
     let mut by_len: std::collections::BTreeMap<usize, HashMap<Vec<u8>, &'static str>> =
         std::collections::BTreeMap::new();
@@ -395,7 +395,7 @@ fn identifier_names(identity: &ImageIdentity, ids: &PartUuids) -> Identifiers {
     by_len.into_iter().collect()
 }
 
-/// The name of the first identifier in `names` that `bytes` spells out, in either case.
+/// The name of the first identifier in `names` that `bytes` contains, in either case.
 ///
 /// One pass per length: a window is compared only where its ninth byte is a hyphen, as
 /// it is in both a UUID's spelling and an MBR PARTUUID's.
@@ -410,7 +410,7 @@ fn first_identifier(bytes: &[u8], names: &Identifiers) -> Option<&'static str> {
     })
 }
 
-/// A UUID in the lowercase hyphenated form the build writes everywhere it names one.
+/// A UUID in the lowercase hyphenated form the build writes everywhere it uses one.
 fn hyphenated(uuid: Uuid) -> String {
     uuid.hyphenated().to_string().to_ascii_lowercase()
 }
@@ -702,7 +702,7 @@ mod tests {
 
     /// Under an MBR every PARTUUID is the disk signature and an entry number. A fresh
     /// identity's signature moves the root and boot volume lines of fstab and the root
-    /// in the boot volume's `cmdline.txt`, and the check names any spelling left behind.
+    /// in the boot volume's `cmdline.txt`, and the check reports any form left behind.
     #[test]
     fn an_rpi_firmware_tree_has_its_fstab_and_cmdline_rewritten() {
         let (built, fresh) = identities();

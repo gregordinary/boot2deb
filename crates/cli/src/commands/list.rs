@@ -6,7 +6,7 @@
 //!
 //! The human rendering goes through [`print_columns`], which sizes every column from
 //! the data. A listing whose widest name decides its own column stays readable as
-//! names grow. A hardcoded width silently breaks the day one does.
+//! they grow. A hardcoded width silently breaks the day one does.
 
 use crate::render::{constraint, finish_listing, print_columns};
 use boot2deb_core::ConfigRoot;

@@ -68,7 +68,7 @@ const USERSPACE_DEPS: &[&str] = &[
 /// A tree's own `build_deps` are an increment to the layer for the *whole stage*, not a
 /// per-package one. That is why they are an input to every tree's signature and not
 /// only their own. Those `.pc` files are present in the root every tree's `cmake` and
-/// `meson` runs probe. That holds whether or not the tree that asked for them is
+/// `meson` runs probe. That is true whether or not the tree that asked for them is
 /// being built.
 ///
 /// De-duplicated and sorted, so two trees naming one dependency layer it once and the
@@ -94,7 +94,7 @@ const RELAX_CFLAGS: &str =
 /// and the exact commit the lock pins.
 ///
 /// The declaration is kept whole rather than copied field by field, so a tree that
-/// gains an option reaches the stage without this type changing.
+/// gains an option is passed to the stage without this type changing.
 struct Package<'a> {
     /// The SoC's `[[userspace]]` entry: name, `.deb`s, patch scope, variant filter.
     tree: &'a UserspaceTree,
@@ -133,7 +133,7 @@ pub struct UserspaceOptions<'a> {
     pub sources: &'a [(String, String)],
     /// The `userspace` patch scope's checkout + pin — the MPP CMA fix. The tree that
     /// declares [`patched`](UserspaceTree::patched) receives it. The rest build
-    /// unpatched upstream. `None` when the resolved kernel names no patch series.
+    /// unpatched upstream. `None` when the resolved kernel lists no patch series.
     pub patches: Option<PatchSource<'a>>,
     /// Scratch dir. Sources are cloned under `<work>/userspace/<name>`, and the
     /// `.deb`s `dpkg-buildpackage` drops land in `<work>/userspace/`.
@@ -457,7 +457,7 @@ pub fn receives_userspace_patches(tree: &UserspaceTree) -> bool {
 /// none of this.
 pub struct PatchInputs<'a> {
     /// The lock's patch pin (series + `patches` repo commit), or `None` when the
-    /// build's kernel names no patch series and nothing is applied.
+    /// build's kernel lists no patch series and nothing is applied.
     pub pin: Option<&'a boot2deb_core::lock::PatchesPin>,
     /// The applied series' identity: pinned by commit, or (co-dev) the live-series
     /// fingerprint so an edited userspace patch restamps the MPP tree.
@@ -466,7 +466,7 @@ pub struct PatchInputs<'a> {
 
 /// The userspace stage's patch context: the checkout + pin to apply from — shared
 /// across the packages, applied only to the ones [`receives_userspace_patches`]
-/// selects. `None` when the build's kernel names no patch series.
+/// selects. `None` when the build's kernel lists no patch series.
 struct UserspacePatchCtx<'a> {
     /// The checkout and pin the `userspace` scope is read from, or `None` when the
     /// build applies no patches.
@@ -577,14 +577,14 @@ pub fn node_name_for(name: &str) -> String {
 /// The package compiles inside the target-arch sandbox, so what produced it is that
 /// sandbox's toolchain.
 ///
-/// The suite names the userland. `sandbox`
+/// The suite identifies the userland. `sandbox`
 /// ([`BuildEnv::sandbox_id`](crate::build::BuildEnv::sandbox_id)) identifies the
 /// *instance* of it — which mirror it was bootstrapped from, and which `qemu-user`
 /// executes its compiler. A snapshot-pinned build and a live-mirror build therefore
 /// never restore each other's `.deb`s. Libmali also folds its variant filter.
 ///
 /// On a signature hit the store restores this package's `.deb`s rather than
-/// rebuilding. A patch change reaches this output signature through the folded tree
+/// rebuilding. A patch change moves this output signature through the folded tree
 /// dependency. A tree with a `targets_filter` folds that too, since it decides what
 /// was compiled.
 ///
@@ -1125,7 +1125,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
 
     /// The sandbox that compiled a package is part of that package's identity.
     ///
-    /// The suite names the userland but does not identify the instance of it: a
+    /// The suite says which userland it is but does not identify the instance of it: a
     /// snapshot-pinned sandbox and a live-mirror one have the same suite and can
     /// contain different compilers, and on a cross host the `qemu-user` that executes
     /// that compiler is an input too. Both travel in the one `sandbox` scalar, so it

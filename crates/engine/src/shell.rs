@@ -36,12 +36,12 @@
 //! [`crate::sandbox`] defines. A session launches under that profile with **standard
 //! input reset to [`Stdio::Inherit`]**. Two reasons, and they are the same reason:
 //!
-//! - A terminal launch is *refused* against a stream disposition that names a
+//! - A terminal launch is *refused* against a stream disposition that has a
 //!   destination of its own, since the pseudoterminal's replica is already all three
-//!   streams. `Stdio::Null` names one.
+//!   streams. `Stdio::Null` has one.
 //! - The hazard `Stdio::Null` exists to close is not reintroduced. It keeps a build out
 //!   of the operator's session, where a maintainer script could read `/dev/tty` and push
-//!   characters into the operator's input queue. A terminal launch owns a session *and
+//!   characters into the operator's input queue. A terminal launch has a session *and
 //!   a controlling terminal* of its own, so `/dev/tty` inside resolves to the sandbox's
 //!   own pseudoterminal. The operator is not sharing that with anything.
 //!
@@ -58,7 +58,7 @@
 //!
 //! # Signals and the caller's terminal
 //!
-//! A resize of the operator's window reaches the sandbox's terminal. `SIGINT`,
+//! A resize of the operator's window is passed to the sandbox's terminal. `SIGINT`,
 //! `SIGTERM`, `SIGHUP` and `SIGQUIT` sent to boot2deb from outside are forwarded to the
 //! session, and a second one kills it. A `SIGTSTP` from outside suspends boot2deb with
 //! the caller's terminal restored, and `fg` re-enters raw mode. A typed `^C` or `^Z` is a
@@ -81,7 +81,7 @@ use std::io::IsTerminal;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
-/// The command a session runs when the caller names none.
+/// The command a session runs when the caller gives none.
 ///
 /// `bash` rather than `sh`: it is Essential in Debian, so every root here contains it,
 /// and an interactive session is the one place its line editing and history are worth
@@ -122,7 +122,7 @@ pub enum ShellStage {
     Packaging,
 }
 
-/// Which root a [`ShellStage`] names — the discriminator [`open`] resolves against the
+/// Which root a [`ShellStage`] uses — the discriminator [`open`] resolves against the
 /// three roots it is given.
 ///
 /// Separate from the stage because several stages share a root: naming the root is what
@@ -139,7 +139,7 @@ enum RootKind {
 }
 
 impl ShellStage {
-    /// The stage's name as the CLI spells it.
+    /// The stage's name as the CLI writes it.
     pub fn as_str(self) -> &'static str {
         match self {
             ShellStage::Kernel => "kernel",
@@ -169,7 +169,7 @@ impl ShellStage {
     /// Deliberately not the stage's own directory. Staging a layer first reclaims the
     /// directory it stages into, so sharing the name with the stage would let a session
     /// pull the ground out from under a build of the same recipe running beside it. The
-    /// resolved layer is identical either way: the name reaches nothing but the
+    /// resolved layer is identical either way: the name affects nothing but the
     /// directory and a log line.
     fn layer_stage(self) -> &'static str {
         match self {
@@ -226,11 +226,11 @@ pub struct ShellOptions<'a> {
     /// The build's scratch tree, bound read-write at its host path. Every stage's
     /// tree, scratch and output live under it, so one bind covers all of them.
     pub work_dir: &'a Path,
-    /// The `.deb`s the userspace stage published for this lock, held to their recorded
-    /// digests by the caller. Read only by [`ShellStage::Ffmpeg`], whose layer resolves
-    /// this build's own userspace packages out of a pool assembled from them. That is
-    /// the same dependency and the same set the ffmpeg stage has. Empty for every other
-    /// stage.
+    /// The `.deb`s the userspace stage published for this lock, checked against their
+    /// recorded digests by the caller. Read only by [`ShellStage::Ffmpeg`], whose layer
+    /// resolves this build's own userspace packages out of a pool assembled from them.
+    /// That is the same dependency and the same set the ffmpeg stage has. Empty for
+    /// every other stage.
     pub userspace_debs: &'a [PathBuf],
     /// Further host paths to bind at their host path, for inputs that live outside the
     /// work dir. Those are the config root's kernel fragments and board device trees,
@@ -360,7 +360,7 @@ pub fn open(
     Ok(end)
 }
 
-/// The command to run: the caller's, or [`DEFAULT_COMMAND`] where it named none.
+/// The command to run: the caller's, or [`DEFAULT_COMMAND`] where it gave none.
 fn argv(opts: &ShellOptions) -> Vec<String> {
     if opts.argv.is_empty() {
         vec![DEFAULT_COMMAND.to_string()]
@@ -369,7 +369,7 @@ fn argv(opts: &ShellOptions) -> Vec<String> {
     }
 }
 
-/// Where the session starts: the stage's own tree when this work dir holds one, else
+/// Where the session starts: the stage's own tree when this work dir has one, else
 /// the work dir.
 ///
 /// A session opened to diagnose a failed compile wants to start where the compile was,
@@ -624,7 +624,7 @@ fn relay_error(context: &str, err: RelayError) -> EngineError {
 
 /// The window size `fd` reports, as (rows, columns), or `None` when it reports none —
 /// which is what a terminal opened by something that was itself started without a size
-/// answers.
+/// reports.
 fn window_size(fd: BorrowedFd<'_>) -> Option<(u16, u16)> {
     rustix::termios::tcgetwinsize(fd)
         .ok()
@@ -747,7 +747,7 @@ mod tests {
         }
     }
 
-    /// A session starts in the stage's own tree when the work dir holds one, and in the
+    /// A session starts in the stage's own tree when the work dir has one, and in the
     /// work dir when it does not — which is every session opened before that stage has
     /// ever run.
     #[test]
@@ -863,7 +863,7 @@ mod tests {
         assert!(resolved.contains(&("TERM".to_string(), "xterm-256color".to_string())));
     }
 
-    /// With no command named, a session runs a shell; with one, it runs exactly that.
+    /// With no command given, a session runs a shell; with one, it runs exactly that.
     #[test]
     fn the_default_command_is_a_shell() {
         let dir = PathBuf::from("/nonexistent");

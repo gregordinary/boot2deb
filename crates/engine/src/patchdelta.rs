@@ -1,13 +1,13 @@
 //! Which patch files a series gained, lost, and rewrote between two commits of the
 //! `patches` repo.
 //!
-//! The resolution of a bare "patches commit moved" into named files. A lock records
+//! The resolution of a bare "patches commit moved" into a list of files. A lock records
 //! only the commit, so two builds pinning two commits say nothing about *what* moved
 //! between them. That is the difference between deciding a `validated` claim
 //! survives a bump and skipping the question.
 //!
 //! Read entirely out of the object store ([`git::show_file`], [`git::blob_id`]). It
-//! therefore answers about historical pins without a checkout at either of them, and
+//! therefore works for historical pins without a checkout at either of them, and
 //! without disturbing a checkout at one.
 //!
 //! It needs the repo to be present and to contain both commits, which a co-developed

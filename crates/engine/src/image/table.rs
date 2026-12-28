@@ -1,12 +1,12 @@
 //! The partition table as the rest of the engine sees it, whichever kind the boot method
-//! writes ([`PartitionTable`]). The module contains the PARTUUIDs the tree names, the
-//! writer, and the strict reader the press and acceptance gates hold an image to.
+//! writes ([`PartitionTable`]). The module contains the PARTUUIDs the tree uses, the
+//! writer, and the strict reader the press and acceptance gates check an image with.
 //!
-//! A GPT names each partition by a GUID of its own. An MBR names each by the disk's
-//! 32-bit signature and the entry's number. Both are what the kernel matches
+//! A GPT identifies each partition by a GUID of its own. An MBR identifies each by the
+//! disk's 32-bit signature and the entry's number. Both are what the kernel matches
 //! `root=PARTUUID=` against. Both come from the image's derived identity
-//! ([`ImageIdentity`]) and its geometry. The rootfs can therefore name its partitions
-//! before the table that holds them is written.
+//! ([`ImageIdentity`]) and its geometry. The rootfs can therefore refer to its partitions
+//! before the table that contains them is written.
 
 use crate::error::EngineError;
 use crate::image::geometry::{BootRegion, Geometry, PartRole};
@@ -136,7 +136,7 @@ pub(crate) fn part_uuids(region: &BootRegion, identity: &ImageIdentity) -> PartU
 }
 
 /// Write `geom`'s partition table into the existing, full-size `image` file.
-/// `rootfs_label` names the rootfs entry where the table has labels.
+/// `rootfs_label` is the rootfs entry's label where the table has labels.
 ///
 /// # Errors
 ///
@@ -206,7 +206,7 @@ impl Table {
 }
 
 /// Read and validate the primary table of a device `len` bytes long: a GPT where
-/// sector 1 holds one, otherwise an MBR.
+/// sector 1 has one, otherwise an MBR.
 ///
 /// A GPT's protective MBR is not read as an MBR of its own, so a damaged GPT reports
 /// as one rather than as a one-partition disk.

@@ -1,13 +1,13 @@
-//! The first-boot credential document: the one file that holds an image's generated
+//! The first-boot credential document: the one file that contains an image's generated
 //! password.
 //!
 //! Unless the config supplies a password hash, every image a build or a press assembles
 //! gets a password of its own. It is drawn when the image is assembled, and spliced into
-//! its `/etc/shadow` as a hash. The plaintext has to reach the operator, and it reaches
-//! them through this document and nowhere else. It is written beside the image as
-//! `<image stem>.credentials.toml` and named in the build's output by path. It is
-//! created readable by its owner only, or also by the one group `--credentials-group`
-//! names.
+//! its `/etc/shadow` as a hash. The operator needs the plaintext, and this document is
+//! the only place it is given. It is written beside the image as
+//! `<image stem>.credentials.toml` and the build's output gives its path. It is
+//! created readable by its owner only, or also by the one group that
+//! `--credentials-group` gives.
 //!
 //! It is never in the provenance manifest, the bills of materials, the artifact
 //! inventory, or the event stream. Those are records made to be shared, uploaded, and
@@ -22,7 +22,7 @@
 //! owner.
 //!
 //! Pure: the document type and its TOML form. The engine creates the file privately and
-//! the CLI names it.
+//! the CLI prints its path.
 
 use crate::error::ConfigError;
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ pub fn credential_name(stem: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub struct FirstBootCredential {
     /// The file name of the image the password opens, beside this document. A build's
-    /// compressed containers hold the same disk, so the build names its raw image.
+    /// compressed containers hold the same disk, so the build lists its raw image.
     pub image: String,
     /// The account the password is for: the image's default account.
     pub user: String,
@@ -84,7 +84,7 @@ impl FirstBootCredential {
         format!("{BANNER}{body}")
     }
 
-    /// Parse a credential document. `origin` names the file in an error.
+    /// Parse a credential document. `origin` is the file to report in an error.
     ///
     /// # Errors
     ///

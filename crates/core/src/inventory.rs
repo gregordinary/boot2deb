@@ -15,14 +15,14 @@
 //! command reads. Those are the compile stages, whose packages make up the rootfs
 //! stage's local apt repository, and the rootfs and image stages. A stage removes its
 //! entry when it starts, and writes it back only once its outputs passed every check the
-//! stage makes. The entry names the lock the stage ran under by the digest of its bytes,
-//! and every file by its digest.
+//! stage makes. The entry records the digest of the lock the stage ran under, and the
+//! digest of every file.
 //!
-//! A consumer reads the entry and holds its lock digest to the
-//! lock it is acting on. It then holds each file it reads to the recorded digest. A file
-//! the inventory does not list is not an artifact of the point, whatever its name.
+//! A consumer reads the entry and checks its lock digest against the lock it is acting
+//! on. It then checks each file it reads against the recorded digest. A file the
+//! inventory does not list is not an artifact of the point, whatever its name.
 //!
-//! The lock digest is the generation the inventory binds a file to. Every pin that reaches
+//! The lock digest is the generation the inventory binds a file to. Every pin that affects
 //! an artifact is in the lock, so a re-pin is a new generation. A change to the config
 //! tree that no pin records, an overlay edit for instance, is outside that binding. Such a
 //! change is rebuilt on the operator's word, as it always is.
@@ -177,7 +177,7 @@ pub struct InventoryFile {
     pub size: u64,
     /// The lowercase-hex sha256 of its bytes, as stored.
     pub sha256: String,
-    /// For a disk image, the disk it holds: the same as the file for a raw `.img`, and
+    /// For a disk image, the disk inside it: the same as the file for a raw `.img`, and
     /// the decompressed bytes for a container. Absent for every other file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskDigest>,
@@ -185,8 +185,8 @@ pub struct InventoryFile {
 
 /// A disk image's own length and digest, whatever container it is stored in.
 ///
-/// A consumer that decompresses a container holds what comes out to this. The check is
-/// then against the build's record, not against the bytes the consumer just read.
+/// A consumer that decompresses a container checks the result against this. The check
+/// is then against the build's record, not against the bytes the consumer just read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskDigest {
@@ -198,7 +198,7 @@ pub struct DiskDigest {
 
 impl InventoryFile {
     /// Whether this is a raw disk image rather than a compressed container of one. It is
-    /// read from the name, which is how the image node names its containers.
+    /// read from the name, which is how the image node marks its containers.
     #[must_use]
     pub fn is_raw_disk(&self) -> bool {
         self.disk.is_some() && !self.file.ends_with(".xz") && !self.file.ends_with(".gz")
@@ -314,7 +314,7 @@ impl Inventory {
         )
     }
 
-    /// Parse an inventory. `origin` names the file in an error.
+    /// Parse an inventory. `origin` is the file to report in an error.
     ///
     /// # Errors
     ///

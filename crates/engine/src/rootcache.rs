@@ -84,7 +84,7 @@ const ROOTFS_STAGE_VERSION: u32 = 17;
 #[derive(Debug, Clone, Copy)]
 pub struct CacheKeyInputs<'a> {
     /// The solved package set, `name version arch` per package, from the resolved
-    /// [`Plan`](ferroday_cage::provision::debian::Plan). Order-insensitive: apt reaches
+    /// [`Plan`](ferroday_cage::provision::debian::Plan). Order-insensitive: apt gets to
     /// the same set either way.
     pub solved: &'a [String],
     /// Content fingerprints of the assembled overlay trees ([`dir_fingerprints`]),
@@ -112,7 +112,7 @@ pub struct CacheKeyInputs<'a> {
     /// configuration produced.
     pub components: &'a str,
     /// The image account's login, from the distro layer. The customize step creates
-    /// the account and names its home and its sudoers drop-in after it. The same
+    /// the account and uses the login for its home and its sudoers drop-in. The same
     /// package set therefore builds a different tree under a different name.
     pub user: &'a str,
     /// Identity of the interpreter that executes the target's maintainer scripts
@@ -121,7 +121,7 @@ pub struct CacheKeyInputs<'a> {
     /// exists.
     pub interpreter: Option<&'a str>,
     /// The resolved sudo policy, as
-    /// [`SudoPolicy::as_str`](boot2deb_core::model::SudoPolicy::as_str) spells it — the
+    /// [`SudoPolicy::as_str`](boot2deb_core::model::SudoPolicy::as_str) writes it — the
     /// `/etc/sudoers.d/<user>` drop-in the customize step writes.
     ///
     /// Folded unconditionally: every rootfs has this file, and the two policies produce
@@ -245,8 +245,8 @@ pub fn file_fingerprints(files: &[PathBuf]) -> Result<Vec<String>, EngineError> 
 /// the standard remaining defaults. `lastchg` is `0` when `expire` is set, which forces
 /// a change at first login (the `passwd -e` equivalent). It is empty otherwise, which
 /// turns password aging off for the account, so the password stands until the account
-/// changes it. Neither form holds a date, so the line is a function of its inputs alone.
-/// Only the matching line changes, and every other account is preserved verbatim.
+/// changes it. Neither form contains a date, so the line is a function of its inputs
+/// alone. Only the matching line changes, and every other account is preserved verbatim.
 pub fn splice_shadow(shadow: &str, user: &str, hash: &str, expire: bool) -> Option<String> {
     let lastchg = if expire { "0" } else { "" };
     let prefix = format!("{user}:");

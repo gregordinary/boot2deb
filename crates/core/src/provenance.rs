@@ -1,5 +1,5 @@
 //! Provenance manifest — the resolved build point plus every pin, joined into one
-//! document. It answers "exactly what went into this image," for support and security
+//! document. It records exactly what went into this image, for support and security
 //! response.
 //!
 //! Pure: a deterministic join of values the [`Lock`] and [`ImageBuild`] already
@@ -91,7 +91,8 @@ pub struct BuildFacts<'a> {
     pub builder_dirty: bool,
     /// Short git commit of the *config tree* the build resolved from, or `None` when
     /// the config root is not a git checkout. A separate coordinate from
-    /// `builder_commit`: one names the program, this names the data it read.
+    /// `builder_commit`: one identifies the program, and this identifies the data it
+    /// read.
     pub config_commit: Option<&'a str>,
     /// Whether that config tree had uncommitted changes at build time, or git could not
     /// tell. Only meaningful when `config_commit` is `Some`.
@@ -104,9 +105,10 @@ pub struct BuildFacts<'a> {
     /// They are reported by the node that ran them rather than re-probed here, so the
     /// record cannot disagree with what happened. See [`VerificationProvenance`].
     pub rootfs_verified_with: &'a [String],
-    /// The `qemu-user` interpreter the kernel's binfmt registration names, `None` where
-    /// nothing is interpreted or where the registration named nothing readable. The
-    /// engine supplies it: reading a binfmt registration is a host side effect.
+    /// The `qemu-user` interpreter the kernel's binfmt registration points to, `None`
+    /// where nothing is interpreted or where the registration points to nothing
+    /// readable. The engine supplies it: reading a binfmt registration is a host side
+    /// effect.
     pub qemu: Option<QemuProvenance>,
     /// The build steps that restored their outputs from the artifact store rather than
     /// compiling them, in build order. Engine-owned because it is a fact about what this
@@ -153,7 +155,7 @@ pub struct BuildFacts<'a> {
 /// The `[rootfs]` block records what the image *contains*. These record what *produced*
 /// the parts of it boot2deb built. They describe the roots that stood up **for this
 /// run**. On a build that restored some node's outputs from the artifact store, they
-/// therefore account for the compiled part alone. [`RestoredNode`] is what names the
+/// therefore account for the compiled part alone. [`RestoredNode`] is what lists the
 /// rest.
 ///
 /// All are Debian trees resolved from the same mirrors, and no source pin covers these
@@ -161,8 +163,8 @@ pub struct BuildFacts<'a> {
 /// compilers and the archiver behind every `.deb` in the image are unstated.
 ///
 /// `[cross_sandbox]` in particular is where the compiler that produced the kernel's
-/// bytes is named, which is why [`ToolchainProvenance`] contains no `cc`. A package and
-/// its sha256 say more than a `--version` line, and cannot drift from the tree they
+/// bytes is recorded, which is why [`ToolchainProvenance`] contains no `cc`. A package
+/// and its sha256 say more than a `--version` line, and cannot drift from the tree they
 /// describe.
 ///
 /// The package list itself lives in the referenced manifest rather than inline. It runs
@@ -247,7 +249,7 @@ pub struct SandboxProvenance {
 ///   `Rules-Requires-Root` handling turns on, and what a file's recorded ownership
 ///   follows from.
 /// - The network is what a reproducibility claim is most often challenged on.
-/// - The hostname is what `uname -n` answers, and a build that stamps its host into
+/// - The hostname is what `uname -n` returns, and a build that stamps its host into
 ///   what it produces stamps this.
 /// - A limit a build adapts its parallelism to changes what it produces.
 /// - A seccomp policy changes which syscalls succeed. A configure test that probes one
@@ -262,18 +264,18 @@ pub struct SandboxProvenance {
 /// property of the machine rather than of the builder. That is the same reason the
 /// mount list omits a run's own binds.
 ///
-/// The engine's projection is held to the sandbox library's whole resolved record by a
-/// test that pins every key the library reports. A key the library adds fails that test
-/// until the projection records it or states why it does not. It is never silently
-/// omitted here.
+/// The engine's projection is checked against the sandbox library's whole resolved
+/// record by a test that pins every key the library reports. A key the library adds
+/// fails that test until the projection records it or states why it does not. It is
+/// never silently omitted here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPosture {
     /// How the command's root filesystem is composed: `host` (no root swap), `plain` (a
     /// rootfs pivoted into), or `overlay` (an overlay assembled and pivoted into).
     pub root: String,
-    /// The identity the command holds inside: `caller` (no user namespace), `single`
-    /// (the calling user is root inside and nothing else is mapped), or `ranged` (a
-    /// range map written by a delegate).
+    /// The identity the command has inside: `caller` (no user namespace), `single` (the
+    /// calling user is root inside and nothing else is mapped), or `ranged` (a range
+    /// map written by a delegate).
     pub identity: String,
     /// What the command can reach: `isolated` (a fresh namespace with loopback only),
     /// `host` (the host's own namespace), or `none` (a fresh namespace with no interface
@@ -287,8 +289,8 @@ pub struct SandboxPosture {
     pub pid_namespace: bool,
     /// Whether the command runs with the no-new-privileges flag set, under which a
     /// set-user-ID binary or a file capability grants nothing across `execve`. A build
-    /// step that reaches for `sudo` or a capability-bearing helper behaves differently
-    /// under it.
+    /// step that uses `sudo` or a capability-bearing helper behaves differently under
+    /// it.
     pub no_new_privileges: bool,
     /// The identity the command switches to before it executes, as ids inside the
     /// sandbox. Absent where it runs as uid 0 of the sandbox's user namespace, which is
@@ -366,11 +368,11 @@ pub struct SandboxPosture {
 pub struct SandboxSyscallRefusal {
     /// The syscall, by its name in the kernel's syscall table. The refusal covers each
     /// entry point the host's kernel presents: 64-bit, x32 and 32-bit. The number
-    /// differs between them, so the record names the call.
+    /// differs between them, so the record gives the call's name.
     pub syscall: String,
     /// The low 32 bits of the call's first argument where the call is refused: the
     /// address family for `socket`, the call number for `socketcall`. Absent where the
-    /// refusal does not depend on it. A refusal naming none of the three arguments holds
+    /// refusal does not depend on it. A refusal with none of the three arguments applies
     /// whatever they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_argument: Option<u32>,
@@ -407,9 +409,9 @@ pub struct SandboxRunAs {
 /// Where a sandboxed build command's three standard streams are wired, for
 /// `[sandbox.streams]`.
 ///
-/// Each is a *kind* — `inherit`, `null`, or `fd` — for the reason
-/// [`SandboxPosture`]'s root and identity are. A descriptor names a live resource of
-/// the build's, and no record can preserve that.
+/// Each is a *kind* — `inherit`, `null`, or `fd` — for the reason [`SandboxPosture`]'s
+/// root and identity are. A descriptor refers to a live resource of the build's, and no
+/// record can preserve that.
 ///
 /// What this states is the profile every launch shares. A launch that attaches a
 /// conduit of its own supersedes it at that one call site. That is what a capturing
@@ -418,7 +420,7 @@ pub struct SandboxRunAs {
 /// terminal.
 ///
 /// Standard input is the one that is not superseded, and the one that decides whether
-/// the command holds the caller's controlling terminal.
+/// the command keeps the caller's controlling terminal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxStreams {
     /// Standard input's disposition. `null` additionally puts the command in a session
@@ -434,7 +436,7 @@ pub struct SandboxStreams {
 /// One resource limit a sandboxed build command runs under, for `[[sandbox.rlimits]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxRlimit {
-    /// The kernel resource the limit governs, as the sandbox library spells it
+    /// The kernel resource the limit governs, as the sandbox library writes it
     /// (`open-files`, `processes`, `address-space`, …).
     pub resource: String,
     /// The soft limit — what the kernel enforces — as a decimal count, or `unlimited`.
@@ -449,7 +451,7 @@ pub struct SandboxRlimit {
 pub struct SandboxLandlockFs {
     /// The granted path, as the command sees it after the root swap.
     pub path: String,
-    /// The `LANDLOCK_ACCESS_FS_*` rights allowed beneath it, as the kernel spells them
+    /// The `LANDLOCK_ACCESS_FS_*` rights allowed beneath it, as the kernel writes them
     /// and unmasked — before the command stage narrows them to the running kernel's ABI.
     /// `0x`-prefixed 16-digit hex, since it is a bit set.
     pub access: String,
@@ -482,7 +484,7 @@ pub struct SandboxMount {
     /// path a symlink points at. Absent for a kind that has neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// The filesystem type, where the mount names one. Absent otherwise.
+    /// The filesystem type, where the mount states one. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fstype: Option<String>,
     /// The kernel's `MS_*` flag word, `0x`-prefixed 8-digit hex. Hex rather than a
@@ -589,10 +591,10 @@ pub struct ProvenanceManifest {
     /// serialize after every `[section]` table (valid TOML ordering).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_debs: Vec<crate::model::ExtraDeb>,
-    /// Per-source pin durability *form*, derived offline from each fetched
-    /// source's `(reference, commit)`. It is the offline half of "what went into this
-    /// image": which pins rest on a durable named ref versus an undurable bare commit.
-    /// It is visible without a network round-trip.
+    /// Per-source pin durability *form*, derived offline from each fetched source's
+    /// `(reference, commit)`. It is the part that can be known offline: which pins rest
+    /// on a durable named ref versus an undurable bare commit. It is visible without a
+    /// network round-trip.
     ///
     /// The authoritative reachability check is the `verify-sources` probe. Declared
     /// with the other arrays-of-tables so it serializes after every `[section]` table.
@@ -602,7 +604,7 @@ pub struct ProvenanceManifest {
     /// compiled everything it shipped.
     ///
     /// Without it the three provisioned-root blocks read as a claim about every `.deb`
-    /// in the image. That holds only for a build that compiled them all. See
+    /// in the image. That is true only for a build that compiled them all. See
     /// [`RestoredNode`]. Declared with the other arrays-of-tables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restored_nodes: Vec<RestoredNode>,
@@ -624,8 +626,8 @@ pub struct ProvenanceManifest {
 /// One build-graph node whose outputs this run did not produce, for the manifest's
 /// `[[restored_nodes]]` list.
 ///
-/// Every other record here answers "what went into this image". This one answers a
-/// question those cannot: *which parts of it this build actually made*.
+/// Every other record here describes what went into this image. This one says what
+/// those cannot: *which parts of it this build actually made*.
 ///
 /// A node whose outputs came back whole from the Tier-2 artifact store was compiled by
 /// an earlier run. That run's root is not necessarily the one `[build_sandbox]`,
@@ -637,7 +639,7 @@ pub struct ProvenanceManifest {
 /// and describe only the part that was compiled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredNode {
-    /// The build step, as the event stream names it (`kernel`, `uboot`, `userspace`,
+    /// The build step, as in the event stream (`kernel`, `uboot`, `userspace`,
     /// `ffmpeg`).
     pub step: String,
     /// `restored` when every one of the step's outputs came from the store, `partly
@@ -702,7 +704,7 @@ pub struct SystemIdentity {
     pub version: u32,
     /// What this system is.
     pub image: IdentityImage,
-    /// The kernel it boots, and how a new one reaches it.
+    /// The kernel it boots, and how a new one is put in place.
     pub kernel: IdentityKernel,
     /// Present only on an image `press` re-assembled, with tree additions or a fresh
     /// identity: how it differs from the recipe's canonical artifact. Absent on every
@@ -786,7 +788,7 @@ pub struct IdentityImage {
     /// as `debian`. `/etc/os-release` says the same thing on the disk itself. This is
     /// the build's account of it, and a disagreement is worth reporting.
     pub distro: String,
-    /// The suite, as the distribution's archive names it.
+    /// The suite, as the distribution's archive writes it.
     pub suite: String,
     /// Selected rootfs features (empty for a plain base image).
     pub features: Vec<String>,
@@ -804,7 +806,7 @@ pub struct IdentityImage {
     pub hostname: String,
 }
 
-/// The kernel the image boots, and the fact that decides how a new one reaches it.
+/// The kernel the image boots, and the fact that decides how a new one is put in place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityKernel {
     /// Kernel definition id.
@@ -853,7 +855,7 @@ pub struct ImageProvenance {
     /// The [distro layer](crate::distro::DistroLayer) the image was built from, such
     /// as `debian`.
     pub distro: String,
-    /// The suite, as the distribution's archive names it.
+    /// The suite, as the distribution's archive writes it.
     pub suite: String,
     /// Selected rootfs features (empty for a plain base image).
     pub features: Vec<String>,
@@ -975,9 +977,9 @@ pub struct MediaAccelProvenance {
 
 /// One compiled userspace tree, as `name` + `ref` + exact `commit`.
 ///
-/// Named rather than positional, so a reader of the manifest can tell which fork a pin
-/// belongs to without knowing the SoC's declaration order. A part with a different stack
-/// then records its own trees without this type changing.
+/// Each tree has its name rather than a position. A reader of the manifest can then
+/// tell which fork a pin belongs to without knowing the SoC's declaration order. A part
+/// with a different stack then records its own trees without this type changing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserspaceSourceProvenance {
     /// The tree's name, as the SoC's `[[userspace]]` entry gives it.
@@ -994,7 +996,7 @@ pub struct UserspaceSourceProvenance {
 /// The optional keys are present exactly when the lock pins them. The patches commit
 /// appears when the app applies a series, and the packaging, SDK and NuGet keys for a
 /// `dotnet-deb` build. The NuGet set itself is a sidecar too long to repeat here. The
-/// row names the file and its digest instead, which is what the lock pins.
+/// row gives the file and its digest instead, which is what the lock pins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSourceProvenance {
     /// The app's name, as the feature's `[[apps]]` entry gives it.
@@ -1029,7 +1031,7 @@ pub struct AppSourceProvenance {
 /// The rootfs suite plus the content-pinned solved-manifest reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootfsProvenance {
-    /// The suite, as the distribution's archive names it.
+    /// The suite, as the distribution's archive writes it.
     pub suite: String,
     /// Solved-manifest filename (committed beside the lock).
     pub manifest: String,
@@ -1070,7 +1072,7 @@ pub struct RootfsProvenance {
 /// the archive moved, rather than only on whether the packages did.
 ///
 /// Entries are in the order the resolve configured the repositories, and
-/// [`index`](Self::index) is that position. The published plan document names each
+/// [`index`](Self::index) is that position. The published plan document refers to each
 /// package's archive by the same number, so the two documents join on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveProvenance {
@@ -1080,7 +1082,7 @@ pub struct ArchiveProvenance {
     pub index: usize,
     /// The mirror URL that served the release. That is the one the packages were
     /// fetched from, rather than the configured list. A repository with a snapshot
-    /// backstop resolves against whichever mirror answered.
+    /// backstop resolves against whichever mirror responded.
     ///
     /// Absent exactly when [`local`](Self::local) is set. The build's own pool lives at
     /// a per-run path under a per-run directory. Recording it would make this
@@ -1102,9 +1104,9 @@ pub struct ArchiveProvenance {
     pub components: Vec<String>,
     /// Lowercase-hex sha256 of the release file that was verified, as the mirror served
     /// it. For a signed repository that is the `InRelease` file, signature included, so
-    /// `sha256sum` over a copy of the file gives the same value. It names the exact
-    /// archive state that signature vouched for. For a repository trusted unsigned it
-    /// is the `Release` file.
+    /// `sha256sum` over a copy of the file gives the same value. It identifies the
+    /// exact archive state that signature vouched for. For a repository trusted
+    /// unsigned it is the `Release` file.
     pub release_sha256: String,
     /// The release's `Date` field, as written. Absent where the release contains none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1114,22 +1116,22 @@ pub struct ArchiveProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<String>,
     /// Uppercase-hex fingerprints of the **certificate** that verified the release,
-    /// meaning its primary key. That is the identity a keyring entry is named by, and
-    /// the one `blobs/keyrings/*.fingerprints` pins. Stable across a certificate
-    /// rotating its signing subkey, which [`signing_key`](Self::signing_key) is not.
+    /// meaning its primary key. That is the identity a keyring entry goes by, and the
+    /// one `blobs/keyrings/*.fingerprints` pins. Stable across a certificate rotating
+    /// its signing subkey, which [`signing_key`](Self::signing_key) is not.
     ///
     /// **Empty is a fact, not an absence.** It says the repository was trusted
     /// unsigned, which is how the build's own pool is configured. That is the strongest
     /// claim this list makes about that entry's trust.
     ///
-    /// A release can have several signatures, and verification stops at the first
-    /// valid one. This therefore names the key that was used, rather than every key
-    /// that could have been.
+    /// A release can have several signatures, and verification stops at the first valid
+    /// one. This therefore gives the key that was used, rather than every key that
+    /// could have been.
     pub signed_by: Vec<String>,
-    /// Uppercase-hex fingerprints of the key material that actually made the
-    /// signature. Debian's archive keys sign with a dedicated signing subkey. This is
-    /// therefore usually a subkey of the certificate [`signed_by`](Self::signed_by)
-    /// names, and equal to it only where a primary signed directly.
+    /// Uppercase-hex fingerprints of the key material that actually made the signature.
+    /// Debian's archive keys sign with a dedicated signing subkey. This is therefore
+    /// usually a subkey of the certificate in [`signed_by`](Self::signed_by), and equal
+    /// to it only where a primary signed directly.
     ///
     /// Recorded beside rather than instead, because the two answer different questions.
     /// One is which archive vouched for the release, and the other is which key produced
@@ -1146,8 +1148,8 @@ pub struct ArchiveProvenance {
 /// to, plus what that policy lays out at a fixed reference size. It also covers the
 /// geometry this image's own size realized.
 ///
-/// Every other pin in this manifest answers "which sources went in." This one answers
-/// "what shape were they written into," and it is the only such determinant that moves
+/// Every other pin in this manifest says which sources went in. This one says what
+/// shape they were written into, and it is the only such determinant that moves
 /// independently of the lock.
 ///
 /// The format options are builder constants chosen by the image stage, rather than
@@ -1167,7 +1169,7 @@ pub struct ArchiveProvenance {
 ///   cannot: a change to the *formula* behind an option whose name did not change.
 ///   `grow max` reads the same before and after a change to what `Max` reserves, and
 ///   the blocks it reserves do not.
-/// - [`geometry`](Self::geometry) is the **outcome for this image**, which answers to
+/// - [`geometry`](Self::geometry) is the **outcome for this image**, which depends on
 ///   the image's size as well. A larger partition moves every number in it with both
 ///   pins unchanged, and that is correct rather than drift.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1178,7 +1180,7 @@ pub struct FilesystemProvenance {
     /// contract. That is the feature set, plus every option that is a property of *how*
     /// images are built rather than of which image this is.
     ///
-    /// Recorded whole rather than re-spelled field by field, and that is the point. The
+    /// Recorded whole rather than rewritten field by field, and that is the point. The
     /// formatter builds it by destructuring its own options exhaustively, so an option
     /// it gains appears here without this crate being changed. A record assembled here
     /// would keep compiling and silently stop covering it.
@@ -1190,7 +1192,7 @@ pub struct FilesystemProvenance {
     /// - The reserved share and the error behavior.
     /// - The journal size, and the two directory-hash choices.
     ///
-    /// The error behavior is the sharp case. It reaches neither the feature words nor
+    /// The error behavior is the sharp case. It affects neither the feature words nor
     /// the geometry, and so appears in no other record here.
     ///
     /// Self-describing and versioned by its own first line, so it is readable without
@@ -1274,9 +1276,9 @@ pub struct BlobsProvenance {
     pub source: String,
     /// The branch the commit was resolved from.
     pub reference: String,
-    /// The rkbin commit the files were fetched at. A `--blobs-dir` build read them
-    /// from a local directory instead. It is held to the same hashes, so the bytes are
-    /// this commit's either way.
+    /// The rkbin commit the files were fetched at. A `--blobs-dir` build read them from
+    /// a local directory instead. Those files are checked against the same hashes, so
+    /// the bytes are this commit's either way.
     pub commit: String,
     /// rkbin BL31 blob pin, present only when the BL31 provider is `rkbin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1289,8 +1291,8 @@ pub struct BlobsProvenance {
 }
 
 /// The GPU firmware on a Raspberry Pi image's boot volume, copied from the lock's
-/// [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin). It names the repository, the
-/// release, the commit, and each file by name and sha256.
+/// [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin). It gives the repository, the
+/// release, the commit, and each file's name and sha256.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuFirmwareProvenance {
     /// Clone URL of the firmware repository.
@@ -1300,8 +1302,8 @@ pub struct GpuFirmwareProvenance {
     /// The commit the files were fetched at. The build held each file to its hash in
     /// [`files`](Self::files), so the bytes on the boot volume are this commit's.
     pub commit: String,
-    /// One `"<filename>@sha256:<hex>"` pin per file the boot volume holds at its root,
-    /// in the SoC layer's order.
+    /// One `"<filename>@sha256:<hex>"` pin per file at the root of the boot volume, in
+    /// the SoC layer's order.
     pub files: Vec<String>,
 }
 
@@ -1337,7 +1339,7 @@ pub struct VerificationProvenance {
 /// is a package of a provisioned root, so `[build_sandbox]` and `[cross_sandbox]` state
 /// them sha256-pinned per package ([`ProvisionedRootProvenance`]).
 ///
-/// Recording a `--version` line beside a manifest that already names the package would
+/// Recording a `--version` line beside a manifest that already lists the package would
 /// be the weaker of two statements about the same thing. The manifest already contains
 /// its digest, and the version line is the one that can drift.
 ///
@@ -1414,11 +1416,11 @@ pub struct QemuProvenance {
     /// cache keys on. It moves when the binary is rebuilt at an unchanged version, and
     /// it can be taken from a binary that refuses to run.
     ///
-    /// Read at build time from the path the registration names. The `F` flag means the
-    /// kernel opened and holds the interpreter at *registration* time. A file replaced
-    /// since registration is therefore one this digest describes and the kernel is not
-    /// running. Nothing outside the kernel can do better, so the assumption is recorded
-    /// rather than hidden.
+    /// Read at build time from the path in the registration. The `F` flag means the
+    /// kernel opened the interpreter at *registration* time and keeps it open. A file
+    /// replaced since registration is therefore one this digest describes and the
+    /// kernel is not running. Nothing outside the kernel can do better, so the
+    /// assumption is recorded rather than hidden.
     pub sha256: String,
     /// First line of its `--version` output, for a reader. Absent where the binary could
     /// not be run, which does not affect the digest above.
@@ -1436,20 +1438,20 @@ pub struct QemuProvenance {
 /// So it records *when the build worked*, never a forward compatibility range. A
 /// reproduce flow reads it to advise (warn on a mismatch), never to enforce.
 ///
-/// Two commits, because "what produced this image" has two answers and they move
-/// independently. [`commit`](Self::commit) names the *program*. It is stamped into the
-/// binary when that binary is compiled, so it stays true for an installed `boot2deb`
-/// with no source tree in reach.
+/// Two commits, because two things produced this image and they move independently.
+/// [`commit`](Self::commit) identifies the *program*. It is stamped into the binary
+/// when that binary is compiled, so it stays true for an installed `boot2deb` with no
+/// source tree available.
 ///
-/// [`config_commit`](Self::config_commit) names the *data*: the config tree the build
-/// resolved layers, recipes and locks from. One checkout can supply both, and in the
-/// layout boot2deb is developed in it does. A released binary run against a config tree
-/// is the case that shows why one field cannot answer for the other.
+/// [`config_commit`](Self::config_commit) identifies the *data*: the config tree the
+/// build resolved layers, recipes and locks from. One checkout can supply both, and in
+/// the layout boot2deb is developed in it does. A released binary run against a config
+/// tree is the case that shows why one field cannot answer for the other.
 ///
 /// [`ferroday_cage`](Self::ferroday_cage) is the third coordinate, and it is a version
-/// rather than a commit because it names a released dependency instead of a checkout.
-/// The program and the library it links version on separate schedules, so neither
-/// number bounds the other.
+/// rather than a commit because it identifies a released dependency instead of a
+/// checkout. The program and the library it links version on separate schedules, so
+/// neither number bounds the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltWithProvenance {
     /// boot2deb crate version, from `Cargo.toml` (e.g. `0.1.0`).
@@ -1481,9 +1483,9 @@ pub struct BuiltWithProvenance {
     /// Version of `ferroday-cage`, the library that sandboxed every build command and
     /// provisioned the roots they ran in.
     ///
-    /// Its own coordinate because nothing else here answers for it.
+    /// Its own coordinate because nothing else here gives it.
     /// [`version`](Self::version) cannot imply it, since the two version independently.
-    /// [`commit`](Self::commit) reaches it only through a lock file, which the reader
+    /// [`commit`](Self::commit) leads to it only through a lock file, which the reader
     /// needs the checkout to consult. That is the indirection this manifest exists to
     /// remove. A builder with no commit does not reach it at all, and neither does a
     /// dirty one.
@@ -1492,7 +1494,8 @@ pub struct BuiltWithProvenance {
     /// *profile* a command ran under, because those values sit outside the library's
     /// compatibility promise and cannot be inferred from a version. This field is the
     /// complement: which library code applied the profile and bootstrapped the rootfs.
-    /// No other field in the document answers a containment or provisioning defect.
+    /// No other field in the document helps to trace a containment or provisioning
+    /// defect.
     pub ferroday_cage: String,
 }
 
@@ -1502,8 +1505,8 @@ pub struct BuiltWithProvenance {
 /// The password itself is not here, and neither is a supplied password's hash. A
 /// generated password is the one secret a build produces. It is written to the image's
 /// credential document ([`crate::credential`]), created readable by its owner and at
-/// most one named group. A supplied hash stays in the operator's config. This manifest,
-/// and everything rendered from it, can therefore be shared.
+/// most one group. A supplied hash stays in the operator's config. This manifest, and
+/// everything rendered from it, can therefore be shared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialsProvenance {
     /// Default account name.
@@ -1523,7 +1526,7 @@ pub struct CredentialsProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash_fingerprint: Option<String>,
     /// What `sudo` asks of the account, as
-    /// [`SudoPolicy::as_str`](crate::model::SudoPolicy::as_str) spells it. Recorded
+    /// [`SudoPolicy::as_str`](crate::model::SudoPolicy::as_str) writes it. Recorded
     /// because it decides what the generated password is worth: under `nopasswd` it is
     /// root.
     pub sudo: String,
@@ -1643,7 +1646,8 @@ impl SystemIdentity {
     /// # Errors
     ///
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not an
-    /// identity document. `path` names the file in that error and is not read from.
+    /// identity document. `path` is the file to report in that error, and is not read
+    /// from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
         toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
             path: path.to_string(),
@@ -1662,9 +1666,9 @@ impl SystemIdentity {
 ///
 /// # Errors
 ///
-/// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text has no
-/// well-formed `[credentials]` table. `path` names the file in that error and
-/// is not read from.
+/// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text has no well-formed
+/// `[credentials]` table. `path` is the file to report in that error, and is not read
+/// from.
 pub fn manifest_credentials(
     text: &str,
     path: &str,
@@ -1694,7 +1698,7 @@ pub fn manifest_credentials(
 /// # Errors
 ///
 /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a well-formed
-/// manifest. `path` names the file in that error and is not read from.
+/// manifest. `path` is the file to report in that error, and is not read from.
 pub fn parse_manifest(text: &str, path: &str) -> Result<ProvenanceManifest, crate::ConfigError> {
     toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
         path: path.to_string(),
@@ -1989,8 +1993,8 @@ struct StampedManifest {
 /// # Errors
 ///
 /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a manifest
-/// containing a `[built_with]` section. `path` names the file in that error and is not
-/// read from.
+/// containing a `[built_with]` section. `path` is the file to report in that error, and
+/// is not read from.
 pub fn builder_stamp(
     manifest: &str,
     path: &str,
@@ -2029,7 +2033,7 @@ impl ProvenanceManifest {
     /// # Errors
     ///
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a
-    /// manifest. `path` names the file in that error and is not read from.
+    /// manifest. `path` is the file to report in that error, and is not read from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
         toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
             path: path.to_string(),

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// or other malformed value could be reinterpreted; pinning the shape at the lock
 /// boundary means a hand-edited or corrupt lock cannot smuggle one that far. The
 /// value is lowercased to git's canonical output form so a later `HEAD == commit`
-/// byte comparison holds regardless of the case a hand-editor typed.
+/// byte comparison works regardless of the case a hand-editor typed.
 fn de_commit<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -172,7 +172,7 @@ pub struct Lock {
     /// dependency the build does not have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<KernelPin>,
-    /// Exact patch-series pin. Present iff the resolved kernel names a patch
+    /// Exact patch-series pin. Present iff the resolved kernel lists a patch
     /// series. A kernel that applies no series never reads the `patches` repo.
     /// Pinning a commit would then record provenance for a dependency the build does
     /// not have. The committed lock omits the `[patches]` table entirely.
@@ -185,7 +185,7 @@ pub struct Lock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uboot: Option<UbootPin>,
     /// Exact u-boot patch-series pin. Present iff the build's boot method compiles
-    /// u-boot **and** the selected u-boot series names a real series (not the
+    /// u-boot **and** the selected u-boot series is a real series (not the
     /// pristine sentinel). Symmetric with [`patches`](Self::patches), and reuses
     /// [`PatchesPin`] verbatim. The kernel and u-boot patch axes pin independently. A
     /// u-boot-only build records this with no `[patches]`, and an image build can
@@ -266,10 +266,10 @@ impl Lock {
         Ok(format!("{LOCK_BANNER}{body}"))
     }
 
-    /// Parse a lock from text — the form for a lock named by *path* rather than by
+    /// Parse a lock from text — the form for a lock given by *path* rather than by
     /// recipe. That is how a comparison reads an older one out of a checkout or an
     /// artifact directory. [`ConfigRoot::lock`](crate::ConfigRoot::lock) is the form
-    /// for a lock named by recipe, and is the one a build uses.
+    /// for a lock given by recipe, and is the one a build uses.
     ///
     /// The banner is a TOML comment, so the canonical committed text parses as-is.
     /// Every field's parse-boundary check still applies: a hand-edited commit or blob
@@ -278,7 +278,7 @@ impl Lock {
     /// # Errors
     ///
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a lock.
-    /// `path` names the file in that error and is not read from.
+    /// `path` identifies the file in that error and is not read from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
         let lock: Self = toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
             path: path.to_string(),
@@ -293,7 +293,7 @@ impl Lock {
     /// `[blobs].atf` blob or the `[tfa]` table. A lock with no `[blobs]` builds no
     /// u-boot and pins neither. A lock with `[gpu_firmware]` boots through the GPU
     /// firmware and pins neither as well. Every path that parses a lock runs this. A
-    /// hand-edited lock that names two BL31s, or none, or both kinds of boot firmware,
+    /// hand-edited lock that has two BL31s, or none, or both kinds of boot firmware,
     /// then fails at load rather than in a build node.
     ///
     /// # Errors
@@ -354,8 +354,8 @@ impl Lock {
     /// contain: the snapshot timestamp and the committed package manifest's digest.
     ///
     /// `update` writes neither, since both describe a build of the pins in the old lock.
-    /// Each item names the flag that captures it again. An operator who pinned a release
-    /// therefore learns that the next build is not held to it.
+    /// Each item gives the flag that captures it again. An operator who pinned a release
+    /// therefore learns that the next build is not checked against it.
     pub fn captures_dropped_from(&self, prev: &Lock) -> Vec<String> {
         let mut dropped = Vec::new();
         if let (Some(snapshot), None) = (&prev.snapshot, &self.snapshot) {
@@ -377,7 +377,7 @@ impl Lock {
     ///
     /// `update` writes a fresh lock at revision 1 and then calls this. The revision stays
     /// `prev`'s while the kernel is the same kernel. Under the same definition and ref, it
-    /// moves to the one after `prev`'s when anything that reaches the kernel moved. That
+    /// moves to the one after `prev`'s when any input of the kernel moved. That
     /// is the commit, the kernel patch series or its pin, or the configuration digest.
     /// Another ref or another kernel definition is another version, which starts again
     /// at 1. Where either lock pins no kernel this does nothing.
@@ -493,9 +493,10 @@ impl Lock {
     /// commits, so they are not here.
     ///
     /// This is the *liveness* set a commit-addressed cache is swept against. A checkout
-    /// keyed on a commit no lock names can be re-fetched, so it is dead. Deliberately
-    /// the union of every axis rather than only the two a verify gate fetches today.
-    /// Over-reporting keeps a live tree, and under-reporting deletes one.
+    /// keyed on a commit that is in no lock can be re-fetched, so it is dead.
+    /// Deliberately the union of every axis rather than only the two a verify gate
+    /// fetches today. Over-reporting keeps a live tree, and under-reporting deletes
+    /// one.
     pub fn pinned_commits(&self) -> std::collections::BTreeSet<&str> {
         let mut out = std::collections::BTreeSet::new();
         out.extend(self.kernel.iter().map(|p| p.commit.as_str()));
@@ -595,11 +596,11 @@ pub struct KernelPin {
     /// The kernel's package revision: the `N` of the release `<version>-<N>-<arch>` that
     /// `uname -r` reports, and of the deb version `<version>-<N>`.
     ///
-    /// The release names the kernel's packages. A kernel at a new revision therefore
-    /// installs beside the previous one rather than replacing it, as a Debian ABI bump
-    /// does. Each out-of-tree module deb is built for one release, by name. `update`
-    /// starts it at 1 for a new ref, and moves it on when anything that reaches the
-    /// kernel moved under the same ref ([`Lock::carry_kernel_revision`]).
+    /// The kernel's packages have the release in their names. A kernel at a new
+    /// revision therefore installs beside the previous one rather than replacing it, as
+    /// a Debian ABI bump does. Each out-of-tree module deb is built for one release, by
+    /// name. `update` starts it at 1 for a new ref, and moves it on when any input of
+    /// the kernel moved under the same ref ([`Lock::carry_kernel_revision`]).
     pub revision: u32,
     /// The digest of the kernel's configuration inputs in the config tree, as 64
     /// lowercase hex. The inputs are the base defconfig, each config fragment's contents
@@ -618,7 +619,7 @@ pub struct KernelPin {
 /// was resolved, and the exact commit.
 ///
 /// Symmetric with [`KernelPin`] and [`UbootPin`] on purpose. `commit` alone
-/// answers *reproducibility* ("these exact bytes") but nothing else. A bare SHA
+/// gives *reproducibility* ("these exact bytes") but nothing else. A bare SHA
 /// cannot tell a reader which patch release worked with which kernel, and cannot be
 /// graded for durability.
 ///
@@ -631,7 +632,7 @@ pub struct KernelPin {
 pub struct PatchesPin {
     /// Patch series names, applied in listed order. The kernel axis composes several
     /// (a SoC-fix series plus an out-of-tree driver series, say). The u-boot axis
-    /// always names exactly one. All come from the one repo, `ref`, and `commit` below.
+    /// always has exactly one. All come from the one repo, `ref`, and `commit` below.
     pub series: Vec<String>,
     /// Clone URL the commit was pinned from (the kernel definition's
     /// `patches_url`). A commit id means nothing outside its repo, so the pin
@@ -668,11 +669,11 @@ pub struct UbootPin {
     /// The u-boot package's Debian revision: the `N` of its version `<upstream>-<N>`
     /// ([`Lock::uboot_deb_version`]).
     ///
-    /// The upstream half names the u-boot ref and the BL31 and nothing else. A package
+    /// The upstream half gives the u-boot ref and the BL31 and nothing else. A package
     /// rebuilt with another DDR TPL, BL32 or patch pin, or from a moved branch ref,
     /// differs from the last only here. It is what apt orders the two by. `update`
     /// starts it at 1 for a new upstream version. Under the same one, it moves on when
-    /// anything that reaches the package moved ([`Lock::carry_uboot_revision`]).
+    /// any input of the package moved ([`Lock::carry_uboot_revision`]).
     pub revision: u32,
     /// The digest of the u-boot package's configuration inputs in the config tree, as
     /// 64 lowercase hex. The inputs are the resolved values the u-boot node builds the
@@ -727,7 +728,7 @@ pub struct GitPin {
 /// compiles into `.deb`s.
 ///
 /// One `[[userspace]]` entry per tree the SoC declares *and* this build enables, keyed
-/// by [`name`](Self::name). A list rather than three named tables, mirroring
+/// by [`name`](Self::name). A list rather than one table per tree, mirroring
 /// [`UserspaceTree`](crate::model::UserspaceTree). The set is the SoC's to state, so a
 /// part with a different stack pins a different set without a schema change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,9 +751,9 @@ pub struct UserspacePin {
 /// Pinned application — one per resolved [`App`](crate::model::App), in the order
 /// the selected features declare them.
 ///
-/// At its core it is a named git pin, the same shape as [`UserspacePin`]. It answers
-/// the same question: which commit of which tree did this build compile. Around it sit
-/// the other inputs the app's build depends on, each pinned as exactly.
+/// At its core it is a git pin with a name, the same shape as [`UserspacePin`]. It
+/// records the same fact: which commit of which tree did this build compile. Around it
+/// sit the other inputs the app's build depends on, each pinned as exactly.
 ///
 /// The `deb`, `source_dir` and `project` that shape the build are config, re-resolved
 /// each build and folded into the node signature. They are not pinned here — they say
@@ -772,7 +773,7 @@ pub struct AppPin {
     /// The exact commit the ref pointed at.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
-    /// The app's own patch-series pin (`[apps.patches]`), present iff the app names
+    /// The app's own patch-series pin (`[apps.patches]`), present iff the app lists
     /// a series. Independent of the kernel's [`Lock::patches`], so an app patch
     /// moves only the app's node. The same shape, and the same `update` rule: the
     /// commit is the local `patches` checkout's HEAD.
@@ -819,9 +820,9 @@ pub struct NugetPin {
 }
 
 /// Pinned out-of-tree kernel-module source — one per device `device_kmods` entry. A
-/// named git pin. The `subdir`/patch-subset/`make_args` that shape the build are config
-/// (re-resolved each build and folded into the node signature), not pinned here. The
-/// commit already content-addresses the repo's own quilt.
+/// git pin with a name. The `subdir`/patch-subset/`make_args` that shape the build are
+/// config (re-resolved each build and folded into the node signature), not pinned here.
+/// The commit already content-addresses the repo's own quilt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmodPin {
@@ -865,9 +866,9 @@ pub struct RootfsPin {
     /// Recorded although the suite determines it, because the solved manifest beside
     /// the lock was resolved against that distribution's archive. A config change could
     /// move the suite to another layer. Every pin here would then describe the wrong
-    /// archive, and the drift check names that rather than building from them.
+    /// archive, and the drift check reports that rather than building from them.
     pub distro: String,
-    /// The suite, as the distribution's archive names it.
+    /// The suite, as the distribution's archive calls it.
     pub suite: String,
     /// Filename of the content-pinned solved package manifest, committed beside
     /// the lock (`recipes/<manifest>`). Deserialization enforces a bare filename.
@@ -908,10 +909,10 @@ pub struct RootfsPin {
 /// each file as `"<filename>@sha256:<hex>"`.
 ///
 /// The commit says where the bytes come from and the sha256 says what they are. The
-/// u-boot stage fetches each named file at `commit` and refuses one whose hash
+/// u-boot stage fetches each listed file at `commit` and refuses one whose hash
 /// differs, so a re-pushed or tampered upstream cannot change the bootloader. A
-/// `--blobs-dir` build reads the files from a local directory instead and is held to
-/// the same hashes.
+/// `--blobs-dir` build reads the files from a local directory instead and checks them
+/// against the same hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlobsPin {
@@ -922,7 +923,7 @@ pub struct BlobsPin {
     #[serde(rename = "ref")]
     pub reference: String,
     /// The rkbin commit every file below is fetched at. Deserialization enforces the
-    /// full-hex-sha shape. `update` keeps it while it still contains every named file,
+    /// full-hex-sha shape. `update` keeps it while it still contains every listed file,
     /// since rkbin deletes a blob's older versions when it publishes a newer one.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
@@ -951,7 +952,7 @@ pub struct BlobsPin {
 }
 
 impl BlobsPin {
-    /// Every file pin this table holds, in the order the u-boot build reads them. That
+    /// Every file pin this table contains, in the order the u-boot build reads them. That
     /// is the rkbin BL31 where there is one, then the DDR TPL, then the BL32 where there
     /// is one.
     pub fn file_pins(&self) -> Vec<&str> {
@@ -966,12 +967,12 @@ impl BlobsPin {
     }
 }
 
-/// The GPU firmware a Raspberry Pi boots from, pinned. The table names the repository,
+/// The GPU firmware a Raspberry Pi boots from, pinned. The table gives the repository,
 /// the ref `update` resolved and the commit. It pins each file as
 /// `"<filename>@sha256:<hex>"`, in the SoC layer's order.
 ///
 /// The commit says where the bytes come from and the sha256 says what they are. The
-/// build fetches each named file at `commit` into the commit-addressed cache the rkbin
+/// build fetches each listed file at `commit` into the commit-addressed cache the rkbin
 /// blobs share, and refuses one whose hash differs. The rootfs stage places the files
 /// on the boot volume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,7 +986,7 @@ pub struct GpuFirmwarePin {
     pub reference: String,
     /// The commit every file below is fetched at. Deserialization enforces the
     /// full-hex-sha shape. `update` keeps it while the ref is unchanged and it still
-    /// contains every named file.
+    /// contains every listed file.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
     /// One pin per file. Deserialization enforces the `"<filename>@sha256:<hex64>"`
@@ -1271,7 +1272,7 @@ mod tests {
             base_lock().bl31_provider(),
             Some(crate::model::Bl31Provider::Rkbin)
         );
-        // The TF-A commit is held to the full-sha shape like every other.
+        // The TF-A commit is checked for the full-sha shape like every other.
         let short = text.replace(&"e".repeat(40), "eeee");
         assert!(Lock::from_toml_str(&short, "t").is_err());
     }
@@ -1365,7 +1366,7 @@ mod tests {
         format!("{file}@sha256:{}", digit.to_string().repeat(64))
     }
 
-    /// [`base_lock`] with the u-boot pins spelled as a shipped RK3588 lock spells them:
+    /// [`base_lock`] with the u-boot pins written as a shipped RK3588 lock has them:
     /// a release ref and versioned rkbin blobs.
     fn uboot_lock() -> Lock {
         let mut lock = base_lock();
@@ -1519,7 +1520,7 @@ mod tests {
     }
 
     /// The package version: the u-boot ref and the BL31's own version, then the
-    /// revision, spelled as a legal Debian version.
+    /// revision, written as a legal Debian version.
     #[test]
     fn the_uboot_deb_version_names_the_ref_the_bl31_and_the_revision() {
         let version = |edit: &dyn Fn(&mut Lock)| {
@@ -1986,7 +1987,7 @@ mod tests {
     #[test]
     fn a_kmod_pin_with_a_non_sha_commit_is_rejected() {
         // A `[[kmods]]` commit is shape-checked at parse like every other pin, so a
-        // hand-edited value never reaches the git argv.
+        // hand-edited value never gets into the git argv.
         let mut lock = base_lock();
         lock.kmods = vec![KmodPin {
             name: "aic8800".into(),
@@ -2010,7 +2011,7 @@ mod tests {
     #[test]
     fn deserialize_rejects_a_non_sha_commit() {
         // A lock whose kernel commit is not a full 40-hex sha is refused at parse
-        // time, so a malformed/hand-edited value never reaches the git argv.
+        // time, so a malformed/hand-edited value never gets into the git argv.
         let text = base_lock().to_toml_string().unwrap();
         let tampered = text.replacen(
             &format!("commit = \"{}\"", "a".repeat(40)),

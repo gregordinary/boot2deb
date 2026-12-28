@@ -59,7 +59,7 @@ Output files are named after the device and the recipe together. For example,
 their files.
 
 None of these flags changes the recipe. The lock, the pins and the support claim still
-describe the recipe you named.
+describe the recipe itself.
 
 To run a single stage, use `--stage`. For example, `--stage image` puts the image together
 again without compiling a kernel. See the [CLI reference](../reference/cli.md#build).

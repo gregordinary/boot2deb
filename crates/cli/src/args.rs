@@ -24,9 +24,9 @@ pub(crate) struct Cli {
 
     /// Out-of-tree overlay directory holding your own devices/, socs/, kernels/,
     /// features/, or recipes/ files. Repeatable. Later overlays win, and any
-    /// overlay wins over the shipped root — a same-named layer is deep-merged
-    /// last-wins, a new-named one adds a target. Fragments/blobs/overlay trees an
-    /// overlay ships are resolved along the same path.
+    /// overlay wins over the shipped root. A layer with the same name is deep-merged
+    /// last-wins, and one with a new name adds a target. Fragments/blobs/overlay trees
+    /// an overlay ships are resolved along the same path.
     #[arg(long = "overlay", global = true)]
     pub(crate) overlay: Vec<PathBuf>,
 
@@ -79,14 +79,14 @@ pub(crate) enum Command {
     },
     /// Print the complete flag reference: every command's positional arguments and
     /// flags, generated from this command tree so it cannot drift from the binary.
-    /// `--help` answers this per command. This answers it for all of them at once.
+    /// `--help` gives this for one command. This gives it for all of them.
     CliReference {
         /// Emit the `docs/src/reference/cli-flags.md` page verbatim, for regenerating
         /// it after a flag is added, removed, or re-described.
         #[arg(long)]
         markdown: bool,
     },
-    /// Print a shell completion script on stdout, for the shell named. Install it
+    /// Print a shell completion script on stdout, for the shell you give. Install it
     /// where your shell looks (e.g. `boot2deb completions bash > \
     /// ~/.local/share/bash-completion/completions/boot2deb`). boot2deb writes no files
     /// itself, since where they belong is the packager's call.
@@ -147,7 +147,7 @@ pub(crate) enum Command {
     /// Dry-run the locked patch series against source checkouts with
     /// `git am --3way`, hard-erroring on the first patch that does not apply.
     VerifyPatches {
-        /// Recipe whose lock names the kernel ref + patch series.
+        /// Recipe whose lock pins the kernel ref + patch series.
         recipe: String,
         #[command(flatten)]
         args: VerifyArgs,
@@ -156,13 +156,13 @@ pub(crate) enum Command {
     /// `merge_config.sh`) on a patched kernel tree. With a reference config, it
     /// additionally checks byte-identical `CONFIG_*` parity against it.
     VerifyConfig {
-        /// Recipe whose resolved kernel names the base defconfig + fragments.
+        /// Recipe whose resolved kernel sets the base defconfig + fragments.
         recipe: String,
         #[command(flatten)]
         args: ConfigArgs,
     },
     /// Ask the archives a build would resolve against whether they contain every
-    /// package the recipe names. If they do, also check that every dependency can be met
+    /// package the recipe lists. If they do, also check that every dependency can be met
     /// without a conflict. Reads the release files and the package lists, and downloads no
     /// package. One pass reports every problem at once, before any build work starts.
     VerifyPackages {
@@ -183,7 +183,7 @@ pub(crate) enum Command {
         #[arg(required = true, value_name = "RECIPE")]
         recipes: Vec<String>,
         /// Directory holding the built artifacts (default: each point's own
-        /// `<work>/artifacts`). Names one point's directory, so it takes one point.
+        /// `<work>/artifacts`). Points to one point's directory, so it takes one point.
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
@@ -193,7 +193,7 @@ pub(crate) enum Command {
     /// Read-only: `git ls-remote` plus a timeout-bounded ancestry check, no build,
     /// no checkout, no hardware.
     VerifySources {
-        /// Recipe whose lock names the source pins (e.g. turing-rk1/forky).
+        /// Recipe whose lock contains the source pins (e.g. turing-rk1/forky).
         recipe: String,
     },
     /// Curate the patch series. Subcommand: `import`.
@@ -210,7 +210,7 @@ pub(crate) enum Command {
     Build {
         /// Build points to build, in order (e.g. turing-rk1/forky). Each one's `.lock`
         /// must exist. Several build one after another with the same flags, and then a
-        /// flag that names one point's paths or sources is refused.
+        /// flag that sets one point's paths or sources is refused.
         #[arg(required = true, value_name = "RECIPE")]
         recipes: Vec<String>,
         /// With several points, build the rest after one fails rather than stopping
@@ -226,7 +226,7 @@ pub(crate) enum Command {
     /// pins the package versions the archive served, which the lock cannot. The rootfs
     /// installs the plan's exact set by the digests it records, reading neither a
     /// release nor a package index. The rebuild writes to its own directory
-    /// (`WORK_DIR/artifacts/reproduce` unless `--out-dir` names one) with both caches
+    /// (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches
     /// off, and exits non-zero when any recorded output differs or is missing. Takes
     /// every `build` flag.
     Reproduce {
@@ -261,7 +261,7 @@ pub(crate) enum Command {
         /// Report only these sections (repeatable). Default: all of them.
         #[arg(long = "section", value_enum)]
         sections: Vec<commands::diff::SectionArg>,
-        /// `patches` checkout to resolve a moved patches commit into named files.
+        /// `patches` checkout to resolve a moved patches commit into the files that changed.
         /// Default: the config root's sibling `../patches`.
         #[arg(long)]
         patches_path: Option<PathBuf>,
@@ -284,10 +284,10 @@ pub(crate) enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Rootfs feature the published image was built with, repeatable — the same
-        /// selection `build --feature` used. It names which image's documents to
+        /// selection `build --feature` used. It selects which image's documents to
         /// read, and passing the reference directly
         /// (`sbom turing-rk1/forky+jellyfin`) is equivalent. Ignored when a
-        /// `.provenance.toml` path is given, which already names one image.
+        /// `.provenance.toml` path is given, which is already for one image.
         #[arg(long = "feature")]
         features: Vec<String>,
     },
@@ -312,10 +312,10 @@ pub(crate) enum Command {
         #[arg(long, default_value = "25")]
         top: usize,
         /// Rootfs feature the published image was built with, repeatable — the same
-        /// selection `build --feature` used. It names which image's plan to read, and
+        /// selection `build --feature` used. It selects which image's plan to read, and
         /// passing the reference directly (`size turing-rk1/forky+jellyfin`) is
-        /// equivalent. Ignored when a `.plan` path is given, which already names one
-        /// image.
+        /// equivalent. Ignored when a `.plan` path is given, which is already for
+        /// one image.
         #[arg(long = "feature")]
         features: Vec<String>,
     },
@@ -325,13 +325,13 @@ pub(crate) enum Command {
     /// newer Rockchip firmware files, packages fetched by URL and .NET SDKs. Read-only:
     /// one listing per distinct upstream, no fetch and no re-pin. Being behind is
     /// not a failure, so this always exits zero. `verify-sources` is the gate, and it
-    /// answers the different question of whether a pin is still fetchable at all.
+    /// checks something else: whether a pin is still fetchable at all.
     Outdated {
         /// Recipes to survey (e.g. turing-rk1/forky). Default: every recipe in the
         /// config tree.
         recipes: Vec<String>,
     },
-    /// Name the build points a change reaches: those whose build reads a file that
+    /// List the build points a change affects: those whose build reads a file that
     /// differs between a git revision and the working tree. A point's inputs are the
     /// files and directories its build looks up in the config tree, recorded as the
     /// build's own lookups run. TOML is compared as parsed documents, so a comment or
@@ -343,7 +343,7 @@ pub(crate) enum Command {
         /// (e.g. origin/main).
         #[arg(required_unless_present = "claims", conflicts_with = "claims")]
         since: Option<String>,
-        /// Check every `validated` support claim against the commit it names instead,
+        /// Check every `validated` support claim against the commit it records instead,
         /// and report each one whose inputs have changed since its image was built.
         #[arg(long)]
         claims: bool,
@@ -408,7 +408,7 @@ pub(crate) enum Command {
         args: SeedArgs,
     },
     /// Boot the built image under QEMU before it is flashed, and assert the
-    /// userland works. It checks that systemd reaches multi-user with no failed unit,
+    /// userland works. It checks that systemd gets to multi-user with no failed unit,
     /// that the first-boot password logs in, and that first-boot completes. The first
     /// login must force a change exactly when the image is configured to expire it. The
     /// on-image selftest must pass in userland mode, and a second boot of the same disk
@@ -441,7 +441,7 @@ pub(crate) enum ImageCompressionArg {
 
 /// Resolve the `--compress` values into the engine's ordered container list.
 ///
-/// Order is the operator's preference and is preserved. A format named twice is
+/// Order is the operator's preference and is preserved. A format given twice is
 /// kept once, at its first position, since emitting the same container twice would
 /// just overwrite it.
 ///
@@ -510,7 +510,7 @@ pub(crate) enum StageArg {
 #[derive(Args, Clone)]
 pub(crate) struct BuildArgs {
     /// Rootfs feature to select, repeatable — the same selection `update --feature`
-    /// pinned. It names which lock to build from (`<recipe>+<feature>...`), and does
+    /// pinned. It selects which lock to build from (`<recipe>+<feature>...`), and does
     /// not re-resolve one. `update` must have written that variant's lock first, and
     /// a selection with no lock is an error naming the `update` line to run. Passing
     /// the reference directly (`build turing-rk1/forky+jellyfin`) is equivalent.
@@ -534,9 +534,9 @@ pub(crate) struct BuildArgs {
     pub(crate) tfa_src: Option<String>,
     /// Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that
     /// tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each
-    /// override names one (`--userspace-src mpp=../mpp-rockchip`). A local checkout is
+    /// override is for one (`--userspace-src mpp=../mpp-rockchip`). A local checkout is
     /// far faster than a fresh clone. The clone is still made at the locked commit, so
-    /// the named tree must contain it.
+    /// that checkout must contain it.
     #[arg(long = "userspace-src", value_name = "NAME=SRC", value_parser = parse_named_source)]
     pub(crate) userspace_srcs: Vec<(String, String)>,
     /// ffmpeg base clone source. Default: the SoC layer's `ffmpeg.base`
@@ -545,14 +545,14 @@ pub(crate) struct BuildArgs {
     pub(crate) ffmpeg_base_src: Option<String>,
     /// Out-of-tree module clone source, as `NAME=SRC`, repeatable. Default: that
     /// kmod's locked `source`. Unlike the single-tree axes there are several modules,
-    /// so each override names the `device_kmods` entry it applies to
+    /// so each override gives the `device_kmods` entry it applies to
     /// (`--kmod-src aic8800=../aic8800`). The clone is still made at the locked
-    /// commit, so the named tree must contain it.
+    /// commit, so that checkout must contain it.
     #[arg(long = "kmod-src", value_name = "NAME=SRC", value_parser = parse_named_source)]
     pub(crate) kmod_srcs: Vec<(String, String)>,
     /// Also build an *optional* media-accel userspace tree, by name, repeatable.
     ///
-    /// A tree the SoC marks `optional` is skipped unless named here. libmali is the
+    /// A tree the SoC marks `optional` is skipped unless listed here. libmali is the
     /// live case. The transcode pipeline runs on the VPU and the RGA rather than the
     /// GPU, so a headless box never needs the blob. Compiling its variant matrix
     /// is minutes for nothing. Naming an optional tree also changes what the *whole*
@@ -562,13 +562,13 @@ pub(crate) struct BuildArgs {
     /// `patches` repo checkout the series is read from. Omit to use the config
     /// root's sibling `../patches` (if present, with the lock's `patches.commit`
     /// enforced), else auto-fetch the series at the pinned commit from
-    /// `--patches-url`/the repo the pin names. Pass an explicit path to
+    /// `--patches-url`/the repo in the pin. Pass an explicit path to
     /// co-develop the series from a working checkout, which downgrades a pin
     /// mismatch to a loud warning.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
     /// Clone URL for auto-fetching the `patches` series when no local checkout is
-    /// present. Default: the repo the lock's patch pin names. The series is
+    /// present. Default: the repo in the lock's patch pin. The series is
     /// fetched at the lock's `patches.commit` into a durable cache and its pin
     /// enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a
     /// checkout.
@@ -580,7 +580,7 @@ pub(crate) struct BuildArgs {
     #[arg(long)]
     pub(crate) blobs_dir: Option<PathBuf>,
     /// Archive keyring the roots this build provisions from the recipe's distribution
-    /// are verified against. Default: the one the distribution's layer names, under
+    /// are verified against. Default: the one the distribution's layer sets, under
     /// `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
@@ -593,7 +593,7 @@ pub(crate) struct BuildArgs {
     #[arg(long)]
     pub(crate) work_dir: Option<PathBuf>,
     /// Where produced artifacts are staged (default: WORK_DIR/artifacts). Every
-    /// artifact is named for the recipe, so several builds can share one directory.
+    /// artifact has the recipe in its name, so several builds can share one directory.
     #[arg(long)]
     pub(crate) out_dir: Option<PathBuf>,
     /// `make -j` parallelism (default: host available parallelism). Must be at
@@ -611,7 +611,7 @@ pub(crate) struct BuildArgs {
     /// Containers to compress the finished image(s) into, comma-separated and in
     /// preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image
     /// u-boot will write to a disk itself: `gzwrite` reads gzip only, never xz.
-    /// `--compress xz,gz` emits both, and the first named is what the `next:` hint
+    /// `--compress xz,gz` emits both, and the first in the list is what the `next:` hint
     /// points at.
     #[arg(
         long,
@@ -626,7 +626,7 @@ pub(crate) struct BuildArgs {
     /// only output anyway.
     #[arg(long)]
     pub(crate) keep_raw: bool,
-    /// Make the image's credential document, which holds a generated first-boot
+    /// Make the image's credential document, which contains a generated first-boot
     /// password, readable by this group as well as by you (mode `0640`). Use it when a
     /// service account builds and someone else flashes. The group is a name or id you
     /// are in, checked before any stage runs. Default: the document is yours only
@@ -662,7 +662,7 @@ pub(crate) struct BuildArgs {
     pub(crate) save_manifest: bool,
     /// After a whole build, record the sha256 of every output it wrote as this lock's
     /// committed outputs, `recipes/<recipe>.outputs`, under this build host's
-    /// architecture. `verify-image` then holds a later build of the lock to those bytes.
+    /// architecture. `verify-image` then compares a later build of the lock with those bytes.
     /// Outputs that contain the per-image password are left out.
     #[arg(long)]
     pub(crate) save_outputs: bool,
@@ -715,7 +715,7 @@ pub(crate) struct WhyRebuildArgs {
     /// value so the prediction matches what that build would reuse.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
-    /// The build being reasoned about names these optional userspace trees
+    /// The build being reasoned about selects these optional userspace trees
     /// (`--userspace <name>`). Pass the same set. An optional tree changes what the
     /// whole userspace stage layers, so it moves every userspace node's key.
     #[arg(long = "userspace", value_name = "NAME")]
@@ -729,8 +729,8 @@ pub(crate) struct WhyRebuildArgs {
 
 /// Which root `shell` enters. One per root a build command can fail in.
 ///
-/// The names are `build --stage`'s, for the stages that have both, because they name
-/// the same work. A `--stage kernel` that failed is diagnosed with `shell --stage
+/// A stage that `build --stage` also has takes the same name here, because it is the
+/// same work. A `--stage kernel` that failed is diagnosed with `shell --stage
 /// kernel`. `packaging` is here and not there: it is a root rather than a build node,
 /// shared by every stage that archives a `.deb`. The build stages with no root of their
 /// own (`dtb` compiles in the kernel's, `rootfs` and `image` assemble trees) have no
@@ -809,7 +809,7 @@ pub(crate) struct ShellArgs {
     #[arg(long, value_parser = parse_snapshot_mode)]
     pub(crate) snapshot: Option<SnapshotMode>,
     /// Archive keyring for the bootstrap, if the root has to be provisioned. Default:
-    /// the one the distribution's layer names, under `blobs/keyrings/`.
+    /// the one the distribution's layer sets, under `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
     /// The command to run in the root, and its arguments. Default: an interactive
@@ -866,7 +866,7 @@ pub(crate) struct CleanArgs {
     /// Prune the auto-fetched source checkouts (`<root>/cache/verify-trees`, the
     /// `patches` checkouts beside them, and the fetched rkbin and GPU firmware blobs in
     /// `<root>/cache/blobs`) down to what is still pinned. A checkout is
-    /// commit-addressed, so one whose commit no `recipes/*/*.lock` names can only be
+    /// commit-addressed, so one whose commit no `recipes/*/*.lock` pins can only be
     /// re-fetched, never reconstructed from, and is dead. Root-scoped. Pinned
     /// checkouts stay, and `--all-caches` is what takes those too. Pass the same
     /// `--overlay` flags a build of these recipes uses. The pinned set is read from the
@@ -927,7 +927,7 @@ pub(crate) struct SeedKeyArgs {
 }
 
 impl SeedKeyArgs {
-    /// Whether any key was named at all.
+    /// Whether any key was given at all.
     pub(crate) fn is_empty(&self) -> bool {
         self.hostname.is_none()
             && self.ssh_keys.is_empty()
@@ -954,7 +954,7 @@ pub(crate) struct PressArgs {
     /// Copy a host file into the image at an absolute path (`SRC:DEST`),
     /// repeatable — a site config, a one-off script. Mode 0644 (0755 when the
     /// source is executable), owner root. Re-assembles the image from the kept
-    /// rootfs tar, so the build must have run. A source named `*.tmpl` is a
+    /// rootfs tar, so the build must have run. A `*.tmpl` source is a
     /// template: its `{{image.<name>}}` references (hostname, PARTUUIDs, suite,
     /// …) are expanded at press time and it is written to DEST.
     #[arg(long = "copy", value_name = "SRC:DEST")]
@@ -1058,7 +1058,7 @@ pub(crate) struct TryArgs {
     #[arg(long)]
     pub(crate) out_dir: Option<PathBuf>,
     /// Archive keyring for the fixture-kernel root's bootstrap. Default: the one the
-    /// distribution's layer names, under `blobs/keyrings/`.
+    /// distribution's layer sets, under `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
     /// File whose first line is the plaintext of a supplied first-boot password
@@ -1123,7 +1123,7 @@ pub(crate) struct UpdateArgs {
     /// Rootfs feature to select, repeatable (`--feature jellyfin --feature
     /// media-accel-rockchip`). Replaces the recipe's own feature list and pins the
     /// result as a *variant* of the recipe. The lock, its solved package manifest,
-    /// and the build directory are all named `<recipe>+<feature>...`. The recipe's
+    /// and the build directory are all called `<recipe>+<feature>...`. The recipe's
     /// own lock is left alone, and two selections never collide. Order is significant,
     /// because kernel fragments and patch series compose in selection order. A variant
     /// has no `[support]` claim, since the claim belongs to the recipe.
@@ -1151,7 +1151,7 @@ pub(crate) struct UpdateArgs {
     /// Media-accel userspace ref to pin, as `NAME=REF`, repeatable. Defaults to that
     /// tree's own `[[userspace]]` ref, re-read on every update. A lock pinned to a bare
     /// commit sha is kept instead. The SoC declares which trees it has, so each override
-    /// names one (`--userspace-ref mpp=v1.5.0`).
+    /// is for one (`--userspace-ref mpp=v1.5.0`).
     #[arg(long = "userspace-ref", value_name = "NAME=REF", value_parser = parse_named_source)]
     pub(crate) userspace_refs: Vec<(String, String)>,
     /// ffmpeg base (V4L2) ref to pin. Defaults to the SoC layer's `ffmpeg.base`,
@@ -1165,7 +1165,7 @@ pub(crate) struct UpdateArgs {
     pub(crate) ffmpeg_rockchip_ref: Option<String>,
     /// `patches` repo checkout whose HEAD pins the series (default: the config
     /// root's sibling `../patches`). `update` requires this local clone when the
-    /// kernel names a patch series, because the pin *is* its HEAD. `build` differs: it
+    /// kernel has a patch series, because the pin *is* its HEAD. `build` differs: it
     /// auto-fetches the already-pinned commit and needs no checkout.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
@@ -1186,7 +1186,7 @@ pub(crate) struct VerifyArgs {
     pub(crate) kernel_path: Option<PathBuf>,
     /// Kernel clone source (git URL or local path) for the auto-fetch, in place of
     /// the kernel definition's upstream URL. A local checkout (e.g. ../linux) that
-    /// holds the locked commit makes the fetch near-instant. Ignored with
+    /// contains the locked commit makes the fetch near-instant. Ignored with
     /// `--kernel-path`, and only used on the first materialization (the cache keys on
     /// the commit, so later runs are hits regardless).
     #[arg(long)]
@@ -1226,13 +1226,13 @@ pub(crate) struct VerifyArgs {
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
     /// Clone URL for auto-fetching the `patches` series when no local checkout is
-    /// present. Default: the repo the lock's patch pin names.
+    /// present. Default: the repo in the lock's patch pin.
     #[arg(long)]
     pub(crate) patches_url: Option<String>,
     /// Verify against this kernel version instead of the one the lock pins, leaving
-    /// the lock untouched. It answers "would this series survive 7.4?" before
+    /// the lock untouched. It shows whether the series would survive 7.4 before
     /// adopting 7.4. Takes a kernel tag (`v7.4`, `v7.4-rc3`). Pair it with
-    /// `--kernel-path` or `--kernel-src` pointing at a tree that holds it.
+    /// `--kernel-path` or `--kernel-src` pointing at a tree that contains it.
     ///
     /// A version outside the series' declared `applies_to_kernel` is measured rather
     /// than refused. That is the case worth asking about, and gating on the envelope
@@ -1245,7 +1245,7 @@ pub(crate) struct VerifyArgs {
     ///
     /// Kernel axis only. A recipe that pins no kernel (a `deliverable = "uboot"`
     /// one) rejects it, rather than quietly verifying its u-boot series and
-    /// reporting a green that answers nothing.
+    /// reporting a green that means nothing.
     #[arg(long, value_name = "VERSION")]
     pub(crate) kernel: Option<String>,
     /// Report every patch that fails to apply rather than stopping at the first.
@@ -1277,7 +1277,7 @@ pub(crate) struct ConfigArgs {
     pub(crate) work_dir: Option<PathBuf>,
     /// Kernel clone source (git URL or local path) for the auto-fetch, in place of
     /// the kernel definition's upstream URL. A local checkout (e.g. ../linux) that
-    /// holds the locked commit makes the fetch near-instant. Ignored with
+    /// contains the locked commit makes the fetch near-instant. Ignored with
     /// `--kernel-path`.
     #[arg(long)]
     pub(crate) kernel_src: Option<String>,
@@ -1312,7 +1312,7 @@ pub(crate) enum PatchAction {
 /// and how it is verified before the series edit is kept.
 #[derive(Args)]
 pub(crate) struct PatchImportArgs {
-    /// Series to slot the patch into (e.g. rk3588-accel) — names
+    /// Series to slot the patch into (e.g. rk3588-accel), from
     /// `series/<name>.toml` in the patches repo.
     #[arg(long)]
     pub(crate) series: String,
@@ -1532,7 +1532,7 @@ fn parse_scope(s: &str) -> Result<Scope, String> {
 /// Parse a `NAME=SRC` clone-source override into its two halves.
 ///
 /// Split at the *first* `=`, because a source can contain one (a URL query, a path)
-/// while a `device_kmods` entry name cannot — names are bare identifiers. Both halves
+/// while a `device_kmods` entry name cannot: it is a bare identifier. Both halves
 /// must be non-empty: `--kmod-src aic8800=` is a truncated command line, not a request
 /// to clone from nowhere.
 fn parse_named_source(s: &str) -> Result<(String, String), String> {
@@ -1577,7 +1577,7 @@ mod tests {
             image_compression(&[A::Gz, A::Xz]),
             Ok(vec![ImageCompression::Gz, ImageCompression::Xz])
         );
-        // A format named twice would just overwrite its own artifact.
+        // A format given twice would just overwrite its own artifact.
         assert_eq!(
             image_compression(&[A::Xz, A::Gz, A::Xz]),
             Ok(vec![ImageCompression::Xz, ImageCompression::Gz])

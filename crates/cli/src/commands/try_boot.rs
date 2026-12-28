@@ -3,8 +3,8 @@
 //! driven.
 //!
 //! This module handles the config half. It locates the recipe's image artifact through
-//! the point's artifact inventory. It holds the first-boot password the image stage
-//! recorded to the one the recipe resolves to now. It takes the password to log in with
+//! the point's artifact inventory. It checks the first-boot password the image stage
+//! recorded against the one the recipe resolves to now. It takes the password to log in with
 //! from the image's credential document, or for a supplied password from the operator's
 //! `--password-file`. It says where the fixture root is provisioned from, and reports the
 //! result.
