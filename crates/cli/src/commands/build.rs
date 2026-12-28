@@ -26,7 +26,7 @@ use boot2deb_core::model::{
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, ConfigRoot};
-use boot2deb_engine::build::{app, ffmpeg, kernel, kmod, uboot, userspace, BuildEnv};
+use boot2deb_engine::build::{app, ffmpeg, kernel, kmod, uboot, userspace};
 use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::image::{self, ImageOutput};
@@ -606,55 +606,23 @@ fn run_point(
     // this cannot name has no architecture to provision a root at, and every deliverable
     // both compiles and packages.
     let host_deb_arch = crate::sandboxes::host_deb_arch(&pf)?;
-    // The cross root emits the target's objects → pass CROSS_COMPILE; it *is* the
-    // target's architecture → none. The question is about the root the compile happens
-    // in rather than about the host's own `cc`, which no stage invokes any more.
-    let cross_compile =
-        (host_deb_arch != resolved.arch.debian_arch()).then(|| resolved.cross_compile.clone());
     // The Tier-2 artifact store, unless disabled: a durable content-addressed
     // cache of the compile nodes' output `.deb`s under <root>/cache/artifacts, keyed
     // by each node's output signature.
     let artifact_store: Option<PathBuf> =
         (!args.no_artifact_cache).then(|| crate::config::artifact_cache(root));
-    // The one host binary that still shapes a compiled byte: the `qemu-user` interpreter
-    // that executes the *target-arch* sandbox's compiler. It runs on the host's binfmt
-    // handler, not inside any root, so it is probed rather than resolved. The compilers
-    // themselves are packages of their roots and are identified by the roots' names.
-    let toolchain = boot2deb_engine::toolchain::HostToolchain::probe(
-        // The interpreter, not the toolchain: an arm64 host building armhf compiles
-        // through a cross gcc and then runs the result natively, so folding a
-        // qemu-arm-static identity into the sandbox key would name a binary nothing
-        // executes.
-        pf.interpreter.then(|| resolved.arch.debian_arch()),
+    let toolchain = crate::sandboxes::host_toolchain(&resolved, &pf);
+    // The host-arch roots' archive, which is not always the build's own.
+    let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
+    // The identities every node's key folds, from the constructor a prediction uses.
+    let build_env = crate::sandboxes::build_env(
+        &resolved,
+        Some(host_deb_arch),
+        &archive,
+        &host_archive,
+        &toolchain,
+        args.jobs,
     );
-    let build_env = BuildEnv {
-        // What compiles the kernel, u-boot and the out-of-tree modules: the cross root's
-        // own identity, derived from the same function that gives its tree its name. Not
-        // a probe of a host binary — there is none to probe, and the root's manifest
-        // states its compiler sha256-pinned.
-        toolchain_id: boot2deb_engine::build::cross_identity(
-            host_deb_arch,
-            resolved.arch.debian_arch(),
-            &archive,
-        ),
-        // What the sandbox's own compiler is: the base it is provisioned as, from
-        // the same function that gives its tree its name, plus the interpreter that runs
-        // it. Empty where the build resolves no suite and so stands up no sandbox — the
-        // nodes that read this never run on such a build.
-        sandbox_id: image.map_or_else(String::new, |_| {
-            boot2deb_engine::build::sandbox_identity(
-                resolved.arch.debian_arch(),
-                &archive,
-                &toolchain,
-            )
-        }),
-        // What archives the u-boot and kmod `.deb`s: the packaging root's own identity,
-        // derived from the same function that gives its tree its name so the key and the
-        // tree cannot disagree.
-        packaging_id: boot2deb_engine::build::packaging_identity(host_deb_arch, &archive),
-        cross_compile,
-        jobs: args.jobs,
-    };
     // Started before the first step, so its total covers the work outside every step.
     let timeline = Timeline::new();
     // Every artifact the stages announce, for the provenance manifest's `[[outputs]]`.
@@ -711,7 +679,6 @@ fn run_point(
     // `dpkg-shlibdeps` reading the libraries present at build time, which is only correct
     // at the target's architecture. It is `None` for a build that resolves no image
     // suite, which is also a build whose stages never ask for it.
-    let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
     let crate::sandboxes::Roots {
         target: sandbox,
         cross,

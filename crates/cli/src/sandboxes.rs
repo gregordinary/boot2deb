@@ -19,6 +19,7 @@
 use boot2deb_core::distro::ResolvedDistro;
 use boot2deb_core::model::ResolvedBuild;
 use boot2deb_core::ConfigRoot;
+use boot2deb_engine::build::BuildEnv;
 use boot2deb_engine::sandbox::{
     build_root_uppers, build_sandbox_dir, packaging_root_dir, BuildSandbox, PackagingSandbox,
     RootlessSandbox, SandboxRole, SandboxSpec,
@@ -142,6 +143,65 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
     }
 }
 
+/// The one host binary that still shapes a compiled byte: the `qemu-user` interpreter
+/// that executes the *target-arch* sandbox's compiler.
+///
+/// It runs on the host's binfmt handler, not inside any root, so it is probed rather
+/// than resolved. The compilers themselves are packages of their roots and are identified
+/// by the roots' names. The question is about the interpreter and not the toolchain: an
+/// arm64 host that builds armhf compiles through a cross gcc and runs the result
+/// natively, so its key must not contain a `qemu-arm-static` that nothing executes.
+pub(crate) fn host_toolchain(
+    build: &ResolvedBuild,
+    preflight: &boot2deb_engine::Preflight,
+) -> boot2deb_engine::toolchain::HostToolchain {
+    boot2deb_engine::toolchain::HostToolchain::probe(
+        preflight.interpreter.then(|| build.arch.debian_arch()),
+    )
+}
+
+/// The [`BuildEnv`] of a build in the roots [`roots`] constructs: what compiles and
+/// archives each node, as the output signatures fold it.
+///
+/// `build` compiles under it, and `why-rebuild` and `clean --artifacts` predict from it.
+/// One constructor is what makes the key a build stores under the key a prediction asks
+/// for. Each identity is derived by the function that gives its root its directory name,
+/// from the archive that root provisions from, so a key and a tree cannot disagree:
+///
+/// - The cross and packaging roots are host-arch and provision from `host_archive`
+///   ([`host_archive`]).
+/// - The target root provisions from `archive`, the build's own.
+///
+/// `host_deb_arch` is `None` on a host with no Debian name. A build refuses such a host,
+/// and a prediction then has no identity for the two host-arch roots.
+pub(crate) fn build_env(
+    build: &ResolvedBuild,
+    host_deb_arch: Option<&str>,
+    archive: &boot2deb_engine::Archive,
+    host_archive: &boot2deb_engine::Archive,
+    toolchain: &boot2deb_engine::toolchain::HostToolchain,
+    jobs: Option<usize>,
+) -> BuildEnv {
+    let target = build.arch.debian_arch();
+    BuildEnv {
+        toolchain_id: host_deb_arch
+            .map(|arch| boot2deb_engine::build::cross_identity(arch, target, host_archive))
+            .unwrap_or_default(),
+        // Empty where the build resolves no suite and so stands up no such root. The
+        // nodes that read this never run on such a build.
+        sandbox_id: build.image.as_ref().map_or_else(String::new, |_| {
+            boot2deb_engine::build::sandbox_identity(target, archive, toolchain)
+        }),
+        packaging_id: host_deb_arch
+            .map(|arch| boot2deb_engine::build::packaging_identity(arch, host_archive))
+            .unwrap_or_default(),
+        // A cross root that emits another architecture's objects needs the prefix. One
+        // that is the target's architecture has a native compiler and no prefix.
+        cross_compile: (host_deb_arch != Some(target)).then(|| build.cross_compile.clone()),
+        jobs,
+    }
+}
+
 /// The archive keyring every bootstrap verifies its `Release` signatures against: the
 /// explicit `--keyring`, else the one `distro`'s layer sets under `blobs/keyrings/`.
 ///
@@ -231,4 +291,66 @@ pub(crate) fn host_deb_arch(
         )
         .into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boot2deb_core::{resolve_recipe, Overrides};
+
+    /// The keys contain the names of the roots the build compiles and archives in. A
+    /// distribution that publishes only the board's architecture takes its host-arch
+    /// roots from another one, so that is where the two diverge if either side reads the
+    /// wrong archive.
+    #[test]
+    fn the_identities_are_the_roots_a_build_provisions() {
+        let root = ConfigRoot::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap()
+                .to_path_buf(),
+        );
+        let work = std::path::Path::new("/work");
+        for (recipe, own_host_distro) in [
+            ("raspberrypi-zero-w/forky", false),
+            ("turing-rk1/forky", true),
+        ] {
+            let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+            assert_eq!(build.host_distro == build.distro, own_host_distro);
+            let archive = boot2deb_engine::Archive::resolve(
+                &build.distro,
+                None,
+                boot2deb_core::lock::SnapshotMode::Off,
+            )
+            .unwrap();
+            let host_archive = host_archive(&build, &archive).unwrap();
+            let env = build_env(
+                &build,
+                Some("amd64"),
+                &archive,
+                &host_archive,
+                &boot2deb_engine::toolchain::HostToolchain::probe(None),
+                None,
+            );
+
+            let target = build.arch.debian_arch();
+            let dir = |role, arch, archive| build_sandbox_dir(work, role, arch, archive);
+            let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_string();
+            assert_eq!(
+                env.toolchain_id,
+                name(dir(SandboxRole::Cross { target }, "amd64", &host_archive))
+            );
+            assert_eq!(
+                env.packaging_id,
+                name(packaging_root_dir(work, "amd64", &host_archive))
+            );
+            let sandbox = name(dir(SandboxRole::Target, target, &archive));
+            assert!(env.sandbox_id.starts_with(&sandbox), "{}", env.sandbox_id);
+            // The build's own archive gives the host-arch roots another name, so a key
+            // written from it would not match.
+            let from_own = name(dir(SandboxRole::Cross { target }, "amd64", &archive));
+            assert_eq!(env.toolchain_id == from_own, own_host_distro);
+        }
+    }
 }

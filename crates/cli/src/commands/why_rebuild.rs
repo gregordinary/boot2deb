@@ -102,8 +102,7 @@ pub(crate) fn predict(
     }))
 }
 
-/// Reconstruct the [`BuildEnv`] a build of `lock` assembles, because the output
-/// signatures fold it.
+/// The [`BuildEnv`] a build of `lock` assembles, because the output signatures fold it.
 ///
 /// Every root's identity is *derived* from the arch, suite and mirror list rather
 /// than probed, so the prediction needs nothing provisioned and stays offline. The
@@ -111,15 +110,6 @@ pub(crate) fn predict(
 /// binfmt registration and a digest of the file it points to — no network.
 fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
     let pf = boot2deb_engine::preflight(build.arch);
-    // An unmodelled host arch has no root, so it derives no identity; the prediction
-    // then reports rebuilds it cannot rule out, which is the fail-safe direction, and
-    // the build itself refuses such a host outright.
-    let host_deb_arch = pf.host.debian_arch();
-    let cross_compile =
-        (host_deb_arch != Some(build.arch.debian_arch())).then(|| build.cross_compile.clone());
-    let toolchain = boot2deb_engine::toolchain::HostToolchain::probe(
-        pf.interpreter.then(|| build.arch.debian_arch()),
-    );
     // The archive keys the sandbox identity; it is the lock's captured snapshot mode,
     // exactly as a build with no `--snapshot` would resolve it.
     let archive = boot2deb_engine::Archive::resolve(
@@ -130,33 +120,19 @@ fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
             .map(|s| s.mode)
             .unwrap_or(SnapshotMode::Off),
     )?;
-    // The host-arch roots' archive, as a build resolves it.
-    let host_archive = crate::sandboxes::host_archive(build, &archive)?;
-    Ok(BuildEnv {
-        // The cross root's identity — what compiles the kernel, u-boot and modules.
-        toolchain_id: host_deb_arch
-            .map(|arch| {
-                boot2deb_engine::build::cross_identity(
-                    arch,
-                    build.arch.debian_arch(),
-                    &host_archive,
-                )
-            })
-            .unwrap_or_default(),
-        // The target-arch sandbox's identity. Empty where the build resolves no suite
-        // and so stands up none, matching what the build itself would compose.
-        sandbox_id: build.image.as_ref().map_or_else(String::new, |_| {
-            boot2deb_engine::build::sandbox_identity(build.arch.debian_arch(), &archive, &toolchain)
-        }),
-        // The packaging root's identity.
-        packaging_id: host_deb_arch
-            .map(|arch| boot2deb_engine::build::packaging_identity(arch, &host_archive))
-            .unwrap_or_default(),
-        cross_compile,
+    Ok(crate::sandboxes::build_env(
+        build,
+        // An unmodelled host arch has no root, so it derives no identity; the
+        // prediction then reports rebuilds it cannot rule out, which is the fail-safe
+        // direction, and the build itself refuses such a host outright.
+        pf.host.debian_arch(),
+        &archive,
+        &crate::sandboxes::host_archive(build, &archive)?,
+        &crate::sandboxes::host_toolchain(build, &pf),
         // Not folded into any signature (a build whose output depends on its job
         // count has a bug), so the prediction need not know the build's `--jobs`.
-        jobs: None,
-    })
+        None,
+    ))
 }
 
 /// Run `why-rebuild <recipe>`.
