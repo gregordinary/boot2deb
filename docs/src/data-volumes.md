@@ -40,7 +40,7 @@ create = "if-blank"          # optional, the default; or "never"
 | --- | --- |
 | `match` | Which disk to use. See [Choosing the disk](#choosing-the-disk) |
 | `label` | The label that identifies the volume, up to 16 bytes. A later image has to use the same one |
-| `mount` | Where to mount it. An absolute path, and not `/` |
+| `mount` | Where to mount it. See [Choosing the mount point](#choosing-the-mount-point) |
 | `fstype` | The filesystem. Only `ext4` for now |
 | `create` | `if-blank` formats the disk if it's empty. `never` only uses a volume that you prepared yourself |
 
@@ -66,6 +66,16 @@ This has to be a whole, writable disk. A link such as
 To see how the disks are connected, run `lsblk -o NAME,TRAN` on the board. The name isn't
 enough, because SATA and USB disks are both called `/dev/sd*`. The disk that the system runs
 from is never used, even if you name it here.
+
+### Choosing the mount point
+
+`mount` is an absolute path without spaces, such as `/srv` or `/mnt/media`. boot2deb refuses a
+path that would hide part of the system:
+
+- `/`, and anything in `/usr`, `/etc`, `/boot`, `/dev`, `/run`, `/tmp`, `/root` or another
+  system directory.
+- `/home`, `/var` and `/var/lib` themselves. A directory below them, such as `/home/media` or
+  `/var/lib/jellyfin`, is fine.
 
 ## The first boot
 

@@ -40,6 +40,52 @@ pub const FEATURE: &str = "data-volume";
 /// reads on the board.
 pub const CONFIG_PATH: &str = "etc/boot2deb/data-volumes.conf";
 
+/// Trees no volume mounts in, at any depth. They contain the programs, configuration and
+/// boot files the image runs from, and root's home. The kernel and systemd mount the
+/// others themselves.
+pub const SYSTEM_TREES: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root",
+    "/run", "/sbin", "/sys", "/tmp", "/usr",
+];
+
+/// Directories no volume mounts on, though one can mount below them. The image has files
+/// of its own in each, and the volume would hide them. `/var/lib` contains the package
+/// database, and `/home` the default account's home and SSH keys.
+pub const SYSTEM_DIRS: &[&str] = &[
+    "/home",
+    "/var",
+    "/var/lib",
+    "/var/lib/apt",
+    "/var/lib/boot2deb",
+    "/var/lib/dpkg",
+    "/var/lib/systemd",
+];
+
+/// What stops an absolute path from being written unquoted into `/etc/fstab` and the
+/// tab-separated config, as a predicate, or `None`.
+///
+/// A path has to be normalized, so that the two files and every comparison here mean one
+/// directory. `fstab` splits its fields on whitespace and reads a backslash as the start
+/// of an octal escape.
+fn path_fault(path: &str) -> Option<&'static str> {
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Some(
+            "must not contain whitespace, a control character or a backslash — it is \
+             written unquoted into /etc/fstab",
+        );
+    }
+    if path[1..]
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Some("must not contain an empty, '.' or '..' component");
+    }
+    None
+}
+
 /// One data volume an image mounts, as declared by a recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +104,8 @@ pub struct DataVolume {
     /// Filesystem to create on a blank disk, and the type in the fstab entry.
     #[serde(default)]
     pub fstype: VolumeFs,
-    /// Absolute path the volume is mounted at. Never `/`.
+    /// Absolute path the volume is mounted at. Normalized, with no whitespace. Never `/`
+    /// nor a directory of the system's own ([`SYSTEM_TREES`], [`SYSTEM_DIRS`]).
     pub mount: String,
     /// Whether the first-boot hook can create the volume, or only adopt one that
     /// already exists — [`CreatePolicy`].
@@ -179,29 +226,18 @@ pub enum CreatePolicy {
 impl DataVolume {
     /// Validate one declaration, in isolation.
     ///
-    /// Checks what is knowable without a board. The mount path is absolute and is not
-    /// root. The label is non-empty, fits [`MAX_LABEL_BYTES`], and contains nothing
-    /// that would need quoting in `/etc/fstab` or in the generated config's
-    /// tab-separated lines.
+    /// Checks what is knowable without a board. The mount path is absolute, normalized,
+    /// written in characters `/etc/fstab` reads as themselves, and not a directory the
+    /// image's own system lives in ([`SYSTEM_TREES`], [`SYSTEM_DIRS`]). The label is
+    /// non-empty, fits [`MAX_LABEL_BYTES`], and contains nothing that would need quoting
+    /// in `/etc/fstab` or in the generated config's tab-separated lines. An exact device
+    /// is a normalized path under `/dev/` with the same character rule as the mount.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !self.mount.starts_with('/') {
-            return Err(ConfigError::DataVolumeMount {
+        self.validate_mount()
+            .map_err(|why| ConfigError::DataVolumeMount {
                 mount: self.mount.clone(),
-                why: "must be an absolute path".into(),
-            });
-        }
-        if self.mount == "/" {
-            return Err(ConfigError::DataVolumeMount {
-                mount: self.mount.clone(),
-                why: "is the root filesystem, which the image itself provides".into(),
-            });
-        }
-        if self.mount.len() > 1 && self.mount.ends_with('/') {
-            return Err(ConfigError::DataVolumeMount {
-                mount: self.mount.clone(),
-                why: "must not have a trailing slash".into(),
-            });
-        }
+                why,
+            })?;
         if self.label.is_empty() {
             return Err(ConfigError::DataVolumeLabel {
                 label: self.label.clone(),
@@ -233,12 +269,51 @@ impl DataVolume {
             });
         }
         if let VolumeMatch::Device(dev) = &self.match_ {
-            if !dev.starts_with("/dev/") {
+            let why = if !dev.starts_with("/dev/") {
+                Some("must be a device node under /dev/")
+            } else {
+                path_fault(dev)
+            };
+            if let Some(why) = why {
                 return Err(ConfigError::DataVolumeMatch {
                     value: dev.clone(),
-                    why: "must be a device node under /dev/".into(),
+                    why: why.into(),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// The mount half of [`validate`](Self::validate): what is wrong with the path, as a
+    /// predicate.
+    fn validate_mount(&self) -> Result<(), String> {
+        let mount = self.mount.as_str();
+        if !mount.starts_with('/') {
+            return Err("must be an absolute path".into());
+        }
+        if mount == "/" {
+            return Err("is the root filesystem, which the image itself provides".into());
+        }
+        if mount.ends_with('/') {
+            return Err("must not have a trailing slash".into());
+        }
+        if let Some(why) = path_fault(mount) {
+            return Err(why.into());
+        }
+        let under = |tree: &str| {
+            mount
+                .strip_prefix(tree)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if let Some(tree) = SYSTEM_TREES.iter().find(|tree| under(tree)) {
+            return Err(format!("is in {tree}, which belongs to the system"));
+        }
+        if SYSTEM_DIRS.contains(&mount) {
+            return Err(
+                "is a directory the image keeps its own files in, and the volume would \
+                 hide them"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -356,6 +431,50 @@ mod tests {
         assert!(volume("d", "/srv/media").validate().is_ok());
     }
 
+    /// The path is written unquoted into fstab, where a space moves every later field and
+    /// a newline starts another entry.
+    #[test]
+    fn the_mount_must_be_one_normalized_fstab_field() {
+        for mount in [
+            "/srv/my media",
+            "/srv\tx",
+            "/srv\nLABEL=x\t/usr\text4\tdefaults\t0 0",
+            "/srv\u{a0}x",
+            "/srv\\040x",
+            "//srv",
+            "/srv//x",
+            "/srv/./x",
+            "/srv/../usr",
+            "/..",
+        ] {
+            assert!(volume("d", mount).validate().is_err(), "{mount:?}");
+        }
+        for mount in ["/srv/media-1", "/mnt/disk_2", "/data.d", "/srv/M\u{e9}dia"] {
+            assert!(volume("d", mount).validate().is_ok(), "{mount:?}");
+        }
+    }
+
+    #[test]
+    fn the_mount_must_not_hide_the_system() {
+        for mount in [
+            "/usr",
+            "/usr/local",
+            "/etc",
+            "/boot/firmware",
+            "/run/media",
+            "/home",
+            "/var",
+            "/var/lib",
+            "/var/lib/dpkg",
+        ] {
+            assert!(volume("d", mount).validate().is_err(), "{mount}");
+        }
+        // Below a shared directory, or beside a system one with a similar name.
+        for mount in ["/home/media", "/var/lib/jellyfin", "/usr2", "/opt", "/mnt"] {
+            assert!(volume("d", mount).validate().is_ok(), "{mount}");
+        }
+    }
+
     #[test]
     fn the_label_must_survive_a_reimage() {
         // Empty or over-long labels are the two ways the next image fails to
@@ -408,8 +527,21 @@ mod tests {
         let mut v = volume("d", "/srv");
         v.match_ = VolumeMatch::Device("nvme0n1".into());
         assert!(v.validate().is_err());
-        v.match_ = VolumeMatch::Device("/dev/nvme0n1".into());
-        assert!(v.validate().is_ok());
+        for dev in ["/dev/nvme0n1", "/dev/disk/by-id/usb-X_Y-0:0"] {
+            v.match_ = VolumeMatch::Device(dev.into());
+            assert!(v.validate().is_ok(), "{dev}");
+        }
+        // The node is a field of the tab-separated config.
+        for dev in [
+            "/dev/sda b",
+            "/dev/sda\tx",
+            "/dev/sda\n",
+            "/dev/../sda",
+            "/dev/",
+        ] {
+            v.match_ = VolumeMatch::Device(dev.into());
+            assert!(v.validate().is_err(), "{dev:?}");
+        }
     }
 
     #[test]

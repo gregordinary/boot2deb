@@ -33,7 +33,7 @@ create = "if-blank"
 |---|---|
 | `match` | Which disk to use: a kind (`nvme`, `sata`, `usb` or `mmc`), or one device node. |
 | `label` | The filesystem label. It identifies the volume after a new image is flashed. |
-| `mount` | Where to mount it. |
+| `mount` | Where to mount it: an absolute path without spaces, and not a system directory such as `/usr` or `/home`. |
 | `fstype` | The filesystem. `ext4` is the default and the only value. |
 | `create` | `if-blank` creates the volume on a blank disk, and is the default. `never` creates nothing. |
 
