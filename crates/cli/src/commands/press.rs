@@ -230,6 +230,9 @@ pub(crate) fn run(
     }
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
+    if plan.iter().any(|p| p.reassemble) {
+        crate::workdir::mark_work_dir(&work_dir)?;
+    }
     let mut staged = Staged::default();
     for p in &plan {
         let output = if p.reassemble {

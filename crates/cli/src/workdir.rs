@@ -2,7 +2,8 @@
 //!
 //! `clean --work-dir <path>` removes a tree recursively. It must therefore be able
 //! to prove the target is boot2deb's own scratch, and not a mistyped path into the
-//! user's home. `build` stamps every work dir it starts empty with a marker file.
+//! user's home. A command that makes a work dir, or starts in an empty one, stamps it with a
+//! marker file.
 //! `clean` refuses to remove an unstamped one unless forced.
 
 use crate::fsutil::absolutize;

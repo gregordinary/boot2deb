@@ -111,6 +111,7 @@ pub(crate) fn run(
         None,
         boot2deb_core::lock::SnapshotMode::Off,
     )?;
+    crate::workdir::mark_work_dir(&work_dir)?;
     let deb_cache = work_dir.join("cache").join("provisioner-debs");
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
