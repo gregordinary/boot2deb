@@ -10,11 +10,10 @@
 
 use crate::error::EngineError;
 use crate::image::geometry::{BootRegion, Geometry, PartRole};
-use crate::image::{gpt, gptread, mbr, ImageIdentity};
+use crate::image::{gpt, gptread, mbr, ImageFile, ImageIdentity};
 use crate::press::verify::TableEntry;
 use boot2deb_core::model::PartitionTable;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use uuid::Uuid;
 
 /// The MBR entry type of the seed partition, which is how a reader finds the seed on a
@@ -104,6 +103,16 @@ pub struct PartUuids {
 }
 
 impl PartUuids {
+    /// The PARTUUIDs `identity` gives a GPT image with no boot volume.
+    #[cfg(test)]
+    pub(crate) fn gpt(identity: &ImageIdentity) -> Self {
+        Self {
+            seed: PartUuid::Gpt(identity.seed_partuuid),
+            boot_volume: None,
+            rootfs: PartUuid::Gpt(identity.rootfs_partuuid),
+        }
+    }
+
     /// Each PARTUUID with what it identifies, for a message.
     #[must_use]
     pub fn named(&self) -> Vec<(PartUuid, &'static str)> {
@@ -135,7 +144,7 @@ pub(crate) fn part_uuids(region: &BootRegion, identity: &ImageIdentity) -> PartU
     }
 }
 
-/// Write `geom`'s partition table into the existing, full-size `image` file.
+/// Write `geom`'s partition table into the full-size `image` file.
 /// `rootfs_label` is the rootfs entry's label where the table has labels.
 ///
 /// # Errors
@@ -143,7 +152,7 @@ pub(crate) fn part_uuids(region: &BootRegion, identity: &ImageIdentity) -> PartU
 /// The writer's own: [`EngineError::Gpt`] or [`EngineError::ImageGeometry`], and I/O
 /// errors naming `image`.
 pub(crate) fn write(
-    image: &Path,
+    image: ImageFile<'_>,
     geom: &Geometry,
     rootfs_label: &str,
     identity: &ImageIdentity,
@@ -177,30 +186,6 @@ impl Table {
         match self {
             Table::Gpt(t) => t.entries,
             Table::Mbr(t) => t.entries,
-        }
-    }
-
-    /// The whole-image size the table states, read without anything past it: a GPT's
-    /// backup header sits on the image's last LBA, and an MBR image ends with its last
-    /// partition.
-    ///
-    /// # Errors
-    ///
-    /// A sentence when a GPT places its backup past any disk.
-    pub(crate) fn stated_bytes(&self) -> Result<u64, String> {
-        match self {
-            Table::Gpt(t) => t
-                .header
-                .other_lba
-                .checked_add(1)
-                .and_then(|sectors| sectors.checked_mul(gptread::SECTOR))
-                .ok_or_else(|| {
-                    format!(
-                        "the primary GPT header places its backup at LBA {}, past any disk",
-                        t.header.other_lba
-                    )
-                }),
-            Table::Mbr(t) => Ok(t.stated_bytes()),
         }
     }
 }

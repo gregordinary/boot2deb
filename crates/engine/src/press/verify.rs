@@ -1,12 +1,12 @@
-//! Verify a written image file. It re-reads what was written and checks it against the
-//! digest computed during the write. It then re-reads the partition table, a GPT or an
-//! MBR, and checks it against the one the source artifact contains.
+//! Verify a written image file, and read and compare partition tables.
 //!
-//! The two checks catch different faults with the same symptom. One is a truncated
-//! copy, from a filesystem that ran out of space mid-write. The other is a table
-//! that does not say what the artifact's does. Both are cheap next to the write
-//! itself. Together they keep the property `press` exists for: the file handed to a
-//! flasher is exactly what the build made.
+//! [`verify_digest`] re-reads what was written and checks it against the digest computed
+//! during the write. It covers every byte, the partition table included, and is cheap
+//! next to the write itself. It keeps the property a plain `press` exists for: the file
+//! handed to a flasher is exactly what the build made.
+//!
+//! [`compare_tables`] is for two images that are not the same bytes, such as a build and
+//! its rebuild. It says which partition differs.
 //!
 //! An image written to a medium larger than itself contains its *backup* GPT at the
 //! image's end rather than the medium's. Every tool reports that until first boot
@@ -48,7 +48,8 @@ pub struct TableEntry {
     pub flags: u64,
 }
 
-/// Re-read `written.bytes` from `target` and hold them to `written.sha256`.
+/// Re-read `written.bytes` from the start of `file` and hold them to `written.sha256`.
+/// `target` is what an error calls the file.
 ///
 /// Reports progress on `step` in the 0–100 range of its own. Verification is its own
 /// step, so the bar restarting is the truth rather than a glitch.
@@ -58,11 +59,12 @@ pub struct TableEntry {
 /// [`EngineError::ImageVerifyShortRead`] when the target hands back fewer bytes
 /// than were written. [`EngineError::ImageVerifyDigest`] when the bytes differ.
 pub fn verify_digest(
+    mut file: &std::fs::File,
     target: &Path,
     written: &WrittenImage,
     step: &Step,
 ) -> Result<(), EngineError> {
-    let mut file = std::fs::File::open(target).map_err(|e| EngineError::io(target, e))?;
+    file.rewind().map_err(|e| EngineError::io(target, e))?;
     let mut hasher = Sha256::new();
     let mut remaining = written.bytes;
     let mut buf = vec![0u8; 4 << 20];
@@ -118,28 +120,6 @@ pub fn planned_table(artifact: &Path) -> Result<Vec<TableEntry>, EngineError> {
     )
 }
 
-/// The whole-image size the artifact's own table states. A GPT's backup header sits
-/// on the image's last LBA, so `backup_lba + 1` sectors *is* the image. An MBR image
-/// ends with its last partition. That is how large a medium the pressed file needs,
-/// read without decompressing anything past the table.
-///
-/// # Errors
-///
-/// [`EngineError::ImageVerifyTable`] when the artifact has no readable primary
-/// table — a `-boot.img`, which states no size.
-pub fn planned_image_bytes(artifact: &Path) -> Result<u64, EngineError> {
-    let prefix = decompressed_prefix(artifact, GPT_PREFIX_BYTES)?;
-    let len = prefix.len() as u64;
-    let fail = |detail| EngineError::ImageVerifyTable {
-        target: artifact.display().to_string(),
-        detail,
-    };
-    crate::image::table::read_primary(&mut std::io::Cursor::new(prefix), len)
-        .map_err(fail)?
-        .stated_bytes()
-        .map_err(fail)
-}
-
 /// The partition table `target` actually contains, read back from the medium.
 ///
 /// # Errors
@@ -149,6 +129,14 @@ pub fn planned_image_bytes(artifact: &Path) -> Result<u64, EngineError> {
 /// choice.
 pub fn read_back_table(target: &Path) -> Result<Vec<TableEntry>, EngineError> {
     let file = std::fs::File::open(target).map_err(|e| EngineError::io(target, e))?;
+    read_table_of(&file, target)
+}
+
+/// [`read_back_table`] of an open image, which an error calls `target`.
+pub(crate) fn read_table_of(
+    file: &std::fs::File,
+    target: &Path,
+) -> Result<Vec<TableEntry>, EngineError> {
     read_table_from(file, &target.display().to_string())
 }
 
@@ -251,6 +239,11 @@ mod tests {
         p
     }
 
+    /// [`verify_digest`] of the file at `path`.
+    fn verify_at(path: &Path, written: &WrittenImage, step: &Step) -> Result<(), EngineError> {
+        verify_digest(&std::fs::File::open(path).unwrap(), path, written, step)
+    }
+
     /// Write → verify: the round trip passes, and a flipped byte fails with the
     /// two digests in the error.
     #[test]
@@ -262,16 +255,16 @@ mod tests {
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         let mut dest = std::fs::File::create(&dest_path).unwrap();
-        let written = stream_image(&img, &mut dest, &step).unwrap();
+        let written = stream_image(&img, &mut dest, &dest_path, &step).unwrap();
         dest.sync_all().unwrap();
         drop(dest);
-        verify_digest(&dest_path, &written, &step).unwrap();
+        verify_at(&dest_path, &written, &step).unwrap();
 
         // Corrupt one byte mid-image: the digest must catch it.
         let mut bytes = std::fs::read(&dest_path).unwrap();
         bytes[1 << 20] ^= 0xff;
         std::fs::write(&dest_path, &bytes).unwrap();
-        let err = verify_digest(&dest_path, &written, &step).unwrap_err();
+        let err = verify_at(&dest_path, &written, &step).unwrap_err();
         assert!(
             matches!(err, EngineError::ImageVerifyDigest { .. }),
             "got {err}"
@@ -289,7 +282,7 @@ mod tests {
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         let mut dest = std::fs::File::create(&dest_path).unwrap();
-        let written = stream_image(&img, &mut dest, &step).unwrap();
+        let written = stream_image(&img, &mut dest, &dest_path, &step).unwrap();
         drop(dest);
 
         // Truncate: the medium "lost" the tail.
@@ -299,7 +292,7 @@ mod tests {
             .unwrap();
         f.set_len(1 << 20).unwrap();
         drop(f);
-        let err = verify_digest(&dest_path, &written, &step).unwrap_err();
+        let err = verify_at(&dest_path, &written, &step).unwrap_err();
         let EngineError::ImageVerifyShortRead {
             expected_bytes,
             read_bytes,
@@ -328,7 +321,7 @@ mod tests {
         {
             let mut dest = std::fs::File::create(&dest_path).unwrap();
             dest.set_len(8 << 20).unwrap();
-            stream_image(&img, &mut dest, &step).unwrap();
+            stream_image(&img, &mut dest, &dest_path, &step).unwrap();
         }
         step.finish();
 

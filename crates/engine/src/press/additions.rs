@@ -33,12 +33,12 @@
 //! image is deterministic in its inputs apart from the per-image password.
 
 use crate::error::EngineError;
-use crate::image::ImageIdentity;
+use crate::image::{ImageIdentity, PartUuids};
 use crate::press::identity::PressIdentity;
 use crate::press::template::{self, ImageFacts, Template, MAX_TEMPLATE_BYTES};
 use boot2deb_core::provenance::{IdentityPressed, SystemIdentity};
 use ferrosys::{EntryKind, FileContent, FileRange, Metadata, Source as _, SourceEntry};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// Where `--deb` packages land in the tree. The first-boot hook installs
@@ -91,6 +91,8 @@ pub struct TreeAdditions {
     fresh_identity: bool,
     /// The validated files, in insertion order; `apply` sorts by destination.
     files: Vec<AddedFile>,
+    /// Every destination in `files`, which [`push`](Self::push) checks a new one against.
+    dests: BTreeSet<Vec<u8>>,
     /// `--copy` and `--copy-tree` destinations, for the marker.
     copies: Vec<String>,
     /// `--deb` file names, for the marker.
@@ -171,6 +173,7 @@ impl TreeAdditions {
             identity: identity.pressed(),
             fresh_identity: identity.is_fresh(),
             files: Vec::new(),
+            dests: BTreeSet::new(),
             copies: Vec::new(),
             debs: Vec::new(),
             embedded_image: None,
@@ -213,9 +216,10 @@ impl TreeAdditions {
     ///
     /// # Errors
     ///
-    /// [`EngineError::PressAddition`] in three cases:
+    /// [`EngineError::PressAddition`] in four cases:
     ///
     /// - A destination that is not a clean absolute file path, or is reserved
+    /// - A destination another addition has, or one inside or above another's
     /// - A source that is missing or not a regular file
     /// - A template that is oversized, not UTF-8, or refers to something outside the
     ///   vocabulary
@@ -240,7 +244,7 @@ impl TreeAdditions {
             content,
             file_mode(executable),
             if is_template { "template" } else { "copy" },
-        );
+        )?;
         self.copies.push(normalized);
         Ok(())
     }
@@ -269,6 +273,7 @@ impl TreeAdditions {
     /// - Cannot be walked
     /// - Contains no files at all
     /// - Contains a path that is not UTF-8, or that resolves to a reserved destination
+    /// - Contains a path another addition has, or one inside or above another's
     /// - Contains an entry that is neither a regular file, a symlink, nor a directory
     ///
     /// Anything else — a device node, a FIFO, a socket, a hard link — is refused
@@ -327,7 +332,7 @@ impl TreeAdditions {
                 AddedContent::Symlink(_) => 0o777,
                 _ => file_mode(entry.meta.mode & 0o111 != 0),
             };
-            self.push(dest.clone(), content, mode, label);
+            self.push(dest.clone(), content, mode, label)?;
             self.copies.push(dest);
             placed += 1;
         }
@@ -347,7 +352,7 @@ impl TreeAdditions {
     /// # Errors
     ///
     /// [`EngineError::PressAddition`] when the path does not name a readable
-    /// `.deb` file.
+    /// `.deb` file, or another addition has its place in the tree.
     pub fn deb(&mut self, src: &Path) -> Result<(), EngineError> {
         let name = file_name(src)?;
         if !name.ends_with(".deb") {
@@ -362,7 +367,7 @@ impl TreeAdditions {
             AddedContent::Host(content),
             0o644,
             "first-boot deb",
-        );
+        )?;
         self.debs.push(name);
         Ok(())
     }
@@ -381,7 +386,7 @@ impl TreeAdditions {
     /// # Errors
     ///
     /// [`EngineError::PressAddition`] when the artifact is missing or not a
-    /// regular file.
+    /// regular file, or another addition has its place in the tree.
     pub fn embed_image(
         &mut self,
         artifact: &Path,
@@ -395,7 +400,7 @@ impl TreeAdditions {
             AddedContent::Host(content),
             0o644,
             "embedded artifact",
-        );
+        )?;
         self.push(
             format!("{EMBEDDED_IMAGE_DIR}/{name}.info"),
             AddedContent::Host(FileContent::Owned(
@@ -403,7 +408,7 @@ impl TreeAdditions {
             )),
             0o644,
             "embedded artifact record",
-        );
+        )?;
         self.embedded_image = Some(name);
         Ok(())
     }
@@ -417,14 +422,55 @@ impl TreeAdditions {
         files.iter().map(|f| f.describe()).collect()
     }
 
-    /// Record one validated addition.
-    fn push(&mut self, dest: String, content: AddedContent, mode: u16, label: &'static str) {
+    /// Record one validated addition, whose place in the tree no other addition can share.
+    ///
+    /// An addition is always a file or a symlink. Two at one path, or one under another's
+    /// path, therefore cannot both be placed, whatever the image contains.
+    fn push(
+        &mut self,
+        dest: String,
+        content: AddedContent,
+        mode: u16,
+        label: &'static str,
+    ) -> Result<(), EngineError> {
+        let dest = dest.into_bytes();
+        let clash = |detail: String| EngineError::PressAddition {
+            dest: printable(&dest),
+            detail,
+        };
+        if self.dests.contains(&dest) {
+            return Err(clash("two additions claim this path".into()));
+        }
+        if let Some(above) = ancestors(&dest)
+            .into_iter()
+            .find(|parent| self.dests.contains(*parent))
+        {
+            return Err(clash(format!(
+                "{} is also added, as a file, so nothing can be placed under it",
+                printable(above)
+            )));
+        }
+        let mut under = dest.clone();
+        under.push(b'/');
+        if let Some(below) = self
+            .dests
+            .range(under.clone()..)
+            .next()
+            .filter(|other| other.starts_with(&under))
+        {
+            return Err(clash(format!(
+                "{} is also added, which makes this path a directory",
+                printable(below)
+            )));
+        }
+        self.dests.insert(dest.clone());
         self.files.push(AddedFile {
-            dest: dest.into_bytes(),
+            dest,
             content,
             mode,
             label,
         });
+        Ok(())
     }
 
     /// Merge the additions into the image node's entry list and write the
@@ -434,21 +480,29 @@ impl TreeAdditions {
     /// own mtime — the rootfs's clamped timestamp — so the output stays
     /// deterministic in its inputs. Templates are rendered here, against the
     /// identity read out of that same document, so a template sees what the
-    /// image says about itself.
+    /// image says about itself. `partitions` are the PARTUUIDs the pressed image's table
+    /// has.
+    ///
+    /// A replaced path becomes a file of its own. Its other hard links keep the content
+    /// they had.
     ///
     /// # Errors
     ///
-    /// [`EngineError::PressAddition`] when two additions claim one path, a
-    /// destination is a directory in the image, a parent exists as a
-    /// non-directory, or the tree contains no identity document (not a
+    /// [`EngineError::PressAddition`] when a destination is a directory in the image, a
+    /// parent exists as a non-directory, or the tree contains no identity document (not a
     /// boot2deb-built rootfs).
-    pub(crate) fn apply(&self, entries: &mut Vec<SourceEntry>) -> Result<(), EngineError> {
+    pub(crate) fn apply(
+        &self,
+        entries: &mut Vec<SourceEntry>,
+        partitions: &PartUuids,
+    ) -> Result<(), EngineError> {
         // The tree's own clock, its identity, and the proof this is a boot2deb
         // rootfs in one step: its absence fails before any entry moves.
         let (identity, time) = read_identity(entries)?;
         let facts = ImageFacts::new(
             &identity,
             &self.identity,
+            partitions,
             &self.recipe,
             self.seed_hostname.as_deref(),
         );
@@ -458,19 +512,12 @@ impl TreeAdditions {
         for (i, entry) in entries.iter().enumerate() {
             index.insert(entry.path.clone(), i);
         }
+        let mut links = HardLinks::of(entries);
 
         // Sorted by destination so parent synthesis is order-independent: the
         // flags may arrive in any order and press the same bytes.
         let mut files: Vec<&AddedFile> = self.files.iter().collect();
         files.sort_by(|a, b| a.dest.cmp(&b.dest));
-        for pair in files.windows(2) {
-            if pair[0].dest == pair[1].dest {
-                return Err(EngineError::PressAddition {
-                    dest: printable(&pair[0].dest),
-                    detail: "two additions claim this path".into(),
-                });
-            }
-        }
 
         let mut appended: Vec<SourceEntry> = Vec::new();
         // Paths that will exist once the merge is applied, for parent checks across
@@ -489,6 +536,7 @@ impl TreeAdditions {
                             detail: "the image holds a directory at this path".into(),
                         });
                     }
+                    links.release(entries, i);
                     entries[i] = SourceEntry::new(
                         file.dest.clone(),
                         file.kind(&facts),
@@ -559,6 +607,68 @@ impl TreeAdditions {
             .expect("read_identity found it before the merge, which never moves it");
         entry.kind = EntryKind::File(FileContent::Owned(identity.to_toml_string()?.into_bytes()));
         Ok(())
+    }
+}
+
+/// The names in an entry list that share another entry's file, by the path they link to.
+///
+/// An archive writes the first name of a file as the file and each later one as a link to
+/// that name. Replacing the first name in place would therefore replace what every other
+/// name reads.
+struct HardLinks {
+    /// Entry indices, by the target they have. An index stays after its entry is replaced,
+    /// so a reader checks the entry's kind.
+    by_target: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+impl HardLinks {
+    /// The hard links in `entries`.
+    fn of(entries: &[SourceEntry]) -> Self {
+        let mut by_target: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if let EntryKind::HardLink { target } = &entry.kind {
+                by_target.entry(target.clone()).or_default().push(i);
+            }
+        }
+        Self { by_target }
+    }
+
+    /// Make every other name of the file at `entries[at]` independent of that entry, which
+    /// the caller is about to replace.
+    ///
+    /// Where the entry is itself a link, the names that link to it link to its target
+    /// instead. Otherwise the first of them takes over the file, its metadata and extended
+    /// attributes included, and the rest link to that one.
+    fn release(&mut self, entries: &mut [SourceEntry], at: usize) {
+        let path = entries[at].path.clone();
+        let mut names: Vec<usize> = self
+            .by_target
+            .remove(&path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(
+                |&i| matches!(&entries[i].kind, EntryKind::HardLink { target } if *target == path),
+            )
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let target = match &entries[at].kind {
+            EntryKind::HardLink { target } => target.clone(),
+            _ => {
+                let heir = names.remove(0);
+                let own = entries[heir].path.clone();
+                entries[heir] = entries[at].clone();
+                entries[heir].path.clone_from(&own);
+                own
+            }
+        };
+        for &i in &names {
+            entries[i].kind = EntryKind::HardLink {
+                target: target.clone(),
+            };
+        }
+        self.by_target.entry(target).or_default().extend(names);
     }
 }
 
@@ -634,9 +744,6 @@ fn normalize_tree_dest(
     normalize_dest(dest).map_err(|detail| tree_err(format!("{dest}: {detail}")))
 }
 
-/// The mode an addition is placed with: `0755` when the host file is executable,
-/// `0644` otherwise. Deliberately normalized rather than kept, so a
-/// site tree's umask is not a property of the image.
 /// The record `boot2deb-install-to` reads beside an embedded payload: `key=value` lines,
 /// one per fact, so a POSIX shell reads it with nothing but `read`.
 ///
@@ -661,6 +768,9 @@ pub fn embedded_info(
     )
 }
 
+/// The mode an addition is placed with: `0755` when the host file is executable,
+/// `0644` otherwise. Deliberately normalized rather than kept, so a
+/// site tree's umask is not a property of the image.
 fn file_mode(executable: bool) -> u16 {
     if executable {
         0o755
@@ -795,6 +905,11 @@ mod tests {
         ImageIdentity::derive(RECIPE, "turing-rk1")
     }
 
+    /// The PARTUUIDs that identity gives a GPT image's partitions.
+    fn partitions() -> PartUuids {
+        PartUuids::gpt(&identity())
+    }
+
     fn additions(stem: &str) -> TreeAdditions {
         TreeAdditions::new(stem, RECIPE, &PressIdentity::Built(identity()))
     }
@@ -877,7 +992,7 @@ mod tests {
 
         let mut entries = tree();
         let before = entries.len();
-        adds.apply(&mut entries).unwrap();
+        adds.apply(&mut entries, &partitions()).unwrap();
 
         // Replacement is in place; the shipped mode is superseded by the copy's.
         assert_eq!(text_of(&entries, "/etc/motd"), "pressed\n");
@@ -928,8 +1043,8 @@ mod tests {
 
         let mut left = tree();
         let mut right = tree();
-        fwd.apply(&mut left).unwrap();
-        rev.apply(&mut right).unwrap();
+        fwd.apply(&mut left, &partitions()).unwrap();
+        rev.apply(&mut right, &partitions()).unwrap();
         let paths = |v: &[SourceEntry]| v.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&left), paths(&right));
         assert_eq!(text_of(&left, "/opt/x/a.conf"), "a\n");
@@ -937,8 +1052,8 @@ mod tests {
     }
 
     /// The refusals: relative/`..`/reserved/dev destinations at construction;
-    /// directory destinations, non-directory parents, duplicate claims, and a
-    /// tree with no identity document at merge.
+    /// duplicate and nested claims as they are added; directory destinations,
+    /// non-directory parents, and a tree with no identity document at merge.
     #[test]
     fn the_refusals_name_the_problem() {
         let tmp = tempfile::tempdir().unwrap();
@@ -969,29 +1084,157 @@ mod tests {
         // A destination where the image has a directory.
         let mut dir_hit = additions("s");
         dir_hit.copy(&src, "/etc/boot2deb").unwrap();
-        let err = dir_hit.apply(&mut tree()).unwrap_err();
+        let err = dir_hit.apply(&mut tree(), &partitions()).unwrap_err();
         assert!(err.to_string().contains("directory"), "{err}");
 
         // A parent that exists as a file.
         let mut under_file = additions("s");
         under_file.copy(&src, "/etc/motd/x").unwrap();
-        let err = under_file.apply(&mut tree()).unwrap_err();
+        let err = under_file.apply(&mut tree(), &partitions()).unwrap_err();
         assert!(err.to_string().contains("not a directory"), "{err}");
 
         // Two additions, one path.
         let mut dup = additions("s");
         dup.copy(&src, "/opt/x").unwrap();
-        dup.copy(&src, "/opt/x").unwrap();
-        let err = dup.apply(&mut tree()).unwrap_err();
+        let err = dup.copy(&src, "/opt/x").unwrap_err();
         assert!(err.to_string().contains("two additions"), "{err}");
+
+        // One addition under another, in either order, with both paths in the message. A
+        // path that only starts with the same text is no conflict.
+        for (first, second) in [("/opt/x", "/opt/x/y/z"), ("/opt/x/y/z", "/opt/x")] {
+            let mut nested = additions("s");
+            nested.copy(&src, "/opt/x.d/f").unwrap();
+            nested.copy(&src, "/opt/x-1").unwrap();
+            nested.copy(&src, first).unwrap();
+            let err = nested.copy(&src, second).unwrap_err().to_string();
+            assert!(err.contains(first) && err.contains(second), "{err}");
+        }
 
         // Not a boot2deb rootfs.
         let mut fine = additions("s");
         fine.copy(&src, "/opt/x").unwrap();
         let mut bare = tree();
         bare.retain(|e| e.path != IMAGE_TOML);
-        let err = fine.apply(&mut bare).unwrap_err();
+        let err = fine.apply(&mut bare, &partitions()).unwrap_err();
         assert!(err.to_string().contains("not a boot2deb rootfs"), "{err}");
+    }
+
+    /// A copy over one name of a hard-linked file changes that name alone. The other names
+    /// keep the shipped content, metadata and extended attributes, and still share one
+    /// file. It holds whichever name is replaced, and through a chain of links.
+    #[test]
+    fn a_copy_over_a_hard_linked_file_leaves_its_other_names_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = copy_of(tmp.path(), "f", "pressed\n");
+        let t = Timestamp::from_secs(1_700_000_000);
+        let names = [
+            "/usr/bin/unzip",
+            "/usr/bin/zipinfo",
+            "/usr/bin/uz",
+            "/usr/bin/chain",
+        ];
+        let linked = || {
+            let link = |path: &str, target: &str| {
+                SourceEntry::new(
+                    path,
+                    EntryKind::HardLink {
+                        target: target.as_bytes().to_vec(),
+                    },
+                    Metadata::new(0o755, t),
+                )
+            };
+            let mut shipped = SourceEntry::new(
+                names[0],
+                EntryKind::File(FileContent::Owned(b"shipped\n".to_vec())),
+                Metadata::new(0o755, t),
+            );
+            shipped.xattrs.push(ferrosys::Xattr {
+                name: b"user.x".to_vec(),
+                value: b"1".to_vec(),
+            });
+            let mut entries = tree();
+            entries.extend([
+                shipped,
+                link(names[1], names[0]),
+                link(names[2], names[0]),
+                link(names[3], names[2]),
+            ]);
+            entries
+        };
+        // The entry that contains the file `path` names, through every link.
+        fn file_of<'a>(entries: &'a [SourceEntry], path: &[u8]) -> &'a SourceEntry {
+            let entry = entries.iter().find(|e| e.path == path).unwrap();
+            match &entry.kind {
+                EntryKind::HardLink { target } => file_of(entries, target),
+                _ => entry,
+            }
+        }
+        for replaced in [
+            &names[..1],
+            &names[1..2],
+            &names[2..3],
+            &names[..3],
+            &names[..],
+        ] {
+            let mut adds = additions("s");
+            for dest in replaced {
+                adds.copy(&src, dest).unwrap();
+            }
+            let mut entries = linked();
+            adds.apply(&mut entries, &partitions()).unwrap();
+            for dest in replaced {
+                assert_eq!(text_of(&entries, dest), "pressed\n");
+            }
+            let kept: Vec<&SourceEntry> = names
+                .iter()
+                .filter(|n| !replaced.contains(n))
+                .map(|n| file_of(&entries, n.as_bytes()))
+                .collect();
+            for file in &kept {
+                let own = String::from_utf8(file.path.clone()).unwrap();
+                assert_eq!(text_of(&entries, &own), "shipped\n", "{replaced:?}");
+                assert_eq!(file.meta.mode, 0o755);
+                assert_eq!(file.xattrs.len(), 1);
+                assert_eq!(file.path, kept[0].path, "one file, not a copy per name");
+            }
+        }
+    }
+
+    /// Under an MBR a template gets the PARTUUIDs the table has, and the disk signature
+    /// for the disk, since no GUID of the image's identity is on such a disk.
+    #[test]
+    fn a_template_on_an_mbr_image_names_the_partitions_the_table_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = copy_of(
+            tmp.path(),
+            "ids.tmpl",
+            "{{image.rootfs_partuuid}} {{image.seed_partuuid}} {{image.disk_guid}}",
+        );
+        let root = boot2deb_core::ConfigRoot::new(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap()
+                .to_path_buf(),
+        );
+        let pi = boot2deb_core::resolve_recipe(
+            &root,
+            "raspberrypi-zero-w/forky",
+            &boot2deb_core::Overrides::default(),
+        )
+        .unwrap();
+        let identity = identity();
+        let ids = crate::image::part_uuids(pi.as_image().unwrap(), &identity).unwrap();
+
+        let mut adds = additions("s");
+        adds.copy(&src, "/etc/ids").unwrap();
+        let mut entries = tree();
+        adds.apply(&mut entries, &ids).unwrap();
+        let signature = format!("{:08x}", identity.mbr_signature());
+        assert_eq!(
+            text_of(&entries, "/etc/ids"),
+            format!("{signature}-03 {signature}-02 {signature}")
+        );
     }
 
     /// An executable source gets `0755`, a plain one `0644`, and both take the
@@ -1009,7 +1252,7 @@ mod tests {
         adds.copy(&plain, "/usr/local/share/data").unwrap();
 
         let mut entries = tree();
-        adds.apply(&mut entries).unwrap();
+        adds.apply(&mut entries, &partitions()).unwrap();
         let by_path = |p: &str| {
             entries
                 .iter()
@@ -1057,7 +1300,7 @@ mod tests {
         assert_eq!(adds.copy_tree(&root).unwrap(), 5);
 
         let mut entries = tree();
-        adds.apply(&mut entries).unwrap();
+        adds.apply(&mut entries, &partitions()).unwrap();
         let by_path = |p: &str| {
             entries
                 .iter()
@@ -1195,7 +1438,7 @@ mod tests {
         let mut verbatim = additions("s");
         verbatim.copy(&plain, "/etc/keep.conf").unwrap();
         let mut entries = tree();
-        verbatim.apply(&mut entries).unwrap();
+        verbatim.apply(&mut entries, &partitions()).unwrap();
         assert_eq!(text_of(&entries, "/etc/keep.conf"), "a={{image.sweet}}\n");
     }
 
@@ -1209,14 +1452,14 @@ mod tests {
         let mut seeded = additions("s").seed_hostname(Some("rk1-07".into()));
         seeded.copy(&src, "/etc/node.conf").unwrap();
         let mut entries = tree();
-        seeded.apply(&mut entries).unwrap();
+        seeded.apply(&mut entries, &partitions()).unwrap();
         assert_eq!(text_of(&entries, "/etc/node.conf"), "node=rk1-07\n");
 
         // No --hostname: the identity document's own value stands.
         let mut plain = additions("s");
         plain.copy(&src, "/etc/node.conf").unwrap();
         let mut entries = tree();
-        plain.apply(&mut entries).unwrap();
+        plain.apply(&mut entries, &partitions()).unwrap();
         assert_eq!(text_of(&entries, "/etc/node.conf"), "node=rk1\n");
     }
 

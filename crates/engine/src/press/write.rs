@@ -96,17 +96,19 @@ impl<R: Read> Read for TapReader<R> {
 /// Decompress `artifact` into `dest`, hashing the decompressed stream, reporting
 /// progress on `step`.
 ///
-/// `dest` is any writer, in practice the output file `press` creates. The caller
-/// is responsible for durability (`fsync`). This function only moves and measures bytes.
+/// `dest` is any writer, in practice the output file `press` creates, and `dest_name` is
+/// what an error calls it. The caller is responsible for durability (`fsync`). This
+/// function only moves and measures bytes.
 ///
 /// # Errors
 ///
 /// [`EngineError`] for an unreadable artifact, a decoder error (a truncated or
-/// corrupt compressed stream), or a failed write — each naming the path it was
-/// reading or writing.
+/// corrupt compressed stream), or a failed write. Each gives the file that failed, so a
+/// full disk is reported against `dest_name` and never against the artifact.
 pub fn stream_image(
     artifact: &Path,
     dest: &mut dyn Write,
+    dest_name: &Path,
     step: &Step,
 ) -> Result<WrittenImage, EngineError> {
     let file = File::open(artifact).map_err(|e| EngineError::io(artifact, e))?;
@@ -138,7 +140,7 @@ pub fn stream_image(
         }
         hasher.update(&buf[..n]);
         dest.write_all(&buf[..n])
-            .map_err(|e| EngineError::io(artifact, e))?;
+            .map_err(|e| EngineError::io(dest_name, e))?;
         written += n as u64;
 
         // Progress from the compressed side: it advances at the rate the input is
@@ -154,7 +156,7 @@ pub fn stream_image(
         }
     }
     drop(decoder);
-    dest.flush().map_err(|e| EngineError::io(artifact, e))?;
+    dest.flush().map_err(|e| EngineError::io(dest_name, e))?;
     // A decoder that stopped short of the file's end left bytes no stream accounted for.
     // They are still the artifact's, so they are hashed too, and a digest check then
     // fails on them rather than passing without them.
@@ -184,7 +186,6 @@ pub fn stream_image(
 
 /// Decompress just the first `len` bytes of `artifact`. That is enough to read the
 /// primary GPT (34 sectors) out of a compressed image without streaming the rest.
-/// It is what feeds the size report and the post-write table check.
 ///
 /// # Errors
 ///
@@ -278,7 +279,7 @@ mod tests {
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         let mut dest = Vec::new();
-        let out = stream_image(&artifact, &mut dest, &step).unwrap();
+        let out = stream_image(&artifact, &mut dest, Path::new("card.img"), &step).unwrap();
         step.finish();
 
         assert_eq!(dest, raw);
@@ -300,7 +301,8 @@ mod tests {
         let clean = std::fs::read(&artifact).unwrap();
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
-        let before = stream_image(&artifact, &mut Vec::new(), &step).unwrap();
+        let before =
+            stream_image(&artifact, &mut Vec::new(), Path::new("card.img"), &step).unwrap();
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&artifact)
@@ -309,7 +311,7 @@ mod tests {
         drop(f);
         // Whether the decoder accepts the padding is its business; if it does, the
         // artifact's digest still has to move.
-        if let Ok(after) = stream_image(&artifact, &mut Vec::new(), &step) {
+        if let Ok(after) = stream_image(&artifact, &mut Vec::new(), Path::new("card.img"), &step) {
             assert_ne!(after.source_sha256, before.source_sha256);
             assert_eq!(after.source_bytes, clean.len() as u64 + 4);
         }
@@ -326,7 +328,7 @@ mod tests {
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         let mut dest = Vec::new();
-        let out = stream_image(&artifact, &mut dest, &step).unwrap();
+        let out = stream_image(&artifact, &mut dest, Path::new("card.img"), &step).unwrap();
         step.finish();
         assert_eq!(dest, raw);
         assert_eq!(out.sha256, sha256_hex(&raw));
@@ -346,8 +348,27 @@ mod tests {
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         let mut dest = Vec::new();
-        assert!(stream_image(&cut, &mut dest, &step).is_err());
+        assert!(stream_image(&cut, &mut dest, Path::new("card.img"), &step).is_err());
         step.finish();
+    }
+
+    /// A write that fails names the destination, and not the artifact it was reading.
+    #[test]
+    fn a_full_disk_is_reported_against_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = xz_file(tmp.path(), "t.img.xz", &payload());
+        let sink_fn = sink();
+        let step = Step::start(&sink_fn, "press");
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let err = stream_image(&artifact, &mut full, Path::new("card.img"), &step)
+            .unwrap_err()
+            .to_string();
+        step.finish();
+        assert!(err.contains("card.img"), "{err}");
+        assert!(!err.contains("t.img.xz"), "{err}");
     }
 
     /// The prefix decode hands back exactly the head of the decompressed image —

@@ -21,11 +21,10 @@
 
 use crate::error::EngineError;
 use crate::image::geometry::{Geometry, PartRole, SECTOR};
-use crate::image::ImageIdentity;
+use crate::image::{ImageFile, ImageIdentity};
 use crate::press::verify::TableEntry;
 use boot2deb_core::model::BootVolume;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
 
 /// The entry type of the boot volume: FAT32 addressed by LBA, which the boot ROM reads.
 pub(crate) const BOOT_VOLUME_TYPE: u8 = 0x0c;
@@ -75,7 +74,7 @@ struct Entry {
     length_lba: u32,
 }
 
-/// Write the MBR into sector 0 of the existing, full-size `image` file.
+/// Write the MBR into sector 0 of the full-size `image` file.
 ///
 /// # Errors
 ///
@@ -83,19 +82,15 @@ struct Entry {
 /// (a kernel slot, an EFI system partition, more than four entries, or an extent past
 /// 32 bits), and I/O errors naming `image`.
 pub(crate) fn write_table(
-    image: &Path,
+    image: ImageFile<'_>,
     geom: &Geometry,
     identity: &ImageIdentity,
 ) -> Result<(), EngineError> {
     let sector = sector(geom, identity.mbr_signature())?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(image)
-        .map_err(|s| EngineError::io(image, s))?;
-    file.write_all(&sector)
-        .map_err(|s| EngineError::io(image, s))?;
-    file.flush().map_err(|s| EngineError::io(image, s))?;
-    Ok(())
+    let mut file = image.file;
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&sector))
+        .map_err(|s| EngineError::io(image.name, s))
 }
 
 /// Sector 0 of an image with `geom`'s partitions and disk signature `signature`.
@@ -190,19 +185,6 @@ pub(crate) struct Table {
     /// The used entries, in entry order. An entry's `name` is empty, since an MBR has
     /// no labels, and its `flags` contain the status byte.
     pub(crate) entries: Vec<TableEntry>,
-}
-
-impl Table {
-    /// The bytes the table states the disk as: up to the end of its last partition.
-    /// An MBR reserves nothing behind its partitions, and every image this writes ends
-    /// with its rootfs.
-    pub(crate) fn stated_bytes(&self) -> u64 {
-        self.entries
-            .iter()
-            .map(|e| (e.last_lba + 1) * SECTOR)
-            .max()
-            .unwrap_or(SECTOR)
-    }
 }
 
 /// Whether sector 0 of a device is an MBR this module reads: it ends with the boot
@@ -350,7 +332,6 @@ mod tests {
                 (3, "0x83", 534_528, (2 << 30) / SECTOR - 1, "1234abcd-03"),
             ]
         );
-        assert_eq!(table.stated_bytes(), 2 << 30);
     }
 
     /// The CHS fields follow the 255/63 translation and saturate past cylinder 1023.

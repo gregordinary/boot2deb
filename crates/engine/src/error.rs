@@ -1088,6 +1088,15 @@ pub enum EngineError {
         why: String,
     },
 
+    /// A rootfs label that an ext4 superblock cannot hold whole.
+    #[error("the rootfs label {label:?} cannot be used: {detail}")]
+    RootfsLabel {
+        /// The label.
+        label: String,
+        /// What is wrong with it.
+        detail: String,
+    },
+
     /// A filesystem operation failed.
     #[error("failed to access {path}: {source}")]
     Io {

@@ -33,8 +33,7 @@ use std::path::Path;
 /// The GPT entry name of the EFI system partition.
 pub(crate) const ESP_PARTLABEL: &str = "esp";
 
-/// FAT's earliest representable instant (1980-01-01T00:00:00Z). A tree time below it is
-/// raised to it, as the seed partition's is.
+/// FAT's earliest representable instant (1980-01-01T00:00:00Z).
 const FAT_EPOCH_MIN: i64 = 315_532_800;
 
 /// The directory under the ESP's root that contains the board DTB, where u-boot's UEFI
@@ -367,8 +366,10 @@ fn fat_meta(meta: &Metadata) -> Metadata {
     fat
 }
 
-/// `secs` at FAT's precision and in its range.
-fn fat_time(secs: i64) -> Timestamp {
+/// `secs` as FAT records it: raised to 1980, its earliest instant, and floored to an even
+/// second, its precision. Every FAT volume in an image takes its times through this, so a
+/// format loses nothing it was given.
+pub(crate) fn fat_time(secs: i64) -> Timestamp {
     Timestamp::from_secs(secs.max(FAT_EPOCH_MIN) & !1)
 }
 

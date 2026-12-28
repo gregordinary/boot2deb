@@ -245,7 +245,7 @@ This command takes no flags of its own.
 
 ## verify-image
 
-Hold a finished image artifact to the invariants that are checkable without a board. It compares the files with the digests in the provenance manifest. It checks the partition table, the boot partition and the bootloader. It checks the root filesystem, its file list and the compiled packages. It checks the free space that a fitted `--image-size` asked for, and the recipe's committed outputs
+Hold a finished image artifact to the invariants that are checkable without a board. It compares the files with the digests in the provenance manifest. It checks the partition table, the seed and boot partitions, a Chromebook's kernel partitions and the bootloader. It checks the root filesystem, its file list and the compiled packages. It checks the free space that a fitted `--image-size` asked for, and the recipe's committed outputs
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -323,7 +323,7 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
 | `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere |
-| `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs |
+| `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
 | `--compress` | `xz` \| `gz` \| `none`, repeatable (default `xz`) | Containers to compress the finished image(s) into, comma-separated and in preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image u-boot will write to a disk itself: `gzwrite` reads gzip only, never xz. `--compress xz,gz` emits both, and the first in the list is what the `next:` hint points at |
 | `--keep-raw` |  | Keep the raw `.img` after compressing it (default: delete it once every requested container is written, since it is derivable and the largest artifact). Has no effect under `--compress none`, where the raw image is the only output anyway |
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which contains a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
@@ -370,7 +370,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
 | `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere |
-| `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs |
+| `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
 | `--compress` | `xz` \| `gz` \| `none`, repeatable (default `xz`) | Containers to compress the finished image(s) into, comma-separated and in preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image u-boot will write to a disk itself: `gzwrite` reads gzip only, never xz. `--compress xz,gz` emits both, and the first in the list is what the `next:` hint points at |
 | `--keep-raw` |  | Keep the raw `.img` after compressing it (default: delete it once every requested container is written, since it is derivable and the largest artifact). Has no effect under `--compress none`, where the raw image is the only output anyway |
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which contains a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
@@ -529,7 +529,8 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 | `--hostname` | `<HOSTNAME>` | Per-unit hostname, written into the image's seed partition and applied by the device at first boot |
 | `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
-| `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key |
+| `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key. Any user of this machine can read the value in the process list while the command runs. `--wifi-psk-file` keeps it out of there |
+| `--wifi-psk-file` | `<PATH>` | File whose first line is the WPA passphrase for `--wifi-ssid`, or `-` to read it from standard input |
 | `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager, netplan or dhcpcd, whichever the image contains. Omit for DHCP |
 | `--copy` | `<SRC:DEST>`, repeatable | Copy a host file into the image at an absolute path (`SRC:DEST`), repeatable — a site config, a one-off script. Mode 0644 (0755 when the source is executable), owner root. Re-assembles the image from the kept rootfs tar, so the build must have run. A `*.tmpl` source is a template: its `{{image.<name>}}` references (hostname, PARTUUIDs, suite, …) are expanded at press time and it is written to DEST |
 | `--copy-tree` | `<DIR>`, repeatable | Copy a whole directory that mirrors the target rootfs, repeatable — `DIR/etc/site.conf` is placed at `/etc/site.conf`. Every regular file and symlink under it is placed. Directories are not, since the parents each file needs are created root-owned 0755. Same modes as `--copy`, and a `*.tmpl` file is expanded and placed without the suffix |
@@ -541,7 +542,7 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 | `--credentials-group` | `<GROUP>` | Make the credential document a re-assembled image gets readable by this group as well as by you (mode `0640`). The group is a name or id you are in, checked before anything is written. Default: the document is yours only (`0600`). A press that writes no credential document refuses it |
 | `--dry-run` |  | Print what would be pressed — artifacts, outputs, additions, seed keys — without writing anything |
 | `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`), matching the `build` that produced the artifacts |
-| `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for a re-assembled rootfs — match the `build --rootfs-label` the artifacts were made with |
+| `--rootfs-label` | `<ROOTFS_LABEL>` | ext4 volume label / GPT partition name for a re-assembled rootfs (default: `rootfs`) — match the `build --rootfs-label` the artifacts were made with. At most 16 bytes. Refused when the press copies the build's image unchanged |
 | `--work-dir` | `<WORK_DIR>` | Build scratch dir holding the artifacts (default: `<root>/build/RECIPE`) |
 | `--out-dir` | `<OUT_DIR>` | Directory the build wrote its artifacts to (default: `WORK_DIR/artifacts`) |
 
@@ -559,7 +560,8 @@ Rewrite the per-unit seed partition of an already-pressed image file — the sam
 | `--hostname` | `<HOSTNAME>` | Per-unit hostname, written into the image's seed partition and applied by the device at first boot |
 | `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
-| `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key |
+| `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key. Any user of this machine can read the value in the process list while the command runs. `--wifi-psk-file` keeps it out of there |
+| `--wifi-psk-file` | `<PATH>` | File whose first line is the WPA passphrase for `--wifi-ssid`, or `-` to read it from standard input |
 | `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager, netplan or dhcpcd, whichever the image contains. Omit for DHCP |
 | `--dry-run` |  | Print what the seed would say without writing anything |
 

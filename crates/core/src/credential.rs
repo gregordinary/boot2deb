@@ -36,7 +36,7 @@ const BANNER: &str = "\
 ";
 
 /// The file name of an image's credential document: `<stem>.credentials.toml`, where
-/// `stem` is the build point's artifact stem or a pressed image's file stem.
+/// `stem` is the build point's artifact stem or a pressed image's whole file name.
 pub fn credential_name(stem: &str) -> String {
     format!("{stem}.credentials.toml")
 }

@@ -1678,7 +1678,7 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
     {
         let mut dest =
             std::fs::File::create(&opts.disk).map_err(|s| EngineError::io(&opts.disk, s))?;
-        crate::press::write::stream_image(opts.image, &mut dest, &step)?;
+        crate::press::write::stream_image(opts.image, &mut dest, &opts.disk, &step)?;
         dest.sync_all()
             .map_err(|s| EngineError::io(&opts.disk, s))?;
     }

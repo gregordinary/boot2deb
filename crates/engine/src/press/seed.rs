@@ -25,7 +25,7 @@
 use crate::error::EngineError;
 use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
 use ferrosys::fat::{self, FormatOptions, VolumeLabel};
-use ferrosys::{Metadata, Timestamp, TreeBuilder};
+use ferrosys::{Metadata, TreeBuilder};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -34,13 +34,7 @@ pub const SEED_FILE: &str = "seed.txt";
 
 /// The FAT volume label, so a desktop OS mounts the card as something
 /// recognizable rather than `NO NAME`.
-const SEED_LABEL: &str = "B2D-SEED";
-
-/// FAT's minimum timestamp (1980-01-01T00:00:00Z). A build timestamp below it — a
-/// zeroed `SOURCE_DATE_EPOCH`, say — is clamped up, because the format cannot
-/// represent an earlier instant and refusing the whole image over a template
-/// file's mtime would invert the priorities.
-const FAT_EPOCH_MIN: i64 = 315_532_800;
+pub(crate) const SEED_LABEL: &str = "B2D-SEED";
 
 /// The keys a seed can contain. Every field is optional, and the default is the empty
 /// seed the built image ships. Unknown keys in the file are ignored on both
@@ -183,10 +177,9 @@ pub fn partition_image(
     time_secs: i64,
     offset_sectors: u32,
 ) -> Result<Vec<u8>, EngineError> {
-    // Floored to FAT's epoch, then to even seconds: the format stores times at a
-    // two-second granularity, and ferrosys counts a truncated odd second as a
-    // fidelity loss — rounding here keeps `AcceptedLoss::NONE` honest.
-    let time = Timestamp::from_secs(time_secs.max(FAT_EPOCH_MIN) & !1);
+    // ferrosys counts a time FAT cannot record as a fidelity loss, so it is given one
+    // FAT can.
+    let time = crate::image::fat_time(time_secs);
     let source = TreeBuilder::new().file(
         format!("/{SEED_FILE}").into_bytes(),
         render(keys).into_bytes(),
@@ -226,7 +219,26 @@ pub fn partition_image(
 /// table or no seed partition (an image from before the seed existed), and I/O errors
 /// naming the target.
 pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<(), EngineError> {
-    let table = crate::press::verify::read_back_table(target)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .map_err(|e| EngineError::io(target, e))?;
+    rewrite_seed_of(&file, target, keys, time_secs)
+}
+
+/// [`rewrite_seed`] of an image that is already open, which an error calls `target`.
+///
+/// # Errors
+///
+/// As [`rewrite_seed`].
+pub fn rewrite_seed_of(
+    mut file: &std::fs::File,
+    target: &Path,
+    keys: &SeedKeys,
+    time_secs: i64,
+) -> Result<(), EngineError> {
+    let table = crate::press::verify::read_table_of(file, target)?;
     let seed_type = format!("{:#04x}", crate::image::table::MBR_SEED_TYPE);
     let entry = table
         .iter()
@@ -263,10 +275,6 @@ pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<()
         u32::try_from(entry.first_lba).unwrap_or(0),
     )?;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(target)
-        .map_err(|e| EngineError::io(target, e))?;
     file.seek(SeekFrom::Start(entry.first_lba * 512))
         .map_err(|e| EngineError::io(target, e))?;
     file.write_all(&image)

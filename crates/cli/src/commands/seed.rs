@@ -10,6 +10,9 @@
 //! device is refused by name. A card that is already written is re-personalized by
 //! editing `seed.txt` on its `B2D-SEED` volume from any machine, which is the
 //! seed's whole design.
+//!
+//! A file that is given a Wi-Fi passphrase is made readable by its owner only, before the
+//! passphrase is written.
 
 use crate::args::SeedArgs;
 use crate::render::{print_event_at, Verbosity};
@@ -47,6 +50,15 @@ pub(crate) fn run(
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
     let step = Step::start(&sink, "seed");
+    if keys.wifi_psk.is_some() {
+        if let Err(e) = make_private(image, &meta) {
+            step.log(format!(
+                "warning: {} will contain the Wi-Fi passphrase, and it stays readable by \
+                 other users ({e})",
+                image.display()
+            ));
+        }
+    }
     seed::rewrite_seed(image, &keys, super::press::now_secs())?;
     step.log(format!(
         "rewrote the seed partition of {}: {}",
@@ -55,6 +67,16 @@ pub(crate) fn run(
     ));
     step.finish();
     Ok(())
+}
+
+/// Take `image`, whose metadata is `meta`, away from every user but its owner.
+fn make_private(image: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    std::fs::set_permissions(image, std::fs::Permissions::from_mode(mode & !0o077))
 }
 
 /// What the seed now says, for the log line and the dry run.
@@ -83,5 +105,25 @@ fn describe(keys: &seed::SeedKeys) -> String {
             parts.push(format!("static ip {ip}"));
         }
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Only the other users' access goes. The owner's stays as it was.
+    #[test]
+    fn a_file_given_a_secret_is_taken_from_every_user_but_its_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("card.img");
+        std::fs::write(&image, b"disk").unwrap();
+        for (before, after) in [(0o644, 0o600), (0o770, 0o700), (0o400, 0o400)] {
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(before)).unwrap();
+            make_private(&image, &std::fs::metadata(&image).unwrap()).unwrap();
+            let mode = std::fs::metadata(&image).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, after);
+        }
     }
 }

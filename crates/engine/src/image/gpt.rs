@@ -21,16 +21,14 @@
 use crate::error::EngineError;
 use crate::image::bootvol::ESP_PARTLABEL;
 use crate::image::geometry::{BootGeometry, Geometry, PartRole, SECTOR};
-use crate::image::ImageIdentity;
+use crate::image::{ImageFile, ImageIdentity};
 use boot2deb_core::model::BootVolume;
 use boot2deb_core::model::MAX_KPART_SLOTS;
 use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
 use gpt::{partition_types, GptConfig};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Seek, Write};
 use uuid::Uuid;
 
 /// GPT entry labels for the kernel slots, in on-disk order. ChromeOS calls its kernel
@@ -80,8 +78,8 @@ struct PartitionSpec<'a> {
     guid: Uuid,
 }
 
-/// Write a protective MBR and the image's partitions into the existing, full-size
-/// `image` file. `rootfs_label` labels the rootfs GPT entry.
+/// Write a protective MBR and the image's partitions into the full-size `image` file.
+/// `rootfs_label` labels the rootfs GPT entry.
 ///
 /// The rootfs partition spans `[rootfs_first_lba, rootfs_first_lba +
 /// rootfs_length_lba)` — the exact range the ext4 filesystem is spliced into —
@@ -100,7 +98,7 @@ struct PartitionSpec<'a> {
 /// depthcharge, makes the rootfs PARTUUID knowable *before* the rootfs is built, which
 /// is what lets its `/etc/fstab` name the partition the signed kernel will root on.
 pub(crate) fn write_table(
-    image: &Path,
+    image: ImageFile<'_>,
     geom: &Geometry,
     rootfs_label: &str,
     identity: &ImageIdentity,
@@ -185,13 +183,13 @@ pub(crate) fn write_table(
     let cfg = GptConfig::new()
         .writable(true)
         .logical_block_size(LogicalBlockSize::Lb512);
-    // `create` would pass `None` and mint a random disk GUID; open the file
-    // ourselves so `create_from_device` takes the deterministic one.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(image)
-        .map_err(|s| EngineError::io(image, s))?;
+    // `create` would pass `None` and mint a random disk GUID; `create_from_device` takes
+    // the deterministic one.
+    let mut file = image
+        .file
+        .try_clone()
+        .map_err(|s| EngineError::io(image.name, s))?;
+    file.rewind().map_err(|s| EngineError::io(image.name, s))?;
     let mut disk = cfg
         .create_from_device(file, Some(disk_guid))
         .map_err(|e| gpt_err("open image for GPT", e))?;
@@ -227,7 +225,7 @@ pub(crate) fn write_table(
     ProtectiveMBR::with_lb_size(pmbr_size)
         .overwrite_lba0(&mut file)
         .map_err(|e| gpt_err("write protective MBR", e))?;
-    file.flush().map_err(|s| EngineError::io(image, s))?;
+    file.flush().map_err(|s| EngineError::io(image.name, s))?;
     Ok(())
 }
 
@@ -242,6 +240,28 @@ fn gpt_err(context: &str, e: impl std::fmt::Display) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::path::Path;
+
+    /// The writer under test, on the image file at `image`.
+    fn write_table(
+        image: &Path,
+        geom: &Geometry,
+        rootfs_label: &str,
+        identity: &ImageIdentity,
+    ) -> Result<(), EngineError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(image)
+            .unwrap();
+        let image = ImageFile {
+            file: &file,
+            name: image,
+        };
+        super::write_table(image, geom, rootfs_label, identity)
+    }
+
     use boot2deb_core::model::{
         InitramfsCompress, Kpart, Offsets, ResolvedBoot, ResolvedDepthchargeBoot,
         ResolvedRkbinBoot, Rkbin,

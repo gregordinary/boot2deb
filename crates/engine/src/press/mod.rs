@@ -8,8 +8,8 @@
 //!
 //! - [`mod@write`] streams a (compressed) artifact into a destination with a digest
 //!   tap.
-//! - [`verify`] re-reads what was written and checks it against the digest, and against
-//!   the GPT the artifact contains.
+//! - [`verify`] re-reads what was written and checks it against the digest.
+//! - [`output`] is the file a press writes, which has no name until it is finished.
 //! - [`seed`] regenerates the per-unit personalization partition inside the file.
 //!
 //! Re-assembly with tree additions is the other way `press` produces a file. It is
@@ -23,6 +23,7 @@
 
 pub mod additions;
 pub mod identity;
+pub mod output;
 pub mod seed;
 pub mod template;
 pub mod verify;
@@ -116,24 +117,15 @@ mod tests {
         let sink = |_: Event| {};
         let step = Step::start(&sink, "press");
 
-        // The whole-image size read out of the compressed artifact's own GPT:
-        // 8 MiB.
-        assert_eq!(
-            super::verify::planned_image_bytes(&artifact).unwrap(),
-            8 << 20
-        );
-
         // Write, exactly as a plain press does.
-        let written = {
-            let mut f = std::fs::File::create(&dest).unwrap();
-            let written = super::write::stream_image(&artifact, &mut f, &step).unwrap();
-            f.sync_all().unwrap();
-            written
-        };
+        let mut f = std::fs::File::create_new(&dest).unwrap();
+        let written = super::write::stream_image(&artifact, &mut f, &dest, &step).unwrap();
+        f.sync_all().unwrap();
         assert_eq!(written.bytes, 8 << 20);
 
-        // Verify: digest re-read, then table against the artifact's own.
-        super::verify::verify_digest(&dest, &written, &step).unwrap();
+        // Verify: digest re-read. The table is then the artifact's own.
+        let read = std::fs::File::open(&dest).unwrap();
+        super::verify::verify_digest(&read, &dest, &written, &step).unwrap();
         let planned = super::verify::planned_table(&artifact).unwrap();
         let read_back = super::verify::read_back_table(&dest).unwrap();
         super::verify::compare_tables("t", &planned, &read_back).unwrap();

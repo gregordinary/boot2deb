@@ -297,6 +297,34 @@ fn strip_access_acl(file: &File) -> std::io::Result<()> {
     }
 }
 
+/// Write `contents` to the empty `file`, which the caller created at mode `0600`, and sync
+/// it. Who can read it is decided before anything is written. Any access ACL its directory
+/// gave it is removed, and `group`, if any, is given the file and its read bit.
+///
+/// # Errors
+///
+/// The [`std::io::Error`] of the step that failed. Without `group`'s membership that is
+/// the change of group.
+pub fn fill_private(
+    mut file: &File,
+    contents: &[u8],
+    group: Option<&CredentialGroup>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    strip_access_acl(file)?;
+    let mode = match group {
+        Some(group) => {
+            std::os::unix::fs::fchown(file, None, Some(group.gid))?;
+            0o640
+        }
+        None => 0o600,
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
 /// Write `contents` to `path` readable and writable by its owner only, or with `group`
 /// also readable by that group, replacing any file there.
 ///
@@ -320,8 +348,7 @@ pub fn write_private(
     contents: &[u8],
     group: Option<&CredentialGroup>,
 ) -> Result<(), EngineError> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -338,22 +365,12 @@ pub fn write_private(
         crate::blobs::hex(&suffix)
     ));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        strip_access_acl(&file)?;
-        let mode = match group {
-            Some(group) => {
-                std::os::unix::fs::fchown(&file, None, Some(group.gid))?;
-                0o640
-            }
-            None => 0o600,
-        };
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.write_all(contents)?;
-        file.sync_all()?;
+        fill_private(&file, contents, group)?;
         std::fs::rename(&tmp, path)
     })();
     written.map_err(|s| {

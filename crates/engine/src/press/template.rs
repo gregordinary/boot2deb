@@ -4,14 +4,14 @@
 //! An addition is normally a byte-for-byte copy, which cannot express a file
 //! whose content depends on the image it is placed in. The values that matter there
 //! are the ones an operator *cannot* produce by hand. Above all those are the
-//! partition and filesystem identifiers, which [`ImageIdentity`] derives from the
-//! recipe. Naming one in a config file would otherwise mean pressing the image,
+//! partition and filesystem identifiers, which [`ImageIdentity`] and [`PartUuids`]
+//! derive from the recipe. Naming one in a config file would otherwise mean pressing the image,
 //! reading its GPT back, editing, and pressing again.
 //!
-//! The vocabulary is exactly **the image's identity**. Every name here is a
-//! field of the `/etc/boot2deb/image.toml` the tree already contains
-//! ([`SystemIdentity`]), or of the identifiers stamped into its GPT and
-//! superblock ([`ImageIdentity`]). That is what the `image.` namespace states,
+//! The vocabulary is exactly **the image's identity**. Every name here is one of two things.
+//! It is a field of the `/etc/boot2deb/image.toml` the tree already contains
+//! ([`SystemIdentity`]). Or it is an identifier stamped into the image's partition
+//! table or superblock ([`PartUuids`], [`ImageIdentity`]). That is what the `image.` namespace states,
 //! and it is why the set is closed. A template draws on what the image knows
 //! about itself, not on the press's environment.
 //!
@@ -22,7 +22,7 @@
 //! error at press time, rather than an empty string in the shipped image.
 
 use crate::error::EngineError;
-use crate::image::ImageIdentity;
+use crate::image::{ImageIdentity, PartUuid, PartUuids};
 use boot2deb_core::provenance::SystemIdentity;
 
 /// Source-file suffix that marks an addition as a template. A `--copy-tree`
@@ -82,14 +82,15 @@ pub enum ImageValue {
     Kernel,
     /// The build point this image was pressed from (`turing-rk1/forky`).
     Recipe,
-    /// The rootfs partition's PARTUUID, hyphenated — the form `root=PARTUUID=`
-    /// and `/etc/fstab` take.
+    /// The rootfs partition's PARTUUID — the form `root=PARTUUID=` and `/etc/fstab`
+    /// take. A hyphenated GUID, or under an MBR the disk signature and entry number.
     RootfsPartuuid,
     /// The rootfs ext4 superblock UUID, hyphenated — the form `UUID=` takes.
     RootfsUuid,
-    /// The seed partition's PARTUUID, hyphenated.
+    /// The seed partition's PARTUUID, in the same form.
     SeedPartuuid,
-    /// The GPT header's disk GUID, hyphenated.
+    /// The partition table's own identifier: a GPT's disk GUID, hyphenated, or an MBR's
+    /// disk signature in eight hex digits.
     DiskGuid,
 }
 
@@ -176,7 +177,9 @@ impl ImageFacts {
     /// `identity` is the tree's own `/etc/boot2deb/image.toml`, read back out of
     /// the entry list being merged. A template therefore sees what the image says
     /// about itself, rather than a second copy of the build's opinion. `image`
-    /// contains the identifiers that exist only in the GPT and the superblock.
+    /// contains the filesystem and disk identifiers. `partitions` contains the PARTUUIDs
+    /// as the image's partition table has them. Those are GUIDs under a GPT, and the disk
+    /// signature with the entry number under an MBR.
     /// `recipe` is the build point, which the identity document does not
     /// record (it states the axes the reference resolves to instead).
     ///
@@ -187,6 +190,7 @@ impl ImageFacts {
     pub fn new(
         identity: &SystemIdentity,
         image: &ImageIdentity,
+        partitions: &PartUuids,
         recipe: &str,
         seed_hostname: Option<&str>,
     ) -> ImageFacts {
@@ -203,10 +207,13 @@ impl ImageFacts {
             layout: identity.image.layout.clone(),
             kernel: identity.kernel.id.clone(),
             recipe: recipe.to_string(),
-            rootfs_partuuid: image.rootfs_partuuid.hyphenated().to_string(),
+            rootfs_partuuid: partitions.rootfs.to_string(),
             rootfs_uuid: image.ext4_uuid.hyphenated().to_string(),
-            seed_partuuid: image.seed_partuuid.hyphenated().to_string(),
-            disk_guid: image.disk_guid.hyphenated().to_string(),
+            seed_partuuid: partitions.seed.to_string(),
+            disk_guid: match partitions.rootfs {
+                PartUuid::Gpt(_) => image.disk_guid.hyphenated().to_string(),
+                PartUuid::Mbr { signature, .. } => format!("{signature:08x}"),
+            },
         }
     }
 
@@ -389,7 +396,14 @@ mod tests {
     }
 
     fn facts() -> ImageFacts {
-        ImageFacts::new(&identity_doc(), &image_identity(), "turing-rk1/forky", None)
+        let image = image_identity();
+        ImageFacts::new(
+            &identity_doc(),
+            &image,
+            &PartUuids::gpt(&image),
+            "turing-rk1/forky",
+            None,
+        )
     }
 
     fn render(text: &str) -> String {
@@ -494,8 +508,9 @@ mod tests {
     fn the_seed_hostname_supersedes_the_recipes() {
         let doc = identity_doc();
         let image = image_identity();
-        let seeded = ImageFacts::new(&doc, &image, "turing-rk1/forky", Some("rk1-07"));
-        let plain = ImageFacts::new(&doc, &image, "turing-rk1/forky", None);
+        let ids = PartUuids::gpt(&image);
+        let seeded = ImageFacts::new(&doc, &image, &ids, "turing-rk1/forky", Some("rk1-07"));
+        let plain = ImageFacts::new(&doc, &image, &ids, "turing-rk1/forky", None);
         let render = |f: &ImageFacts| {
             String::from_utf8(
                 Template::parse("{{image.hostname}}", "/etc/t")

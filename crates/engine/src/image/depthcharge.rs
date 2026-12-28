@@ -131,6 +131,12 @@ pub(crate) fn extract_kpart(
 ///    initramfs-tools has no PARTNROFF support at all, so root never resolves.
 pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), EngineError> {
     let bytes = std::fs::read(kpart).map_err(|s| EngineError::io(kpart, s))?;
+    verify_kpart_bytes(&bytes, rootfs_partuuid)
+}
+
+/// [`verify_kpart`] of the payload's bytes, or of a whole kernel slot that starts with
+/// them.
+pub(crate) fn verify_kpart_bytes(bytes: &[u8], rootfs_partuuid: Uuid) -> Result<(), EngineError> {
     let bad = |detail: String| Err(EngineError::KpartInvalid { detail });
 
     if !bytes.starts_with(KEYBLOCK_MAGIC) {
@@ -144,14 +150,14 @@ pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), En
     // The cmdline is stored as plain text inside the signed blob, so it is checked by
     // scanning the bytes — the same thing the firmware and a hex editor both see.
     let root = format!("root=PARTUUID={}", hyphenated_lower(rootfs_partuuid));
-    if !contains(&bytes, root.as_bytes()) {
+    if !contains(bytes, root.as_bytes()) {
         return bad(format!(
             "its signed command line does not contain `{root}` — depthchargectl derives root \
              from the image's /etc/fstab, so the fstab it read names a different partition \
              than the one this image writes"
         ));
     }
-    if !contains(&bytes, b"kern_guid=%U") {
+    if !contains(bytes, b"kern_guid=%U") {
         return bad(
             "its signed command line does not contain `kern_guid=%U`, which the firmware \
              substitutes with the booted kernel partition's PARTUUID — without it, an \
@@ -159,7 +165,7 @@ pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), En
                 .into(),
         );
     }
-    if contains(&bytes, b"PARTNROFF") {
+    if contains(bytes, b"PARTNROFF") {
         return bad(
             "its signed command line uses `PARTNROFF`, which initramfs-tools cannot \
              resolve — root would never be found. Use a concrete root=PARTUUID (which is \

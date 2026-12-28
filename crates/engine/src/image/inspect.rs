@@ -28,10 +28,13 @@
 //! no loop device, no root.
 
 use super::gptread::{self, SECTOR};
-use super::{bootvol, mbr, table, PartUuid};
+use super::{bootvol, depthcharge, geometry, mbr, table, ImageIdentity, PartUuid, PartUuids};
 use crate::error::EngineError;
+use crate::press::seed::{SEED_FILE, SEED_LABEL};
 use crate::press::verify::TableEntry;
 use boot2deb_core::model::{BootVolume, ImageBuild, PartitionTable};
+use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
+use cros_kpart::{KernelPartition, KERNEL_TYPE_GUID};
 use ferrosys::ext;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -85,18 +88,25 @@ impl RawImage {
         } else {
             let mut temp =
                 tempfile::tempfile_in(scratch).map_err(|s| EngineError::io(scratch, s))?;
-            decompress_sparse(artifact, &mut temp)?;
+            decompress_sparse(artifact, &mut temp, scratch)?;
             temp.rewind().map_err(|s| EngineError::io(scratch, s))?;
             temp
         };
-        let len = file
-            .metadata()
-            .map_err(|s| EngineError::io(artifact, s))?
-            .len();
+        Self::of_file(file, artifact)
+    }
+
+    /// The raw image in the open `file`, which messages call `name`. For an image that has
+    /// no name yet.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] when the file's length cannot be read.
+    pub fn of_file(file: File, name: &Path) -> Result<Self, EngineError> {
+        let len = file.metadata().map_err(|s| EngineError::io(name, s))?.len();
         Ok(Self {
             file,
             len,
-            artifact: artifact.to_path_buf(),
+            artifact: name.to_path_buf(),
         })
     }
 
@@ -151,6 +161,18 @@ impl RawImage {
             done += n as u64;
         }
         Ok(crate::blobs::hex(&hasher.finalize()))
+    }
+
+    /// The `len` bytes at `offset`, read whole. For a region with a small fixed limit, such
+    /// as a kernel slot.
+    fn bytes_at(&self, offset: u64, len: u64, what: &str) -> Result<Vec<u8>, EngineError> {
+        self.check_extent(offset, len, what)?;
+        let len = usize::try_from(len).map_err(|_| self.invalid(format!("{what} is too large")))?;
+        let mut bytes = vec![0u8; len];
+        self.file
+            .read_exact_at(&mut bytes, offset)
+            .map_err(|s| EngineError::io(&self.artifact, s))?;
+        Ok(bytes)
     }
 
     /// Fail unless `len` bytes at `offset` lie inside the image.
@@ -467,10 +489,257 @@ pub fn boot_volume(
     })
 }
 
+/// The rootfs of a finished image, once it is known to be the one its partition table
+/// roots on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootedImage {
+    /// The image's partition table.
+    pub table: DiskTable,
+    /// The rootfs partition.
+    pub rootfs: Partition,
+}
+
+/// Check that the rootfs in `image` belongs to the partition table around it.
+///
+/// `identity` is what the image was assembled with. Every fact is read back out of the
+/// image itself:
+///
+/// - The table validates, both copies of a GPT included, and has the root PARTUUID.
+/// - That partition contains an ext4 filesystem with the identity's UUID.
+/// - The `/etc/fstab` in it mounts root, and the boot volume where there is one, by an
+///   identifier this disk has. An entry in another form, such as a label or a device
+///   name, states no identifier to compare. Neither does an entry for any other mount
+///   point, which can be on another disk.
+///
+/// # Errors
+///
+/// [`EngineError::ImageVerifyTable`] when the table does not validate, and
+/// [`EngineError::ImageFileInvalid`] naming what disagrees with it.
+pub fn rooted_image(
+    image: &RawImage,
+    ib: ImageBuild,
+    identity: &ImageIdentity,
+) -> Result<RootedImage, EngineError> {
+    let ids = super::part_uuids(ib, identity)?;
+    let table = read_table(image)?;
+    if let Some(Err(why)) = &table.backup {
+        return Err(EngineError::ImageVerifyTable {
+            target: image.artifact.display().to_string(),
+            detail: why.clone(),
+        });
+    }
+    let rootfs = table.by_partuuid(image, &ids.rootfs)?;
+    let mut reader = open_ext4(image, &rootfs)?;
+    let uuid = Uuid::from_bytes(reader.superblock().uuid);
+    if uuid != identity.ext4_uuid {
+        return Err(image.invalid(format!(
+            "partition {} contains the filesystem {uuid}, and the image was assembled with {}",
+            rootfs.index, identity.ext4_uuid
+        )));
+    }
+    let unreadable =
+        |e: ext::ReadError| image.invalid(format!("its /etc/fstab cannot be read: {e}"));
+    let (_, inode) = reader.lookup(b"/etc/fstab").map_err(unreadable)?;
+    let fstab = reader.read_data(&inode).map_err(unreadable)?;
+    check_fstab(
+        &String::from_utf8_lossy(&fstab),
+        &ids,
+        uuid,
+        ib.boot_volume().map(|(kind, _)| kind.mount_point()),
+    )
+    .map_err(|why| image.invalid(why))?;
+    Ok(RootedImage { table, rootfs })
+}
+
+/// Check that `fstab` mounts `/`, and the boot volume at `volume_mount` where there is one,
+/// from the partitions in `ids`. `ext4_uuid` is the rootfs filesystem's.
+fn check_fstab(
+    fstab: &str,
+    ids: &PartUuids,
+    ext4_uuid: Uuid,
+    volume_mount: Option<&str>,
+) -> Result<(), String> {
+    for line in fstab.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(mount)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if source.starts_with('#') {
+            continue;
+        }
+        let partition = if mount == "/" {
+            Some(ids.rootfs)
+        } else if Some(mount) == volume_mount {
+            ids.boot_volume
+        } else {
+            None
+        };
+        let (Some(partition), Some((tag, value))) = (partition, source.split_once('=')) else {
+            continue;
+        };
+        let want = match tag {
+            "PARTUUID" => partition.to_string(),
+            "UUID" if mount == "/" => ext4_uuid.hyphenated().to_string(),
+            _ => continue,
+        };
+        if !value.trim_matches('"').eq_ignore_ascii_case(&want) {
+            return Err(format!(
+                "its /etc/fstab mounts {mount} from {source}, and on this disk that is \
+                 {tag}={want}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the seed partition of a build's image, and describe it.
+///
+/// It is found by its PARTUUID in `ids`. It has to have the label (a GPT) or the type (an
+/// MBR) that the board and `boot2deb seed` find it by, and its fixed length. Its volume has
+/// to be FAT12, scan clean, and have the `B2D-SEED` label and a `seed.txt`.
+///
+/// # Errors
+///
+/// [`EngineError::ImageVerifyTable`] when the table has no such partition, and
+/// [`EngineError::ImageFileInvalid`] naming what is wrong with it.
+pub fn check_seed(
+    image: &RawImage,
+    table: &DiskTable,
+    ids: &PartUuids,
+) -> Result<String, EngineError> {
+    use ferrosys::fat::{FatType, OpenOptions, Reader};
+    let part = table.by_partuuid(image, &ids.seed)?;
+    let findable = match table.kind {
+        PartitionTable::Gpt => part.name == SEED_PARTLABEL,
+        PartitionTable::Mbr => part.part_type == PartType::Mbr(table::MBR_SEED_TYPE),
+    };
+    if !findable {
+        return Err(image.invalid(format!(
+            "partition {} is the seed, but its label {:?} and type {} are not what the board \
+             finds it by",
+            part.index, part.name, part.part_type
+        )));
+    }
+    if part.bytes != SEED_PARTITION_BYTES {
+        return Err(image.invalid(format!(
+            "the seed partition is {} bytes, not {SEED_PARTITION_BYTES}",
+            part.bytes
+        )));
+    }
+    let bad = |detail: String| image.invalid(format!("the seed partition {detail}"));
+    let options = OpenOptions::new().base(part.start).len(part.bytes);
+    let mut reader = Reader::open_with(image.handle()?, &options)
+        .map_err(|e| bad(format!("does not open as FAT: {e}")))?;
+    let fat_type = reader.layout().fat_type;
+    if fat_type != FatType::Fat12 {
+        return Err(bad(format!("is {fat_type:?}, not FAT12")));
+    }
+    let scan = reader.scan();
+    if !scan.is_clean() {
+        return Err(bad(format!(
+            "does not scan clean:\n{}",
+            scan.to_report().to_table()
+        )));
+    }
+    let label = reader
+        .volume_label()
+        .map_err(|e| bad(format!("has an unreadable volume label: {e}")))?
+        .map(|l| String::from_utf8_lossy(&l).trim_end().to_string())
+        .unwrap_or_default();
+    if label != SEED_LABEL {
+        return Err(bad(format!(
+            "has the volume label {label:?}, not {SEED_LABEL:?}"
+        )));
+    }
+    match reader.lookup(format!("/{SEED_FILE}").as_bytes()) {
+        Ok(node) if !node.is_dir() => {}
+        _ => return Err(bad(format!("contains no {SEED_FILE}"))),
+    }
+    Ok(format!(
+        "entry {}, FAT12 labeled {SEED_LABEL}, scans clean, contains {SEED_FILE}",
+        part.index
+    ))
+}
+
+/// Check the ChromeOS kernel slots of a `depthcharge` image, and describe them. `None` for
+/// a boot method that has none.
+///
+/// Each slot is found by the GUID `identity` gives it. Its place, type and attributes have
+/// to be the ones the geometry gives it, since the firmware selects a slot by them. The
+/// first slot has to contain a kernel whose signatures verify and whose command line roots
+/// on this image. Each spare slot has to be empty, so the first upgrade has something to
+/// fall back to.
+///
+/// # Errors
+///
+/// - [`EngineError::ImageVerifyTable`] when a slot is missing from the table.
+/// - [`EngineError::KpartInvalid`] when the kernel is not one this image can boot.
+/// - [`EngineError::ImageFileInvalid`] naming anything else that is wrong.
+pub fn check_kernel_slots(
+    image: &RawImage,
+    table: &DiskTable,
+    ib: ImageBuild,
+    identity: &ImageIdentity,
+) -> Result<Option<String>, EngineError> {
+    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    let geometry::BootGeometry::Kpart { slots } = &region.boot else {
+        return Ok(None);
+    };
+    for (i, (slot, guid)) in slots.iter().zip(identity.kpart_guids).enumerate() {
+        let id = PartUuid::Gpt(guid);
+        let part = table.by_partuuid(image, &id)?;
+        let bad = |detail: String| {
+            image.invalid(format!(
+                "partition {} is kernel slot {}, and it {detail}",
+                part.index,
+                i + 1
+            ))
+        };
+        if part.part_type != PartType::Gpt(Uuid::from_u128(KERNEL_TYPE_GUID)) {
+            return Err(bad(format!(
+                "has type {}, not a ChromeOS kernel's",
+                part.part_type
+            )));
+        }
+        let bytes = slot.length_lba * SECTOR;
+        if (part.start, part.bytes) != (slot.offset, bytes) {
+            return Err(bad(format!(
+                "is {} bytes at {}, not {bytes} at {}",
+                part.bytes, part.start, slot.offset
+            )));
+        }
+        let flags = table
+            .entries
+            .iter()
+            .find(|e| e.partuuid == id.to_string())
+            .map(|e| e.flags);
+        if flags != Some(slot.flags) {
+            return Err(bad(format!(
+                "has the attributes {:#018x}, not {:#018x}",
+                flags.unwrap_or_default(),
+                slot.flags
+            )));
+        }
+        let content = image.bytes_at(part.start, part.bytes, "a kernel slot")?;
+        if i == 0 {
+            depthcharge::verify_kpart_bytes(&content, identity.rootfs_partuuid)?;
+            KernelPartition::parse(content).map_err(|e| bad(format!("does not verify: {e}")))?;
+        } else if content.iter().any(|&b| b != 0) {
+            return Err(bad("is a spare one that is not empty".into()));
+        }
+    }
+    Ok(Some(format!(
+        "slot 1 of {} contains a signed kernel that roots on PARTUUID={}",
+        slots.len(),
+        identity.rootfs_partuuid.hyphenated()
+    )))
+}
+
 /// Decompress `artifact` into `out`, seeking past every all-zero chunk rather than
 /// writing it. An image is mostly unallocated filesystem, so the file stays sparse and
-/// the write stays proportional to the data.
-fn decompress_sparse(artifact: &Path, out: &mut File) -> Result<(), EngineError> {
+/// the write stays proportional to the data. `scratch` is the directory `out` was made in,
+/// which a failed write is reported against.
+fn decompress_sparse(artifact: &Path, out: &mut File, scratch: &Path) -> Result<(), EngineError> {
     use std::io::Write;
     let mut decoder = crate::press::write::open_decoded(artifact)?;
     let mut buf = vec![0u8; 1 << 20];
@@ -484,15 +753,15 @@ fn decompress_sparse(artifact: &Path, out: &mut File) -> Result<(), EngineError>
         }
         if buf[..n].iter().all(|&b| b == 0) {
             out.seek(SeekFrom::Current(n as i64))
-                .map_err(|s| EngineError::io(artifact, s))?;
+                .map_err(|s| EngineError::io(scratch, s))?;
         } else {
             out.write_all(&buf[..n])
-                .map_err(|s| EngineError::io(artifact, s))?;
+                .map_err(|s| EngineError::io(scratch, s))?;
         }
         len += n as u64;
     }
     // A trailing run of zeros was seeked over, not written, so the length is set.
-    out.set_len(len).map_err(|s| EngineError::io(artifact, s))
+    out.set_len(len).map_err(|s| EngineError::io(scratch, s))
 }
 
 #[cfg(test)]
@@ -712,5 +981,113 @@ mod tests {
         assert!(!rootfs.bootable);
         assert_eq!((rootfs.start, rootfs.bytes), (300 * 512, 50 * 512));
         assert!(table.by_partuuid(&image, &at(2)).is_err());
+    }
+
+    /// Root and the boot volume are compared by the identifiers the disk has. A comment, an
+    /// entry for another mount point, and a source in another form are not.
+    #[test]
+    fn an_fstab_is_compared_by_the_identifiers_it_states() {
+        let mbr = |entry| PartUuid::Mbr {
+            signature: 0xfeed_beef,
+            entry,
+        };
+        let ids = PartUuids {
+            seed: mbr(2),
+            boot_volume: Some(mbr(1)),
+            rootfs: mbr(3),
+        };
+        let fs = Uuid::from_bytes([0xab; 16]);
+        let check = |text: &str| check_fstab(text, &ids, fs, Some("/boot/firmware"));
+        for good in [
+            "# PARTUUID=0-1 / ext4\n\nPARTUUID=FEEDBEEF-03\t/\text4 defaults 0 1\n\
+             PARTUUID=feedbeef-01 /boot/firmware vfat nofail 0 2\n\
+             PARTUUID=00000000-09 /srv ext4 nofail 0 2\n",
+            "UUID=\"abababab-abab-abab-abab-abababababab\" / ext4 defaults 0 1\n",
+            "/dev/mmcblk0p3 / ext4 defaults 0 1\nLABEL=BOOT /boot/firmware vfat nofail 0 2\n",
+        ] {
+            assert_eq!(check(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "PARTUUID=feedbeef-02 / ext4 defaults 0 1\n",
+            "UUID=00000000-0000-0000-0000-000000000000 / ext4 defaults 0 1\n",
+            "PARTUUID=feedbeef-03 / ext4 defaults 0 1\n\
+             PARTUUID=deadbeef-01 /boot/firmware vfat nofail 0 2\n",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The seed check passes the volume a build writes, under either table, and refuses one
+    /// the board would not find or could not read.
+    #[test]
+    fn the_seed_check_reads_what_the_board_finds() {
+        use crate::press::seed::{partition_image, SeedKeys};
+        const START: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.img");
+        let seed = partition_image(&SeedKeys::default(), 7, 1_700_000_000, 2048).unwrap();
+        let check = |volume: &[u8], gpt: bool, name: &str, part_type: &str| {
+            let mut disk = vec![0u8; START as usize];
+            disk.extend_from_slice(volume);
+            std::fs::write(&path, disk).unwrap();
+            let image = RawImage::open(&path, dir.path()).unwrap();
+            let id = if gpt {
+                PartUuid::Gpt(Uuid::from_bytes([5; 16]))
+            } else {
+                PartUuid::Mbr {
+                    signature: 1,
+                    entry: 2,
+                }
+            };
+            let table = DiskTable {
+                kind: if gpt {
+                    PartitionTable::Gpt
+                } else {
+                    PartitionTable::Mbr
+                },
+                entries: vec![TableEntry {
+                    index: 2,
+                    name: name.into(),
+                    first_lba: START / SECTOR,
+                    last_lba: (START + volume.len() as u64) / SECTOR - 1,
+                    part_type: part_type.into(),
+                    partuuid: id.to_string(),
+                    flags: 0,
+                }],
+                backup: None,
+            };
+            let ids = PartUuids {
+                seed: id,
+                boot_volume: None,
+                rootfs: id,
+            };
+            check_seed(&image, &table, &ids).map_err(|e| e.to_string())
+        };
+        let basic = gpt::partition_types::BASIC.guid.hyphenated().to_string();
+        assert!(check(&seed, true, SEED_PARTLABEL, &basic).is_ok());
+        assert!(check(&seed, false, "", "0x01").is_ok());
+
+        let refused = |result: Result<String, String>, why: &str| {
+            let err = result.unwrap_err();
+            assert!(err.contains(why), "{err}");
+        };
+        refused(check(&seed, true, "seed", &basic), "finds it by");
+        refused(check(&seed, false, "", "0x0c"), "finds it by");
+        refused(
+            check(&seed[..seed.len() / 2], true, SEED_PARTLABEL, &basic),
+            "bytes, not",
+        );
+        refused(
+            check(&vec![0; seed.len()], true, SEED_PARTLABEL, &basic),
+            "does not open as FAT",
+        );
+        let mut renamed = seed.clone();
+        while let Some(at) = renamed.windows(8).position(|w| w == SEED_LABEL.as_bytes()) {
+            renamed[at..at + 8].copy_from_slice(b"OTHER   ");
+        }
+        refused(
+            check(&renamed, true, SEED_PARTLABEL, &basic),
+            "volume label",
+        );
     }
 }

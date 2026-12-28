@@ -172,7 +172,8 @@ pub(crate) enum Command {
     },
     /// Hold a finished image artifact to the invariants that are checkable without a
     /// board. It compares the files with the digests in the provenance manifest. It
-    /// checks the partition table, the boot partition and the bootloader. It checks the
+    /// checks the partition table, the seed and boot partitions, a Chromebook's kernel
+    /// partitions and the bootloader. It checks the
     /// root filesystem, its file list and the compiled packages. It checks the free space
     /// that a fitted `--image-size` asked for, and the recipe's committed outputs.
     ///
@@ -606,8 +607,8 @@ pub(crate) struct BuildArgs {
     /// lock. Pass it only for a tar built elsewhere.
     #[arg(long)]
     pub(crate) rootfs_tar: Option<PathBuf>,
-    /// ext4 volume label / GPT partition name for the image rootfs.
-    #[arg(long, default_value = "rootfs")]
+    /// ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes.
+    #[arg(long, default_value = "rootfs", value_parser = parse_rootfs_label)]
     pub(crate) rootfs_label: String,
     /// Containers to compress the finished image(s) into, comma-separated and in
     /// preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image
@@ -916,9 +917,19 @@ pub(crate) struct SeedKeyArgs {
     pub(crate) wifi_ssid: Option<String>,
     /// WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits).
     /// Omit for an open network. Stored as plain text in the seed partition,
-    /// like every seed key.
+    /// like every seed key. Any user of this machine can read the value in the process
+    /// list while the command runs. `--wifi-psk-file` keeps it out of there.
     #[arg(long = "wifi-psk", requires = "wifi_ssid")]
     pub(crate) wifi_psk: Option<String>,
+    /// File whose first line is the WPA passphrase for `--wifi-ssid`, or `-` to read it
+    /// from standard input.
+    #[arg(
+        long = "wifi-psk-file",
+        value_name = "PATH",
+        requires = "wifi_ssid",
+        conflicts_with = "wifi_psk"
+    )]
+    pub(crate) wifi_psk_file: Option<PathBuf>,
     /// Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the
     /// seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the
     /// wired interface otherwise. It goes through NetworkManager, netplan or
@@ -934,6 +945,7 @@ impl SeedKeyArgs {
             && self.ssh_keys.is_empty()
             && self.wifi_ssid.is_none()
             && self.wifi_psk.is_none()
+            && self.wifi_psk_file.is_none()
             && self.static_ip.is_none()
     }
 }
@@ -1010,10 +1022,11 @@ pub(crate) struct PressArgs {
     /// produced the artifacts.
     #[arg(long, value_parser = parse_layout)]
     pub(crate) layout: Option<Layout>,
-    /// ext4 volume label / GPT partition name for a re-assembled rootfs — match
-    /// the `build --rootfs-label` the artifacts were made with.
-    #[arg(long, default_value = "rootfs")]
-    pub(crate) rootfs_label: String,
+    /// ext4 volume label / GPT partition name for a re-assembled rootfs (default:
+    /// `rootfs`) — match the `build --rootfs-label` the artifacts were made with. At most
+    /// 16 bytes. Refused when the press copies the build's image unchanged.
+    #[arg(long, value_parser = parse_rootfs_label)]
+    pub(crate) rootfs_label: Option<String>,
     /// Build scratch dir holding the artifacts (default: `<root>/build/RECIPE`).
     #[arg(long)]
     pub(crate) work_dir: Option<PathBuf>,
@@ -1502,6 +1515,10 @@ impl From<OverrideArgs> for Overrides {
 // clap value parsing reuses the model's FromStr (kebab-case).
 fn parse_layout(s: &str) -> Result<Layout, String> {
     s.parse()
+}
+fn parse_rootfs_label(s: &str) -> Result<String, String> {
+    boot2deb_engine::image::check_rootfs_label(s).map_err(|e| e.to_string())?;
+    Ok(s.to_string())
 }
 fn parse_loader(s: &str) -> Result<Loader, String> {
     s.parse()

@@ -154,8 +154,8 @@ pub(crate) fn read_tree(
 ///
 /// `entries` is the tree from [`read_tree`], less anything the image places elsewhere
 /// (the EFI system partition's subtree). `size` either states the filesystem's size or
-/// asks for it to be found — see [`RootfsSize`]. `label` is the ext4 volume label
-/// (≤ 16 bytes) the rootfs's `/etc/fstab` mounts by. `uuid` is the deterministic
+/// asks for it to be found — see [`RootfsSize`]. `label` is the ext4 volume label,
+/// which nothing in the image mounts by, and [`check_rootfs_label`] bounds it. `uuid` is the deterministic
 /// superblock UUID the caller derived from the lock, so a rebuild reproduces it.
 /// `first_boot` is the per-image credential spliced into the rootfs's `/etc/shadow`
 /// before the filesystem is written.
@@ -177,6 +177,7 @@ pub(crate) fn build_rootfs_ext4(
     first_boot: FirstBoot,
     step: &Step,
 ) -> Result<RootfsFilesystem, EngineError> {
+    check_rootfs_label(label)?;
     if let RootfsSize::Exact(bytes) = size {
         assert!(
             bytes.is_multiple_of(EXT4_BLOCK),
@@ -436,12 +437,41 @@ fn filesystem_provenance(
     })
 }
 
-/// The 16-byte `s_volume_name`: the label's bytes, truncated to sixteen and NUL-padded.
-fn volume_name(label: &str) -> [u8; 16] {
-    let mut name = [0u8; 16];
-    let bytes = label.as_bytes();
-    let n = bytes.len().min(16);
-    name[..n].copy_from_slice(&bytes[..n]);
+/// The bytes an ext4 superblock has for the volume label (`s_volume_name`).
+const VOLUME_NAME_BYTES: usize = 16;
+
+/// Check that `label` can be a rootfs's ext4 volume label whole: at most 16 bytes, and
+/// none of them NUL, which would end it early.
+///
+/// The rootfs's GPT entry has the same label, and 16 bytes always fit there.
+///
+/// # Errors
+///
+/// [`EngineError::RootfsLabel`] with the label and what is wrong with it.
+pub fn check_rootfs_label(label: &str) -> Result<(), EngineError> {
+    let refuse = |detail: String| {
+        Err(EngineError::RootfsLabel {
+            label: label.to_string(),
+            detail,
+        })
+    };
+    if label.len() > VOLUME_NAME_BYTES {
+        return refuse(format!(
+            "it is {} bytes, and an ext4 volume label has room for {VOLUME_NAME_BYTES}",
+            label.len()
+        ));
+    }
+    if label.contains('\0') {
+        return refuse("it contains a NUL byte".into());
+    }
+    Ok(())
+}
+
+/// The 16-byte `s_volume_name`: the bytes of a label [`check_rootfs_label`] accepts,
+/// NUL-padded.
+fn volume_name(label: &str) -> [u8; VOLUME_NAME_BYTES] {
+    let mut name = [0u8; VOLUME_NAME_BYTES];
+    name[..label.len()].copy_from_slice(label.as_bytes());
     name
 }
 
@@ -516,6 +546,8 @@ fn splice_first_boot_password(
 pub(crate) struct PressTree<'a> {
     /// The files the press adds, and the `[pressed]` marker every re-assembly stamps.
     pub(crate) additions: &'a crate::press::additions::TreeAdditions,
+    /// The PARTUUIDs of the pressed image's partitions, for the additions' templates.
+    pub(crate) partitions: crate::image::PartUuids,
     /// The rewrite of the build's identity, when the press draws a fresh one.
     pub(crate) rekey: Option<&'a crate::press::identity::TreeRekey>,
 }
@@ -528,7 +560,7 @@ impl PressTree<'_> {
                 step.log(line);
             }
         }
-        self.additions.apply(entries)?;
+        self.additions.apply(entries, &self.partitions)?;
         step.log(format!(
             "merged {} tree addition(s) and stamped the pressed marker",
             self.additions.file_count()
@@ -1169,10 +1201,16 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_label_is_truncated_and_nul_padded() {
+    fn a_volume_label_is_nul_padded_and_refused_when_it_does_not_fit() {
         assert_eq!(&volume_name("rootfs"), b"rootfs\0\0\0\0\0\0\0\0\0\0");
-        // Over sixteen bytes is truncated, as mke2fs truncates -L.
-        assert_eq!(&volume_name("0123456789abcdefghij"), b"0123456789abcdef");
+        assert!(check_rootfs_label("0123456789abcdef").is_ok());
+        // Bytes, not characters: the superblock's field is sixteen of the former.
+        for long in ["0123456789abcdefg", "ééééééééé"] {
+            let err = check_rootfs_label(long).unwrap_err().to_string();
+            assert!(err.contains(long) && err.contains("room for 16"), "{err}");
+        }
+        assert!(check_rootfs_label("a\0b").is_err());
+        assert_eq!(&volume_name("0123456789abcdef"), b"0123456789abcdef");
     }
 
     #[test]
