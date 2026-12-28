@@ -256,22 +256,50 @@ The digest covers these settings:
 
 `build` checks this digest too, and `resolve` prints it on the `u-boot config` line.
 
-### FFmpeg and kernel module versions
+### The revisions of the other compiled packages
 
-The `ffmpeg-rk` package, the kernel modules and their firmware have no revision in the lock.
-boot2deb makes their versions from the pinned commits:
+The media stack, the kernel modules and the [applications](config-model.md#applications) have a
+revision too:
 
-| Package | Example version | Parts |
+| Package | Example version | Before the revision |
 | --- | --- | --- |
-| `ffmpeg-rk` | `9.1+20261112190408.20261221093015.g74e4393595cf.5d0c81aa` | The `ref`, the date of the FFmpeg commit, the date of the `patches` commit, the FFmpeg commit, a digest |
-| `<name>-modules-<release>`, `<name>-firmware` | `0~main+20260418071533.gd0b8883ce132.b3f1902c` | The `ref`, the date of the commit, the commit, a digest |
+| `ffmpeg-rk` | `9.1-2` | The FFmpeg release |
+| `<name>-modules-<release>`, `<name>-firmware` | `0-2+gd0b8883ce132` | The release, or `0` if the `ref` is a branch or a commit |
+| An application, such as `jellyfin-server` | `1:12.4-2` | An epoch, which makes apt prefer it to the archive's package, and the release |
+| `librga2` and the other `[[userspace]]` packages | `2.2.0-1+b2d2` | The version in the source's own changelog, and `+b2d` |
 
-A date is in UTC, as `YYYYMMDDhhmmss`. A newer commit under the same `ref` therefore gives a
-higher version, and apt installs it as an upgrade.
+If the `ref` is a branch or a commit, the version ends in the commit it was built from. A module
+and its firmware share one revision.
 
-The digest covers the package's sources, patches and build settings. If you change only a build
-setting, the version is different, but it can be lower than the old one. To install a lower
-version, use `sudo dpkg -i`, or `sudo apt install --allow-downgrades`.
+In the lock, each of these sources has the `revision` and an `inputs_sha256`:
+
+```toml
+[[kmods]]
+name = "aic8800"
+source = "https://github.com/radxa-pkg/aic8800.git"
+ref = "main"
+commit = "d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9"
+revision = 1
+inputs_sha256 = "0f8795dd6c6c0e602c7cfbaf7df919675459db88e69346350528b436a1b9abb9"
+```
+
+The digest covers everything the packages are built from:
+
+- The commit, and the patches
+- The settings in the config tree, such as FFmpeg's configure flags or a module's make arguments
+- The suite, and the packages installed for the build, except for a module
+- The other libraries that FFmpeg links
+
+If the digest changes, `update` raises the revision by one. apt therefore installs every rebuild
+as an upgrade. A new release starts the revision again at 1, except for a `[[userspace]]` source.
+Its version does not come from the `ref`, so its revision only goes up. Each lock counts its own
+revisions, so two recipes can give one version to different packages.
+
+`build` checks these digests too. If you change a setting, run `update` before you build.
+
+A build with `--patches-path` or `--userspace` keeps the version from the lock, although its
+packages can differ. To install one over a package with the same version, use
+`sudo apt install --reinstall`.
 
 ## Package pins
 
@@ -532,7 +560,7 @@ Each file that the build wrote has an entry:
 [[outputs]]
 step = "kmod"
 role = "deb"
-file = "aic8800-modules-7.4.0-2-arm64_0~main+20260418071533.gd0b8883ce132.b3f1902c_arm64.deb"
+file = "aic8800-modules-7.4.0-2-arm64_0-1+gd0b8883ce132_arm64.deb"
 size = 183724
 sha256 = "e670438510daffc7fa257fa13a57b12bd89a6c1e43e49ae2946a09add7a0822b"
 per_image = false

@@ -353,8 +353,7 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
                 crate::build::userspace::receives_userspace_patches(tree).then_some(&patch_inputs);
             let out = suite.map(|suite| {
                 crate::build::userspace::output_manifest_for(
-                    &pin.name,
-                    &pin.commit,
+                    pin,
                     suite,
                     deb_arch,
                     &inputs.env.sandbox_id,
@@ -573,6 +572,8 @@ mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -630,6 +631,8 @@ mod tests {
                 named_pin("libmali", git("mali1")),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git("b1"),
                 rockchip: Some(git("rk1")),
             }),

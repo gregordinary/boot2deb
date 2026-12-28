@@ -154,12 +154,14 @@ pub struct SourcePin {
     pub reference: Option<String>,
     /// The exact commit.
     pub commit: Option<String>,
-    /// The package revision a lock gives what this axis builds. Only the `uboot` axis
-    /// has one ([`UbootPin::revision`](crate::lock::UbootPin::revision)). It is
-    /// lock-only, like the kernel's ([`KernelFacts::revision`]).
+    /// The package revision a lock gives what this axis builds: u-boot
+    /// ([`UbootPin::revision`](crate::lock::UbootPin::revision)), a userspace tree,
+    /// `ffmpeg-base`, a module or an app. It is lock-only, like the kernel's
+    /// ([`KernelFacts::revision`]).
     pub revision: Option<String>,
-    /// A digest the axis pins beside its commit: the u-boot configuration inputs, or an
-    /// SDK's tarballs as comma-separated `arch:sha512` pairs. Lock-only.
+    /// A digest the axis pins beside its commit. That is the u-boot configuration inputs,
+    /// what another package is built from, or an SDK's tarballs as comma-separated
+    /// `arch:sha512` pairs. Lock-only.
     pub digest: Option<String>,
 }
 
@@ -169,6 +171,16 @@ impl SourcePin {
         SourcePin {
             source: Some(source.to_string()),
             ..SourcePin::commit(axis, Some(reference), Some(commit))
+        }
+    }
+
+    /// This pin with the `revision` of the package it is built into, and the `digest` a
+    /// lock records of that package's inputs.
+    fn package(self, revision: u32, digest: &str) -> Self {
+        SourcePin {
+            revision: Some(revision.to_string()),
+            digest: Some(digest.to_string()),
+            ..self
         }
     }
 
@@ -323,15 +335,15 @@ fn app_pins(app: &AppPin, sources: &mut Vec<SourcePin>, patch_axes: &mut Vec<Pat
         source,
         reference,
         commit,
+        revision,
+        inputs_sha256,
         patches,
         dotnet,
     } = app;
-    sources.push(SourcePin::git(
-        format!("app:{name}"),
-        source,
-        reference,
-        commit,
-    ));
+    sources.push(
+        SourcePin::git(format!("app:{name}"), source, reference, commit)
+            .package(*revision, inputs_sha256),
+    );
     if let Some(p) = patches {
         patch_axes.push(patch_axis(format!("app:{name}"), p));
     }
@@ -411,11 +423,10 @@ impl Side {
             config_sha256,
         }) = uboot
         {
-            sources.push(SourcePin {
-                revision: Some(revision.to_string()),
-                digest: Some(config_sha256.clone()),
-                ..SourcePin::git("uboot", source, reference, commit)
-            });
+            sources.push(
+                SourcePin::git("uboot", source, reference, commit)
+                    .package(*revision, config_sha256),
+            );
         }
         if let Some(TfaPin {
             source,
@@ -461,23 +472,31 @@ impl Side {
                 source,
                 reference,
                 commit,
+                revision,
+                inputs_sha256,
             } = pin;
-            sources.push(SourcePin::git(name, source, reference, commit));
+            sources.push(
+                SourcePin::git(name, source, reference, commit).package(*revision, inputs_sha256),
+            );
         }
-        if let Some(FfmpegPins { base, rockchip }) = ffmpeg {
-            for (axis, pin) in [
-                ("ffmpeg-base", Some(base)),
-                ("ffmpeg-rockchip", rockchip.as_ref()),
-            ] {
-                if let Some(GitPin {
+        if let Some(FfmpegPins {
+            revision,
+            inputs_sha256,
+            base,
+            rockchip,
+        }) = ffmpeg
+        {
+            let git = |axis, pin: &GitPin| {
+                let GitPin {
                     source,
                     reference,
                     commit,
-                }) = pin
-                {
-                    sources.push(SourcePin::git(axis, source, reference, commit));
-                }
-            }
+                } = pin;
+                SourcePin::git(axis, source, reference, commit)
+            };
+            // The package is built from the base, and the provenance pin reaches nothing.
+            sources.push(git("ffmpeg-base", base).package(*revision, inputs_sha256));
+            sources.extend(rockchip.iter().map(|pin| git("ffmpeg-rockchip", pin)));
         }
         for pin in kmods {
             let KmodPin {
@@ -485,13 +504,13 @@ impl Side {
                 source,
                 reference,
                 commit,
+                revision,
+                inputs_sha256,
             } = pin;
-            sources.push(SourcePin::git(
-                format!("kmod:{name}"),
-                source,
-                reference,
-                commit,
-            ));
+            sources.push(
+                SourcePin::git(format!("kmod:{name}"), source, reference, commit)
+                    .package(*revision, inputs_sha256),
+            );
         }
         for app in apps {
             app_pins(app, &mut sources, &mut patch_axes);
@@ -1837,6 +1856,8 @@ mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -1880,6 +1901,8 @@ mod tests {
                 named_pin("librga", git("master", "e")),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git("v4l2-request-n8.1", "f"),
                 rockchip: None,
             }),
@@ -2188,6 +2211,31 @@ mod tests {
         assert_eq!(uboot.revision.as_deref(), Some("2"));
     }
 
+    /// A setting that moved with no pin shows in two locks as the revision and the digest
+    /// of the package it reaches, on that package's axis.
+    #[test]
+    fn a_package_revision_and_digest_are_compared_on_its_axis() {
+        let at = |revision: u32, digest: &str| {
+            let mut lock = base_lock();
+            let ffmpeg = lock.ffmpeg.as_mut().unwrap();
+            ffmpeg.revision = revision;
+            ffmpeg.inputs_sha256 = digest.repeat(64);
+            lock.userspace[0].revision = revision;
+            lock.userspace[0].inputs_sha256 = digest.repeat(64);
+            Side::from_lock("lock", &lock)
+        };
+        let Section::Compared { changes, .. } = compare(&at(1, "1"), &at(2, "2")).sources else {
+            panic!("both sides pin sources");
+        };
+        let axes: Vec<&str> = changes.iter().map(|c| c.axis.as_str()).collect();
+        assert_eq!(axes, ["ffmpeg-base", "mpp"], "{changes:?}");
+        for change in &changes {
+            assert_eq!((&change.reference, &change.commit), (&None, &None));
+            assert_eq!(change.revision.as_ref().unwrap().to.as_deref(), Some("2"));
+            assert!(change.digest.is_some());
+        }
+    }
+
     /// An app's build pins more than its tree, and each input is its own axis: a new
     /// SDK and the NuGet set it re-resolved read as two changes while the app's commit
     /// stays put. Its patches are a patch axis of their own, apart from the kernel's.
@@ -2198,6 +2246,8 @@ mod tests {
             source: "https://example.invalid/jellyfin.git".into(),
             reference: "v12.1".into(),
             commit: "1".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(crate::lock::PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://example.invalid/patches.git".into(),
@@ -2532,7 +2582,7 @@ mod tests {
         );
         assert_eq!(
             silent(&report.sources),
-            [(manifest, vec!["clone URL", "digest", "package revision"])]
+            [(manifest, vec!["clone URL", "package revision", "digest"])]
         );
         assert_eq!(
             silent(&report.rootfs),
@@ -2555,7 +2605,7 @@ mod tests {
     fn a_lock_that_differs_in_any_one_pin_is_a_change() {
         let base = crate::provenance::tests::full_lock();
         type Edit = fn(&mut Lock);
-        let edits: [(&str, Edit); 13] = [
+        let edits: [(&str, Edit); 14] = [
             ("kernel config digest", |l| {
                 l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64)
             }),
@@ -2570,6 +2620,9 @@ mod tests {
             }),
             ("series order", |l| {
                 l.uboot_patches.as_mut().unwrap().series.reverse()
+            }),
+            ("module inputs digest", |l| {
+                l.kmods[0].inputs_sha256 = "f".repeat(64)
             }),
             ("module source", |l| {
                 l.kmods[0].source = "https://fork.invalid/k.git".into()

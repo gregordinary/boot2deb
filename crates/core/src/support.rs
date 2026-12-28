@@ -372,6 +372,13 @@ impl Axes {
         });
     }
 
+    /// The revision of the packages built from the `label` axis, and the digest of their
+    /// inputs, which moves with a setting that no pin records.
+    fn package(&mut self, label: &str, revision: u32, inputs_sha256: &str) {
+        self.detail(format!("{label} revision"), revision.to_string());
+        self.detail(format!("{label} inputs"), short_hex(inputs_sha256));
+    }
+
     /// A patches pin: its ref and commit under `label`, and the ordered series list.
     ///
     /// The list is an axis of its own because it can change under an unchanged commit,
@@ -507,10 +514,19 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
             source: _,
             reference,
             commit,
+            revision,
+            inputs_sha256,
         } = pin;
         v.pin(name, Some(git_pin(reference, commit)));
+        v.package(name, *revision, inputs_sha256);
     }
-    if let Some(FfmpegPins { base, rockchip }) = ffmpeg {
+    if let Some(FfmpegPins {
+        revision,
+        inputs_sha256,
+        base,
+        rockchip,
+    }) = ffmpeg
+    {
         for (label, pin) in [("ffmpeg", Some(base)), ("ffmpeg-rk", rockchip.as_ref())] {
             if let Some(GitPin {
                 source: _,
@@ -521,6 +537,7 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
                 v.pin(label, Some(git_pin(reference, commit)));
             }
         }
+        v.package("ffmpeg", *revision, inputs_sha256);
     }
     // One axis per out-of-tree module, keyed by the module's own name: a board's kmods
     // move independently, and moving one changes a `.ko` the image ships. Adding or
@@ -532,8 +549,11 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
             source: _,
             reference,
             commit,
+            revision,
+            inputs_sha256,
         } = pin;
         v.pin(format!("kmod {name}"), Some(git_pin(reference, commit)));
+        v.package(&format!("kmod {name}"), *revision, inputs_sha256);
     }
     // One axis per compiled application, keyed by its name, for the same reason: an
     // app's commit decides a binary the image ships. So does every other input its
@@ -546,10 +566,13 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
             source: _,
             reference,
             commit,
+            revision,
+            inputs_sha256,
             patches,
             dotnet,
         } = app;
         v.pin(format!("app {name}"), Some(git_pin(reference, commit)));
+        v.package(&format!("app {name}"), *revision, inputs_sha256);
         if patches.is_some() {
             v.patches(format!("app {name} patches"), patches.as_ref());
         }
@@ -1201,12 +1224,16 @@ name = \"aic8800\"
 source = \"https://example.invalid/aic8800.git\"
 ref = \"main\"
 commit = \"1111111111111111111111111111111111111111\"
+revision = 1
+inputs_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
 
 [[kmods]]
 name = \"sunplus\"
 source = \"https://example.invalid/sunplus.git\"
 ref = \"v1.2\"
 commit = \"2222222222222222222222222222222222222222\"
+revision = 1
+inputs_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
 
 [[extra_debs]]
 url = \"https://example.invalid/vendor-firmware.deb\"
@@ -1237,6 +1264,19 @@ sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
                  aaaaaaaaaaaa -> bbbbbbbbbbbb"]
         );
 
+        // A setting that moved with no pin moves the revision and the digest. The image
+        // ships another module, so it is a move like any other.
+        let resettled = WITH_ITEMS
+            .replacen("revision = 1", "revision = 2", 1)
+            .replacen(&"0".repeat(64), &"1".repeat(64), 1);
+        assert_eq!(
+            pin_changes(&lock(WITH_ITEMS), &lock(&resettled)),
+            [
+                "kmod aic8800 revision 1 -> 2",
+                "kmod aic8800 inputs 000000000000 -> 111111111111",
+            ]
+        );
+
         // Dropping a module entirely is a move to `none`, not silence.
         let (head, _) =
             WITH_ITEMS.split_at(WITH_ITEMS.find("[[kmods]]\nname = \"sunplus\"").unwrap());
@@ -1261,6 +1301,8 @@ name = \"jellyfin\"
 source = \"https://example.invalid/jellyfin.git\"
 ref = \"v12.1\"
 commit = \"{app}\"
+revision = 1
+inputs_sha256 = \"{inputs}\"
 
 [apps.dotnet.packaging]
 source = \"https://example.invalid/jellyfin-packaging.git\"
@@ -1278,6 +1320,7 @@ manifest = \"x.jellyfin.nuget.lock\"
 manifest_sha256 = \"{nuget}\"
 ",
             app = "4".repeat(40),
+            inputs = "0".repeat(64),
             packaging = "6".repeat(40),
             sha512 = "a".repeat(128),
             nuget = "7".repeat(64),

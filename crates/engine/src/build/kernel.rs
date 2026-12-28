@@ -1125,6 +1125,8 @@ mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -1169,6 +1171,8 @@ mod tests {
                 named_pin("libmali", git("l")),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git("b"),
                 rockchip: Some(git("rk")),
             }),

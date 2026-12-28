@@ -39,7 +39,7 @@ pub fn stage_dir(work_dir: &Path) -> PathBuf {
 /// Stage-recipe version for a userspace **output** signature (Tier-2 artifact cache):
 /// bump when the build/package logic changes a package's `.deb`s in a way the
 /// folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 3;
+const OUTPUT_STAGE_VERSION: u32 = 4;
 
 /// Where the lookup probe appends, relative to the stage root — a bound host path, so
 /// the record outlives the cage that wrote it and is not itself in the overlay under
@@ -87,7 +87,7 @@ pub fn layer_packages(trees: &[UserspaceTree]) -> Vec<String> {
 /// gcc-14's stricter defaults and trip `-Werror` on K&R empty-paren prototypes;
 /// demoting these three back to warnings lets the build proceed without altering
 /// the produced binaries' behavior.
-const RELAX_CFLAGS: &str =
+pub(crate) const RELAX_CFLAGS: &str =
     "-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration";
 
 /// One buildable userspace package: the tree as the SoC declares it, where to fetch it,
@@ -377,6 +377,7 @@ fn build_one(
     // MPP the tree now includes the patch series, so — like the kernel/ffmpeg stages —
     // read the base pin explicitly (still reachable after `git am`), not HEAD.
     let epoch = crate::git::commit_epoch(&tree, &pkg.pin.commit)?;
+    revise_changelog(&tree, pkg.pin, epoch)?;
     let dpkg_env = dpkg_env(env.jobs(), epoch);
     let build: Vec<String> = ["dpkg-buildpackage", "-us", "-uc", "-b"]
         .iter()
@@ -409,6 +410,49 @@ fn build_one(
     }
     step.log(format!("{}: built", pkg.name()));
     Ok(())
+}
+
+/// Put this build's own entry at the top of `tree`'s `debian/changelog`, which is where
+/// `dpkg-buildpackage` reads the version of every package of the tree from.
+///
+/// The tree's packaging states one version for as long as its authors leave the file
+/// alone, whatever commit is built and whatever patches are applied. The entry extends
+/// that version with the lock's [`revision`](UserspacePin::revision), so `apt` reads a
+/// rebuild from another lock as an upgrade. The caller has restored a reused tree, so the
+/// file is the tree's own.
+fn revise_changelog(tree: &Path, pin: &UserspacePin, epoch: u64) -> Result<(), EngineError> {
+    let path = tree.join("debian/changelog");
+    let text = std::fs::read_to_string(&path).map_err(|s| EngineError::io(&path, s))?;
+    let revised =
+        revised_changelog(&text, pin, epoch).ok_or_else(|| EngineError::ArtifactMissing {
+            what: "a changelog entry stating a version".into(),
+            location: path.display().to_string(),
+        })?;
+    std::fs::write(&path, revised).map_err(|s| EngineError::io(&path, s))
+}
+
+/// `text`, a `debian/changelog`, under one more entry whose version is the top one's with
+/// `+b2d<revision>` after it (`1.5.0-1+b2d2`), dated at `epoch`. `None` when the first
+/// line that is not blank states no version.
+fn revised_changelog(text: &str, pin: &UserspacePin, epoch: u64) -> Option<String> {
+    let (source, rest) = text
+        .lines()
+        .find(|l| !l.trim().is_empty())?
+        .split_once(" (")?;
+    let (version, _) = rest.split_once(')')?;
+    if source.is_empty() || version.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{source} ({version}+b2d{}) unstable; urgency=medium\n\n  \
+         * Built by boot2deb from {} {} ({}).\n\n -- {}  {}\n\n{text}",
+        pin.revision,
+        pin.name,
+        pin.reference,
+        pin.commit,
+        build::DEB_MAINTAINER,
+        boot2deb_core::datetime::format_rfc2822(epoch)
+    ))
 }
 
 /// Copy every produced `.deb` from `stage_root` into `out_dir`, in package order.
@@ -612,25 +656,27 @@ pub fn node_name_for(name: &str) -> String {
 /// dependency. A tree with a `targets_filter` folds that too, since it decides what
 /// was compiled.
 ///
-/// Public and keyed by primitives (not a `Package`). The ffmpeg stage recomputes the
+/// Public and keyed by the lock pin (not a `Package`). The ffmpeg stage recomputes the
 /// mpp/librga dependency signatures from the lock and folds them into its own output
 /// key. An ffmpeg build links against those `.deb`s, so a change to them must
 /// invalidate the cached ffmpeg deb.
 pub fn output_manifest_for(
-    name: &str,
-    commit: &str,
+    pin: &UserspacePin,
     suite: &str,
     arch: &str,
     sandbox_id: &str,
     trees: &[UserspaceTree],
     patches: Option<&PatchInputs>,
 ) -> crate::signature::SignatureManifest {
-    let tree_sig = signature_manifest(name, commit, patches).signature();
+    let name = pin.name.as_str();
+    let tree_sig = signature_manifest(name, &pin.commit, patches).signature();
     let mut b = crate::signature::SignatureBuilder::new(
         &format!("userspace:{name}:out"),
         OUTPUT_STAGE_VERSION,
     );
     b.fold_dep(&tree_sig)
+        // Every package's version ends in it.
+        .fold_scalar("revision", &pin.revision.to_string())
         .fold_scalar("relax_cflags", RELAX_CFLAGS)
         .fold_scalar("suite", suite)
         .fold_scalar("arch", arch)
@@ -672,7 +718,7 @@ pub fn output_manifest_for(
 }
 
 /// The Tier-2 output signature manifest of a resolved [`Package`]'s `.deb`s, via
-/// [`output_manifest_for`] with the package's name + pinned commit.
+/// [`output_manifest_for`] with the package's pin.
 fn package_output_manifest(
     pkg: &Package,
     suite: &str,
@@ -681,15 +727,7 @@ fn package_output_manifest(
     trees: &[UserspaceTree],
     patches: Option<&PatchInputs>,
 ) -> crate::signature::SignatureManifest {
-    output_manifest_for(
-        pkg.name(),
-        &pkg.pin.commit,
-        suite,
-        arch,
-        sandbox_id,
-        trees,
-        patches,
-    )
+    output_manifest_for(pkg.pin, suite, arch, sandbox_id, trees, patches)
 }
 
 /// Store the package's freshly-built `.deb`s (selected from `stage_root` by its name
@@ -825,6 +863,8 @@ mod tests {
             source: "s".into(),
             reference: "master".into(),
             commit: commit.into(),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -864,6 +904,82 @@ mod tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "SOURCE_DATE_EPOCH" && v == "1700000000"));
+    }
+
+    const MPP_CHANGELOG: &str = "\
+rockchip-mpp (1.5.0-1) stable; urgency=medium
+
+  * Upstream release.
+
+ -- Someone <someone@example.invalid>  Mon, 01 Jan 2024 00:00:00 +0000
+";
+
+    /// The version `dpkg-buildpackage` reads: the first line's, between the brackets.
+    fn top_version(changelog: &str) -> &str {
+        let (_, rest) = changelog.split_once(" (").unwrap();
+        rest.split_once(')').unwrap().0
+    }
+
+    /// The tree's own changelog states one version for as long as its authors leave it
+    /// alone. Each revision of this build is an upgrade over the last, and over the
+    /// package of a build from that changelog.
+    #[test]
+    fn each_revision_of_a_tree_sorts_after_the_last() {
+        use boot2deb_core::debdep::compare_versions;
+        let at = |revision: u32| {
+            let mut pin = pin_at("mpp", "750e76e");
+            pin.revision = revision;
+            revised_changelog(MPP_CHANGELOG, &pin, 1_767_225_600).unwrap()
+        };
+        assert_eq!(top_version(&at(2)), "1.5.0-1+b2d2");
+        let texts = [MPP_CHANGELOG.to_string(), at(1), at(2), at(9), at(10)];
+        for pair in texts.windows(2) {
+            let (old, new) = (top_version(&pair[0]), top_version(&pair[1]));
+            assert_eq!(
+                compare_versions(old, new),
+                std::cmp::Ordering::Less,
+                "{old} -> {new}"
+            );
+        }
+        // The entry says what was built and when, over the file as it was.
+        let text = at(2);
+        assert!(text.starts_with("rockchip-mpp (1.5.0-1+b2d2) unstable; urgency=medium\n\n  * "));
+        assert!(text.contains("from mpp master (750e76e)"), "{text}");
+        assert!(text.contains("  Thu, 01 Jan 2026 00:00:00 +0000\n\nrockchip-mpp (1.5.0-1) "));
+        assert!(text.ends_with(MPP_CHANGELOG));
+    }
+
+    #[test]
+    fn a_tree_whose_changelog_states_no_version_is_refused() {
+        let pin = pin_at("mpp", "c");
+        for text in ["", "\n\n", "rockchip-mpp\n", "rockchip-mpp () x\n"] {
+            assert_eq!(revised_changelog(text, &pin, 1), None, "{text:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("debian")).unwrap();
+        let path = tmp.path().join("debian/changelog");
+        std::fs::write(&path, "no version\n").unwrap();
+        assert!(matches!(
+            revise_changelog(tmp.path(), &pin, 1),
+            Err(EngineError::ArtifactMissing { .. })
+        ));
+        std::fs::write(&path, MPP_CHANGELOG).unwrap();
+        revise_changelog(tmp.path(), &pin, 1).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(top_version(&text), "1.5.0-1+b2d1");
+    }
+
+    /// The revision is in every package's version, so it is in the key: a package stored
+    /// at one revision is never restored for another.
+    #[test]
+    fn a_new_revision_moves_the_output_key() {
+        let sig = |revision: u32| {
+            let mut pin = pin_at("mpp", "c1");
+            pin.revision = revision;
+            output_manifest_for(&pin, "forky", "arm64", SANDBOX, &[tree("mpp")], None).signature
+        };
+        assert_ne!(sig(1), sig(2));
+        assert_eq!(sig(1), sig(1));
     }
 
     #[test]
@@ -1161,10 +1277,11 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         );
         // Distinct packages never share an output entry (their node names differ).
         let rga_tree = tree("librga");
+        let rga_pin = pin_at("librga", "c1");
         let rga = Package {
             tree: &rga_tree,
             source: "",
-            pin: &p1,
+            pin: &rga_pin,
         };
         assert_ne!(base, sig(&rga, "forky", "arm64"));
     }
@@ -1181,7 +1298,15 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
     fn the_sandbox_that_compiled_a_package_splits_its_output_key() {
         let trees = [tree("mpp")];
         let sig = |sandbox: &str| {
-            output_manifest_for("mpp", "c1", "forky", "arm64", sandbox, &trees, None).signature
+            output_manifest_for(
+                &pin_at("mpp", "c1"),
+                "forky",
+                "arm64",
+                sandbox,
+                &trees,
+                None,
+            )
+            .signature
         };
         let base = sig(SANDBOX);
         assert_eq!(base, sig(SANDBOX), "stable under an identical sandbox");
@@ -1214,7 +1339,8 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let narrow = [tree("mpp"), tree("librga")];
         let wide = [tree("mpp"), tree("librga"), mali];
         let sig = |name: &str, trees: &[UserspaceTree]| {
-            output_manifest_for(name, "c1", "forky", "arm64", SANDBOX, trees, None).signature
+            output_manifest_for(&pin_at(name, "c1"), "forky", "arm64", SANDBOX, trees, None)
+                .signature
         };
         for name in ["mpp", "librga", "libmali"] {
             assert_ne!(
@@ -1312,8 +1438,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         // Stored under sandbox A's key, it is restored for A and for nothing else.
         let store = crate::artstore::ArtifactStore::open(&store_root).unwrap();
         let sig = output_manifest_for(
-            "librga",
-            "c1",
+            &pin_at("librga", "c1"),
             &crate::test_support::rk1_lock().rootfs.unwrap().suite,
             "arm64",
             "A",
@@ -1358,7 +1483,15 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let mut longer = tree("librga");
         longer.debs.push("librga-dev".into());
         let sig = |t: UserspaceTree| {
-            output_manifest_for("librga", "c1", "forky", "arm64", SANDBOX, &[t], None).signature
+            output_manifest_for(
+                &pin_at("librga", "c1"),
+                "forky",
+                "arm64",
+                SANDBOX,
+                &[t],
+                None,
+            )
+            .signature
         };
         assert_ne!(sig(tree("librga")), sig(longer));
     }

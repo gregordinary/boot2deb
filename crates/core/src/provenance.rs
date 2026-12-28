@@ -2131,6 +2131,8 @@ pub(crate) mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -2173,6 +2175,8 @@ pub(crate) mod tests {
                 named_pin("libmali", git("master", "lc")),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git("v4l2-request-n8.1", "fbc"),
                 rockchip: Some(git("8.1", "frc")),
             }),
@@ -2468,12 +2472,16 @@ pub(crate) mod tests {
             source: "https://example.invalid/rga3.git".into(),
             reference: "main".into(),
             commit: "kmc".into(),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }];
         lock.apps = vec![AppPin {
             name: "jellyfin".into(),
             source: "https://example.invalid/jellyfin.git".into(),
             reference: "v12.4".into(),
             commit: "jc".into(),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://example.invalid/patches.git".into(),
@@ -3584,6 +3592,8 @@ pub(crate) mod tests {
             source: "https://example.invalid/jellyfin.git".into(),
             reference: "v12.1".into(),
             commit: "1".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://example.invalid/patches.git".into(),

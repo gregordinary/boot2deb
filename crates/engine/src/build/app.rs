@@ -43,7 +43,7 @@ const TREE_STAGE_VERSION: u32 = 2;
 
 /// Recipe version of the built `.deb`, bumped when how the build runs changes, so an
 /// artifact built the old way is not restored.
-const OUTPUT_STAGE_VERSION: u32 = 2;
+const OUTPUT_STAGE_VERSION: u32 = 3;
 
 /// MSBuild targets that make a publish independent of when and where it ran. They
 /// stamp the static web assets the SDK compresses with `SOURCE_DATE_EPOCH`, so the
@@ -52,7 +52,7 @@ const OUTPUT_STAGE_VERSION: u32 = 2;
 /// the name of a source generator's file-local types from a hash of their path.
 /// Imported into every project through `CustomAfterMicrosoftCommonTargets`. The file
 /// itself says how.
-const REPRODUCIBLE_TARGETS: &str = include_str!("app-reproducible.targets");
+pub(crate) const REPRODUCIBLE_TARGETS: &str = include_str!("app-reproducible.targets");
 
 /// What the targets file is called in the stage directory, which the build sandbox
 /// binds at the same path.
@@ -95,29 +95,18 @@ pub fn tree_dir(work_dir: &Path, name: &str) -> PathBuf {
     stage_dir(work_dir, name).join("build")
 }
 
-/// The version of the deb an app's build produces:
-/// `<epoch>:<release>+g<commit12>`, and `.p<patches12>` after it when the app applies
-/// a series.
+/// The version of the deb an app's build produces, `<epoch>:<release>-<revision>`
+/// (`1:12.4-2`), from the app's ref, its commit and the lock's
+/// [`revision`](AppPin::revision)
+/// ([`source_deb_version`](boot2deb_core::version::source_deb_version)).
 ///
-/// The release is the app's ref with its `v` dropped, which is what the packaging's
-/// own version check reads back out. The commit keeps two builds of one release
-/// from another tree apart, and the patches commit two builds of one tree with
-/// different patches.
+/// The packaging's own version check reads the release back out of it. The revision moves
+/// on with every input of the package, so `apt` reads each rebuild from another lock as an
+/// upgrade.
 pub fn deb_version(pin: &AppPin) -> String {
-    let release = pin.reference.strip_prefix('v').unwrap_or(&pin.reference);
-    let mut upstream = format!("{release}+g{}", short(&pin.commit));
-    if let Some(p) = &pin.patches {
-        upstream.push_str(&format!(".p{}", short(&p.commit)));
-    }
-    format!(
-        "{DEB_EPOCH}:{}",
-        boot2deb_core::version::sanitize_deb_version(&upstream)
-    )
-}
-
-/// First twelve characters of a commit.
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(12)]
+    let version =
+        boot2deb_core::version::source_deb_version(&pin.reference, &pin.commit, pin.revision);
+    format!("{DEB_EPOCH}:{version}")
 }
 
 /// The app's lock entry and its `dotnet-deb` pins, or the reason the lock cannot
@@ -777,6 +766,8 @@ mod tests {
             source: "https://x/jellyfin.git".into(),
             reference: "v12.1".into(),
             commit: "ee91c75e7".to_string() + &"0".repeat(31),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://x/patches.git".into(),
@@ -799,14 +790,19 @@ mod tests {
     }
 
     /// The version contains the epoch that keeps the archive's own build from
-    /// replacing this one, the release the packaging reads back out, and both
-    /// commits that can change the bytes.
+    /// replacing this one, the release the packaging reads back out, and the lock's
+    /// revision.
     #[test]
-    fn the_deb_version_contains_the_epoch_release_and_both_commits() {
-        assert_eq!(deb_version(&pin()), "1:12.1+gee91c75e7000.p4350b1a5e405");
-        let mut unpatched = pin();
-        unpatched.patches = None;
-        assert_eq!(deb_version(&unpatched), "1:12.1+gee91c75e7000");
+    fn the_deb_version_contains_the_epoch_the_release_and_the_revision() {
+        let mut pin = pin();
+        assert_eq!(deb_version(&pin), "1:12.1-1");
+        pin.revision = 2;
+        assert_eq!(deb_version(&pin), "1:12.1-2");
+        // What `debian/rules` reads the release with: the epoch off the front, and
+        // everything from the first `+`, `~` or `-` off the end.
+        let version = deb_version(&pin);
+        let release = version.split_once(':').unwrap().1;
+        assert_eq!(release.split(['+', '~', '-']).next(), Some("12.1"));
     }
 
     fn key(pin: &AppPin, host: &str) -> String {

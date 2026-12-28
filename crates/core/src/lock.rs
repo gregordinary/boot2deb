@@ -344,16 +344,18 @@ impl Lock {
         }
     }
 
-    /// Take over from `prev`, the lock this one replaces: the two package revisions, then
-    /// the rootfs epoch.
+    /// Take over from `prev`, the lock this one replaces: the package revisions, then the
+    /// rootfs epoch.
     ///
     /// The order matters. The epoch is kept when no pin moved, and a revision is one of
     /// the pins compared. A freshly resolved lock is at revision 1 until
-    /// [`carry_kernel_revision`](Self::carry_kernel_revision) and
-    /// [`carry_uboot_revision`](Self::carry_uboot_revision) run.
+    /// [`carry_kernel_revision`](Self::carry_kernel_revision),
+    /// [`carry_uboot_revision`](Self::carry_uboot_revision) and
+    /// [`carry_package_revisions`](Self::carry_package_revisions) run.
     pub fn follow(&mut self, prev: &Lock) {
         self.carry_kernel_revision(prev);
         self.carry_uboot_revision(prev);
+        self.carry_package_revisions(prev);
         self.keep_source_date_epoch(prev);
     }
 
@@ -502,6 +504,55 @@ impl Lock {
         } else {
             before.revision + 1
         };
+    }
+
+    /// Set the revision of this lock's userspace, FFmpeg, out-of-tree module and app
+    /// packages from `prev`, the lock it replaces.
+    ///
+    /// [`follow`](Self::follow) calls this on a lock just resolved, whose revisions are 1,
+    /// beside [`carry_kernel_revision`](Self::carry_kernel_revision). Each pin is
+    /// compared with `prev`'s of the same name, by the digest of what its packages are
+    /// built from. An equal digest keeps the revision, and another moves it to the one
+    /// after `prev`'s.
+    ///
+    /// The upstream half of an FFmpeg, module or app version is the ref
+    /// ([`source_deb_version`](crate::version::source_deb_version)). A ref that states
+    /// another version starts again at 1. A userspace tree's packages take that half from
+    /// the tree's own changelog, which the lock does not record. Their revision therefore
+    /// never starts again. A pin `prev` does not have keeps its 1.
+    pub fn carry_package_revisions(&mut self, prev: &Lock) {
+        let next = |before: u32, moved: bool| if moved { before + 1 } else { before };
+        let same_version = |a: &str, b: &str| {
+            crate::version::release_version(a) == crate::version::release_version(b)
+        };
+        for pin in &mut self.userspace {
+            if let Some(before) = prev.userspace.iter().find(|p| p.name == pin.name) {
+                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+            }
+        }
+        if let (Some(pin), Some(before)) = (self.ffmpeg.as_mut(), prev.ffmpeg.as_ref()) {
+            if same_version(&pin.base.reference, &before.base.reference) {
+                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+            }
+        }
+        for pin in &mut self.kmods {
+            if let Some(before) = prev
+                .kmods
+                .iter()
+                .find(|p| p.name == pin.name && same_version(&p.reference, &pin.reference))
+            {
+                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+            }
+        }
+        for pin in &mut self.apps {
+            if let Some(before) = prev
+                .apps
+                .iter()
+                .find(|p| p.name == pin.name && same_version(&p.reference, &pin.reference))
+            {
+                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+            }
+        }
     }
 
     /// Every upstream commit this lock pins, across all source axes:
@@ -770,6 +821,15 @@ pub struct UserspacePin {
     /// The exact commit the ref pointed at.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
+    /// The revision of the packages this source is built into, from 1. `update` moves it
+    /// on when [`inputs_sha256`](Self::inputs_sha256) moved
+    /// ([`Lock::carry_package_revisions`]).
+    pub revision: u32,
+    /// The digest of everything those packages are built from, as 64 lowercase hex. That
+    /// is this pin, the lock's other pins that reach it, and its settings in the config
+    /// tree. `build` recomputes it and refuses a tree that does not match.
+    #[serde(deserialize_with = "de_sha256")]
+    pub inputs_sha256: String,
 }
 
 /// Pinned application — one per resolved [`App`](crate::model::App), in the order
@@ -779,9 +839,9 @@ pub struct UserspacePin {
 /// records the same fact: which commit of which tree did this build compile. Around it
 /// sit the other inputs the app's build depends on, each pinned as exactly.
 ///
-/// The `deb`, `source_dir` and `project` that shape the build are config, re-resolved
-/// each build and folded into the node signature. They are not pinned here — they say
-/// what to do with the trees, not which trees they are.
+/// The `deb`, `source_dir` and `project` that shape the build are config, which the lock
+/// records as a digest ([`inputs_sha256`](Self::inputs_sha256)). They say what to do with
+/// the trees, not which trees they are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppPin {
@@ -797,6 +857,15 @@ pub struct AppPin {
     /// The exact commit the ref pointed at.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
+    /// The revision of the packages this source is built into, from 1. `update` moves it
+    /// on when [`inputs_sha256`](Self::inputs_sha256) moved
+    /// ([`Lock::carry_package_revisions`]).
+    pub revision: u32,
+    /// The digest of everything those packages are built from, as 64 lowercase hex. That
+    /// is this pin, the lock's other pins that reach it, and its settings in the config
+    /// tree. `build` recomputes it and refuses a tree that does not match.
+    #[serde(deserialize_with = "de_sha256")]
+    pub inputs_sha256: String,
     /// The app's own patch-series pin (`[apps.patches]`), present iff the app lists
     /// a series. Independent of the kernel's [`Lock::patches`], so an app patch
     /// moves only the app's node. The same shape, and the same `update` rule: the
@@ -845,8 +914,9 @@ pub struct NugetPin {
 
 /// Pinned out-of-tree kernel-module source — one per device `device_kmods` entry. A
 /// git pin with a name. The `subdir`/patch-subset/`make_args` that shape the build are
-/// config (re-resolved each build and folded into the node signature), not pinned here.
-/// The commit already content-addresses the repo's own quilt.
+/// config, which the lock records as a digest
+/// ([`inputs_sha256`](Self::inputs_sha256)). The commit already content-addresses the
+/// repo's own quilt. The module packages and the firmware package share the revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmodPin {
@@ -862,15 +932,33 @@ pub struct KmodPin {
     /// shape.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
+    /// The revision of the packages this source is built into, from 1. `update` moves it
+    /// on when [`inputs_sha256`](Self::inputs_sha256) moved
+    /// ([`Lock::carry_package_revisions`]).
+    pub revision: u32,
+    /// The digest of everything those packages are built from, as 64 lowercase hex. That
+    /// is this pin, the lock's other pins that reach it, and its settings in the config
+    /// tree. `build` recomputes it and refuses a tree that does not match.
+    #[serde(deserialize_with = "de_sha256")]
+    pub inputs_sha256: String,
 }
 
 /// Pinned ffmpeg sources — the V4L2 base plus the Rockchip provenance tree the
 /// graft patch series was derived from. `build` fetches `base` and applies
 /// the series' ffmpeg `git am` series. The graft is not re-derived from
-/// `rockchip`, which is recorded purely as provenance.
+/// `rockchip`, which is recorded purely as provenance and is not an input of the package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FfmpegPins {
+    /// The revision of the packages this source is built into, from 1. `update` moves it
+    /// on when [`inputs_sha256`](Self::inputs_sha256) moved
+    /// ([`Lock::carry_package_revisions`]).
+    pub revision: u32,
+    /// The digest of everything those packages are built from, as 64 lowercase hex. That
+    /// is this pin, the lock's other pins that reach it, and its settings in the config
+    /// tree. `build` recomputes it and refuses a tree that does not match.
+    #[serde(deserialize_with = "de_sha256")]
+    pub inputs_sha256: String,
     /// Base tree pin (V4L2-request decode).
     pub base: GitPin,
     /// Rockchip rkmpp/rkrga provenance-tree pin the graft series was derived from.
@@ -1094,21 +1182,29 @@ mod tests {
                     source: "https://github.com/example/mpp.git".into(),
                     reference: "mainline-cma-fix".into(),
                     commit: "750e76ec2d9287babfaf08c8bf395ebc5e8778ea".into(),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                     },
                     UserspacePin {
                         name: "librga".into(),
                     source: "https://github.com/example/librga.git".into(),
                     reference: "master".into(),
                     commit: "2cffdf6f332c3ddb93eb087841d78e8b487db2a3".into(),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                     },
                     UserspacePin {
                         name: "libmali".into(),
                     source: "https://github.com/example/libmali.git".into(),
                     reference: "master".into(),
                     commit: "bd33ee262f47fd936b831afccaa0759b3ecc2482".into(),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                     },
                 ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: GitPin {
                     source: "https://github.com/example/ffmpeg.git".into(),
                     reference: "v4l2-request-n8.1".into(),
@@ -1215,21 +1311,29 @@ mod tests {
                     source: "m://s".into(),
                     reference: "m".into(),
                     commit: "1".repeat(40),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                 },
                 UserspacePin {
                     name: "librga".into(),
                     source: "r://s".into(),
                     reference: "r".into(),
                     commit: "2".repeat(40),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                 },
                 UserspacePin {
                     name: "libmali".into(),
                     source: "l://s".into(),
                     reference: "l".into(),
                     commit: "3".repeat(40),
+                    revision: 1,
+                    inputs_sha256: "0".repeat(64),
                 },
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: GitPin {
                     source: "b://s".into(),
                     reference: "b".into(),
@@ -1595,6 +1699,183 @@ mod tests {
         assert_eq!(version(&|l| l.blobs.as_mut().unwrap().atf = None), None);
     }
 
+    /// A lock with one pin of each kind [`Lock::carry_package_revisions`] sets.
+    fn package_lock() -> Lock {
+        let mut lock = base_lock();
+        lock.ffmpeg.as_mut().unwrap().base.reference = "n9.1".into();
+        lock.kmods = vec![KmodPin {
+            name: "aic8800".into(),
+            source: "https://example.invalid/aic8800.git".into(),
+            reference: "main".into(),
+            commit: "7".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
+        }];
+        lock.apps = vec![dotnet_app_pin()];
+        lock
+    }
+
+    /// Each package's revision: kept while its digest is the same, moved on by one when
+    /// the digest moved, whether or not the commit did, and independent of the others.
+    #[test]
+    fn a_package_revision_moves_with_its_own_inputs() {
+        let mut prev = package_lock();
+        prev.userspace[0].revision = 2;
+        prev.userspace[1].revision = 3;
+        prev.ffmpeg.as_mut().unwrap().revision = 4;
+        prev.kmods[0].revision = 5;
+        prev.apps[0].revision = 6;
+        let carried = |edit: &dyn Fn(&mut Lock)| {
+            let mut next = package_lock();
+            edit(&mut next);
+            next.carry_package_revisions(&prev);
+            [
+                next.userspace[0].revision,
+                next.userspace[1].revision,
+                next.ffmpeg.unwrap().revision,
+                next.kmods[0].revision,
+                next.apps[0].revision,
+            ]
+        };
+        let moved = "1".repeat(64);
+        assert_eq!(carried(&|_| {}), [2, 3, 4, 5, 6]);
+        assert_eq!(
+            carried(&|l| l.userspace[1].inputs_sha256 = moved.clone()),
+            [2, 4, 4, 5, 6]
+        );
+        assert_eq!(
+            carried(&|l| l.ffmpeg.as_mut().unwrap().inputs_sha256 = moved.clone()),
+            [2, 3, 5, 5, 6]
+        );
+        assert_eq!(
+            carried(&|l| l.kmods[0].inputs_sha256 = moved.clone()),
+            [2, 3, 4, 6, 6]
+        );
+        assert_eq!(
+            carried(&|l| l.apps[0].inputs_sha256 = moved.clone()),
+            [2, 3, 4, 5, 7]
+        );
+        // The trees are matched by name, so their order in the lock says nothing.
+        assert_eq!(carried(&|l| l.userspace.swap(0, 1)), [3, 2, 4, 5, 6]);
+    }
+
+    /// A replaced lock's package revisions are taken over before its epoch, so an update
+    /// that moved nothing keeps both, whatever revision the packages had reached.
+    #[test]
+    fn following_a_lock_keeps_its_package_revisions_and_its_epoch() {
+        let mut prev = package_lock();
+        prev.ffmpeg.as_mut().unwrap().revision = 4;
+        prev.kmods[0].revision = 5;
+        let mut next = package_lock();
+        next.rootfs.as_mut().unwrap().source_date_epoch = 1_800_000_000;
+        next.follow(&prev);
+        assert_eq!(next, prev);
+
+        let mut moved = package_lock();
+        moved.kmods[0].inputs_sha256 = "1".repeat(64);
+        moved.rootfs.as_mut().unwrap().source_date_epoch = 1_800_000_000;
+        moved.follow(&prev);
+        assert_eq!(moved.kmods[0].revision, 6);
+        let epoch = moved.rootfs.unwrap().source_date_epoch;
+        assert_eq!(epoch, 1_800_000_000);
+    }
+
+    /// A ref that states another release starts again at 1, since the release orders the
+    /// two versions. A userspace tree's version does not come from its ref, so its
+    /// revision goes on. A pin the last lock does not have starts at 1.
+    #[test]
+    fn a_new_release_starts_the_revision_again_where_the_ref_is_the_version() {
+        let mut prev = package_lock();
+        for pin in &mut prev.userspace {
+            pin.revision = 9;
+        }
+        prev.ffmpeg.as_mut().unwrap().revision = 9;
+        prev.kmods[0].revision = 9;
+        prev.apps[0].revision = 9;
+        let mut next = package_lock();
+        let moved = "1".repeat(64);
+        next.userspace[0].reference = "v2.0".into();
+        next.userspace[0].inputs_sha256 = moved.clone();
+        next.userspace[1].name = "other".into();
+        let ffmpeg = next.ffmpeg.as_mut().unwrap();
+        ffmpeg.base.reference = "n9.2".into();
+        ffmpeg.inputs_sha256 = moved.clone();
+        // Neither ref states a release, so both versions start with `0`.
+        next.kmods[0].reference = "a".repeat(40);
+        next.kmods[0].inputs_sha256 = moved.clone();
+        next.apps[0].reference = "v12.2".into();
+        next.apps[0].inputs_sha256 = moved;
+        next.carry_package_revisions(&prev);
+        assert_eq!(next.userspace[0].revision, 10);
+        assert_eq!(next.userspace[1].revision, 1);
+        assert_eq!(next.ffmpeg.unwrap().revision, 1);
+        assert_eq!(next.kmods[0].revision, 10);
+        assert_eq!(next.apps[0].revision, 1);
+    }
+
+    /// Each package a re-pin produces sorts after the one it replaces, by dpkg's own
+    /// ordering. The steps are a setting that moved with no pin, a branch that moved to
+    /// a commit whose hash sorts lower, a commit in place of a branch, and a release over
+    /// its prerelease, with the revision past 9 on the way.
+    #[test]
+    fn each_re_pinned_package_sorts_after_the_last() {
+        use crate::debdep::compare_versions;
+        use crate::version::source_deb_version;
+        let version = |l: &Lock| {
+            let pin = &l.kmods[0];
+            source_deb_version(&pin.reference, &pin.commit, pin.revision)
+        };
+        let mut prev = package_lock();
+        prev.kmods[0].commit = "f".repeat(40);
+        prev.kmods[0].revision = 8;
+        let bare = "0".repeat(40);
+        let steps: [(&str, &str); 6] = [
+            ("main", &"f".repeat(40)),
+            ("main", &"1".repeat(40)),
+            (&bare, &bare),
+            ("v1.0-rc1", &"e".repeat(40)),
+            ("v1.0", &"d".repeat(40)),
+            ("v1.0", &"c".repeat(40)),
+        ];
+        for (n, (reference, commit)) in steps.into_iter().enumerate() {
+            let mut next = package_lock();
+            let pin = &mut next.kmods[0];
+            pin.reference = reference.into();
+            pin.commit = commit.into();
+            pin.inputs_sha256 = format!("{:064x}", n + 1);
+            next.carry_package_revisions(&prev);
+            let (was, now) = (version(&prev), version(&next));
+            assert_eq!(
+                compare_versions(&was, &now),
+                std::cmp::Ordering::Less,
+                "{was} -> {now}"
+            );
+            prev = next;
+        }
+        assert_eq!(version(&prev), "1.0-2");
+    }
+
+    /// The revision and digest are required in every table that has them: a lock without
+    /// one describes a package whose version nothing fixes.
+    #[test]
+    fn a_package_pin_without_its_revision_or_digest_is_refused() {
+        let text = package_lock().to_toml_string().unwrap();
+        for table in ["[[userspace]]", "[ffmpeg]", "[[kmods]]", "[[apps]]"] {
+            let start = text
+                .find(table)
+                .unwrap_or_else(|| panic!("{table}: {text}"));
+            let digest = format!("inputs_sha256 = \"{}\"\n", "0".repeat(64));
+            for (line, field) in [("revision = 1\n", "revision"), (&digest, "inputs_sha256")] {
+                let at = start + text[start..].find(line).unwrap();
+                let without = format!("{}{}", &text[..at], &text[at + line.len()..]);
+                let err = Lock::from_toml_str(&without, "t").unwrap_err().to_string();
+                assert!(err.contains(field), "{table} {field}: {err}");
+            }
+        }
+        let short = text.replacen(&"0".repeat(64), "short", 1);
+        assert!(Lock::from_toml_str(&short, "t").is_err());
+    }
+
     /// Each package a re-pin produces sorts after the one it replaces, by dpkg's own
     /// ordering: a new revision under one upstream version, past revision 9, a
     /// prerelease to its release, a new BL31 and a new u-boot release, under either
@@ -1746,6 +2027,8 @@ mod tests {
             source: "https://example.invalid/jellyfin.git".into(),
             reference: "v12.1".into(),
             commit: "8".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://example.invalid/patches.git".into(),
@@ -1817,6 +2100,8 @@ mod tests {
             source: "https://example.invalid/aic8800.git".into(),
             reference: "main".into(),
             commit: "7".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }];
         lock.apps = vec![dotnet_app_pin()];
         // A TF-A BL31 in place of the rkbin one, so the TF-A tree is a commit too.
@@ -2032,6 +2317,8 @@ mod tests {
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: "main".into(),
             commit: "6".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }];
         let text = lock.to_toml_string().unwrap();
         assert!(text.contains("[[kmods]]"));
@@ -2050,6 +2337,8 @@ mod tests {
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: "main".into(),
             commit: "6".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }];
         let text = lock.to_toml_string().unwrap();
         let bad = text.replacen(

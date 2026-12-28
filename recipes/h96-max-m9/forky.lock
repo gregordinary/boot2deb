@@ -38,6 +38,8 @@ name = "aic8800"
 source = "https://github.com/radxa-pkg/aic8800.git"
 ref = "main"
 commit = "d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9"
+revision = 1
+inputs_sha256 = "0f8795dd6c6c0e602c7cfbaf7df919675459db88e69346350528b436a1b9abb9"
 
 [rootfs]
 distro = "debian"

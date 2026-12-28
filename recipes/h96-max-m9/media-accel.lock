@@ -38,6 +38,12 @@ name = "librga"
 source = "https://github.com/tsukumijima/librga-rockchip.git"
 ref = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
 commit = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
+revision = 1
+inputs_sha256 = "2e4cc8799e3f763c96d5e9e179a7dfb2ef4d824175d0e484f09391ddac5084a1"
+
+[ffmpeg]
+revision = 1
+inputs_sha256 = "630a2f2be9e907c4851eb134c3c657f4408d7c1f7e7b6983b87cafabdbde8bbc"
 
 [ffmpeg.base]
 source = "https://code.ffmpeg.org/FFmpeg/FFmpeg.git"
@@ -49,6 +55,8 @@ name = "aic8800"
 source = "https://github.com/radxa-pkg/aic8800.git"
 ref = "main"
 commit = "d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9"
+revision = 1
+inputs_sha256 = "0f8795dd6c6c0e602c7cfbaf7df919675459db88e69346350528b436a1b9abb9"
 
 [rootfs]
 distro = "debian"

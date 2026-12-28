@@ -81,6 +81,7 @@ pub mod keyring;
 pub mod lockfile;
 pub mod manifest;
 pub mod netfetch;
+pub mod package_inputs;
 pub mod patchdelta;
 pub mod patches;
 pub mod patchfetch;

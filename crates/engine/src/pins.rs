@@ -11,13 +11,14 @@ use crate::blobrepo;
 use crate::blobs;
 use crate::error::EngineError;
 use crate::git;
+use crate::package_inputs;
 use boot2deb_core::lock::{
     AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
     NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
 };
 use boot2deb_core::model::{App, AppBuild, DotnetSdk, KernelSource};
 use boot2deb_core::ResolvedBuild;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Inputs for `boot2deb update` beyond the resolved build itself.
 ///
@@ -67,6 +68,10 @@ pub struct UpdateOptions<'a> {
     /// files found along the config search path. `None` for a build that compiles no
     /// kernel, and required for one that does.
     pub kernel_config_sha256: Option<&'a str>,
+    /// Each out-of-tree module's local patch files, in apply order, keyed by its name.
+    /// Their contents are inputs of its packages ([`crate::package_inputs`]). The caller
+    /// finds them, because they are files along the config search path.
+    pub kmod_local_patches: &'a [(String, Vec<PathBuf>)],
     /// The rootfs `SOURCE_DATE_EPOCH` this lock records, in Unix seconds: the time of
     /// this update. The caller keeps the previous lock's value instead when no pin moved
     /// ([`Lock::follow`]).
@@ -185,11 +190,7 @@ pub fn uboot_config_digest(build: &ResolvedBuild) -> Option<String> {
         submodules.dedup();
         inputs.extend(submodules.into_iter().map(|s| ("tfa.submodule", s)));
     }
-    let text: String = inputs
-        .iter()
-        .map(|(name, value)| format!("{name} {} {value}\n", value.len()))
-        .collect();
-    Some(crate::blobs::sha256_hex(text.as_bytes()))
+    Some(package_inputs::digest(&inputs))
 }
 
 /// Refuse a build whose u-boot configuration moved since the lock was written.
@@ -382,6 +383,8 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 source: pin.source,
                 reference: pin.reference,
                 commit: pin.commit,
+                revision: 1,
+                inputs_sha256: String::new(),
             })
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
@@ -389,6 +392,8 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         .and_then(|i| i.ffmpeg.as_ref())
         .map(|f| -> Result<FfmpegPins, EngineError> {
             Ok(FfmpegPins {
+                revision: 1,
+                inputs_sha256: String::new(),
                 base: git_pin(&f.base.git, opts.ffmpeg_base_ref)?,
                 rockchip: f
                     .rockchip
@@ -418,6 +423,8 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 source: pin.source,
                 reference: pin.reference,
                 commit: pin.commit,
+                revision: 1,
+                inputs_sha256: String::new(),
             })
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
@@ -470,12 +477,14 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 source: pin.source,
                 reference: pin.reference,
                 commit: pin.commit,
+                revision: 1,
+                inputs_sha256: String::new(),
                 patches,
                 dotnet,
             })
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
-    Ok(assemble_lock(
+    let mut lock = assemble_lock(
         build,
         opts,
         kernel,
@@ -489,7 +498,10 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         gpu_firmware,
         kmods,
         apps,
-    ))
+    );
+    // The digests cover pins of several axes, so they are taken from the whole lock.
+    package_inputs::record(&mut lock, build, opts.kmod_local_patches)?;
+    Ok(lock)
 }
 
 /// Resolve one git source's ref to an exact commit and record all three into a
@@ -1282,6 +1294,8 @@ mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
 
@@ -1431,6 +1445,7 @@ mod tests {
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
             kernel_config_sha256: Some(CONFIG_SHA256),
+            kmod_local_patches: &[],
             nuget: &NoApps,
         };
         let err = resolve_lock(&build, &opts).unwrap_err();
@@ -1480,6 +1495,7 @@ mod tests {
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
             kernel_config_sha256: Some(CONFIG_SHA256),
+            kmod_local_patches: &[],
             nuget: &NoApps,
         };
         if let Err(e) = resolve_lock(&build, &opts) {
@@ -1579,6 +1595,8 @@ mod tests {
                 named_pin("libmali", git('3')),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git('4'),
                 rockchip: Some(git('5')),
             }),
@@ -1654,6 +1672,8 @@ mod tests {
             source: "https://x/jellyfin.git".into(),
             reference: "v12.1".into(),
             commit: "1".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
             patches: Some(PatchesPin {
                 series: vec!["jellyfin".into()],
                 source: "https://x/patches.git".into(),
@@ -1725,6 +1745,7 @@ mod tests {
             rootfs_manifest: "turing-rk1-forky.pkgs.lock",
             source_date_epoch: 1_790_347_034,
             kernel_config_sha256: Some(CONFIG_SHA256),
+            kmod_local_patches: &[],
             nuget: &NoApps,
         };
         let git_pin = |r: &str, c: &str| boot2deb_core::lock::GitPin {
@@ -1764,6 +1785,8 @@ mod tests {
                     named_pin("libmali", git_pin("master", "bd33ee262f47fd936b831afccaa0759b3ecc2482")),
                 ],
             Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git_pin("v4l2-request-n8.1", "b57fbbe50c9b2656fad86a1a7eeabfd2b2a50935"),
                 rockchip: Some(git_pin("8.1", "f66f2f804627e4464c2d1b10181772b5437bb991")),
             }),
@@ -1996,6 +2019,7 @@ mod tests {
             rootfs_manifest: "unused.pkgs.lock",
             source_date_epoch: 1_790_347_034,
             kernel_config_sha256: Some(CONFIG_SHA256),
+            kmod_local_patches: &[],
             nuget: &NoApps,
         };
         match resolve_lock(&build, &opts).unwrap_err() {
@@ -2125,6 +2149,8 @@ mod tests {
                 .map(|t| named_pin(&t.name, git(&t.git, "c")))
                 .collect(),
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git(&ff.base.git, "b"),
                 rockchip: ff.rockchip.as_ref().map(|s| git(&s.git, "rk")),
             }),

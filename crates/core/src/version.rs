@@ -6,7 +6,7 @@
 //! mean. Two places deciding it differently is a silent wrong answer. One example is a
 //! range gate that accepts a tag an upgrade survey calls incomparable, or the reverse.
 //!
-//! Three questions live here:
+//! Four questions live here:
 //!
 //! - **What version is this tag?** [`parse_tag`], used by the patch-series range
 //!   gate ([`crate::series`]) to decide whether a series claims a kernel, and by the
@@ -16,6 +16,8 @@
 //!   written like the pin are candidates to upgrade it to.
 //! - **How is this version written for Debian?** [`sanitize_deb_version`], used by
 //!   every package boot2deb versions itself.
+//! - **What version is a package built from this ref?** [`source_deb_version`], for the
+//!   packages built from a git pin at a lock revision.
 
 use crate::error::ConfigError;
 use semver::Version;
@@ -219,6 +221,49 @@ pub fn sanitize_deb_version(raw: &str) -> String {
         out.insert(0, '0');
     }
     out
+}
+
+/// The version a release ref states, written so that a Debian version orders it.
+/// `None` for a ref that states none, which is a branch name or a full commit.
+///
+/// It is the last path component without its release prefix, with each `-` written `~`,
+/// so a prerelease sorts before its release.
+///
+/// ```
+/// use boot2deb_core::version::release_version;
+/// assert_eq!(release_version("n9.1").as_deref(), Some("9.1"));
+/// assert_eq!(release_version("v12.4-rc1").as_deref(), Some("12.4~rc1"));
+/// assert_eq!(release_version("main"), None);
+/// ```
+pub fn release_version(reference: &str) -> Option<String> {
+    if crate::sources::is_full_sha(reference) {
+        return None;
+    }
+    let leaf = reference.rsplit('/').next().unwrap_or(reference);
+    let (_, version) = split_prefix(leaf);
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| sanitize_deb_version(&version.replace('-', "~")))
+}
+
+/// The Debian version of a package built from a git pin at the lock's `revision`.
+///
+/// A ref that states a release gives `<release>-<revision>`. Any other ref gives
+/// `0-<revision>+g<commit12>`, whose commit says which tree the package is from. dpkg
+/// compares the revision's number before the commit, so within one release, and across
+/// every ref that states none, the packages sort by revision alone.
+///
+/// ```
+/// use boot2deb_core::version::source_deb_version;
+/// let commit = "0123456789abcdef0123456789abcdef01234567";
+/// assert_eq!(source_deb_version("n9.1", commit, 2), "9.1-2");
+/// assert_eq!(source_deb_version("main", commit, 2), "0-2+g0123456789ab");
+/// ```
+pub fn source_deb_version(reference: &str, commit: &str, revision: u32) -> String {
+    match release_version(reference) {
+        Some(release) => format!("{release}-{revision}"),
+        None => format!("0-{revision}+g{}", &commit[..commit.len().min(12)]),
+    }
 }
 
 /// Apply [`normalize_core`] to every comparator in a comma-separated semver

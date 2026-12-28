@@ -33,18 +33,28 @@ name = "mpp"
 source = "https://github.com/tsukumijima/mpp-rockchip.git"
 ref = "v1.5.0-1-20260121-750e76e"
 commit = "750e76ec2d9287babfaf08c8bf395ebc5e8778ea"
+revision = 1
+inputs_sha256 = "ab4c4350249528ef26af7bd0fae189dfda2051827d806840695d966ff759eeb7"
 
 [[userspace]]
 name = "librga"
 source = "https://github.com/tsukumijima/librga-rockchip.git"
 ref = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
 commit = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3"
+revision = 1
+inputs_sha256 = "2e4cc8799e3f763c96d5e9e179a7dfb2ef4d824175d0e484f09391ddac5084a1"
 
 [[userspace]]
 name = "libmali"
 source = "https://github.com/tsukumijima/libmali-rockchip.git"
 ref = "bd33ee262f47fd936b831afccaa0759b3ecc2482"
 commit = "bd33ee262f47fd936b831afccaa0759b3ecc2482"
+revision = 1
+inputs_sha256 = "de86f632c4132f72b75710758c2d509dff41ac1b74f2fca9624da09a8481403b"
+
+[ffmpeg]
+revision = 1
+inputs_sha256 = "c678e63fdb2e2755b936bbe3e58fa5c0f80c62a687aca62b1754ae53d20e14fc"
 
 [ffmpeg.base]
 source = "https://code.ffmpeg.org/FFmpeg/FFmpeg.git"

@@ -67,7 +67,7 @@ lock. The [config model](../../docs/src/reference/config-model.md) page describe
 
 `apt upgrade` does not replace the patched server with a stock one:
 
-- Its version has an epoch (`1:12.4+g...`), so apt considers it newer than any version in
+- Its version has an epoch (`1:12.4-1`), so apt considers it newer than any version in
   Jellyfin's repository.
 - It depends on the `jellyfin-web` of the same release, so apt keeps that version too.
 

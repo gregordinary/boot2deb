@@ -349,7 +349,7 @@ pub(crate) fn fragment_paths(root: &ConfigRoot, build: &ResolvedBuild) -> Result
 /// Refuse a lock that the config tree has moved away from since `update` wrote it.
 ///
 /// Every command that says what a build of the lock does asks this first, so each gives
-/// the answer `build` gives. Three checks, for the three ways a lock goes stale:
+/// the answer `build` gives. Four checks, for the four ways a lock goes stale:
 ///
 /// - The axes a resolve decides, such as the kernel, the patch series and the suite.
 /// - The kernel's configuration inputs. They live in the config tree rather than in a pin,
@@ -357,6 +357,8 @@ pub(crate) fn fragment_paths(root: &ConfigRoot, build: &ResolvedBuild) -> Result
 ///   build a kernel apt could not tell from the one the lock pins.
 /// - The u-boot package's, for the same reason: its defconfig, its offsets and the board
 ///   description.
+/// - What each userspace, FFmpeg, module and app package is built from, by a digest over
+///   its pins and its settings ([`package_inputs`](boot2deb_engine::package_inputs)).
 pub(crate) fn check_lock(
     root: &ConfigRoot,
     lock: &boot2deb_core::lock::Lock,
@@ -365,6 +367,7 @@ pub(crate) fn check_lock(
     pins::check_lock_consistency(lock, build)?;
     pins::check_kernel_config(lock, kernel_config_sha256(root, build)?.as_deref())?;
     pins::check_uboot_config(lock, pins::uboot_config_digest(build).as_deref())?;
+    boot2deb_engine::package_inputs::check(lock, build, &kmod_local_patches(root, build)?)?;
     Ok(())
 }
 
@@ -1155,6 +1158,45 @@ mod tests {
         assert!(
             checked > 10,
             "only {checked} u-boot locks were found to check"
+        );
+    }
+
+    /// Every committed lock records what its userspace, FFmpeg, module and app packages
+    /// are built from now. `build` refuses a lock that does not, so a make argument, a
+    /// configure flag or a local patch edited without re-running `update` fails here, in
+    /// the change that made it.
+    #[test]
+    fn every_lock_records_what_its_packages_are_built_from() {
+        let root = repo_root();
+        let mut checked = 0;
+        for (recipe, _) in lock_files(&root).unwrap() {
+            let lock = root.lock(&recipe).unwrap();
+            let pins = lock.userspace.len()
+                + lock.ffmpeg.iter().count()
+                + lock.kmods.len()
+                + lock.apps.len();
+            if pins == 0 {
+                continue;
+            }
+            let build = resolve_recipe(&root, &recipe, &Overrides::default())
+                .unwrap_or_else(|e| panic!("{recipe}: {e}"));
+            let patches = kmod_local_patches(&root, &build).unwrap();
+            boot2deb_engine::package_inputs::check(&lock, &build, &patches)
+                .unwrap_or_else(|e| panic!("{recipe}: {e}"));
+            // The same check every command that reads a lock makes.
+            let mut stale = lock.clone();
+            for pin in &mut stale.kmods {
+                pin.inputs_sha256 = "0".repeat(64);
+            }
+            assert_eq!(
+                check_lock(&root, &stale, &build).is_err(),
+                !lock.kmods.is_empty()
+            );
+            checked += pins;
+        }
+        assert!(
+            checked > 20,
+            "only {checked} package pins were found to check"
         );
     }
 

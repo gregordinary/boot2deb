@@ -1456,17 +1456,6 @@ pub(crate) fn kernel_series_version(lock: &Lock) -> &str {
 /// packages the kernel's own scripts write.
 pub(crate) const DEB_MAINTAINER: &str = "boot2deb <boot2deb@localhost>";
 
-/// `epoch`, in Unix seconds, as the UTC date and time a package version contains:
-/// `YYYYMMDDhhmmss`.
-///
-/// All digits and of a fixed width, so `dpkg` orders two of them by time.
-pub(crate) fn version_timestamp(epoch: u64) -> String {
-    boot2deb_core::datetime::format_compact(epoch)
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect()
-}
-
 /// Copy `src` into `out_dir` (created if needed) under its own name, returning the
 /// destination path. Used to stage a built artifact out of a scratch tree.
 ///

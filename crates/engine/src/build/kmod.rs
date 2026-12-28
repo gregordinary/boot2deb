@@ -50,13 +50,13 @@ pub fn stage_dir(work_dir: &Path) -> PathBuf {
 /// own logic, folded in as an input. An entry stored under a different version is
 /// never restored. Bump it when the build or package logic changes the produced `.deb`
 /// in a way the folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 5;
+const OUTPUT_STAGE_VERSION: u32 = 6;
 
 /// Stage-recipe version for a kmod **firmware** signature (Tier-2
 /// `<name>-firmware.deb`), tracked apart from [`OUTPUT_STAGE_VERSION`] so a change to
 /// one archive does not invalidate the other's cached entries. Bump it when the
 /// firmware collect or package logic changes the produced `.deb`.
-const FIRMWARE_STAGE_VERSION: u32 = 4;
+const FIRMWARE_STAGE_VERSION: u32 = 5;
 
 /// Filesystem inputs for the kmod stage. The resolved build contains the descriptors
 /// (`subdir`/patches/`make_args`/modules), and the lock the git pins. These are the
@@ -313,10 +313,9 @@ fn build_one(
         let pkg_stage = stage_root.join(format!("{}-pkg", k.name));
         let _ = std::fs::remove_dir_all(&pkg_stage);
         install_modules(&mk, &kver, &pkg_stage, epoch)?;
-        let recipe = module_recipe(k, pin, &local_fps).signature();
         let deb = package_deb(
             k,
-            &deb_version(pin, epoch, &recipe),
+            &deb_version(pin),
             &kver,
             build.arch.debian_arch(),
             &pkg_stage,
@@ -350,11 +349,10 @@ fn build_one(
     // The firmware deb: package from the driver tree, or restore the cache hit.
     if let (Some(fw), Some(man)) = (k.firmware.as_ref(), &fw_man) {
         if need_firmware {
-            let recipe = firmware_recipe(k, fw, pin, &local_fps).signature();
             let deb = package_firmware_deb(
                 k,
                 fw,
-                &deb_version(pin, epoch, &recipe),
+                &deb_version(pin),
                 &driver_tree,
                 DebArchive {
                     stage_root,
@@ -863,27 +861,15 @@ fn firmware_package_name(name: &str) -> String {
     format!("{name}-firmware")
 }
 
-/// The version of a module or firmware package:
-/// `<ref>+<commit date>.g<commit12>.<recipe8>`.
+/// The version of a module or firmware package, from the driver's ref, its commit and the
+/// lock's [`revision`](KmodPin::revision)
+/// ([`source_deb_version`](boot2deb_core::version::source_deb_version)): `0-2+g<commit12>`
+/// for a branch, `1.4-2` for a release tag.
 ///
-/// The date orders two commits of one ref, which their hashes cannot. The last part is
-/// the start of the `recipe` signature, so a package built from the same commit with
-/// other patches or make arguments has another version too. dpkg accepts only a version
-/// that starts with a digit, so a branch ref such as `main` is prefixed `0~`.
-fn deb_version(pin: &KmodPin, commit_epoch: u64, recipe: &Signature) -> String {
-    let base = format!(
-        "{}+{}.g{}.{}",
-        pin.reference,
-        build::version_timestamp(commit_epoch),
-        &pin.commit[..pin.commit.len().min(12)],
-        &recipe.as_str()[..8]
-    );
-    let base = if base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        base
-    } else {
-        format!("0~{base}")
-    };
-    boot2deb_core::version::sanitize_deb_version(&base)
+/// The revision moves on with every input of either package, so `apt` reads each rebuild
+/// from another lock as an upgrade.
+fn deb_version(pin: &KmodPin) -> String {
+    boot2deb_core::version::source_deb_version(&pin.reference, &pin.commit, pin.revision)
 }
 
 /// The `DEBIAN/control` stanza. Pure, so the metadata is testable without `dpkg-deb`.
@@ -963,16 +949,30 @@ pub fn tree_signature_manifest(
     b.manifest()
 }
 
-/// What the lock and the config tree say about the `<name>-modules-<kver>` package,
-/// whichever host builds it and whichever kernel it is for.
+/// The Tier-2 output signature of the `<name>-modules-<kver>.deb`.
 ///
-/// - The driver's ref, commit and applied patches
-/// - The subdir, the make args and the module list
+/// It folds every input that changes the produced `.ko`s:
 ///
-/// It is the part of [`output_manifest`] that the package's version is written from
-/// ([`deb_version`]). The host's toolchain is not in it, so two hosts that build one
-/// lock give the package one version.
-fn module_recipe(k: &ResolvedKmod, pin: &KmodPin, local_fps: &[String]) -> SignatureManifest {
+/// - The kernel's **output** signature
+///   ([`kernel::output_manifest`](crate::build::kernel::output_manifest)). A module
+///   links against the symbol versions of one built kernel. Its configuration, its
+///   revision and its compiler decide those as much as its source does.
+/// - The driver commit plus applied patches, the subdir, the make args, and the module
+///   list.
+/// - The package's version, which its control file states.
+/// - Arch and toolchain id.
+///
+/// It also folds the identity of the packaging root, which decides the archive those
+/// `.ko`s are wrapped in.
+pub fn output_manifest(
+    k: &ResolvedKmod,
+    pin: &KmodPin,
+    local_fps: &[String],
+    kernel_output: &Signature,
+    arch: &str,
+    toolchain_id: &str,
+    packaging_id: &str,
+) -> SignatureManifest {
     // Destructured in full, so a field added to the kmod model is a compile error here
     // until its part in the key is decided.
     let ResolvedKmod {
@@ -993,41 +993,13 @@ fn module_recipe(k: &ResolvedKmod, pin: &KmodPin, local_fps: &[String]) -> Signa
         // Shown to the operator. No package contains it.
         description: _,
     } = k;
-    let mut b = SignatureBuilder::new(&format!("{}:recipe", node_name(name)), OUTPUT_STAGE_VERSION);
+    let mut b = SignatureBuilder::new(&node_name(name), OUTPUT_STAGE_VERSION);
+    b.fold_dep(kernel_output);
     b.fold_dep(&tree_signature_manifest(k, pin, local_fps).signature());
-    b.fold_scalar("reference", &pin.reference);
+    b.fold_scalar("version", &deb_version(pin));
     b.fold_scalar("subdir", subdir);
     b.fold_ordered("make_args", make_args);
     b.fold_ordered("modules", modules);
-    b.manifest()
-}
-
-/// The Tier-2 output signature of the `<name>-modules-<kver>.deb`.
-///
-/// It folds every input that changes the produced `.ko`s:
-///
-/// - The kernel's **output** signature
-///   ([`kernel::output_manifest`](crate::build::kernel::output_manifest)). A module
-///   links against the symbol versions of one built kernel. Its configuration, its
-///   revision and its compiler decide those as much as its source does.
-/// - The driver commit plus applied patches, the subdir, the make args, and the module
-///   list (`module_recipe`).
-/// - Arch and toolchain id.
-///
-/// It also folds the identity of the packaging root, which decides the archive those
-/// `.ko`s are wrapped in.
-pub fn output_manifest(
-    k: &ResolvedKmod,
-    pin: &KmodPin,
-    local_fps: &[String],
-    kernel_output: &Signature,
-    arch: &str,
-    toolchain_id: &str,
-    packaging_id: &str,
-) -> SignatureManifest {
-    let mut b = SignatureBuilder::new(&node_name(&k.name), OUTPUT_STAGE_VERSION);
-    b.fold_dep(kernel_output);
-    b.fold_dep(&module_recipe(k, pin, local_fps).signature());
     b.fold_scalar("arch", arch);
     b.fold_scalar("toolchain", toolchain_id);
     // The kernel's own layer, because that is what this root is: a module is built by
@@ -1049,28 +1021,12 @@ pub fn firmware_node_name(name: &str) -> String {
     format!("kmod-fw:{name}")
 }
 
-/// What the lock and the config tree say about the `<name>-firmware` package: the
-/// driver's ref and commit, which content-addresses the repo and hence the firmware
-/// bytes, the applied patches, since one could touch the firmware dir, and the firmware
-/// source and install paths. [`module_recipe`]'s counterpart.
-fn firmware_recipe(
-    k: &ResolvedKmod,
-    fw: &KmodFirmware,
-    pin: &KmodPin,
-    local_fps: &[String],
-) -> SignatureManifest {
-    let KmodFirmware { subdir, install } = fw;
-    let node = firmware_node_name(&k.name);
-    let mut b = SignatureBuilder::new(&format!("{node}:recipe"), FIRMWARE_STAGE_VERSION);
-    b.fold_dep(&tree_signature_manifest(k, pin, local_fps).signature());
-    b.fold_scalar("reference", &pin.reference);
-    b.fold_scalar("fw_subdir", subdir);
-    b.fold_scalar("fw_install", install);
-    b.manifest()
-}
-
-/// The Tier-2 output signature of the `<name>-firmware.deb`: what the package is built
-/// from (`firmware_recipe`), and the identity of the packaging root.
+/// The Tier-2 output signature of the `<name>-firmware.deb`. It folds:
+///
+/// - The driver's commit, which content-addresses the repo and hence the firmware bytes.
+/// - The applied patches, since one could touch the firmware dir.
+/// - The firmware source and install paths.
+/// - The package's version, and the identity of the packaging root.
 ///
 /// No arch and no toolchain: the package is `Architecture: all` and nothing is
 /// compiled. Something still *archives* it, and that is not arch-dependent either, so
@@ -1082,8 +1038,12 @@ pub fn firmware_output_manifest(
     local_fps: &[String],
     packaging_id: &str,
 ) -> SignatureManifest {
+    let KmodFirmware { subdir, install } = fw;
     let mut b = SignatureBuilder::new(&firmware_node_name(&k.name), FIRMWARE_STAGE_VERSION);
-    b.fold_dep(&firmware_recipe(k, fw, pin, local_fps).signature());
+    b.fold_dep(&tree_signature_manifest(k, pin, local_fps).signature());
+    b.fold_scalar("version", &deb_version(pin));
+    b.fold_scalar("fw_subdir", subdir);
+    b.fold_scalar("fw_install", install);
     b.fold_scalar("packaging", packaging_id);
     b.manifest()
 }
@@ -1171,6 +1131,8 @@ mod tests {
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: reference.into(),
             commit: "a".repeat(40),
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
 
@@ -1181,55 +1143,37 @@ mod tests {
     }
 
     #[test]
-    fn deb_version_always_starts_with_a_digit() {
-        let sig = kernel_sig("any");
-        let version = |reference: &str| deb_version(&pin(reference), 1_700_000_000, &sig);
-        // A branch ref is prefixed `0~`; a numeric tag keeps its digit. Either way dpkg
-        // gets a version starting with a digit.
-        for reference in ["main", "8.1", "v7.1"] {
-            let v = version(reference);
-            assert!(
-                v.chars().next().is_some_and(|c| c.is_ascii_digit()),
-                "deb version {v} for ref {reference} must start with a digit"
-            );
-        }
-        assert_eq!(
-            version("main"),
-            format!("0~main+20231114221320.gaaaaaaaaaaaa.{}", &sig.as_str()[..8])
-        );
-        assert!(version("8.1").starts_with("8.1+20231114221320.g"));
+    fn deb_version_is_the_release_and_the_lock_revision() {
+        let version = |reference: &str, revision: u32| {
+            let mut p = pin(reference);
+            p.revision = revision;
+            deb_version(&p)
+        };
+        assert_eq!(version("main", 1), "0-1+gaaaaaaaaaaaa");
+        assert_eq!(version("v1.4", 3), "1.4-3");
     }
 
-    /// `apt` upgrades to a package built from a newer commit of one ref, whatever the two
-    /// hashes are. Another patch or make argument at one commit is another version.
+    /// Both archives state the revision, so another revision is another entry of the
+    /// store and never restores the last one's package.
     #[test]
-    fn a_newer_commit_is_an_upgrade_and_another_recipe_is_another_version() {
-        use boot2deb_core::debdep::compare_versions;
-        let at = |digit: &str, epoch: u64| {
+    fn a_new_revision_moves_both_output_keys() {
+        let keys = |revision: u32| {
             let mut p = pin("main");
-            p.commit = digit.repeat(40);
-            let recipe = module_recipe(&kmod(), &p, &[]).signature();
-            deb_version(&p, epoch, &recipe)
+            p.revision = revision;
+            let fw = KmodFirmware {
+                subdir: "fw".into(),
+                install: "lib/firmware".into(),
+            };
+            let k = kmod();
+            [
+                output_manifest(&k, &p, &[], &kernel_sig("k"), "arm64", "tc", "pkg").signature(),
+                firmware_output_manifest(&k, &fw, &p, &[], "pkg").signature(),
+            ]
         };
-        for (old, new) in [("f", "0"), ("0", "f")] {
-            assert_eq!(
-                compare_versions(&at(old, 1_700_000_000), &at(new, 1_700_000_001)),
-                std::cmp::Ordering::Less
-            );
-        }
-
-        let version = |k: &ResolvedKmod, local: &[String]| {
-            deb_version(
-                &pin("main"),
-                1,
-                &module_recipe(k, &pin("main"), local).signature(),
-            )
-        };
-        let base = version(&kmod(), &[]);
-        let mut args = kmod();
-        args.make_args.push("CONFIG_X=n".into());
-        assert_ne!(base, version(&args, &[]));
-        assert_ne!(base, version(&kmod(), &["fix.patch=aa".to_string()]));
+        let (one, two) = (keys(1), keys(2));
+        assert_ne!(one[0], two[0]);
+        assert_ne!(one[1], two[1]);
+        assert_eq!(one, keys(1));
     }
 
     #[test]

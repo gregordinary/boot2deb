@@ -33,7 +33,7 @@ use crate::event::{EventSink, Step};
 use crate::git;
 use crate::repo::LocalDistsRepo;
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
-use boot2deb_core::lock::{FfmpegPins, GitPin, Lock, UserspacePin};
+use boot2deb_core::lock::{FfmpegPins, Lock, UserspacePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
 use std::path::{Path, PathBuf};
 
@@ -78,7 +78,7 @@ pub fn tree_dir(work_dir: &Path) -> PathBuf {
 /// Stage-recipe version for the ffmpeg **output** signature (Tier-2 artifact cache):
 /// bump when the configure/compile/package logic changes the produced `.deb`
 /// in a way the folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 3;
+const OUTPUT_STAGE_VERSION: u32 = 4;
 
 /// Debian package name.
 const PKG_NAME: &str = "ffmpeg-rk";
@@ -180,7 +180,7 @@ const NONFREE_DEPS: &[&str] = &["libfdk-aac-dev"];
 /// produced deb's runtime `Depends`, so those three cannot disagree about what was
 /// linked — a disagreement fails the stage on a correct build, since the deb declares a
 /// dependency the binary does not have.
-fn linked_userspace(trees: &[UserspaceTree]) -> Vec<&UserspaceTree> {
+pub(crate) fn linked_userspace(trees: &[UserspaceTree]) -> Vec<&UserspaceTree> {
     let have = |name: &str| trees.iter().any(|t| t.name == name);
     trees
         .iter()
@@ -427,7 +427,7 @@ fn rpath_ldflag() -> String {
 /// `suite` is the build root's suite, and adds the flag of each [`SUITE_LIBS`] entry
 /// that suite's archive satisfies. [`layer_packages`] reads the same table, so a flag
 /// is never asked for without the package its probe needs.
-fn configure_flags(
+pub(crate) fn configure_flags(
     trees: &[UserspaceTree],
     nonfree: bool,
     libs: &[FfmpegLib],
@@ -702,12 +702,7 @@ pub fn build_ffmpeg(
     assert_userspace_depends(&depends, opts.trees, opts.libs)?;
     step.progress(90);
 
-    let version = deb_version(
-        &ffmpeg.base,
-        source_date_epoch,
-        patches_epoch(opts.patches)?,
-        &recipe_manifest(lock, ffmpeg, userspace, &key).signature(),
-    );
+    let version = deb_version(ffmpeg);
     let control = control_text(
         arch,
         &version,
@@ -808,8 +803,7 @@ pub fn output_manifest(
         sandbox_id,
         trees,
         nonfree,
-        // Ffmpeg's own series, which the recipe folds.
-        patches: _,
+        patches,
         us_patches,
         libs,
     } = key;
@@ -820,10 +814,20 @@ pub fn output_manifest(
         .expect("the ffmpeg node runs only for an image build, which pins a rootfs")
         .suite
         .as_str();
-    let recipe = recipe_manifest(lock, ffmpeg, userspace, key).signature();
     let us_inputs = crate::build::userspace::PatchInputs::from_lock(lock, us_patches);
     let mut b = crate::signature::SignatureBuilder::new("ffmpeg:out", OUTPUT_STAGE_VERSION);
-    b.fold_dep(&recipe)
+    b.fold_dep(&clone_manifest(lock, ffmpeg, patches).signature())
+        .fold_scalar("version", &deb_version(ffmpeg))
+        .fold_ordered(
+            "configure_flags",
+            &configure_flags(trees, nonfree, libs, suite),
+        )
+        // The bytes behind the prebuilt libraries, from the lock rather than from the
+        // staged files: the key has to be computable without materializing anything,
+        // and the pin *is* the content hash. A re-cut deb of the same library is a
+        // different build, so the cached one must not be restored for it.
+        .fold_set("ffmpeg_libs", &lib_debs(lock))
+        .fold_scalar("pkg_name", PKG_NAME)
         .fold_scalar("arch", arch)
         .fold_scalar("suite", suite)
         // The sandbox instance that compiles this deb — which mirror its userland came
@@ -836,12 +840,11 @@ pub fn output_manifest(
         .fold_set("build_deps", &layer_packages(trees, nonfree, libs, suite));
     // Fold a dependency only for a tree this build has. Folding the absent ones as
     // empty would make two SoCs with different hardware hash alike; omitting them
-    // keeps the signature a statement about what was actually linked. The recipe's
+    // keeps the signature a statement about what was actually linked. The configure
     // flags already record *which* trees those were, so the two cannot disagree.
     for (tree, pin) in linked_pins(trees, userspace) {
         let dep = crate::build::userspace::output_manifest_for(
-            &tree.name,
-            &pin.commit,
+            pin,
             suite,
             arch,
             sandbox_id,
@@ -854,63 +857,13 @@ pub fn output_manifest(
     b.manifest()
 }
 
-/// What the lock and the config tree say about the `ffmpeg-rk` package, whichever host
-/// builds it:
-///
-/// - The base ref and commit, and the patch series
-/// - The `./configure` flags
-/// - The source of each userspace library it links
-/// - The sha256 of each prebuilt library it links
-///
-/// It is the part of [`output_manifest`] that the package's version is written from
-/// ([`deb_version`]). The host's `qemu-user` and the sandbox's mirror are not in it, so
-/// two hosts that build one lock give the package one version.
-fn recipe_manifest(
-    lock: &Lock,
-    ffmpeg: &FfmpegPins,
-    userspace: &[UserspacePin],
-    key: &OutputKeyInputs,
-) -> crate::signature::SignatureManifest {
-    let &OutputKeyInputs {
-        trees,
-        nonfree,
-        patches,
-        us_patches,
-        libs,
-        // The build's own surroundings, which the output key folds beside this.
-        arch: _,
-        sandbox_id: _,
-    } = key;
-    let suite = lock.rootfs.as_ref().map_or("", |r| r.suite.as_str());
-    let us_inputs = crate::build::userspace::PatchInputs::from_lock(lock, us_patches);
-    // The bytes behind the prebuilt libraries, from the lock rather than from the staged
-    // files: the key has to be computable without materializing anything, and the
-    // pin *is* the content hash. A re-cut deb of the same library is a different
-    // build, so the cached one must not be restored for it.
-    let lib_debs: Vec<&str> = lock
-        .extra_debs
+/// The sha256 of each prebuilt library the lock pins for ffmpeg to link, in lock order.
+pub(crate) fn lib_debs(lock: &Lock) -> Vec<&str> {
+    lock.extra_debs
         .iter()
         .filter(|d| d.wanted_at(ExtraDebTarget::Ffmpeg))
         .map(|d| d.sha256.as_str())
-        .collect();
-    let mut b = crate::signature::SignatureBuilder::new("ffmpeg:recipe", OUTPUT_STAGE_VERSION);
-    b.fold_dep(&clone_manifest(lock, ffmpeg, patches).signature())
-        .fold_ordered(
-            "configure_flags",
-            &configure_flags(trees, nonfree, libs, suite),
-        )
-        .fold_set("ffmpeg_libs", &lib_debs)
-        .fold_scalar("base.reference", &ffmpeg.base.reference)
-        .fold_scalar("pkg_name", PKG_NAME);
-    for (tree, pin) in linked_pins(trees, userspace) {
-        let source = crate::build::userspace::signature_manifest(
-            &tree.name,
-            &pin.commit,
-            crate::build::userspace::receives_userspace_patches(tree).then_some(&us_inputs),
-        );
-        b.fold_dep(&source.signature());
-    }
-    b.manifest()
+        .collect()
 }
 
 /// Each userspace tree ffmpeg links, with the lock's pin for it.
@@ -946,6 +899,10 @@ pub fn clone_manifest(
         base,
         // Provenance of the graft patches. The build does not fetch it.
         rockchip: _,
+        // What the output key folds, as the package's version.
+        revision: _,
+        // The digest of the inputs this manifest and the output key fold one by one.
+        inputs_sha256: _,
     } = ffmpeg;
     b.fold_scalar("ffmpeg.base.commit", &base.commit);
     build::fold_patch_series(
@@ -1488,55 +1445,19 @@ fn control_text(arch: &str, version: &str, depends: &str, flags: &[String]) -> S
     )
 }
 
-/// The committer date of the commit the ffmpeg patches come from, or 0 for a build that
-/// applies none.
+/// The Debian version of the `ffmpeg-rk` deb, `<release>-<revision>` (`9.1-1`): the
+/// release the base ref states, and the lock's
+/// [`revision`](boot2deb_core::lock::FfmpegPins::revision)
+/// ([`source_deb_version`](boot2deb_core::version::source_deb_version)).
 ///
-/// That is the lock's `patches` commit. A co-dev checkout (`--patches-path`) is on a
-/// commit of its own, so its `HEAD` is read instead.
-fn patches_epoch(patches: Option<PatchSource>) -> Result<u64, EngineError> {
-    match patches {
-        None => Ok(0),
-        Some(p) if p.dev => git::commit_epoch(p.root, "HEAD"),
-        Some(p) => git::commit_epoch(p.root, &p.pin.commit),
-    }
-}
-
-/// The Debian version of the `ffmpeg-rk` deb:
-/// `<ref>+<base date>.<patches date>.g<commit12>.<recipe8>`.
-///
-/// Every part is derived from the lock. dpkg compares them in this order:
-///
-/// - The pinned base ref, with a leading `v`/`n` tag marker dropped.
-/// - The committer dates of the base commit and of the `patches` commit. They order two
-///   builds of one ref, so a rebuild from newer patches is an upgrade to `apt`.
-/// - The base commit, which says what was built.
-/// - The start of the `recipe` signature ([`recipe_manifest`]). It tells apart two
-///   builds that differ only in configuration, though it gives them no order.
-///
-/// The result is sanitized to the Debian upstream-version set
-/// ([`sanitize_deb_version`](boot2deb_core::version::sanitize_deb_version), which
-/// guarantees that it starts with a digit).
-///
-/// `git describe` is unusable here: the base is fetched depth-1, so it has no
-/// ancestor tags and would fall through to a bare short hash.
-fn deb_version(
-    base: &GitPin,
-    base_epoch: u64,
-    patches_epoch: u64,
-    recipe: &crate::signature::Signature,
-) -> String {
-    let reference = base
-        .reference
-        .strip_prefix('v')
-        .or_else(|| base.reference.strip_prefix('n'))
-        .unwrap_or(&base.reference);
-    boot2deb_core::version::sanitize_deb_version(&format!(
-        "{reference}+{}.{}.g{}.{}",
-        build::version_timestamp(base_epoch),
-        build::version_timestamp(patches_epoch),
-        &base.commit[..base.commit.len().min(12)],
-        &recipe.as_str()[..8]
-    ))
+/// The revision moves on with every input of the package, so `apt` reads each rebuild
+/// from another lock as an upgrade.
+fn deb_version(ffmpeg: &FfmpegPins) -> String {
+    boot2deb_core::version::source_deb_version(
+        &ffmpeg.base.reference,
+        &ffmpeg.base.commit,
+        ffmpeg.revision,
+    )
 }
 
 #[cfg(test)]
@@ -1549,6 +1470,8 @@ mod tests {
             source: p.source,
             reference: p.reference,
             commit: p.commit,
+            revision: 1,
+            inputs_sha256: "0".repeat(64),
         }
     }
     use super::*;
@@ -2011,6 +1934,8 @@ mod tests {
                 named_pin("libmali", git("l")),
             ],
             ffmpeg: Some(FfmpegPins {
+                revision: 1,
+                inputs_sha256: "0".repeat(64),
                 base: git(base_commit),
                 rockchip: Some(git("rk")),
             }),
@@ -2287,73 +2212,18 @@ mod tests {
     }
 
     #[test]
-    fn deb_version_states_the_ref_the_dates_the_commit_and_the_recipe() {
-        let recipe = recipe_sig("one");
-        let r8 = &recipe.as_str()[..8];
-        let version = |reference: &str, commit: &str| {
-            let pin = GitPin {
-                source: "s".into(),
-                reference: reference.into(),
-                commit: commit.into(),
-            };
-            deb_version(&pin, 1_600_000_000, 1_700_000_000, &recipe)
+    fn deb_version_is_the_release_and_the_lock_revision() {
+        let mut pins = lock_with("abcdef01234567890", "pc1").ffmpeg.unwrap();
+        let mut version = |reference: &str, revision: u32| {
+            pins.base.reference = reference.into();
+            pins.revision = revision;
+            deb_version(&pins)
         };
-        // A leading `n` (FFmpeg tag marker) is dropped like `v`, and the commit is cut.
-        assert_eq!(
-            version("n8.1", "abcdef01234567890"),
-            format!("8.1+20200913122640.20231114221320.gabcdef012345.{r8}")
-        );
-        assert!(version("v4l2-request-n8.1", "b57fbbe5c0de12").starts_with("4l2-request-n8.1+"));
-        assert!(version("8.1", "fadff234400011").starts_with("8.1+"));
-        // A letter-leading branch name gets the `0` prefix (Debian needs a digit).
-        assert!(version("main", "abc123def456").starts_with("0main+"));
-    }
-
-    fn recipe_sig(what: &str) -> crate::signature::Signature {
-        let mut b = crate::signature::SignatureBuilder::new("ffmpeg", 1);
-        b.fold_scalar("what", what);
-        b.manifest().signature()
-    }
-
-    /// `apt` upgrades to a rebuild from newer patches or a newer base commit, whatever
-    /// the hashes in the two versions happen to be. A build that differs only in its
-    /// configuration has another version too.
-    #[test]
-    fn a_rebuild_from_newer_pins_is_an_upgrade() {
-        use boot2deb_core::debdep::compare_versions;
-        use std::cmp::Ordering;
-        let version = |commit: &str, base: u64, patches: u64, recipe: &str| {
-            let pin = GitPin {
-                source: "s".into(),
-                reference: "n9.1".into(),
-                commit: commit.into(),
-            };
-            deb_version(&pin, base, patches, &recipe_sig(recipe))
-        };
-        for (old, new) in [("f", "0"), ("0", "f")] {
-            let (old_commit, new_commit) = (old.repeat(40), new.repeat(40));
-            // Newer patches over one base commit, one second apart.
-            assert_eq!(
-                compare_versions(
-                    &version(&old_commit, 1_600_000_000, 1_700_000_000, old),
-                    &version(&old_commit, 1_600_000_000, 1_700_000_001, new),
-                ),
-                Ordering::Less
-            );
-            // A newer base commit under one ref.
-            assert_eq!(
-                compare_versions(
-                    &version(&old_commit, 1_600_000_000, 1_700_000_000, old),
-                    &version(&new_commit, 1_600_000_001, 1_700_000_000, new),
-                ),
-                Ordering::Less
-            );
-        }
-        let commit = "a".repeat(40);
-        assert_ne!(
-            version(&commit, 1, 2, "--enable-x"),
-            version(&commit, 1, 2, "--enable-y")
-        );
+        // A leading `n` (FFmpeg tag marker) is dropped like `v`.
+        assert_eq!(version("n9.1", 1), "9.1-1");
+        assert_eq!(version("n9.1", 12), "9.1-12");
+        // A branch states no release, so the commit says what was built.
+        assert_eq!(version("main", 2), "0-2+gabcdef012345");
     }
 
     #[test]

@@ -10,7 +10,8 @@
 
 use crate::args::UpdateArgs;
 use crate::config::{
-    default_patches_checkout, extra_debs_store, kernel_config_sha256, preflight_config, source_axes,
+    default_patches_checkout, extra_debs_store, kernel_config_sha256, kmod_local_patches,
+    preflight_config, source_axes,
 };
 use crate::render::{print_event_at, short, Verbosity};
 use boot2deb_core::lock::NugetPin;
@@ -416,6 +417,7 @@ pub(crate) fn run(
         None => &NoDotnetApps,
     };
     let kernel_config = kernel_config_sha256(root, &build)?;
+    let kmod_patches = kmod_local_patches(root, &build)?;
     let opts = pins::UpdateOptions {
         kernel_ref: &kernel_ref,
         uboot_ref: &uboot_ref,
@@ -433,15 +435,16 @@ pub(crate) fn run(
             .map_err(|e| format!("the system clock reads before 1970: {e}"))?
             .as_secs(),
         kernel_config_sha256: kernel_config.as_deref(),
+        kmod_local_patches: &kmod_patches,
         nuget,
     };
     let mut lock = pins::resolve_lock(&build, &opts)?;
     // The rootfs epoch is this update's time only when a pin moved. An update that
     // re-resolves to the same pins keeps the epoch it had, so it neither changes the
     // times a rebuild stamps nor invalidates the rootfs cache.
-    // The kernel and u-boot package revisions follow the lock this replaces: kept while
-    // each is built from the same inputs, moved on when any of its inputs moved
-    // under the same upstream version.
+    // The package revisions follow the lock this replaces: kept while each package is
+    // built from the same inputs, moved on when any of its inputs moved under the same
+    // upstream version.
     if let Some(prev) = &prev {
         lock.follow(prev);
     }
@@ -531,13 +534,20 @@ pub(crate) fn run(
     // Only the trees this SoC has. A line reading "none" would suggest something
     // failed to pin; the absence is the SoC not having that hardware.
     for pin in &lock.userspace {
-        println!("  {:<8} {} {}", pin.name, pin.reference, short(&pin.commit));
+        println!(
+            "  {:<8} {} {} (revision {})",
+            pin.name,
+            pin.reference,
+            short(&pin.commit),
+            pin.revision
+        );
     }
     if let Some(ff) = &lock.ffmpeg {
         println!(
-            "  ffmpeg   {} {}",
+            "  ffmpeg   {} {} (revision {})",
             ff.base.reference,
-            short(&ff.base.commit)
+            short(&ff.base.commit),
+            ff.revision
         );
         if let Some(rk) = &ff.rockchip {
             println!(
@@ -547,8 +557,23 @@ pub(crate) fn run(
             );
         }
     }
+    for k in &lock.kmods {
+        println!(
+            "  kmod     {} {} {} (revision {})",
+            k.name,
+            k.reference,
+            short(&k.commit),
+            k.revision
+        );
+    }
     for a in &lock.apps {
-        println!("  app      {} {} {}", a.name, a.reference, short(&a.commit));
+        println!(
+            "  app      {} {} {} (revision {})",
+            a.name,
+            a.reference,
+            short(&a.commit),
+            a.revision
+        );
         if let Some(p) = &a.patches {
             println!("    patches   {} {}", p.series.join(", "), short(&p.commit));
         }
