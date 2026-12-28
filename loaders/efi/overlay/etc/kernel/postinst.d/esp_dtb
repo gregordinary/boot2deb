@@ -37,11 +37,28 @@ if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ] && ! mountpoint -q "${esp}"; then
 	exit 5
 fi
 
-newest="$(linux-version list | linux-version sort --reverse | head -n1)"
+# A purge can come after linux-version is gone, and must not fail for it.
+if ! command -v linux-version >/dev/null && [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
+	echo "W: esp_dtb: linux-version is not installed; leaving ${esp}/dtb as it is"
+	exit 0
+fi
+# linux-version is the last command of each pipeline it is in, so that its failure stops
+# the hook.
+installed="$(linux-version list)"
+sorted="$(printf '%s\n' "${installed}" | linux-version sort --reverse)"
+newest="$(printf '%s\n' "${sorted}" | head -n1)"
 if [ -z "${newest}" ]; then
 	echo "I: esp_dtb: no kernel is installed; leaving ${esp}/dtb as it is"
 	exit 0
 fi
+
+# Write everything on the volume to the disk. The image build's staging directory is not
+# a volume, and the build syncs what it makes from it.
+sync_volume() {
+	if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ]; then
+		sync -f "${esp}"
+	fi
+}
 
 source="/usr/lib/linux-image-${newest}/${DTB_PATH}"
 target="${esp}/dtb/${ESP_DTB_PATH}"
@@ -50,9 +67,13 @@ if [ ! -e "${source}" ]; then
 	exit 3
 fi
 
-# Written beside the target and renamed over it, so a power cut leaves the old DTB or
-# the new one, never half of one.
+# Written beside the target and renamed over it, with the volume synced on both sides
+# of the rename. The DTB's contents are then on the disk before its name points at them,
+# and the kernel package is not installed until the rename is there too. FAT has no
+# journal, so a power cut during the rename itself can still damage the directory entry.
 mkdir -p "$(dirname "${target}")"
 cp "${source}" "${target}.new"
+sync_volume
 mv "${target}.new" "${target}"
+sync_volume
 echo "I: esp_dtb: installed ${source} to ${target}"

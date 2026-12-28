@@ -166,6 +166,10 @@ These boards don't go back to the old kernel by themselves. If the new one doesn
 2. Restart the board, and choose the old kernel from the boot menu.
 3. Once it's up, remove the new kernel's package. That updates the menu too.
 
+The new boot menu only replaces the old one when it's complete, so a power cut leaves you with
+one or the other. The `efi` loader's device tree is the exception. It's on a FAT partition,
+which has no journal, so don't cut the power while a kernel is installing.
+
 If you can't get to the menu, put the disk in another machine and edit the boot configuration
 there.
 
@@ -173,8 +177,13 @@ there.
 
 The Pi's firmware reads the kernel from the FAT volume at `/boot/firmware`. When you install a
 new kernel, its hook copies the kernel, initramfs and device tree there under names that
-include the version. It then points `config.txt` at them. That's the last step, so if the power
-fails during an upgrade, the old kernel still boots.
+include the version. Once they're all on the card, it points `config.txt` at them. If the
+power fails before that last step, the old kernel still boots.
+
+> [!CAUTION]
+> Don't cut the power while a kernel is installing. The boot volume is FAT, which has no
+> journal. If the power fails just as `config.txt` is being replaced, the file can be damaged
+> and the board might not boot.
 
 If the new kernel doesn't boot, put the SD card in another machine. Edit `config.txt` on the
 FAT volume so that its `kernel=`, `initramfs` and `device_tree=` lines name the old files.

@@ -9,6 +9,7 @@ EXTL_MENU_ITEMS=2          # max kernels in menu
 EXTL_MENU_TIMEOUT=3        # timeout in seconds
 EXTL_CMD_LINE='rootwait'   # optional: ipv6.disable=1
 
+EXTL_CONF='/boot/extlinux/extlinux.conf'
 
 # import release info
 if [ -e /etc/os-release ]; then
@@ -75,8 +76,33 @@ get_root_dev() {
     echo "${rootdev}"
 }
 
+# Stop with the menu as it is. An entry for every installed kernel is what makes the
+# board boot, so a menu is written only from a list that is known to be complete.
+#
+# This script also runs from /etc/kernel/postrm.d, where a failure leaves the kernel
+# package half removed. The last kernel can be removed, and linux-version can be gone
+# by the time a removed kernel is purged. Neither is a reason to block dpkg, so there
+# (`$2` is `removable`) the script says what it left alone and succeeds.
+leave_menu() {
+    if [ "${2:-}" = removable ] && [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
+        echo "W: $(basename "$0"): $1; leaving ${EXTL_CONF} as it is"
+        exit 0
+    fi
+    echo >&2 "E: $(basename "$0"): $1; leaving ${EXTL_CONF} as it is"
+    exit 1
+}
+
 main() {
-    local kvers="$(linux-version list | linux-version sort --reverse | head -n ${EXTL_MENU_ITEMS})"
+    command -v linux-version >/dev/null || leave_menu 'linux-version is not installed' removable
+
+    # Each command is tested by itself: a pipeline reports only its last one.
+    local kvers
+    kvers="$(linux-version list)" || leave_menu 'linux-version cannot list the installed kernels'
+    [ -n "${kvers}" ] || leave_menu 'no kernel is installed' removable
+    kvers="$(linux-version sort --reverse ${kvers})" || leave_menu 'linux-version cannot sort the installed kernels'
+    kvers="$(echo "${kvers}" | head -n ${EXTL_MENU_ITEMS})"
+    [ -n "${kvers}" ] || leave_menu 'linux-version sorted the installed kernels into nothing'
+
     local kver_count="$(echo "${kvers}" | wc -w)"
 
     local config="$(gen_menu_header ${kver_count})\n\n"
@@ -92,9 +118,17 @@ main() {
         config="${config}\n${entry}\n"
     done
 
-    mkdir -pv '/boot/extlinux'
-    echo "${config}" > '/boot/extlinux/extlinux.conf'
-    echo 'file /boot/extlinux/extlinux.conf updated successfully'
+    # The new menu is on the disk before the rename puts it in place, and the rename
+    # before this script returns. A full disk or a power cut leaves the old menu or the
+    # new one, never part of one.
+    local conf_dir="$(dirname "${EXTL_CONF}")"
+    mkdir -pv "${conf_dir}"
+    trap 'rm -f "${EXTL_CONF}.new"' EXIT
+    echo "${config}" > "${EXTL_CONF}.new"
+    sync "${EXTL_CONF}.new"
+    mv -f "${EXTL_CONF}.new" "${EXTL_CONF}"
+    sync "${conf_dir}"
+    echo "file ${EXTL_CONF} updated successfully"
 }
 
 if [ 0 -ne $(id -u) ]; then

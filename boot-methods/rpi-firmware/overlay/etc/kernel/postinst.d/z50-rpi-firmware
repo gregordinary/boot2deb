@@ -9,8 +9,11 @@
 #
 # Each kernel's files are copied under versioned names, so the files the current
 # config.txt names are never the ones being written. config.txt is replaced last, by
-# one rename: a power cut before it leaves the previous kernel booting. The files of a
-# kernel no longer installed are removed after it.
+# one rename, and the volume is synced on both sides of that rename. The files it names
+# are then on the card before it is, and a power cut before the rename leaves the
+# previous kernel booting. The files of a kernel no longer installed are removed after
+# it. FAT has no journal, so a power cut during the rename itself can still damage
+# config.txt's directory entry.
 #
 # /etc/boot2deb/board.conf, generated from the device and the boot method, provides
 # the authored config.txt directives (FIRMWARE_CONFIG), the kernel's DTB (DTB_PATH,
@@ -52,8 +55,16 @@ if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ] && ! mountpoint -q "${fw}"; then
 	exit 5
 fi
 
+# A purge can come after linux-version is gone, and must not fail for it.
+if ! command -v linux-version >/dev/null && [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
+	echo "W: ${self}: linux-version is not installed; leaving ${fw} as it is"
+	exit 0
+fi
+# linux-version is the last command of each pipeline it is in, so that its failure stops
+# the hook.
 installed="$(linux-version list)"
-newest="$(printf '%s\n' "${installed}" | linux-version sort --reverse | head -n1)"
+sorted="$(printf '%s\n' "${installed}" | linux-version sort --reverse)"
+newest="$(printf '%s\n' "${sorted}" | head -n1)"
 if [ -z "${newest}" ]; then
 	echo "I: ${self}: no kernel is installed; leaving ${fw} as it is"
 	exit 0
@@ -69,6 +80,14 @@ dtb_base="${DTB_NAME%.dtb}"
 kernel="vmlinuz-${newest}"
 initrd="initrd.img-${newest}"
 dtb="${dtb_base}-${newest}.dtb"
+
+# Write everything on the volume to the card. The image build's staging directory is not
+# a volume, and the build syncs what it makes from it.
+sync_volume() {
+	if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ]; then
+		sync -f "${fw}"
+	fi
+}
 
 # Copy the contents of $1 to the volume as $2, written beside it and renamed over it,
 # and only when they differ: an unchanged kernel is not rewritten on every initramfs
@@ -108,7 +127,9 @@ mv "${fw}/cmdline.txt.new" "${fw}/cmdline.txt"
 	echo "initramfs ${initrd} followkernel"
 	echo "device_tree=${dtb}"
 } > "${fw}/config.txt.new"
+sync_volume
 mv "${fw}/config.txt.new" "${fw}/config.txt"
+sync_volume
 echo "I: ${self}: ${fw}/config.txt boots ${newest}"
 
 # The versioned files of kernels no longer installed.
