@@ -6,9 +6,10 @@
 # `[initramfs]` list in socs/rk3288.toml), so there an initramfs failure is a silent
 # white screen. This script runs from initramfs-tools' panic() -- i.e. exactly when the
 # boot has given up -- and writes the full story (cmdline, block devices, loaded
-# modules, blocked tasks, dmesg) to the root of every ext4 partition it can reach.
-# Pulling the medium afterwards and looking for BOOT2DEB-PANIC.txt replaces a serial
-# log.
+# modules, blocked tasks, dmesg) to the root of every ext4 partition of the disk the
+# board boots from. Pulling the medium afterwards and looking for BOOT2DEB-PANIC.txt
+# replaces a serial log. Other disks, and a board whose boot disk never appeared, get
+# no report.
 #
 # It then reboots after the kernel's panic timeout. initramfs-tools runs its panic
 # hooks only when the cmdline carries no `panic=` word -- with one, panic() reboots
@@ -16,10 +17,10 @@
 # `sysctl.kernel.panic=30` and the reboot happens here, which keeps the board's
 # contract that a failed boot returns to the firmware. If the file never appears AND the
 # machine still reboots ~30 s after the panic, the initramfs ran but could not reach
-# any storage; if the machine never reboots at all, the boot stalled before it gave
+# the boot disk; if the machine never reboots at all, the boot stalled before it gave
 # up.
 #
-# The initramfs carries klibc's utilities rather than busybox: there is no grep, tail
+# The initramfs has klibc's utilities rather than busybox: there is no grep, tail
 # or wc, so the filtering below is done with the shell's own `case` and arithmetic.
 PREREQ=""
 prereqs() { echo "$PREREQ"; }
@@ -85,17 +86,72 @@ while IFS= read -r line; do total=$((total + 1)); done < /tmp/bc-summary
     echo "================================================================"
 } > /dev/console 2>&1 || true
 
-# Append, never overwrite: one card can witness several failed boots (and the
-# eMMC's rootfs is a frequent landing spot), so each report must survive the
-# next one. The header above delimits entries.
+# $1 in lowercase, set in `lower`: the firmware and udev need not agree on the case of
+# a PARTUUID's hex digits.
+to_lower() {
+    lower=
+    rest=$1
+    while [ -n "$rest" ]; do
+        c=${rest%"${rest#?}"}
+        rest=${rest#?}
+        case $c in
+            A) c=a ;; B) c=b ;; C) c=c ;; D) c=d ;; E) c=e ;; F) c=f ;;
+        esac
+        lower=$lower$c
+    done
+}
+
+# The disk the board boots from, set in `disk` as a kernel name such as mmcblk1, or
+# empty. It is the disk with the partition whose PARTUUID the firmware put in kern_guid=,
+# the kernel it loaded, or else the one root= gives. `parts` is what the names of its
+# partitions start with.
+disk=
+parts=
+kern=
+root=
+for word in $(cat /proc/cmdline 2>/dev/null); do
+    case $word in
+        kern_guid=*) kern=${word#kern_guid=} ;;
+        root=PARTUUID=*) root=${word#root=PARTUUID=} ;;
+    esac
+done
+for want in "$kern" "$root"; do
+    [ -n "$want" ] && [ -z "$disk" ] || continue
+    to_lower "$want"
+    want=$lower
+    for link in /dev/disk/by-partuuid/*; do
+        to_lower "${link##*/}"
+        [ "$lower" = "$want" ] || continue
+        part=$(readlink "$link") || continue
+        part=${part##*/}
+        case $part in
+            mmcblk*p*) disk=${part%p*} parts=${part%p*}p ;;
+            sd*) disk=${part%%[0-9]*} parts=${part%%[0-9]*} ;;
+        esac
+    done
+done
+
+# One disk can witness several failed boots, so earlier reports are kept, and their
+# number is limited: a board that reboots into the same failure all night must not fill
+# its root filesystem. The newest
+# report is BOOT2DEB-PANIC.txt, and BOOT2DEB-PANIC.1.txt to .4.txt are the ones before
+# it. The kernel's log buffer limits the size of each.
 mkdir -p /tmp/bc-mnt
-for dev in /dev/mmcblk*p* /dev/sd*[0-9]; do
-    [ -b "$dev" ] || continue
-    if mount -t ext4 -o rw "$dev" /tmp/bc-mnt 2>/dev/null; then
-        cat "$report" >> /tmp/bc-mnt/BOOT2DEB-PANIC.txt 2>/dev/null
+if [ -z "$disk" ]; then
+    echo "boot2deb: the boot disk was not found; no panic report written" > /dev/console 2>&1 || true
+fi
+for node in /dev/"$parts"[0-9]*; do
+    [ -n "$disk" ] && [ -e "$node" ] || continue
+    if mount -t ext4 -o rw "$node" /tmp/bc-mnt 2>/dev/null; then
+        at=/tmp/bc-mnt/BOOT2DEB-PANIC
+        for n in 3 2 1; do
+            [ ! -e "$at.$n.txt" ] || mv "$at.$n.txt" "$at.$((n + 1)).txt" 2>/dev/null
+        done
+        [ ! -e "$at.txt" ] || mv "$at.txt" "$at.1.txt" 2>/dev/null
+        cat "$report" > "$at.txt" 2>/dev/null
         sync
         umount /tmp/bc-mnt 2>/dev/null
-        echo "boot2deb: panic report appended to $dev" > /dev/console 2>&1 || true
+        echo "boot2deb: panic report written to $node" > /dev/console 2>&1 || true
     fi
 done
 
