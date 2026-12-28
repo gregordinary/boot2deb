@@ -55,11 +55,11 @@ This command takes no flags of its own.
 
 ## support-matrix
 
-Print the support matrix: each shipped recipe's support claim joined to the exact pins its lock records
+Print the support matrix: each shipped recipe's support claim joined to the exact pins its lock records. Each lock is checked against its recipe as `build` checks it. One that does not match leaves the recipe out and is an error
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--markdown` |  | Emit the `docs/src/reference/support-matrix.md` page verbatim, for regenerating it after a claim changes or a lock is re-pinned |
+| `--markdown` |  | Emit the `docs/src/reference/support-matrix.md` page verbatim, for regenerating it after a claim changes or a lock is re-pinned. Emits nothing when a lock does not match its recipe |
 
 
 ## cli-reference
@@ -127,7 +127,7 @@ Resolve a device or recipe to a complete build (no build work)
 | `--suite` | `<SUITE>` | Debian suite the image is built for (e.g. `forky`, `trixie`). Default: the recipe/device `default_suite`. Re-pinning it for a build is `update`'s job — here it resolves a different build point |
 | `--layout` | `<LAYOUT>` | Image packaging: `combined` (one whole-disk image) or `split` (a bootloader-only image plus a separate rootfs image, for a two-medium install). Default: the recipe/device `default_layout` |
 | `--loader` | `<LOADER>` | What finds the kernel on the image and starts it: `extlinux` (u-boot reads `/boot/extlinux/extlinux.conf`) or `efi` (the firmware starts GRUB from an EFI system partition). Default: the recipe's `loader`, else the boot method's `default_loader`. Must be one of the boot method's `loaders` |
-| `--boot-method` | `<BOOT_METHOD>` | How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap) or `depthcharge` (a signed ChromeOS kernel partition). Default: the device's own. Must be one of the device's `supported_boot_methods` |
+| `--boot-method` | `<BOOT_METHOD>` | How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap), `depthcharge` (a signed ChromeOS kernel partition) or `rpi-firmware` (the Raspberry Pi firmware loads u-boot from a FAT partition). Default: the device's own. Must be one of the device's `supported_boot_methods` |
 | `--board` | `<BOARD>` | Depthcharge board profile (e.g. `speedy-libreboot`). A profile describes the *firmware* a unit runs, not the board model, so a unit with replacement firmware can take a different one. Must be in the device's `supported_boards`. An error under a boot method with no board profile |
 | `--feature` | `<FEATURES>`, repeatable | Rootfs feature add-in, repeatable (`--feature media-accel-rockchip`). When any is given, replaces the recipe's feature list |
 | `--image-size` | `<IMAGE_SIZE>` | Total image size (e.g. `4G`). Default: the recipe/device `image_size`. The rootfs grows to fill its medium on first boot, so this bounds the *artifact*, not the installed system |
@@ -157,7 +157,7 @@ Preflight the host: arch/OS facts, and whether every tool a build needs is prese
 | `--suite` | `<SUITE>` | Debian suite the image is built for (e.g. `forky`, `trixie`). Default: the recipe/device `default_suite`. Re-pinning it for a build is `update`'s job — here it resolves a different build point |
 | `--layout` | `<LAYOUT>` | Image packaging: `combined` (one whole-disk image) or `split` (a bootloader-only image plus a separate rootfs image, for a two-medium install). Default: the recipe/device `default_layout` |
 | `--loader` | `<LOADER>` | What finds the kernel on the image and starts it: `extlinux` (u-boot reads `/boot/extlinux/extlinux.conf`) or `efi` (the firmware starts GRUB from an EFI system partition). Default: the recipe's `loader`, else the boot method's `default_loader`. Must be one of the boot method's `loaders` |
-| `--boot-method` | `<BOOT_METHOD>` | How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap) or `depthcharge` (a signed ChromeOS kernel partition). Default: the device's own. Must be one of the device's `supported_boot_methods` |
+| `--boot-method` | `<BOOT_METHOD>` | How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap), `depthcharge` (a signed ChromeOS kernel partition) or `rpi-firmware` (the Raspberry Pi firmware loads u-boot from a FAT partition). Default: the device's own. Must be one of the device's `supported_boot_methods` |
 | `--board` | `<BOARD>` | Depthcharge board profile (e.g. `speedy-libreboot`). A profile describes the *firmware* a unit runs, not the board model, so a unit with replacement firmware can take a different one. Must be in the device's `supported_boards`. An error under a boot method with no board profile |
 | `--feature` | `<FEATURES>`, repeatable | Rootfs feature add-in, repeatable (`--feature media-accel-rockchip`). When any is given, replaces the recipe's feature list |
 | `--image-size` | `<IMAGE_SIZE>` | Total image size (e.g. `4G`). Default: the recipe/device `image_size`. The rootfs grows to fill its medium on first boot, so this bounds the *artifact*, not the installed system |
@@ -322,7 +322,7 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
-| `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere |
+| `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere, and with `--stage image`: any other stage selection is refused |
 | `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
 | `--compress` | `xz` \| `gz` \| `none`, repeatable (default `xz`) | Containers to compress the finished image(s) into, comma-separated and in preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image u-boot will write to a disk itself: `gzwrite` reads gzip only, never xz. `--compress xz,gz` emits both, and the first in the list is what the `next:` hint points at |
 | `--keep-raw` |  | Keep the raw `.img` after compressing it (default: delete it once every requested container is written, since it is derivable and the largest artifact). Has no effect under `--compress none`, where the raw image is the only output anyway |
@@ -342,7 +342,7 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 
 ## reproduce
 
-Rebuild an image from the plan document a previous build published, then judge every output against that build's record. The lock pins the sources, and the plan pins the package versions the archive served, which the lock cannot. The rootfs installs the plan's exact set by the digests it records, reading neither a release nor a package index. The rebuild writes to its own directory (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches off, and exits non-zero when any recorded output differs or is missing. Takes every `build` flag
+Rebuild an image from the plan document a previous build published, then judge every output against that build's record. The lock pins the sources, and the plan pins the package versions the archive served, which the lock cannot. The rootfs installs the plan's exact set by the digests it records, reading neither a release nor a package index. The rebuild writes to its own directory (`WORK_DIR/artifacts/reproduce` unless `--out-dir` gives one) with both caches off. Exits zero only when every recorded output is identical. One that differs, is missing or could not be compared is an error, and so is a build that recorded none
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -369,7 +369,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 | `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
-| `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere |
+| `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere, and with `--stage image`: any other stage selection is refused |
 | `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
 | `--compress` | `xz` \| `gz` \| `none`, repeatable (default `xz`) | Containers to compress the finished image(s) into, comma-separated and in preference order — `xz` (default), `gz`, or `none`. Use `gz` for an image u-boot will write to a disk itself: `gzwrite` reads gzip only, never xz. `--compress xz,gz` emits both, and the first in the list is what the `next:` hint points at |
 | `--keep-raw` |  | Keep the raw `.img` after compressing it (default: delete it once every requested container is written, since it is derivable and the largest artifact). Has no effect under `--compress none`, where the raw image is the only output anyway |
@@ -389,7 +389,7 @@ Rebuild an image from the plan document a previous build published, then judge e
 
 ## diff
 
-Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed, and a section only one side can answer is reported unavailable rather than as a change. Offline — reads documents the build already wrote
+Compare two build points on the packages, the kernel pin and its requested config, and the patch series and the patch files behind them. It also compares every other source pin, the rkbin blobs, the GPU firmware, the rootfs inputs and what built each side. Two images compare file by file. Each side is a recipe name, a `.lock`, or a `.provenance.toml`. Mixing is allowed. A section or a value that only one side records is reported as not compared, never as a change
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -398,7 +398,7 @@ Compare two build points on the packages, the kernel pin and its requested confi
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable). Default: all of them |
+| `--section` | `packages` \| `kernel` \| `patches` \| `sources` \| `blobs` \| `gpu-firmware` \| `extra-debs` \| `rootfs` \| `builder` \| `files`, repeatable | Report only these sections (repeatable), in the text and in `--json`. Default: all of them |
 | `--patches-path` | `<PATCHES_PATH>` | `patches` checkout to resolve a moved patches commit into the files that changed. Default: the config root's sibling `../patches` |
 
 
@@ -457,7 +457,7 @@ List the build points a change affects: those whose build reads a file that diff
 
 ## why-rebuild
 
-Explain, per compile node, what the next `build` will actually redo. It says whether the cached source tree is reused or rebuilt (naming the pinned input that moved), and whether the durable artifact cache lets it skip the compile entirely. Offline: it reads the lock, the build stamps and the artifact store, and runs no build
+Explain, per compile node, what the next `build` will actually redo. It says whether the cached source tree is reused or rebuilt (naming the pinned input that moved), and whether the durable artifact cache lets it skip the compile entirely. A lock that is out of date is an error, as it is for `build`
 
 | argument | required | what it is |
 | --- | --- | --- |

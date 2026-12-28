@@ -168,7 +168,7 @@ pub(crate) fn run(
 }
 
 /// What one run wrote, for the caller that judges it against another build.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct RunOutputs {
     /// Every artifact this run emitted. Empty for an ordinary build that wrote no
     /// provenance manifest: hashing them is work only a replay has a reader for.

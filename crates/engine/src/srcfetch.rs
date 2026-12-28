@@ -133,7 +133,8 @@ pub fn ensure_tree(
 ///
 /// - Abort an interrupted `git am`.
 /// - Drop any applied patch commits.
-/// - Remove untracked leftovers.
+/// - Remove untracked leftovers. Files the project ignores are removed even where git
+///   calls the tree clean, because a build reads them.
 ///
 /// Unconditionally safe *because* the directory is commit-addressed. Its whole content
 /// is one immutable upstream commit that can be re-fetched. Nothing here is ever hand
@@ -142,9 +143,9 @@ pub fn ensure_tree(
 /// [`crate::patches::verify_tree`] refuses a dirty tree rather than reset it.
 ///
 /// Errors if the tree is still unclean afterwards, which means something outside
-/// git's control is in the directory. A directory with no `.git` of its own is refused
-/// before any of that: git would act on whichever repository encloses the cache. A stale cache entry must be reported rather than
-/// silently patched onto.
+/// git's control is in the directory. A stale cache entry must be reported rather than
+/// silently patched onto. A directory with no `.git` of its own is refused before any of
+/// that: git would act on whichever repository encloses the cache.
 pub fn restore_cache_tree(
     tree: &Path,
     commit: &str,
@@ -159,7 +160,7 @@ pub fn restore_cache_tree(
         });
     }
     if crate::git::is_clean(tree)? && crate::git::rev_parse_head(tree)? == commit {
-        return Ok(());
+        return crate::git::clean_untracked(tree);
     }
     step.log(format!(
         "{what}: cached checkout at {} was left unclean by an earlier run — restoring it",
@@ -276,11 +277,17 @@ mod tests {
         assert_eq!(git_in(tree.path(), &["status", "--porcelain"]), "");
         drop(tree);
 
+        // A file the tree ignores: git calls the checkout clean with it.
+        let ignored = cache.join(&commit).join("stale.o");
+        std::fs::write(cache.join(&commit).join(".git/info/exclude"), "*.o\n").unwrap();
+        std::fs::write(&ignored, "object").unwrap();
+
         // Remove the origin so a re-fetch would fail: a cache hit must not touch it.
         std::fs::remove_dir_all(&origin).unwrap();
         let step2 = Step::start(&sink, "test");
         let again = ensure_tree("unused://url", &tag, &commit, "kernel", &cache, &step2).unwrap();
         assert_eq!(again.path(), cache.join(&commit));
+        assert!(!ignored.exists());
     }
 
     #[test]
