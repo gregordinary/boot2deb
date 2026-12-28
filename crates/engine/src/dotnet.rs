@@ -20,6 +20,7 @@ use crate::event::Step;
 use boot2deb_core::model::{dotnet_sdk_url, DotnetSdk};
 use boot2deb_core::nuget::{NugetManifest, NugetPackage};
 use sha2::{Digest, Sha512};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -51,8 +52,8 @@ pub fn sha512_hex(bytes: &[u8]) -> String {
 
 /// A content-addressed store of files under one directory, each named
 /// `<sha512>.<extension>` and written only after its bytes hash to that name. A hit is
-/// therefore trusted as the pinned bytes. Two pins naming identical bytes share an
-/// entry.
+/// hashed again before it is used, and an entry whose bytes do not match its name is
+/// fetched again. Two pins naming identical bytes share an entry.
 ///
 /// Durable: it lives under the config root's cache and outlives any one recipe's work
 /// directory, so a second build of the same pins fetches nothing.
@@ -79,7 +80,7 @@ impl Sha512Store {
     /// Store `bytes` after verifying they hash to `expected`, returning the stored
     /// path. A mismatch stores nothing and is [`EngineError::DotnetHashMismatch`]. The
     /// write is a temp beside the destination renamed into place, so an interrupted
-    /// put never leaves a truncated file at a trusted name.
+    /// put never leaves a truncated file at that name.
     fn put_bytes(
         &self,
         bytes: &[u8],
@@ -98,22 +99,24 @@ impl Sha512Store {
             });
         }
         let dest = self.path_for(expected, extension);
-        let tmp = self
-            .dir
-            .join(format!(".{expected}.{}.partial", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(|s| EngineError::io(&tmp, s))?;
-        std::fs::rename(&tmp, &dest).map_err(|s| {
-            let _ = std::fs::remove_file(&tmp);
-            EngineError::io(&dest, s)
-        })?;
+        crate::publish::write(&dest, bytes)?;
         Ok(dest)
     }
 
-    /// The stored file for the pin (`url`, `sha512`), fetching it on a miss.
-    fn fetch_pinned(&self, pin: &Pinned, step: &Step) -> Result<PathBuf, EngineError> {
+    /// The stored file for the pin (`url`, `sha512`), and whether it had to be fetched.
+    ///
+    /// The stored bytes are hashed on every call. A build runs beside this store as the
+    /// same user, so a file's name does not prove its contents.
+    fn fetch_pinned(&self, pin: &Pinned, step: &Step) -> Result<(PathBuf, bool), EngineError> {
         let path = self.path_for(pin.sha512, pin.extension);
         if path.is_file() {
-            return Ok(path);
+            if sha512_file(&path).is_ok_and(|actual| actual == pin.sha512) {
+                return Ok((path, false));
+            }
+            step.log(format!(
+                "{}: the cached file does not match its pin, so it is fetched again",
+                pin.what
+            ));
         }
         step.log(format!("fetching {} from {}", pin.what, pin.url));
         let bytes =
@@ -125,7 +128,70 @@ impl Sha512Store {
                 }
             })?;
         self.put_bytes(&bytes, pin.sha512, pin.extension, pin.what, pin.url)
+            .map(|stored| (stored, true))
     }
+}
+
+/// The lowercase-hex sha512 of the file at `path`, streamed.
+fn sha512_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf)? {
+            0 => break,
+            n => hasher.update(&buf[..n]),
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// A digest of the whole tree at `dir`: each entry's path, kind and permissions, a
+/// file's bytes, and a link's target.
+///
+/// What an unpacked SDK is checked against before a build runs it. Times are left out,
+/// since nothing reads them and unpacking does not promise them.
+fn tree_digest(dir: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut hasher = Sha512::new();
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let path = dir.join(&rel);
+        let meta = std::fs::symlink_metadata(&path)?;
+        field(rel.as_os_str().as_encoded_bytes());
+        if meta.is_symlink() {
+            field(b"link");
+            field(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+            continue;
+        }
+        field(&meta.permissions().mode().to_le_bytes());
+        if meta.is_dir() {
+            field(b"dir");
+            let mut names = std::fs::read_dir(&path)?
+                .map(|entry| entry.map(|e| rel.join(e.file_name())))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            pending.extend(names);
+        } else if meta.is_file() {
+            field(b"file");
+            field(sha512_file(&path)?.as_bytes());
+        } else {
+            field(b"other");
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// One pinned download: where it comes from, what it must hash to, and the bounds the
@@ -164,8 +230,10 @@ impl DotnetCache {
     /// `dotnet` executable.
     ///
     /// The unpacked directory is named for the tarball's digest. It is published by a
-    /// rename only once unpacking finished, so a directory at that name is always a
-    /// complete unpacking of the pinned bytes.
+    /// rename only once unpacking finished. A build runs with this directory writable, so
+    /// a digest of the whole tree is recorded beside it and checked on every call. A tree
+    /// that has changed is unpacked again from the tarball, so one app's build cannot
+    /// change the SDK that a later one runs.
     pub fn ensure_sdk(
         &self,
         app: &str,
@@ -182,11 +250,24 @@ impl DotnetCache {
         let dir = self
             .sdks
             .join(format!("{}-{host_arch}-{}", sdk.version, &sha512[..16]));
-        if dir.join("dotnet").is_file() {
-            return Ok(dir);
-        }
+        let record = dir.with_file_name(format!("{}.tree-sha512", file_name(&dir)));
         let what = format!(".NET SDK {}", sdk.version);
-        let tarball = self.downloads.fetch_pinned(
+        // Checking and replacing are one step: another run's unpacking must not be read
+        // half done, or taken for a changed tree.
+        let _lock = crate::lockfile::LockFile::exclusive(&self.sdks.join(".lock"), || {
+            step.log("waiting for another run to finish with the .NET SDK cache")
+        })?;
+        if dir.is_dir() {
+            let intact = std::fs::read_to_string(&record)
+                .is_ok_and(|recorded| tree_digest(&dir).is_ok_and(|now| now == recorded));
+            if intact {
+                return Ok(dir);
+            }
+            step.log(format!(
+                "{what}: the unpacked copy has changed since it was unpacked, so it is replaced"
+            ));
+        }
+        let (tarball, _) = self.downloads.fetch_pinned(
             &Pinned {
                 what: &what,
                 url: &url,
@@ -216,6 +297,11 @@ impl DotnetCache {
         crate::build::run(tar, "tar", &format!("unpack {what}"), step).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&staging);
         })?;
+        let digest = tree_digest(&staging).map_err(|s| EngineError::io(&staging, s))?;
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
+        }
+        crate::publish::write(&record, digest.as_bytes())?;
         std::fs::rename(&staging, &dir).map_err(|s| {
             let _ = std::fs::remove_dir_all(&staging);
             EngineError::io(&dir, s)
@@ -226,6 +312,9 @@ impl DotnetCache {
     /// Lay every package of `manifest` into `feed` as `<id>.<version>.nupkg`, fetching
     /// and verifying each one the store lacks. `feed` is emptied first, so it contains
     /// exactly the pinned set and a restore from it can resolve nothing else.
+    ///
+    /// Each file is a copy, never a link to the cached one. The feed is writable from
+    /// inside the build, and a write through a hard link would change the cache.
     pub fn materialize_feed(
         &self,
         manifest: &NugetManifest,
@@ -240,8 +329,7 @@ impl DotnetCache {
         for package in &manifest.packages {
             let what = format!("NuGet package {} {}", package.id, package.version);
             let url = package.url();
-            let had = self.downloads.path_for(&package.sha512, "nupkg").is_file();
-            let stored = self.downloads.fetch_pinned(
+            let (stored, was_fetched) = self.downloads.fetch_pinned(
                 &Pinned {
                     what: &what,
                     url: &url,
@@ -252,15 +340,9 @@ impl DotnetCache {
                 },
                 step,
             )?;
-            if !had {
-                fetched += 1;
-            }
+            fetched += usize::from(was_fetched);
             let dest = feed.join(package.file_name());
-            // A hard link where the cache and the feed share a filesystem, which they
-            // do under one config root; a copy where they do not.
-            if std::fs::hard_link(&stored, &dest).is_err() {
-                std::fs::copy(&stored, &dest).map_err(|s| EngineError::io(&dest, s))?;
-            }
+            std::fs::copy(&stored, &dest).map_err(|s| EngineError::io(&dest, s))?;
         }
         step.log(format!(
             "NuGet feed: {} package(s), {fetched} fetched, the rest from the cache",
@@ -448,8 +530,7 @@ mod tests {
         assert!(h.starts_with("ddaf35a193617aba"));
     }
 
-    /// A store writes only bytes that hash to the name they are stored under, so a
-    /// hit can be trusted without re-hashing it.
+    /// A store writes only bytes that hash to the name they are stored under.
     #[test]
     fn a_store_refuses_bytes_that_do_not_hash_to_the_pin() {
         let tmp = tempfile::tempdir().unwrap();
@@ -497,6 +578,115 @@ mod tests {
             read_packages_folder(tmp.path(), "linux-arm64", "t"),
             Err(EngineError::NugetPackagesUnreadable { .. })
         ));
+    }
+
+    /// A cache with one SDK tarball already downloaded, and the pin for it. The tarball
+    /// contains a `dotnet` that prints `real`.
+    fn cache_with_sdk(root: &Path) -> (DotnetCache, DotnetSdk) {
+        let src = root.join("sdk-src");
+        std::fs::create_dir_all(src.join("shared")).unwrap();
+        std::fs::write(src.join("dotnet"), b"real").unwrap();
+        std::fs::write(src.join("shared/lib.dll"), b"lib").unwrap();
+        let tarball = root.join("sdk.tar.gz");
+        let done = Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(done.success());
+        let bytes = std::fs::read(&tarball).unwrap();
+        let sha512 = sha512_hex(&bytes);
+        let cache = DotnetCache::open(&root.join("cache")).unwrap();
+        cache
+            .downloads
+            .put_bytes(&bytes, &sha512, "tar.gz", "sdk", "https://x/sdk")
+            .unwrap();
+        let sdk = DotnetSdk {
+            version: "10.0.401".into(),
+            sha512: [("amd64".to_string(), sha512)].into_iter().collect(),
+        };
+        (cache, sdk)
+    }
+
+    /// An app's build can write to the SDK it runs. The next use of the cache unpacks
+    /// the pinned bytes again, whether a file was changed or one was added.
+    #[test]
+    fn an_sdk_that_a_build_changed_is_unpacked_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cache, sdk) = cache_with_sdk(tmp.path());
+        let step = Step::start(&quiet, "test");
+        let get = || cache.ensure_sdk("app", &sdk, "amd64", &step).unwrap();
+        let dir = get();
+        assert_eq!(std::fs::read(dir.join("shared/lib.dll")).unwrap(), b"lib");
+
+        // An untouched SDK is reused as it is.
+        let inode = |p: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+        let before = inode(&dir.join("dotnet"));
+        assert_eq!(inode(&get().join("dotnet")), before);
+
+        std::fs::write(dir.join("shared/lib.dll"), b"bad").unwrap();
+        get();
+        assert_eq!(std::fs::read(dir.join("shared/lib.dll")).unwrap(), b"lib");
+        std::fs::write(dir.join("shared/added.dll"), b"bad").unwrap();
+        get();
+        assert!(!dir.join("shared/added.dll").exists());
+    }
+
+    /// A cached download that no longer hashes to its name is not used. The refetch
+    /// here goes nowhere, which shows that the damaged file was refused.
+    #[test]
+    fn a_damaged_cached_download_is_not_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Sha512Store::open(tmp.path()).unwrap();
+        let sha512 = sha512_hex(b"pinned");
+        let path = store
+            .put_bytes(b"pinned", &sha512, "nupkg", "pkg", "https://x/p.nupkg")
+            .unwrap();
+        let step = Step::start(&quiet, "test");
+        let fetch = || {
+            store.fetch_pinned(
+                &Pinned {
+                    what: "pkg",
+                    url: "not-a-url",
+                    sha512: &sha512,
+                    extension: "nupkg",
+                    max_bytes: 16,
+                    timeout: Duration::from_secs(1),
+                },
+                &step,
+            )
+        };
+        assert_eq!(fetch().unwrap(), (path.clone(), false));
+        std::fs::write(&path, b"planted").unwrap();
+        assert!(matches!(fetch(), Err(EngineError::DotnetFetch { .. })));
+    }
+
+    /// A write to a package in the feed stays in the feed.
+    #[test]
+    fn the_feed_is_a_copy_of_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = DotnetCache::open(&tmp.path().join("cache")).unwrap();
+        let sha512 = sha512_hex(b"package");
+        let stored = cache
+            .downloads
+            .put_bytes(b"package", &sha512, "nupkg", "pkg", "https://x/p.nupkg")
+            .unwrap();
+        let package = NugetPackage {
+            id: "a".into(),
+            version: "1.0.0".into(),
+            sha512,
+        };
+        let in_feed = tmp.path().join("feed").join(package.file_name());
+        let manifest = NugetManifest::new("linux-arm64", vec![package], "t").unwrap();
+        let step = Step::start(&quiet, "test");
+        cache
+            .materialize_feed(&manifest, &tmp.path().join("feed"), &step)
+            .unwrap();
+        std::fs::write(&in_feed, b"changed").unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), b"package");
     }
 
     /// A host with no pinned tarball is told which table entry to add rather than
