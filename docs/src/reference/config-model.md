@@ -225,6 +225,7 @@ Several layers can name series:
 
 There is no flag to choose a kernel's series, because a series is written for a particular
 kernel version. The kernel's own series apply first, then the device's, then each feature's.
+A series that more than one of them lists applies once, in the first of those places.
 
 A kernel that needs no patches sets `patch_series = "none"`. Its build does not read the
 `patches` repository, and its lock has no `[patches]` table.
@@ -287,6 +288,9 @@ fields, and a field from another method is an error.
 | `rpi-firmware` | Raspberry Pi | Raspberry Pi's GPU firmware, on the disk image |
 
 A device only sets the fields that its boot method uses.
+
+Each file lists the SoCs that can start that way in `supported_socs`. A device whose SoC is not
+in the list is an error, and `new-device` offers only the boot methods that list the SoC.
 
 ### rockchip-rkbin
 
@@ -359,7 +363,7 @@ The profile describes the firmware a unit runs, not the model. An ASUS C201 has 
 its original firmware and another with libreboot. The device sets a default and the profiles it
 supports, and a recipe selects one with `board`. An image for the original firmware also boots
 on libreboot, but not the other way around, so the original is the default. Only
-libreboot has been tested.
+libreboot has been tested. Setting `board` on a device with another boot method is an error.
 
 A profile with a higher limit needs larger kernel partitions. A device sets both together, as in
 `devices/asus-c201-libreboot.toml`:
@@ -409,7 +413,8 @@ the boot method specifies, and the lock records it in `[uboot_patches]`.
 
 A device with no `supported_uboot_series`, such as the Radxa ZERO 3E, uses u-boot without
 patches. On a device that has some, `uboot_series = "none"` does the same. A device that lists
-series but no default is an error, unless the recipe selects one.
+series but no default is an error, unless the recipe selects one. So is `uboot_series` on a board
+whose boot method does not compile u-boot.
 
 ### Bootloader-only recipes
 
@@ -645,9 +650,9 @@ device_dts  = [
 Tables merge key by key. Any other value in the variant replaces the parent's, including a whole
 list. The example lists the parent's `device_dts` file again for that reason.
 
-Six lists add to the parent's and do not replace it: `caveats`, `expect`, `packages`, `exclude`,
-`nonfree_firmware_packages` and `initramfs.modules`. They describe the hardware or what it needs,
-and the variant has the same hardware.
+Seven lists add to the parent's and do not replace it: `caveats`, `expect`, `packages`,
+`exclude`, `nonfree_firmware_packages`, `groups` and `initramfs.modules`. They describe the
+hardware or what it needs, and the variant has the same hardware.
 
 The variant also gets the parent's `overlay/` files, and can replace any of them with a file at
 the same path. A parent can extend another device.
@@ -879,6 +884,11 @@ error. boot2deb never changes one to make it valid, because the result might not
 | `apt_sources.name`, `signed_by` | A plain file name: letters, digits, `.`, `_` and `-` |
 | `apt_sources.uri`, `suite`, `components` | Not empty, with no spaces or square brackets. The URI is `http` or `https` |
 | `depthcharge.board` | A plain name |
+| `kernel_dtb`, `uboot_fdtfile` | A relative path that ends in `.dtb`, with no `..`. It can use letters, digits and `/ . - _ + ,` |
+| `rkbin.atf`, `rkbin.tpl`, `rkbin.bl32` | A plain file name |
+| `userspace.name` | Lowercase letters, digits, `-` and `_`. Each one in a SoC layer is different |
+| `data_volumes.mount` | An absolute path outside the system's directories. See [Choosing the mount point](../data-volumes.md#choosing-the-mount-point) |
+| `caveats` | One line of text per entry |
 | `initramfs.modules` | Module names, with no path and no `.ko` |
 | `groups` | Group names that Debian accepts, up to 32 characters |
 | `ssh_authorized_keys` | One valid public key per entry. See [Accepted keys](../access.md#accepted-keys) |
@@ -889,12 +899,16 @@ error. boot2deb never changes one to make it valid, because the result might not
 A device's file name is also its default hostname, which is why it follows the same rule. Set
 `hostname` to use a different one.
 
-If two features add an apt source with the same name, the settings have to be identical.
+If two features add an apt source with the same name, the settings have to be identical. So do the
+`links` of two `[[ffmpeg_libs]]` entries with the same `flag`.
 
 ## Recipes and locks
 
 A **recipe**, `recipes/<device>/<name>.toml`, contains a device and the choices for one build. You
 refer to it without the extension, as in `turing-rk1/media-accel-forky`.
+
+The files a build writes use that name with a `-` in place of the `/`. Two recipes that would
+give the same file name, such as `my-board/lite-forky` and `my-board-lite/forky`, are an error.
 
 Its **lock**, `recipes/<device>/<name>.lock`, records the exact version of everything that the
 build compiles or packs. Two commands use it:
@@ -994,6 +1008,8 @@ layer that they are true of:
 | Device | "There is no SD-card slot: it is depopulated on this box." |
 | Feature | "AVS2 and AVS3 decode on the CPU." |
 | Recipe, in `[support]` | "The internal BCM4354 Wi-Fi and Bluetooth do not work." |
+
+Write each caveat as one line of text. One with a line break in it is an error.
 
 A build shows all of the ones that apply to it, and so do `resolve` and the
 [support matrix](support-matrix.md). Each says which layer it came from. That tells a reader

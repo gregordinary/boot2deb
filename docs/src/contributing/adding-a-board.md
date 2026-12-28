@@ -101,6 +101,10 @@ depends on the method:
   kernel from a FAT volume, and the file contains that volume's size and the `config.txt`
   lines.
 
+Every method also has `supported_socs`, the list of SoCs that can start that way. A new SoC has
+to be added to the list of each method its boards use. Otherwise `resolve` refuses the board,
+and `new-device` doesn't offer the method.
+
 If you use a field from another method, the file doesn't parse.
 
 A method's own boot files go in `boot-methods/<method>/overlay/`. The hooks that keep each

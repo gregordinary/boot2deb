@@ -229,9 +229,9 @@ tpl = "<the rkbin DDR file for your memory>"
 Your device gets the other one's keys and its `overlay/` files, including its driver settings
 and systemd units. To replace one of those files, put your own copy at the same path.
 
-Most lists replace the inherited one, so include the entries you want to keep. Six lists add
-to it instead: `caveats`, `expect`, `nonfree_firmware_packages`, `packages`, `exclude` and
-`initramfs.modules`. See
+Most lists replace the inherited one, so include the entries you want to keep. Seven lists
+add to it instead: `caveats`, `expect`, `nonfree_firmware_packages`, `packages`, `exclude`,
+`groups` and `initramfs.modules`. See
 [Variant boards](../reference/config-model.md#variant-boards).
 
 Only write a device when the difference is in the hardware. If you only need packages, kernel

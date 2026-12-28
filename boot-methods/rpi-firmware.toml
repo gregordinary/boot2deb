@@ -15,6 +15,9 @@
 # rootfs.
 description = "Raspberry Pi: GPU firmware boot from a FAT volume"
 
+# The SoCs whose boot ROM starts the GPU firmware this method uses.
+supported_socs = ["bcm2835"]
+
 # The boot volume starts at 4 MiB, the alignment SD cards erase in.
 partition_offset = "4MiB"
 

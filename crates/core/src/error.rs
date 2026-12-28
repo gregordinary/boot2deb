@@ -86,8 +86,8 @@ pub enum ConfigError {
         found: &'static str,
     },
 
-    /// A device layer's value for one of the accumulating array keys — `caveats`,
-    /// `expect`, `nonfree_firmware_packages`, `packages`, `exclude` — is present but is
+    /// A device layer's value for one of the accumulating array keys (listed at
+    /// [`DeviceLayer::extends`](crate::model::DeviceLayer::extends)) is present but is
     /// not an array.
     ///
     /// Caught while walking the `extends` chain rather than at deserialization, so the
@@ -102,6 +102,22 @@ pub enum ConfigError {
         field: &'static str,
         /// The TOML type that was found instead.
         found: &'static str,
+    },
+
+    /// Two recipes of the tree give their artifacts the same names, because the names
+    /// flatten the `/` of a recipe reference to `-`. One would publish over the other in a
+    /// shared output directory.
+    #[error(
+        "recipe '{recipe}' and recipe '{other}' both name their artifacts '{stem}' — rename \
+         one of them"
+    )]
+    ArtifactNameCollision {
+        /// The recipe being resolved.
+        recipe: String,
+        /// The other recipe.
+        other: String,
+        /// The artifact name both produce.
+        stem: String,
     },
 
     /// A recipe reference (a CLI argument or config cross-reference) is not a valid
@@ -290,19 +306,21 @@ pub enum ConfigError {
         device: String,
     },
 
-    /// A BL31 provider was selected on a boot method that builds no u-boot and so packs
-    /// no BL31. The selection is a recipe's `bl31`, a `--bl31`, or the device's own
-    /// `default_bl31`. Rejected rather than ignored, since nothing would act on it.
+    /// A BL31 provider or a u-boot patch series was selected on a boot method that builds
+    /// no u-boot. Such a method packs no BL31 and patches nothing. The selection is a recipe key,
+    /// its flag, or the device's own default. Rejected rather than ignored, since nothing
+    /// would act on it.
     #[error(
         "device '{device}' boots via '{boot_method}', which builds no u-boot and packs no \
          BL31 — drop the `{what}` selection"
     )]
-    Bl31WithoutBootloader {
+    SelectionWithoutBootloader {
         /// The device being resolved.
         device: String,
         /// The boot method that builds no bootloader.
         boot_method: String,
-        /// Which selection asked for a provider (`bl31`, `default_bl31`).
+        /// Which selection it is (`bl31`, `uboot_series`, `default_bl31`,
+        /// `default_uboot_series`).
         what: &'static str,
     },
 
@@ -316,10 +334,10 @@ pub enum ConfigError {
         why: String,
     },
 
-    /// A lock's tables contradict each other about the BL31 it pins. A
-    /// `rockchip-rkbin` lock pins exactly one BL31: `[blobs].atf` for the rkbin
-    /// provider or a `[tfa]` table for TF-A. A lock with no `[blobs]` builds no u-boot
-    /// and pins neither.
+    /// A lock's tables contradict each other about the boot firmware it pins. A
+    /// `rockchip-rkbin` lock has both `[uboot]` and `[blobs]` and pins exactly one BL31:
+    /// `[blobs].atf` for the rkbin provider or a `[tfa]` table for TF-A. Any other lock
+    /// builds no u-boot and has none of them.
     #[error("lock {path} is inconsistent: {why}")]
     LockShape {
         /// The lock file.
@@ -349,6 +367,23 @@ pub enum ConfigError {
         /// The requested boot method.
         boot_method: String,
         /// Comma-separated boot methods the device supports.
+        supported: String,
+    },
+
+    /// The boot method does not list the device's SoC in `supported_socs`. The part
+    /// cannot start that way, whatever the device's own `supported_boot_methods` says.
+    #[error(
+        "device '{device}': boot method '{boot_method}' does not support soc '{soc}' \
+         (supported: {supported})"
+    )]
+    BootMethodSocMismatch {
+        /// The device being resolved.
+        device: String,
+        /// The boot method.
+        boot_method: String,
+        /// The device's SoC.
+        soc: String,
+        /// Comma-separated SoCs the boot method supports.
         supported: String,
     },
 
@@ -401,6 +436,22 @@ pub enum ConfigError {
         board: String,
         /// Comma-separated profiles the device does support.
         supported: String,
+    },
+
+    /// A board profile was selected under a boot method that has none. The selection is a
+    /// recipe's `board` or a `--board`. Rejected rather than ignored, since nothing would
+    /// act on it.
+    #[error(
+        "device '{device}' boots via '{boot_method}', which has no board profile — drop the \
+         `board` selection ('{board}')"
+    )]
+    BoardWithoutProfiles {
+        /// The device being resolved.
+        device: String,
+        /// The resolved boot method.
+        boot_method: String,
+        /// The selected profile.
+        board: String,
     },
 
     /// The derived rootfs offset (`kpart_offset + slots × kpart_size`) overflows
@@ -801,9 +852,10 @@ pub enum ConfigError {
         supported: String,
     },
 
-    /// A recipe's `[[data_volumes]]` mount path is unusable — not absolute, root
-    /// itself, trailing-slashed, or declared twice.
-    #[error("data volume mount '{mount}' {why}")]
+    /// A recipe's `[[data_volumes]]` mount path is unusable. It is not a normalized
+    /// absolute path, or has a character `/etc/fstab` would not read as itself. Or it is
+    /// root or a system directory, or is declared twice.
+    #[error("data volume mount {mount:?} {why}")]
     DataVolumeMount {
         /// The offending mount path.
         mount: String,
@@ -824,7 +876,7 @@ pub enum ConfigError {
 
     /// A recipe's `[[data_volumes]]` `match` gives something that cannot identify
     /// a disk.
-    #[error("data volume match '{value}' {why}")]
+    #[error("data volume match {value:?} {why}")]
     DataVolumeMatch {
         /// The offending match value.
         value: String,
@@ -990,20 +1042,13 @@ pub enum ConfigError {
     /// A configured value cannot be passed to the file, line, or command line it has
     /// to reach. Resolution refuses it rather than emitting an image built around it.
     ///
-    /// **One variant for eight axes**, because they are one failure: a value the config
-    /// authored is not a value its destination can hold. The eight are:
-    ///
-    /// - Locale
-    /// - Timezone
-    /// - NTP server
-    /// - Keymap field
-    /// - Hostname
-    /// - Suite
-    /// - Kernel cmdline
-    /// - Depthcharge board profile
+    /// **One variant for every such axis**, because they are one failure: a value the
+    /// config authored is not a value its destination can hold. Among them are the
+    /// locale, the hostname, the suite, the kernel cmdline, a DTB path and a userspace
+    /// tree's name.
     ///
     /// The message says which axis and why. Its `what` field contains the axis as data,
-    /// so a test asserting `what == "hostname"` pins more than a variant name did.
+    /// so a test can assert `what == "hostname"`.
     ///
     /// The value is rendered with `{:?}`, not quoted by hand. Several of these are
     /// rejected *for* containing a newline or a quote. Printing one raw would put the
@@ -1015,8 +1060,8 @@ pub enum ConfigError {
     /// is collapsed here is what contained nothing the message did not already say.
     #[error("invalid {what} {value:?}: {why}")]
     InvalidField {
-        /// The axis, as the message shows it: `locale`, `timezone`, `NTP server`,
-        /// `hostname`, `suite`, `kernel cmdline`, `board profile`, or `keymap <field>`.
+        /// The axis, as the message shows it: a config key (`kernel_dtb`) or a plain
+        /// name for the value (`NTP server`, `keymap layout`).
         what: &'static str,
         /// The offending value.
         value: String,
@@ -1211,6 +1256,20 @@ pub enum ConfigError {
     ConflictingApp {
         /// The app both features name.
         app: String,
+        /// The feature whose declaration disagrees with the one already merged.
+        feature: String,
+    },
+
+    /// Two selected features declare one FFmpeg `./configure` flag with different `links`.
+    /// Keeping either list would leave out a package the other feature needs in the build
+    /// root.
+    #[error(
+        "feature '{feature}' declares ffmpeg lib '{flag}' with different `links` from an \
+         earlier feature"
+    )]
+    ConflictingFfmpegLib {
+        /// The `./configure` flag both features declare.
+        flag: String,
         /// The feature whose declaration disagrees with the one already merged.
         feature: String,
     },

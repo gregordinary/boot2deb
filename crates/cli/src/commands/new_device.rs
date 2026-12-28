@@ -13,7 +13,7 @@ use crate::fsutil::write_scaffold_file;
 use crate::prompt::{ask_choice, ask_features, ask_value};
 use boot2deb_core::model::{BootMethod, KernelDef, Layout, Overrides, Soc};
 use boot2deb_core::scaffold::DeviceScaffold;
-use boot2deb_core::{resolve_device, ConfigRoot};
+use boot2deb_core::{resolve_device, ConfigError, ConfigRoot};
 
 /// Run `new-device <name>`.
 pub(crate) fn run(
@@ -77,10 +77,21 @@ pub(crate) fn run(
     let soc_layer = root.soc(soc)?;
     let arch = soc_layer.arch;
 
+    // Boot methods that serve this SoC (their `supported_socs` lists it). The first is
+    // the default, so an unfiltered list would give a board a method its silicon cannot
+    // boot from.
+    let boot_methods = boot_methods_for(root, soc)?;
+    if boot_methods.is_empty() {
+        return Err(format!(
+            "no boot method supports soc '{soc}' — add it to a layer's supported_socs under \
+             boot-methods/ first"
+        )
+        .into());
+    }
     let boot_method = ask_choice(
         "boot method",
         args.boot_method.as_deref(),
-        BootMethod::all(),
+        &boot_methods,
         interactive,
         |b: &BootMethod| b.as_str().to_string(),
         |s| s.parse(),
@@ -120,6 +131,8 @@ pub(crate) fn run(
         |s| s.parse(),
     )?;
     let suite = ask_value("suite", args.suite, "forky", interactive);
+    // The suite is the recipe's file stem, so it is checked before it becomes a path.
+    boot2deb_core::distro::check_suite(&suite)?;
     let hostname = ask_value("hostname", args.hostname, name, interactive);
     let image_size = ask_value("image size", args.image_size, "2G", interactive);
     let description = ask_value(
@@ -236,6 +249,22 @@ pub(crate) fn run(
         )
     );
     Ok(())
+}
+
+/// The boot methods in `root` whose layer lists `soc`, in [`BootMethod::all`] order.
+///
+/// A method with no layer file here is left out. A layer that does not load is an error
+/// that gives the file, since leaving it out would hide the fault behind a shorter list.
+fn boot_methods_for(root: &ConfigRoot, soc: Soc) -> Result<Vec<BootMethod>, ConfigError> {
+    let mut methods = Vec::new();
+    for bm in BootMethod::all() {
+        match root.boot_method(*bm) {
+            Ok(layer) if layer.supported_socs().contains(&soc) => methods.push(*bm),
+            Ok(_) | Err(ConfigError::NotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(methods)
 }
 
 /// The closing handoff: the ordered commands that take the scaffold to an image.
@@ -398,6 +427,61 @@ mod tests {
             .expect("the generated recipe builds an image");
         assert_eq!(image.features, vec!["media-accel-rockchip"]);
         assert!(!image.userspace.is_empty());
+    }
+
+    /// The default boot method is one the SoC boots with, and the device it writes
+    /// resolves with no edit.
+    #[test]
+    fn new_device_defaults_to_a_boot_method_the_soc_supports() {
+        for (soc, want) in [
+            ("rk3588", BootMethod::RockchipRkbin),
+            ("rk3288", BootMethod::Depthcharge),
+            ("bcm2835", BootMethod::RpiFirmware),
+        ] {
+            let overlay = tempfile::tempdir().unwrap();
+            let root = ConfigRoot::with_overlays(repo_root_path(), [overlay.path().to_path_buf()])
+                .unwrap();
+            let args = NewDeviceArgs {
+                soc: Some(soc.into()),
+                ..new_device_args()
+            };
+            run(&root, "test-board", args).unwrap();
+            let build = resolve_device(&root, "test-board", &Overrides::default())
+                .unwrap_or_else(|e| panic!("{soc}: {e}"));
+            assert_eq!(build.boot_method, want, "{soc}");
+        }
+    }
+
+    #[test]
+    fn new_device_refuses_a_boot_method_the_soc_cannot_use() {
+        let overlay = tempfile::tempdir().unwrap();
+        let root =
+            ConfigRoot::with_overlays(repo_root_path(), [overlay.path().to_path_buf()]).unwrap();
+        let args = NewDeviceArgs {
+            soc: Some("bcm2835".into()),
+            boot_method: Some("rockchip-rkbin".into()),
+            ..new_device_args()
+        };
+        let err = run(&root, "test-board", args).unwrap_err().to_string();
+        assert!(err.contains("choose one of: rpi-firmware"), "{err}");
+        assert!(!overlay.path().join("devices").exists());
+    }
+
+    /// The suite becomes the recipe's file name, so one that is a path is refused
+    /// before either file is written.
+    #[test]
+    fn new_device_refuses_a_suite_that_is_not_one_name() {
+        let overlay = tempfile::tempdir().unwrap();
+        let root =
+            ConfigRoot::with_overlays(repo_root_path(), [overlay.path().to_path_buf()]).unwrap();
+        let args = NewDeviceArgs {
+            soc: Some("rk3588".into()),
+            suite: Some("../../escaped".into()),
+            ..new_device_args()
+        };
+        let err = run(&root, "test-board", args).unwrap_err().to_string();
+        assert!(err.contains("suite"), "{err}");
+        assert!(!overlay.path().join("devices").exists());
     }
 
     #[test]

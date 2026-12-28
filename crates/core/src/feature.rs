@@ -219,7 +219,9 @@ pub struct Feature {
     /// Ordered after the hardware's caveats and before the recipe's, and
     /// de-duplicated by text against both. A feature restating a SoC limitation
     /// keeps the SoC's wider tag.
-    #[serde(default)]
+    ///
+    /// Each is one line of text, as in every other layer with caveats.
+    #[serde(default, deserialize_with = "crate::model::de_caveats")]
     pub caveats: Vec<String>,
     /// Runtime checks images selecting this feature must pass (`[[expect]]`),
     /// compiled into `/etc/boot2deb/selftest.d/` for `boot2deb-selftest`. A

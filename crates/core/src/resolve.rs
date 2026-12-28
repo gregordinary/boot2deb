@@ -33,6 +33,16 @@ pub fn resolve_device(
         });
     }
     let bm = root.boot_method(boot_method)?;
+    // The device's list says what the board's author chose, and this says what the part
+    // can do. A wrong pair resolves cleanly otherwise and builds an image nothing boots.
+    if !bm.supported_socs().contains(&device.soc) {
+        return Err(ConfigError::BootMethodSocMismatch {
+            device: device_name.to_string(),
+            boot_method: boot_method.to_string(),
+            soc: device.soc.to_string(),
+            supported: join(bm.supported_socs()),
+        });
+    }
 
     let uboot_only = overrides.deliverable == Deliverable::Uboot;
     // A u-boot-only deliverable only exists where the boot method builds a u-boot;
@@ -43,6 +53,22 @@ pub fn resolve_device(
             boot_method: boot_method.to_string(),
         });
     }
+
+    // Both DTB names and the device-tree directory become paths, and the names become
+    // values in the shell-sourced board.conf as well. Checked on every path the board
+    // builds, like the hostname below.
+    validate_dtb_path("kernel_dtb", &device.kernel_dtb)?;
+    if let Some(fdtfile) = &device.uboot_fdtfile {
+        validate_dtb_path("uboot_fdtfile", fdtfile)?;
+    }
+    if !is_plain_relative_path(&soc.dt_dir) {
+        return Err(ConfigError::InvalidField {
+            what: "dt_dir",
+            value: soc.dt_dir,
+            why: "is not a relative path of plain components",
+        });
+    }
+    validate_userspace_names(&soc.userspace)?;
 
     // A board having its own device tree must actually build the DTB it boots;
     // check that here so a filename typo is a typed error rather than a kernel that
@@ -482,7 +508,7 @@ pub fn resolve_device(
     // locator, well-formed hash) up front — a malformed pin fails at resolve, not
     // mid-build.
     let extra_debs = merge_extra_debs(&base, &soc, &bm, &device, &loaded_features)?;
-    let ffmpeg_libs = merge_ffmpeg_libs(&loaded_features);
+    let ffmpeg_libs = merge_ffmpeg_libs(&loaded_features)?;
 
     let image_size = overrides
         .image_size
@@ -655,7 +681,8 @@ struct LoaderPoint<'a> {
     /// The device being resolved, for every error.
     device_name: &'a str,
     /// The DTB name the board's u-boot loads by: its `uboot_fdtfile`, else its
-    /// `kernel_dtb`. Read under the `efi` loader alone.
+    /// `kernel_dtb`. Already checked by [`validate_dtb_path`]. Read under the `efi`
+    /// loader alone.
     dtb: &'a str,
     /// A recipe's or `--loader`'s selection, or `None` for the boot method's default.
     selected: Option<Loader>,
@@ -719,21 +746,22 @@ fn resolve_loader(
             ResolvedLoader::Efi(ResolvedEfi {
                 esp_size: efi.esp_size.clone(),
                 arch: arch.efi(),
-                dtb: validate_esp_dtb(dtb)?.to_string(),
+                dtb: dtb.to_string(),
             })
         }
     };
     Ok(Some((resolved, layer)))
 }
 
-/// Validate the DTB name the `efi` loader places on the EFI system partition: a relative
-/// path of plain path characters, ending in `.dtb`, with no `..`. It becomes a FAT path
-/// and a value in the shell-sourced `/etc/boot2deb/board.conf`, so anything else is
+/// Validate a DTB name, the device key `what`: a relative path of plain path characters,
+/// ending in `.dtb`, with no `..`. It is joined onto the kernel's output tree and becomes
+/// a FAT path under the `efi` loader. It is also a value in the shell-sourced
+/// `/etc/boot2deb/board.conf`, which a root-run kernel hook reads, so anything else is
 /// refused rather than escaped.
-fn validate_esp_dtb(dtb: &str) -> Result<&str, ConfigError> {
+fn validate_dtb_path(what: &'static str, dtb: &str) -> Result<(), ConfigError> {
     let bad = |why| {
         Err(ConfigError::InvalidField {
-            what: "uboot_fdtfile",
+            what,
             value: dtb.to_string(),
             why,
         })
@@ -753,7 +781,38 @@ fn validate_esp_dtb(dtb: &str) -> Result<&str, ConfigError> {
     {
         return bad("may hold letters, digits and `/ . - _ + ,` only");
     }
-    Ok(dtb)
+    Ok(())
+}
+
+/// Validate the names of a SoC's userspace trees: each a bare identifier, and no two the
+/// same. A name is a directory under the work directory that the stage deletes and
+/// recreates, a cache node and a lock key, so a path in one would let the stage delete a
+/// directory it does not own.
+fn validate_userspace_names(trees: &[UserspaceTree]) -> Result<(), ConfigError> {
+    for (i, tree) in trees.iter().enumerate() {
+        let why = if !is_bare_identifier(&tree.name) {
+            "is not a bare identifier (lowercase letters, digits, `-` and `_`)"
+        } else if trees[..i].iter().any(|t| t.name == tree.name) {
+            "is declared twice"
+        } else {
+            continue;
+        };
+        return Err(ConfigError::InvalidField {
+            what: "userspace name",
+            value: tree.name.clone(),
+            why,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `name` is a bare identifier: non-empty, of lowercase letters, digits, `-` and
+/// `_`. What a stage can use as a directory of its own, a cache node and a lock key.
+fn is_bare_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 /// What a boot method resolves *against* beyond its own layer: the board's identity and
@@ -770,14 +829,15 @@ struct BootPoint<'a> {
     /// partition by scanning the boot medium's own GPT, so there is no second medium.
     layout: Layout,
     /// A `--board` override, or `None` to take the device's declared default profile.
-    /// Read only by `depthcharge`, which is the method that has one.
+    /// Resolved by `depthcharge`, the method that has one, and rejected by every other.
     board: Option<&'a str>,
     /// The board's validated extra kernel arguments. `depthcharge` folds them into the
     /// cmdline it *signs*; under `rockchip-rkbin` the loader's hooks read them from
     /// `board.conf` as `KERNEL_CMDLINE`.
     kernel_cmdline: &'a str,
-    /// A `--uboot-series` override, or `None` for the device's default. Read only by
-    /// `rockchip-rkbin`, which is the method that compiles a bootloader.
+    /// A `--uboot-series` override, or `None` for the device's default. Resolved by
+    /// `rockchip-rkbin`, the method that compiles a bootloader, and rejected by every
+    /// other.
     uboot_series: Option<&'a str>,
     /// A `--bl31` or recipe `bl31` selection, or `None` for the device's default.
     /// Resolved by `rockchip-rkbin` and rejected by every other method.
@@ -806,6 +866,13 @@ fn resolve_boot(
         uboot_series: uboot_series_override,
         bl31: bl31_override,
     } = point;
+    if let (Some(board), false) = (board_override, bm.method() == BootMethod::Depthcharge) {
+        return Err(ConfigError::BoardWithoutProfiles {
+            device: device_name.to_string(),
+            boot_method: bm.method().to_string(),
+            board: board.to_string(),
+        });
+    }
     match bm {
         BootMethodLayer::RockchipRkbin(l) => {
             let uboot_defconfig = device
@@ -859,8 +926,9 @@ fn resolve_boot(
         }
         BootMethodLayer::Depthcharge(l) => {
             // A depthcharge board's firmware is its own coreboot, so there is no BL31
-            // to choose. A selection is a mistake worth naming, not a no-op to absorb.
-            reject_bl31_selection(device, device_name, BootMethod::Depthcharge, bl31_override)?;
+            // and no u-boot series to choose. A selection is a mistake worth naming, not
+            // a no-op to absorb.
+            reject_uboot_selections(device, BootMethod::Depthcharge, point)?;
             // `split` exists to put the bootloader on a *different* medium from the
             // rootfs. boot2deb builds no bootloader for depthcharge, and the firmware finds
             // the kernel partition by scanning the GPT of the same disk it will root
@@ -1147,9 +1215,20 @@ fn resolve_kernel(
             // series from the board or from a capability feature) all ride the one
             // `patches_url` checkout below — the patch-series analogue of the
             // `config_fragments` merge just above.
-            let mut patch_series = k.patch_series;
-            patch_series.extend(device.device_patch_series.iter().cloned());
-            patch_series.extend(feature_series);
+            //
+            // A series two of them name is applied once, where it is first named. It is a
+            // fixed set of commits, and a second `git am` of them fails.
+            let mut patch_series = Vec::new();
+            for name in k
+                .patch_series
+                .into_iter()
+                .chain(device.device_patch_series.iter().cloned())
+                .chain(feature_series)
+            {
+                if !patch_series.contains(&name) {
+                    patch_series.push(name);
+                }
+            }
             // Named series must name the repo they come from: the lock records the
             // source beside the commit, and a commit id means nothing without one.
             // Caught here rather than at pin time, so the config is wrong at `resolve`
@@ -1160,8 +1239,9 @@ fn resolve_kernel(
                     series: patch_series.join(", "),
                 });
             }
-            // Paired with the series so the two are present together — nothing
+            // Paired with the series so the three are present together — nothing
             // downstream has to consider a source without a series.
+            let patches_url = k.patches_url.filter(|_| !patch_series.is_empty());
             let patches_ref = (!patch_series.is_empty()).then(|| {
                 k.patches_ref
                     .clone()
@@ -1174,7 +1254,7 @@ fn resolve_kernel(
                 track: k.track,
                 base_defconfig: k.base_defconfig,
                 patch_series,
-                patches_url: k.patches_url,
+                patches_url,
                 patches_ref,
                 config_fragments,
                 libre: k.libre,
@@ -1455,10 +1535,10 @@ fn validate_kmod(k: &KmodLayer, name: &str) -> Result<(), ConfigError> {
 
 /// Merge the SoC-layer rkbin defaults with the device overrides (device wins per
 /// field) and validate the result: `tpl` is required (a missing or blank one is a
-/// [`ConfigError::MissingBlob`]), `bl32` stays optional, and `upstream` is required
-/// with a usable URL, ref and relative directory ([`ConfigError::BadRkbinUpstream`]),
-/// since the build fetches every blob from it. The rkbin BL31 is [`resolve_bl31`]'s,
-/// since only the `rkbin` provider reads it.
+/// [`ConfigError::MissingBlob`]), `bl32` stays optional, each is a bare file name, and
+/// `upstream` is required with a usable URL, ref and relative directory
+/// ([`ConfigError::BadBlobUpstream`]), since the build fetches every blob from it. The
+/// rkbin BL31 is [`resolve_bl31`]'s, since only the `rkbin` provider reads it.
 fn resolve_rkbin(
     soc: &RkbinLayer,
     device: &RkbinLayer,
@@ -1484,11 +1564,32 @@ fn resolve_rkbin(
             why: "no layer declares one, so there is nowhere to fetch the blobs from".into(),
         })?;
     validate_blob_upstream(&upstream, "rkbin.upstream", device_name)?;
+    let tpl = require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?;
+    validate_blob_name("rkbin.tpl", &tpl)?;
+    let bl32 = pick(&device.bl32, &soc.bl32);
+    if let Some(bl32) = &bl32 {
+        validate_blob_name("rkbin.bl32", bl32)?;
+    }
     Ok(Rkbin {
-        tpl: require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?,
-        bl32: pick(&device.bl32, &soc.bl32),
+        tpl,
+        bl32,
         upstream,
     })
+}
+
+/// Refuse a blob, the key `what`, that is not a bare file name. It is joined onto the
+/// upstream directory and the local blob cache, and its lock pin is read back under the
+/// same rule.
+fn validate_blob_name(what: &'static str, file: &str) -> Result<(), ConfigError> {
+    if is_bare_file_name(file) {
+        Ok(())
+    } else {
+        Err(ConfigError::InvalidField {
+            what,
+            value: file.to_string(),
+            why: "must be a bare file name of [A-Za-z0-9._-]",
+        })
+    }
 }
 
 /// Refuse a blob repository the build could not fetch from: a non-empty `git` and `ref`,
@@ -1528,8 +1629,8 @@ fn validate_blob_upstream(
 /// `config.txt` lines, and the SoC's GPU firmware.
 ///
 /// Refused here: a `split` layout (the boot ROM reads the firmware from the same card
-/// the rootfs is on, so there is no second medium), a BL31 selection (there is no
-/// trusted firmware to choose), a boot volume or offset that is not a whole number of
+/// the rootfs is on, so there is no second medium), a BL31 or u-boot series selection
+/// (the method builds neither), a boot volume or offset that is not a whole number of
 /// MiB, a `config.txt` line [`validate_config_txt_line`] refuses, and a SoC that lists
 /// no GPU firmware or lists it badly.
 fn resolve_rpi_boot(
@@ -1539,7 +1640,7 @@ fn resolve_rpi_boot(
     point: &BootPoint,
 ) -> Result<ResolvedRpiBoot, ConfigError> {
     let device_name = point.device_name;
-    reject_bl31_selection(device, device_name, BootMethod::RpiFirmware, point.bl31)?;
+    reject_uboot_selections(device, BootMethod::RpiFirmware, point)?;
     if point.layout == Layout::Split {
         return Err(ConfigError::UnsupportedLayout {
             boot_method: BootMethod::RpiFirmware.as_str(),
@@ -1724,6 +1825,7 @@ fn resolve_bl31(
                     device: device_name.to_string(),
                     what: "rkbin.atf".into(),
                 })?;
+            validate_blob_name("rkbin.atf", &file)?;
             Ok(Bl31::Rkbin { file })
         }
         Bl31Provider::Tfa => {
@@ -1769,30 +1871,32 @@ fn resolve_bl31(
     }
 }
 
-/// Refuse a BL31 selection under a boot method that builds no u-boot. The device's
-/// own `default_bl31` counts as a selection, since a board that boots only through
-/// such a method has no BL31 to default to. A device that lists `supported_bl31` for
-/// its `rockchip-rkbin` method and is resolved under another one is not refused for the
-/// list alone.
-fn reject_bl31_selection(
+/// Refuse a BL31 or u-boot series selection under a boot method that builds no u-boot.
+/// The device's own `default_bl31` and `default_uboot_series` count as selections, since a
+/// board that boots only through such a method has nothing to default. A device that has
+/// them for its `rockchip-rkbin` method and is resolved under another one is not refused
+/// for them alone.
+fn reject_uboot_selections(
     device: &DeviceLayer,
-    device_name: &str,
     boot_method: BootMethod,
-    selected: Option<Bl31Provider>,
+    point: &BootPoint,
 ) -> Result<(), ConfigError> {
-    let what = if selected.is_some() {
+    let builds_uboot = device
+        .supported_boot_methods
+        .contains(&BootMethod::RockchipRkbin);
+    let what = if point.bl31.is_some() {
         "bl31"
-    } else if device.default_bl31.is_some()
-        && !device
-            .supported_boot_methods
-            .contains(&BootMethod::RockchipRkbin)
-    {
+    } else if point.uboot_series.is_some() {
+        "uboot_series"
+    } else if device.default_bl31.is_some() && !builds_uboot {
         "default_bl31"
+    } else if device.default_uboot_series.is_some() && !builds_uboot {
+        "default_uboot_series"
     } else {
         return Ok(());
     };
-    Err(ConfigError::Bl31WithoutBootloader {
-        device: device_name.to_string(),
+    Err(ConfigError::SelectionWithoutBootloader {
+        device: point.device_name.to_string(),
         boot_method: boot_method.to_string(),
         what,
     })
@@ -1803,7 +1907,8 @@ fn reject_bl31_selection(
 ///
 /// Two layers/features pulling byte-identical bytes (same sha256) collapse to one
 /// entry, even if their locators differ, since moving identical bytes is not a new
-/// deb. Each entry is validated (exactly one locator, lowercase-hex hash) as
+/// deb. The entry keeps the first locator and goes to every target that any of them
+/// lists. Each entry is validated (exactly one locator, lowercase-hex hash) as
 /// it is seen, so a malformed pin fails at resolve. Order follows first appearance
 /// across base → soc → boot-method → device → features.
 fn merge_extra_debs(
@@ -1814,12 +1919,18 @@ fn merge_extra_debs(
     features: &[(String, crate::feature::Feature)],
 ) -> Result<Vec<ExtraDeb>, ConfigError> {
     let mut merged: Vec<ExtraDeb> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut absorb = |set: &[ExtraDeb]| -> Result<(), ConfigError> {
         for d in set {
             d.validate()?;
-            if seen.insert(d.sha256.clone()) {
-                merged.push(d.clone());
+            match merged.iter_mut().find(|m| m.sha256 == d.sha256) {
+                Some(kept) => {
+                    for target in &d.targets {
+                        if !kept.targets.contains(target) {
+                            kept.targets.push(*target);
+                        }
+                    }
+                }
+                None => merged.push(d.clone()),
             }
         }
         Ok(())
@@ -1834,28 +1945,38 @@ fn merge_extra_debs(
     Ok(merged)
 }
 
-/// The union of the selected features' [`Feature::ffmpeg_libs`], de-duplicated by
-/// `flag` in first-appearance order.
+/// The union of the selected features'
+/// [`ffmpeg_libs`](crate::feature::Feature::ffmpeg_libs), de-duplicated by `flag` in
+/// first-appearance order.
 ///
 /// Features only: a prebuilt ffmpeg library is a property of a capability that was
 /// selected, never of the silicon — the hardware layers decide which *userspace trees*
 /// ffmpeg links, which is a different question.
 ///
 /// De-duplicated by the flag rather than by the whole entry, because the flag is what
-/// is passed to `./configure` and passing one twice is not a second library.
+/// is passed to `./configure` and passing one twice is not a second library. Two entries
+/// for one flag therefore have to agree on their `links`. The list is an ordered pair of
+/// packages, so two different ones have no union, and keeping either would leave the
+/// build root without a package the other feature needs.
 fn merge_ffmpeg_libs(
     features: &[(String, crate::feature::Feature)],
-) -> Vec<crate::model::FfmpegLib> {
+) -> Result<Vec<crate::model::FfmpegLib>, ConfigError> {
     let mut merged: Vec<crate::model::FfmpegLib> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (_, feat) in features {
+    for (feat_name, feat) in features {
         for lib in &feat.ffmpeg_libs {
-            if seen.insert(lib.flag.clone()) {
-                merged.push(lib.clone());
+            match merged.iter().find(|m| m.flag == lib.flag) {
+                Some(prior) if prior.links != lib.links => {
+                    return Err(ConfigError::ConflictingFfmpegLib {
+                        flag: lib.flag.clone(),
+                        feature: feat_name.clone(),
+                    })
+                }
+                Some(_) => {}
+                None => merged.push(lib.clone()),
             }
         }
     }
-    merged
+    Ok(merged)
 }
 
 /// Union the selected features' apps in selection order, validating and normalizing
@@ -1910,12 +2031,7 @@ fn check_app(
             why,
         })
     };
-    if app.name.is_empty()
-        || !app
-            .name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
+    if !is_bare_identifier(&app.name) {
         return bad(
             "app name",
             &app.name,
@@ -2163,6 +2279,7 @@ pub fn resolve_recipe(
 ) -> Result<ResolvedBuild, ConfigError> {
     let point = crate::buildpoint::BuildPoint::parse(reference)?;
     let recipe = root.recipe(point.recipe())?;
+    ensure_own_artifact_name(root, point.recipe())?;
     // Whether the feature selection about to be resolved is the recipe's own. A `+feat`
     // variant reference and an explicit `--feature` both replace it wholesale, and the
     // recipe's `[support]` claim describes the point it authored, not either of those —
@@ -2301,6 +2418,31 @@ pub fn resolve_recipe(
     Ok(build)
 }
 
+/// Refuse a recipe whose artifacts another recipe of the tree would publish under the
+/// same names.
+///
+/// [`artifact_stem`](crate::buildpoint::BuildPoint::artifact_stem) flattens the `/` of a
+/// reference to `-`, so `a/b-c` and `a-b/c` give one stem. A variant's stem is its
+/// recipe's and a `+` suffix, so comparing the recipes covers every point.
+///
+/// The scan reads only directory listings, which decide whether this build resolves and
+/// never what it builds, so it is not recorded as an input.
+fn ensure_own_artifact_name(root: &ConfigRoot, recipe: &str) -> Result<(), ConfigError> {
+    let stem = |name: &str| name.replace('/', "-");
+    let recipes = root.unprobed(|| root.list_recipes())?;
+    match recipes
+        .into_iter()
+        .find(|other| other != recipe && stem(other) == stem(recipe))
+    {
+        Some(other) => Err(ConfigError::ArtifactNameCollision {
+            recipe: recipe.to_string(),
+            other,
+            stem: stem(recipe),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// `hardware` extended with each selected feature's caveats, tagged
 /// [`CaveatScope::Feature`] and de-duplicated by text against what is already there.
 ///
@@ -2356,8 +2498,6 @@ fn hardware_caveats(soc: &[String], device: &[String]) -> Vec<Caveat> {
     out
 }
 
-/// Append `src` package names to `acc`, skipping any already present, so the
-/// merged rootfs set is order-preserving and de-duplicated.
 /// Appends the names of `src` not already taken, preserving order.
 ///
 /// The exclude set's counterpart to [`extend_unique`]. Plain names because an exclude is
@@ -2970,11 +3110,9 @@ fn validate_ntp_server(server: &str) -> Result<(), ConfigError> {
 
 /// Reject a depthcharge board profile name the rootfs stage cannot write.
 ///
-/// The value is written into `/etc/depthcharge-tools/config` — through a **quoted
-/// heredoc** in the customize script, so it is not shell-expanded, but a line reading
-/// `B2D_EOF` would close the heredoc early and leave the rest of the profile name
-/// running as script. It is also a key in an INI file `depthchargectl` parses and a
-/// filename component it looks the board's `.conf` up by.
+/// The value is written into `/etc/depthcharge-tools/config`, an INI file that
+/// `depthchargectl` parses. A newline in it would add settings of its own. It is also the
+/// name `depthchargectl` looks the board's profile up by.
 ///
 /// Real profile names are bare identifiers (`speedy`, `speedy-libreboot`), so the safe
 /// set is also the complete one: `[A-Za-z0-9_.-]`, non-empty, not a directory
@@ -3409,12 +3547,12 @@ mod tests {
                 ..Default::default()
             };
             match resolve_device(&root, "asus-c201", &ov) {
-                Err(ConfigError::Bl31WithoutBootloader {
+                Err(ConfigError::SelectionWithoutBootloader {
                     boot_method, what, ..
                 }) => {
                     assert_eq!((boot_method.as_str(), what), ("depthcharge", "bl31"));
                 }
-                other => panic!("expected Bl31WithoutBootloader, got {other:?}"),
+                other => panic!("expected SelectionWithoutBootloader, got {other:?}"),
             }
         }
     }
@@ -4744,16 +4882,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_board_profile_rejects_what_a_heredoc_cannot_hold() {
+    fn validate_board_profile_rejects_what_its_config_file_cannot_express() {
         // The shipped profiles — the shapes this has to keep accepting.
         for ok in ["speedy", "speedy-libreboot", "veyron_speedy", "jerry.v2"] {
             validate_board_profile(ok).unwrap();
         }
-        // A newline is the whole risk: the value is written through a quoted heredoc, so
-        // it is not expanded, but a line reading `B2D_EOF` ends the heredoc early and
-        // what follows becomes script.
+        // The value is one setting of an INI file and the name of a profile, so a
+        // newline would add a setting and a path would leave the profile database.
         for bad in [
-            "speedy\nB2D_EOF\nrm -rf /",
+            "speedy\nenable-system-hooks = False",
             "speedy; id",
             "speedy $(id)",
             "../../etc/passwd",
@@ -5137,7 +5274,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             p.join("boot-methods/depthcharge.toml"),
-            "description = \"dc\"\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
+            "description = \"dc\"\nsupported_socs = [\"rk3288\"]\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
              kpart_slots = 2\nkpart_priority = 10\n\
              kpart_tries = 5\nkpart_successful = true\ncmdline = \"ro\"\n",
         )
@@ -5815,7 +5952,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             p.join("boot-methods/depthcharge.toml"),
-            "description = \"dc\"\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
+            "description = \"dc\"\nsupported_socs = [\"rk3288\"]\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
              kpart_slots = 2\nkpart_priority = 10\n\
              kpart_tries = 5\nkpart_successful = true\ncmdline = \"ro\"\n",
         )
@@ -5878,7 +6015,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             p.join("boot-methods/depthcharge.toml"),
-            "description = \"dc\"\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
+            "description = \"dc\"\nsupported_socs = [\"rk3288\"]\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
              kpart_slots = 2\nkpart_priority = 10\n\
              kpart_tries = 5\nkpart_successful = true\ncmdline = \"ro\"\n",
         )
@@ -6134,7 +6271,7 @@ mod tests {
         std::fs::write(
             p.join("boot-methods/depthcharge.toml"),
             format!(
-                "description = \"dc\"\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
+                "description = \"dc\"\nsupported_socs = [\"rk3288\"]\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
                  kpart_slots = {slots}\nkpart_priority = 10\n\
                  kpart_tries = 5\nkpart_successful = true\ncmdline = \"ro\"\n"
             ),
@@ -6168,7 +6305,7 @@ mod tests {
         std::fs::create_dir_all(p.join("boot-methods")).unwrap();
         std::fs::write(
             p.join("boot-methods/depthcharge.toml"),
-            "description = \"dc\"\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
+            "description = \"dc\"\nsupported_socs = [\"rk3288\"]\nkpart_offset = \"12MiB\"\nkpart_size = \"16MiB\"\n\
              kpart_slots = 2\nkpart_priority = 10\n\
              kpart_tries = 5\nkpart_successful = true\ncmdline = \"ro\"\n\
              idbloader_offset = \"32KiB\"\n",
@@ -6626,7 +6763,7 @@ mod fixture_tests {
             fs::write(
                 p.join("boot-methods/rockchip-rkbin.toml"),
                 format!(
-                    "description = \"bm\"\nuboot_source = \"x\"\nuboot_ref = \"v1\"\n\
+                    "description = \"bm\"\nsupported_socs = [\"rk3588\"]\nuboot_source = \"x\"\nuboot_ref = \"v1\"\n\
                      idbloader_offset = \"32KiB\"\nuboot_itb_offset = \"8MiB\"\npartition_offset = \"16MiB\"\n\
                      loaders = {}\ndefault_loader = \"{}\"\n\
                      packages = {}\nexclude = {}\n{}",
@@ -6904,9 +7041,9 @@ mod fixture_tests {
             "rockchip/x.dts",
             "rock chip/x.dtb",
         ] {
-            assert!(validate_esp_dtb(bad).is_err(), "{bad}");
+            assert!(validate_dtb_path("uboot_fdtfile", bad).is_err(), "{bad}");
         }
-        assert!(validate_esp_dtb("rockchip/rk3576-generic.dtb").is_ok());
+        assert!(validate_dtb_path("uboot_fdtfile", "rockchip/rk3576-generic.dtb").is_ok());
     }
 
     /// A u-boot-only build has no image to put a loader in, and says so.
@@ -8075,7 +8212,7 @@ time_client = "systemd-timesyncd"
         fs::write(
             p.join("boot-methods/rpi-firmware.toml"),
             format!(
-                "description = \"bm\"\npartition_offset = \"4MiB\"\nboot_size = \"256MiB\"\n\
+                "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\nboot_size = \"256MiB\"\n\
                  config_txt = [\"enable_uart=1\"]\n{bm_extra}"
             ),
         )
@@ -8202,7 +8339,7 @@ time_client = "systemd-timesyncd"
             fs::write(
                 dir.path().join("boot-methods/rpi-firmware.toml"),
                 format!(
-                    "description = \"bm\"\npartition_offset = \"4MiB\"\n\
+                    "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\n\
                      boot_size = \"256MiB\"\n{bm}"
                 ),
             )
@@ -8272,7 +8409,7 @@ time_client = "systemd-timesyncd"
         let dir = rpi_tree("", GPU_FIRMWARE, "");
         fs::write(
             dir.path().join("boot-methods/rpi-firmware.toml"),
-            "description = \"bm\"\npartition_offset = \"4MiB\"\nboot_size = \"1000KiB\"\n",
+            "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\nboot_size = \"1000KiB\"\n",
         )
         .unwrap();
         let e = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default())
@@ -8378,5 +8515,390 @@ time_client = "systemd-timesyncd"
             }
             other => panic!("expected UnknownPackageDistro, got {other:?}"),
         }
+    }
+
+    /// A boot method serves the SoCs its layer lists, whatever the device's own list says.
+    #[test]
+    fn a_boot_method_that_does_not_list_the_soc_is_refused() {
+        let dir = Tree::default().write();
+        let path = dir.path().join("boot-methods/rockchip-rkbin.toml");
+        let layer = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            layer.replace("[\"rk3588\"]", "[\"rk3576\", \"rk3566\"]"),
+        )
+        .unwrap();
+        match resolve_device(&ConfigRoot::new(dir.path()), "dev", &Overrides::default()) {
+            Err(ConfigError::BootMethodSocMismatch {
+                boot_method,
+                soc,
+                supported,
+                ..
+            }) => {
+                assert_eq!(boot_method, "rockchip-rkbin");
+                assert_eq!(soc, "rk3588");
+                assert_eq!(supported, "rk3576, rk3566");
+            }
+            other => panic!("expected BootMethodSocMismatch, got {other:?}"),
+        }
+    }
+
+    /// The deb of one content pin is staged everywhere any declaration of it asks for.
+    #[test]
+    fn extra_debs_with_one_hash_go_to_every_target_either_names() {
+        let hash = sha('a');
+        let dir = Tree {
+            features: vec![Feat {
+                name: "f1",
+                packages: &[],
+                exclude: &[],
+            }],
+            ..Default::default()
+        }
+        .write();
+        fs::write(
+            dir.path().join("base.toml"),
+            format!(
+                "packages = []\nexclude = []\n\
+                 extra_debs = [{{ path = \"vendor/a.deb\", sha256 = \"{hash}\" }}]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("features/f1.toml"),
+            format!(
+                "description = \"f\"\npackages = []\nrequires_soc = [\"rk3588\"]\n\
+                 extra_debs = [{{ path = \"vendor/a.deb\", sha256 = \"{hash}\", \
+                 targets = [\"ffmpeg\", \"image\"] }}]\n"
+            ),
+        )
+        .unwrap();
+        let ov = Overrides {
+            features: Some(vec!["f1".into()]),
+            ..Default::default()
+        };
+        let b = resolve_device(&ConfigRoot::new(dir.path()), "dev", &ov).unwrap();
+        let debs = &image_of(&b).extra_debs;
+        assert_eq!(debs.len(), 1);
+        assert_eq!(
+            debs[0].targets,
+            [
+                crate::model::ExtraDebTarget::Image,
+                crate::model::ExtraDebTarget::Ffmpeg
+            ]
+        );
+    }
+
+    /// One `./configure` flag has one runtime library and one `-dev`, so two features
+    /// that disagree on the pair cannot be composed.
+    #[test]
+    fn ffmpeg_libs_that_disagree_on_a_flags_links_are_refused() {
+        let feat = |name| Feat {
+            name,
+            packages: &[],
+            exclude: &[],
+        };
+        let dir = Tree {
+            features: vec![feat("f1"), feat("f2")],
+            ..Default::default()
+        }
+        .write();
+        for (name, runtime) in [("f1", "libdavs2-16"), ("f2", "libdavs2-17")] {
+            fs::write(
+                dir.path().join(format!("features/{name}.toml")),
+                format!(
+                    "description = \"f\"\npackages = []\nrequires_soc = [\"rk3588\"]\n\
+                     ffmpeg_libs = [{{ flag = \"--enable-libdavs2\", \
+                     links = [\"{runtime}\", \"libdavs2-dev\"] }}]\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ov = Overrides {
+            features: Some(vec!["f1".into(), "f2".into()]),
+            ..Default::default()
+        };
+        match resolve_device(&ConfigRoot::new(dir.path()), "dev", &ov) {
+            Err(ConfigError::ConflictingFfmpegLib { flag, feature }) => {
+                assert_eq!(flag, "--enable-libdavs2");
+                assert_eq!(feature, "f2");
+            }
+            other => panic!("expected ConflictingFfmpegLib, got {other:?}"),
+        }
+    }
+
+    /// The `what` of the [`ConfigError::InvalidField`] that resolving `tree`'s device
+    /// gives, or a panic with what it gave instead.
+    fn invalid_field(tree: &TempDir) -> &'static str {
+        match resolve_device(&ConfigRoot::new(tree.path()), "dev", &Overrides::default()) {
+            Err(ConfigError::InvalidField { what, .. }) => what,
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// Replace `from` with `to` in the file `rel` of a written tree.
+    fn edit(tree: &TempDir, rel: &str, from: &str, to: &str) {
+        let path = tree.path().join(rel);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{rel} has no {from:?}");
+        fs::write(path, text.replace(from, to)).unwrap();
+    }
+
+    /// A userspace tree's name is a directory the stage deletes and recreates.
+    #[test]
+    fn a_userspace_name_that_is_a_path_or_a_repeat_is_refused() {
+        for bad in ["../../../evil", "/etc", "..", "", "a/b", "MPP", "librga"] {
+            let dir = Tree::default().write();
+            edit(
+                &dir,
+                "socs/rk3588.toml",
+                "name = \"mpp\"",
+                &format!("name = \"{bad}\""),
+            );
+            assert_eq!(invalid_field(&dir), "userspace name", "{bad:?}");
+        }
+    }
+
+    /// The DTB names reach a file root sources, and both they and `dt_dir` are joined
+    /// onto a tree.
+    #[test]
+    fn a_dtb_path_with_a_shell_or_traversal_character_is_refused() {
+        for bad in [
+            "rockchip/$(id).dtb",
+            "rockchip/x\\\".dtb",
+            "rockchip/`id`.dtb",
+            "rockchip/x;id.dtb",
+            "rockchip/x\\nid.dtb",
+            "../../x.dtb",
+            "/rockchip/x.dtb",
+            "rockchip/x.dts",
+        ] {
+            let dir = Tree::default().write();
+            edit(&dir, "devices/dev.toml", "rockchip/d.dtb", bad);
+            assert_eq!(invalid_field(&dir), "kernel_dtb", "{bad:?}");
+
+            // u-boot's name for it is held to the same rule under every loader.
+            let dir = Tree::default().write();
+            edit(
+                &dir,
+                "devices/dev.toml",
+                "kernel_dtb = ",
+                &format!("uboot_fdtfile = \"{bad}\"\nkernel_dtb = "),
+            );
+            assert_eq!(invalid_field(&dir), "uboot_fdtfile", "{bad:?}");
+        }
+        for bad in ["../rockchip", "/rockchip", ""] {
+            let dir = Tree::default().write();
+            edit(
+                &dir,
+                "socs/rk3588.toml",
+                "dt_dir = \"rockchip\"",
+                &format!("dt_dir = \"{bad}\""),
+            );
+            assert_eq!(invalid_field(&dir), "dt_dir", "{bad:?}");
+        }
+    }
+
+    /// An rkbin blob is a file of the upstream directory, never a path out of it.
+    #[test]
+    fn an_rkbin_blob_that_is_a_path_is_refused() {
+        for (key, file, what) in [
+            ("tpl", "tpl.bin", "rkbin.tpl"),
+            ("atf", "atf.elf", "rkbin.atf"),
+        ] {
+            let dir = Tree::default().write();
+            edit(
+                &dir,
+                "devices/dev.toml",
+                &format!("{key} = \"{file}\""),
+                &format!("{key} = \"../{file}\""),
+            );
+            assert_eq!(invalid_field(&dir), what);
+        }
+        let dir = Tree::default().write();
+        edit(
+            &dir,
+            "devices/dev.toml",
+            "tpl = \"tpl.bin\"\n",
+            "tpl = \"tpl.bin\"\nbl32 = \"/bl32.bin\"\n",
+        );
+        assert_eq!(invalid_field(&dir), "rkbin.bl32");
+    }
+
+    /// A selection the boot method has nothing to apply to is refused, from a recipe and
+    /// from a flag alike.
+    #[test]
+    fn a_selection_the_boot_method_has_no_use_for_is_refused() {
+        // u-boot's own axis under a method that builds no u-boot.
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        let root = ConfigRoot::new(dir.path());
+        let ov = Overrides {
+            uboot_series: Some("some-series".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_device(&root, "zero", &ov),
+            Err(ConfigError::SelectionWithoutBootloader {
+                what: "uboot_series",
+                ..
+            })
+        ));
+        fs::write(
+            dir.path().join("recipes/pi.toml"),
+            "device = \"zero\"\nfeatures = []\nuboot_series = \"some-series\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_recipe(&root, "pi", &Overrides::default()),
+            Err(ConfigError::SelectionWithoutBootloader {
+                what: "uboot_series",
+                ..
+            })
+        ));
+        let dir = rpi_tree("", GPU_FIRMWARE, "default_uboot_series = \"some-series\"\n");
+        assert!(matches!(
+            resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()),
+            Err(ConfigError::SelectionWithoutBootloader {
+                what: "default_uboot_series",
+                ..
+            })
+        ));
+
+        // A board profile under a method that has none.
+        let dir = Tree {
+            recipe: Some(RecipeSpec {
+                extra_toml: "board = \"speedy\"\n",
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .write();
+        match resolve_recipe(&ConfigRoot::new(dir.path()), "rec", &Overrides::default()) {
+            Err(ConfigError::BoardWithoutProfiles {
+                boot_method, board, ..
+            }) => {
+                assert_eq!(boot_method, "rockchip-rkbin");
+                assert_eq!(board, "speedy");
+            }
+            other => panic!("expected BoardWithoutProfiles, got {other:?}"),
+        }
+    }
+
+    /// A series that the kernel, the board and a feature all list is applied once, where
+    /// it is first listed. With no series at all there is no patches repo either.
+    #[test]
+    fn a_patch_series_two_layers_name_is_applied_once() {
+        let dir = Tree {
+            kernel_extra: "patches_url = \"https://example.invalid/patches.git\"\n",
+            device_extra: "device_patch_series = [\"board\", \"soc\"]\n",
+            features: vec![Feat {
+                name: "f1",
+                packages: &[],
+                exclude: &[],
+            }],
+            feature_extra: "patch_series = [\"board\", \"extra\"]\n",
+            ..Default::default()
+        }
+        .write();
+        edit(
+            &dir,
+            "kernels/k1.toml",
+            "patch_series = []",
+            "patch_series = [\"soc\"]",
+        );
+        let root = ConfigRoot::new(dir.path());
+        let ov = Overrides {
+            features: Some(vec!["f1".into()]),
+            ..Default::default()
+        };
+        let b = resolve_device(&root, "dev", &ov).unwrap();
+        let ResolvedKernel::Compiled(k) = &image_of(&b).kernel else {
+            panic!("the fixture's kernel is compiled");
+        };
+        assert_eq!(k.patch_series, ["soc", "board", "extra"]);
+        assert!(k.patches_url.is_some() && k.patches_ref.is_some());
+
+        let dir = Tree {
+            kernel_extra: "patches_url = \"https://example.invalid/patches.git\"\n",
+            ..Default::default()
+        }
+        .write();
+        let b = resolve_device(&ConfigRoot::new(dir.path()), "dev", &Overrides::default()).unwrap();
+        let ResolvedKernel::Compiled(k) = &image_of(&b).kernel else {
+            panic!("the fixture's kernel is compiled");
+        };
+        assert_eq!((&k.patches_url, &k.patches_ref), (&None, &None));
+    }
+
+    /// A caveat is published as one bullet of the support matrix, so a line break in one
+    /// is refused in every layer that has caveats.
+    #[test]
+    fn a_caveat_of_more_than_one_line_is_refused_in_every_layer() {
+        const CAVEAT: &str = "caveats = [\"one line\\n## Support\"]\n";
+        let refused = |tree: Tree| {
+            let dir = tree.write();
+            let ov = Overrides {
+                features: Some(vec!["f1".into()]),
+                ..Default::default()
+            };
+            let e = resolve_device(&ConfigRoot::new(dir.path()), "dev", &ov)
+                .expect_err("a two-line caveat")
+                .to_string();
+            assert!(e.contains("line break"), "{e}");
+        };
+        let base = || Tree {
+            features: vec![Feat {
+                name: "f1",
+                packages: &[],
+                exclude: &[],
+            }],
+            ..Default::default()
+        };
+        refused(Tree {
+            device_extra: CAVEAT,
+            ..base()
+        });
+        refused(Tree {
+            feature_extra: CAVEAT,
+            ..base()
+        });
+        // The SoC's is a key of the top-level table, so it goes ahead of the tables the
+        // fixture ends the file with.
+        let dir = base().write();
+        edit(
+            &dir,
+            "socs/rk3588.toml",
+            "dt_dir = \"rockchip\"\n",
+            &format!("dt_dir = \"rockchip\"\n{CAVEAT}"),
+        );
+        let e = resolve_device(&ConfigRoot::new(dir.path()), "dev", &Overrides::default())
+            .expect_err("a two-line caveat")
+            .to_string();
+        assert!(e.contains("line break"), "{e}");
+    }
+
+    /// Artifact names flatten a reference's `/`, so two recipes that flatten alike are
+    /// refused rather than left to publish over each other.
+    #[test]
+    fn two_recipes_with_one_artifact_name_are_refused() {
+        let dir = Tree::default().write();
+        let recipe = "device = \"dev\"\nfeatures = []\n";
+        for rel in ["a/b-c", "a-b/c", "a/other"] {
+            let path = dir.path().join(format!("recipes/{rel}.toml"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, recipe).unwrap();
+        }
+        let root = ConfigRoot::new(dir.path());
+        for (one, two) in [("a/b-c", "a-b/c"), ("a-b/c", "a/b-c")] {
+            match resolve_recipe(&root, one, &Overrides::default()) {
+                Err(ConfigError::ArtifactNameCollision {
+                    recipe,
+                    other,
+                    stem,
+                }) => assert_eq!((&*recipe, &*other, &*stem), (one, two, "a-b-c")),
+                other => panic!("expected ArtifactNameCollision, got {other:?}"),
+            }
+        }
+        resolve_recipe(&root, "a/other", &Overrides::default()).unwrap();
     }
 }

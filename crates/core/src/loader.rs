@@ -845,11 +845,6 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
     })
 }
 
-/// Deep-merge `overlay` into `base` with the overlay winning. Two tables
-/// merge key-by-key (recursing into nested tables); anything else — a scalar, an
-/// array, or a type mismatch between the two sides — replaces `base` wholesale.
-/// This is the simplest predictable last-wins: a table grows/overrides field by
-/// field, while an array or scalar key is set, not concatenated.
 /// The device-layer arrays that **accumulate** base-most → child across
 /// [`extends`](crate::model::DeviceLayer::extends), rather than being replaced
 /// wholesale like every other array.
@@ -860,8 +855,9 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
 /// These describe or supply it. A variant is the same hardware with a delta, so it is
 /// bound by everything its parent said about that hardware: a caveat cannot be un-said,
 /// a runtime check that applied to the parent applies here, a radio that needed firmware
-/// still needs it, a board package the parent installs is one this board wants too, and
-/// a module the parent's initramfs needed to mount its root is one this board's needs.
+/// still needs it, a board package the parent installs is one this board wants too, a
+/// module the parent's initramfs needed to mount its root is one this board's needs, and
+/// a group that opens a device of the parent's opens the same device here.
 ///
 /// A key is a dotted path into the device table. `initramfs.modules` is the array
 /// inside the `[initramfs]` table, which merges key-by-key like any other table.
@@ -874,12 +870,13 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
 /// one package would be a conflict, not a sum), and every `supported_*`/`default_*` list
 /// lists the alternatives a build may pick from. A variant makes its own selection, so
 /// those replace.
-const ACCUMULATED: [&str; 6] = [
+const ACCUMULATED: [&str; 7] = [
     "caveats",
     "expect",
     "nonfree_firmware_packages",
     "packages",
     "exclude",
+    "groups",
     "initramfs.modules",
 ];
 
@@ -956,6 +953,11 @@ fn accumulated_arrays(
     Ok(out)
 }
 
+/// Deep-merge `overlay` into `base` with the overlay winning. Two tables
+/// merge key-by-key (recursing into nested tables); anything else — a scalar, an
+/// array, or a type mismatch between the two sides — replaces `base` wholesale.
+/// This is the simplest predictable last-wins: a table grows/overrides field by
+/// field, while an array or scalar key is set, not concatenated.
 fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     match overlay {
         toml::Value::Table(over) => {
@@ -1637,7 +1639,7 @@ packages = [
         assert!(base.extends.is_none());
     }
 
-    /// The six device lists that accumulate down an `extends` chain instead of being
+    /// The seven device lists that accumulate down an `extends` chain instead of being
     /// replaced by it. Each describes or supplies the running system, and a variant is
     /// the same hardware — so last-wins would let a variant that adds one entry silently
     /// drop every entry it inherits: a support claim that is wrong, a selftest that
@@ -1653,6 +1655,7 @@ packages = [
                     "image_size = \"2G\"\ndevice_kmods = [\"a\"]\n\
                      packages = [\"p-base\"]\nexclude = [\"x-base\"]\n\
                      nonfree_firmware_packages = [\"firmware-radio\"]\n\
+                     groups = [\"video\", \"dialout\"]\n\
                      caveats = [\"no SuperSpeed on any port\"]\n\
                      [initramfs]\nmodules = [\"i2c-rk3x\", \"ext4\"]\n\
                      [[expect]]\ncheck = \"file\"\npath = \"/sys/class/net/eth0\"\n",
@@ -1673,6 +1676,7 @@ packages = [
                     "extends = \"mid\"\ndevice_kmods = [\"z\"]\n\
                      packages = [\"p-leaf\"]\nexclude = [\"x-leaf\"]\n\
                      nonfree_firmware_packages = [\"firmware-wifi\"]\n\
+                     groups = [\"dialout\", \"input\"]\n\
                      caveats = [\"no SuperSpeed on any port\", \"the jack is unrouted\"]\n\
                      [initramfs]\nmodules = [\"ext4\", \"rockchipdrm\"]\n\
                      [[expect]]\ncheck = \"devnode\"\npath = \"/dev/mmcblk0\"\n",
@@ -1692,6 +1696,7 @@ packages = [
         );
         assert_eq!(names(&d.packages), ["p-base", "p-leaf"]);
         assert_eq!(d.exclude, ["x-base", "x-leaf"]);
+        assert_eq!(d.groups, ["video", "dialout", "input"]);
         assert_eq!(
             names(&d.nonfree_firmware_packages),
             ["firmware-radio", "firmware-wifi"]

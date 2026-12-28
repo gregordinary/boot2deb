@@ -8,6 +8,9 @@
 # GUID and picks it by the attribute bits below.
 description = "ChromeOS depthcharge: a vboot-signed kernel FIT in a ChromeOS kernel partition"
 
+# The SoCs whose ChromeOS boards boot this way.
+supported_socs = ["rk3288"]
+
 # --- The kernel slots --------------------------------------------------------
 # The firmware scans every boot medium's GPT for the ChromeOS kernel type GUID and
 # never looks at a partition's number or start sector, so the geometry is a free

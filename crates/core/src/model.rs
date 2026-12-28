@@ -585,7 +585,8 @@ pub struct UserspaceTree {
     /// The tree's name. It is its directory under `<work>/userspace/`, its
     /// `userspace:<name>` artifact-cache node, and its label in logs. It is also the key
     /// `--userspace-ref` and the lock address it by. Resolution requires a bare
-    /// identifier, since it becomes a path component and a cache key.
+    /// identifier (lowercase letters, digits, `-` and `_`) that no other tree of the SoC
+    /// has, since it becomes a path component and a cache key.
     pub name: String,
     /// Clone URL of the fork.
     pub git: String,
@@ -942,7 +943,7 @@ pub struct SocLayer {
     /// Here when the limitation is a property of the part every board on it has. A
     /// display controller that cannot reach 4K60 constrains every board built on it.
     /// At the device layer when boards differ.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_caveats")]
     pub caveats: Vec<String>,
     /// Pre-built `.deb`s this SoC layer pulls from outside the Debian mirror. Empty
     /// for the RK1, whose accel userspace builds from source.
@@ -1020,6 +1021,21 @@ impl BootMethodLayer {
         }
     }
 
+    /// The SoCs whose boards can boot this way, the boot-method counterpart of
+    /// [`KernelDef::supported_socs`].
+    ///
+    /// How a part starts is fixed by its boot ROM and by the firmware that exists for it.
+    /// The pairing is therefore a fact about the method and not a choice of the board's.
+    /// Resolution refuses a device whose SoC is not listed. `new-device` offers only the
+    /// methods that list the chosen SoC.
+    pub fn supported_socs(&self) -> &[Soc] {
+        match self {
+            BootMethodLayer::RockchipRkbin(l) => &l.supported_socs,
+            BootMethodLayer::Depthcharge(l) => &l.supported_socs,
+            BootMethodLayer::RpiFirmware(l) => &l.supported_socs,
+        }
+    }
+
     /// Rootfs packages this boot method's wiring needs (`depthcharge-tools` for
     /// the ChromeOS method. None for `rockchip-rkbin` or `rpi-firmware`, whose boot
     /// wiring is overlay files rather than packages).
@@ -1085,6 +1101,8 @@ impl BootMethodLayer {
 pub struct RockchipRkbinLayer {
     /// Human-readable description.
     pub description: String,
+    /// SoCs whose boards can boot this way. See [`BootMethodLayer::supported_socs`].
+    pub supported_socs: Vec<Soc>,
     /// Upstream u-boot git URL.
     pub uboot_source: String,
     /// Default u-boot ref, which is a constraint. The exact commit is pinned in the
@@ -1264,6 +1282,8 @@ pub struct EfiLayer {
 pub struct DepthchargeLayer {
     /// Human-readable description.
     pub description: String,
+    /// SoCs whose boards can boot this way. See [`BootMethodLayer::supported_socs`].
+    pub supported_socs: Vec<Soc>,
     /// Byte offset of the **first** ChromeOS kernel slot (authored string, e.g.
     /// `12MiB`). The firmware scans every medium's GPT for the type GUID, and never
     /// looks at a partition's number or start, so this is a free choice.
@@ -1357,6 +1377,8 @@ pub struct DepthchargeLayer {
 pub struct RpiFirmwareLayer {
     /// Human-readable description.
     pub description: String,
+    /// SoCs whose boards can boot this way. See [`BootMethodLayer::supported_socs`].
+    pub supported_socs: Vec<Soc>,
     /// Where the boot volume starts (authored string, e.g. `4MiB`). The region ahead of
     /// it contains only the partition table. Resolution requires a whole number of MiB.
     pub partition_offset: String,
@@ -2183,12 +2205,12 @@ pub struct DeviceLayer {
     /// replaced wholesale. Chains are walked to the base-most device, and a cycle is
     /// [`crate::error::ConfigError::DeviceExtendsCycle`].
     ///
-    /// **Six arrays accumulate instead of replacing**: [`caveats`](Self::caveats),
+    /// **Seven arrays accumulate instead of replacing**: [`caveats`](Self::caveats),
     /// [`expect`](Self::expect),
     /// [`nonfree_firmware_packages`](Self::nonfree_firmware_packages),
-    /// [`packages`](Self::packages), [`exclude`](Self::exclude) and
-    /// [`initramfs.modules`](InitramfsLayer::modules). Each level's entries are
-    /// concatenated base-most first and de-duplicated. The line is between *describing
+    /// [`packages`](Self::packages), [`exclude`](Self::exclude),
+    /// [`groups`](Self::groups) and [`initramfs.modules`](InitramfsLayer::modules). Each
+    /// level's entries are concatenated base-most first and de-duplicated. The line is between *describing
     /// or supplying the running system* and *selecting a build input*.
     ///
     /// A variant is the same hardware, so it is bound by everything its parent said about
@@ -2374,7 +2396,8 @@ pub struct DeviceLayer {
     ///
     /// Where the SoC layer states what the silicon gives every board on it, this states
     /// what one board's own hardware adds. That is a capture card, or a codec the SoC does
-    /// not have. Only a recipe replaces the resolved set outright.
+    /// not have. Accumulates across [`extends`](Self::extends), since the variant has the
+    /// device its parent's group opens. Only a recipe replaces the resolved set outright.
     #[serde(default)]
     pub groups: Vec<String>,
     /// The modules this board adds to its SoC's initramfs, unioned after the SoC's.
@@ -2401,7 +2424,7 @@ pub struct DeviceLayer {
     #[serde(default)]
     pub exclude: Vec<String>,
     /// Limitations of **this board** that no build lifts, in sentences an operator
-    /// reads. See [`Support::caveats`] for what belongs in one.
+    /// reads. See [`Support::caveats`] for what belongs in one and the shape it has.
     ///
     /// Here when the limitation is a property of the board: a port wired without a
     /// SuperSpeed pair, or a codec whose output is not routed. At the SoC layer
@@ -2410,7 +2433,7 @@ pub struct DeviceLayer {
     /// Accumulates across [`extends`](Self::extends), so a device that extends another
     /// inherits its caveats and adds its own. A variant that lifts one of its parent's has
     /// to be its own device rather than a variant, since a caveat cannot be un-said.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_caveats")]
     pub caveats: Vec<String>,
     /// Pre-built `.deb`s this board pulls from outside the Debian mirror. Empty for
     /// the RK1. Replaces wholesale across [`extends`](Self::extends) — an
@@ -3028,10 +3051,11 @@ pub struct Support {
     /// shown. Here belongs only what this *point* does not do: a feature whose userspace
     /// has a broken filter, or a suite whose package is too old.
     ///
-    /// A caveat is a sentence, not a code, so the only load-time rule is that it is
-    /// non-empty and contains no leading or trailing whitespace. It is published into the
+    /// A caveat is a sentence, not a code. The only load-time rule is that it is one
+    /// non-empty line with no leading or trailing whitespace. It is published into the
     /// support matrix and printed after a build. A blank entry or a ragged one is a defect
-    /// a reader sees.
+    /// a reader sees, and a second line could start a heading in the matrix. The rule is
+    /// the same for the caveats of a SoC, a device and a feature.
     pub caveats: Vec<String>,
 }
 
@@ -3091,12 +3115,13 @@ impl TryFrom<SupportDoc> for Support {
 }
 
 /// Deserialize a caveat list, holding each entry to the shape a published sentence
-/// has to have: non-empty, and no leading or trailing whitespace.
+/// has to have: one non-empty line, with no leading or trailing whitespace. Every layer
+/// with caveats reads them through this.
 ///
 /// Enforced at the parse boundary rather than at render time because a caveat gets to
 /// a reader through three renderers, and a rule applied by one of them is a rule the
 /// other two do not have.
-fn de_caveats<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+pub(crate) fn de_caveats<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -3108,6 +3133,12 @@ where
         if c.trim() != c {
             return Err(serde::de::Error::custom(format!(
                 "caveat '{c}' has leading or trailing whitespace"
+            )));
+        }
+        if c.chars().any(char::is_control) {
+            return Err(serde::de::Error::custom(format!(
+                "caveat {c:?} contains a line break or another control character; write it \
+                 as one line"
             )));
         }
     }
@@ -3199,17 +3230,19 @@ pub struct Recipe {
     /// The device this recipe builds.
     pub device: String,
     /// What this recipe produces. [`Deliverable::Image`] unless it declares
-    /// `deliverable = "uboot"`. A [`Deliverable::Uboot`] recipe leaves `suite`,
-    /// `kernel`, `layout`, and `image_size` unset — resolution ignores them and the
-    /// lock records no rootfs.
+    /// `deliverable = "uboot"`. A [`Deliverable::Uboot`] recipe sets no key of the image
+    /// axes, `suite`, `kernel` and `image_size` among them. Resolution refuses one that
+    /// does, and the lock records no rootfs.
     #[serde(default)]
     pub deliverable: Deliverable,
-    /// Kernel override. `None` → device `default_kernel`. Ignored for a
+    /// Kernel override. `None` → device `default_kernel`. Refused on a
     /// [`Deliverable::Uboot`] recipe, which resolves no kernel.
     #[serde(default)]
     pub kernel: Option<String>,
     /// u-boot patch series override. `None` → device `default_uboot_series`. Must
-    /// name one of the device's [`supported_uboot_series`](DeviceLayer::supported_uboot_series).
+    /// name one of the device's [`supported_uboot_series`](DeviceLayer::supported_uboot_series),
+    /// or be [`NO_PATCH_SERIES`](crate::series::NO_PATCH_SERIES). Refused on a board whose
+    /// boot method builds no u-boot.
     #[serde(default)]
     pub uboot_series: Option<String>,
     /// BL31 provider override. `None` → device `default_bl31`. Must name one of the
@@ -3219,8 +3252,8 @@ pub struct Recipe {
     pub bl31: Option<Bl31Provider>,
     /// Depthcharge board profile override. `None` → the device's
     /// [`[depthcharge] board`](DeviceDepthcharge::board). Must name one of the
-    /// device's [`supported_boards`](DeviceDepthcharge::supported_boards). Ignored by
-    /// boot methods with no board profile.
+    /// device's [`supported_boards`](DeviceDepthcharge::supported_boards). Refused under
+    /// a boot method with no board profile.
     ///
     /// A profile is a property of the *firmware a unit runs*, not of the board model. It
     /// decides what the signed kernel partition is built for. Like the localization
@@ -3230,7 +3263,7 @@ pub struct Recipe {
     #[serde(default)]
     pub board: Option<String>,
     /// Suite override. `None` → device `default_suite`. Must be one of the device's
-    /// [`supported_suites`](DeviceLayer::supported_suites). Ignored for a
+    /// [`supported_suites`](DeviceLayer::supported_suites). Refused on a
     /// [`Deliverable::Uboot`] recipe, which resolves no suite.
     #[serde(default)]
     pub suite: Option<String>,
@@ -3860,7 +3893,10 @@ pub struct ResolvedBuild {
     /// bootloader/boot payload is, where it goes, and what it needs. Every field is
     /// guaranteed present for the method it belongs to.
     pub boot: ResolvedBoot,
-    /// Board DTB path, relative to the DT output dir.
+    /// Board DTB path, relative to the DT output dir. Resolution guarantees it ends in
+    /// `.dtb`, has no `.`, `..` or empty segment, and is drawn from
+    /// `[A-Za-z0-9/._+,-]`. It is safe to join onto a tree and to embed in the sourced
+    /// `/etc/boot2deb/board.conf`.
     pub kernel_dtb: String,
     /// Config-root-relative device-tree sources the kernel stage copies into the
     /// in-tree DT dir before `make` (from the device). Empty when the board's DTB is
@@ -4002,11 +4038,17 @@ pub struct ResolvedImage {
     /// fstab entry and a generated config, and nothing about what is compiled. That is why
     /// it lives here and not in the lock.
     pub data_volumes: Vec<crate::datavolume::DataVolume>,
-    /// The merged rootfs package set, which is base ∪ soc ∪ boot-method ∪ device ∪
-    /// Σ features. De-duplicated with order preserved (base first), then with every name
-    /// in [`rootfs_exclude`](Self::rootfs_exclude) removed (exclude wins). Installed into
-    /// the rootfs from the local apt repo plus the suite mirror, which resolves each
-    /// package's dependencies.
+    /// The merged rootfs package set, in this order:
+    ///
+    /// - Base, the distro, the initramfs generator and the time client
+    /// - The SoC, the boot method, the loader and the device
+    /// - A distro-package kernel
+    /// - Each feature, then each app
+    ///
+    /// De-duplicated with order preserved, then with every name in
+    /// [`rootfs_exclude`](Self::rootfs_exclude) removed (exclude wins). Installed into the
+    /// rootfs from the local apt repo plus the suite mirror, which resolves each package's
+    /// dependencies.
     pub rootfs_packages: Vec<String>,
     /// The union of every layer's and feature's `exclude`, de-duplicated,
     /// passed as the rootfs bootstrap's `--exclude` set. Reconciled against the

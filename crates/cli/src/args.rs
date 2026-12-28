@@ -1371,6 +1371,7 @@ pub(crate) struct OverrideArgs {
     pub(crate) kernel: Option<String>,
     /// u-boot patch series (e.g. `rk3576-display`). Default: the recipe/device
     /// `default_uboot_series`. Must be one of the device's `supported_uboot_series`.
+    /// An error on a board whose boot method builds no u-boot.
     #[arg(long = "uboot-series")]
     pub(crate) uboot_series: Option<String>,
     /// Where the BL31 inside `u-boot.itb` comes from: `rkbin` (Rockchip's prebuilt
@@ -1402,7 +1403,7 @@ pub(crate) struct OverrideArgs {
     /// Depthcharge board profile (e.g. `speedy-libreboot`). A profile describes the
     /// *firmware* a unit runs, not the board model, so a unit with replacement
     /// firmware can take a different one. Must be in the device's
-    /// `supported_boards`. Ignored by boot methods with no board profile.
+    /// `supported_boards`. An error under a boot method with no board profile.
     #[arg(long)]
     pub(crate) board: Option<String>,
     /// Rootfs feature add-in, repeatable (`--feature media-accel-rockchip`). When

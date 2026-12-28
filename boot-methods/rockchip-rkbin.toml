@@ -3,6 +3,9 @@
 # BL31 (rkbin's, or Trusted Firmware-A built from source).
 description = "Rockchip idbloader + u-boot.itb in the raw gap (rkbin DDR TPL, selected BL31)"
 
+# The SoCs that boot this way. rkbin has a DDR blob for each of them.
+supported_socs = ["rk3588", "rk3576", "rk3566"]
+
 # u-boot's canonical upstream, run by the project itself. `github.com/u-boot/u-boot`
 # is a mirror containing byte-identical tag objects, so `--uboot-src` reaches the same
 # tree if this host is unreachable.
