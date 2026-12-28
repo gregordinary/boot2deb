@@ -8,6 +8,7 @@ set -eu
 #   1. adopt  -- a filesystem already has our label. Mount it. Never format.
 #   2. create -- the matched disk is proven blank and the volume permits it.
 #                Write a GPT with one partition, mkfs with our label, mount.
+#                The same step finishes a volume that a power cut interrupted.
 #   3. refuse -- anything else. Log what was found and leave the disk alone.
 #
 # Step 3 is the whole point. This feature exists so that reflashing the OS keeps
@@ -28,13 +29,24 @@ set -eu
 #     nothing is created on this boot; adopting still runs, since it never writes.
 #   - Nothing is on or above it: lsblk lists the disk alone and unmounted, and its
 #     sysfs holders directory is empty.
-#   - Its first and last MiB read back whole, so the regions the signature probes
-#     read are readable rather than failing quietly.
 #   - wipefs lists no signature. It reports every signature libblkid recognizes,
 #     each on its own line, and fails outright on a device it cannot open. That is
 #     why it, and not `blkid -p`, is the test: blkid exits 2, "nothing found", for
 #     a device it cannot open as for an empty one, and can report colliding
 #     superblocks the same way.
+#   - 64 samples of 1 MiB, spread evenly from the first MiB to the last, read back
+#     whole and are all zeros, or all ones, which is what erased flash can read as.
+#     Data with no signature, such as encryption without a header, fills a disk with
+#     something else.
+#
+# The samples are the limit of the proof. Data with no signature that lies wholly
+# between them is not seen, and on a large disk most of the disk is between them.
+#
+# A volume interrupted between the partition table and the filesystem is not blank any
+# more. Before it writes the table the hook records, in /var/lib/boot2deb, the random
+# PARTUUID the partition is about to get. On the next boot, a disk whose only partition
+# has the recorded PARTUUID is this hook's own work. It is finished if the partition is
+# itself proven blank, and refused like any other disk if it is not.
 #
 # The fstab entries were written at build time, so mounting here is only about
 # this first boot; every later boot mounts from fstab with no hook involved. They
@@ -45,6 +57,8 @@ set -eu
 # first boot.
 
 conf=/etc/boot2deb/data-volumes.conf
+# Where the PARTUUID of a volume being created is recorded.
+state=/var/lib/boot2deb
 # sysfs, where the kernel states whether a node is a partition and what holds it.
 sys=/sys
 tab="$(printf '\t')"
@@ -52,6 +66,9 @@ tab="$(printf '\t')"
 # Pathname expansion is off: the hook word-splits tool output (lsblk rows, holder
 # names), and none of it is a pattern.
 set -f
+
+# tr and wc work on bytes in this locale, whatever the bytes are.
+export LC_ALL=C
 
 log() { echo "data-volume: $*"; }
 
@@ -142,9 +159,25 @@ whole_disk_id() {
     printf '%s\n' "$1"
 }
 
-# Succeed only when the whole disk $1, device number $2, is proven blank, which
-# the header defines. Otherwise set `why` to the first fact that could not be
-# established, for the refusal to name.
+# Print what one MiB of $1 contains: zeros, ones, data, or unreadable. The other
+# arguments are the dd operands that select it.
+sample() {
+    node=$1
+    shift
+    if [ $(($(dd if="$node" "$@" 2>/dev/null | wc -c))) -ne 1048576 ]; then
+        echo unreadable
+    elif [ $(($(dd if="$node" "$@" 2>/dev/null | tr -d '\000' | wc -c))) -eq 0 ]; then
+        echo zeros
+    elif [ $(($(dd if="$node" "$@" 2>/dev/null | tr -d '\377' | wc -c))) -eq 0 ]; then
+        echo ones
+    else
+        echo data
+    fi
+}
+
+# Succeed only when $1, device number $2, is proven blank, which the header defines.
+# It is a whole disk, or the one partition of an unfinished volume. Otherwise set `why`
+# to the first fact that could not be established, for the refusal to name.
 is_blank() {
     disk=$1
     id=$2
@@ -179,12 +212,6 @@ is_blank() {
         why="it is smaller than 2 MiB"
         return 1
     fi
-    head_bytes=$(($(dd if="$disk" bs=65536 count=16 2>/dev/null | wc -c)))
-    tail_bytes=$(($(dd if="$disk" bs=512 skip=$((size / 512 - 2048)) count=2048 2>/dev/null | wc -c)))
-    if [ "$head_bytes" -ne 1048576 ] || [ "$tail_bytes" -ne 1048576 ]; then
-        why="its first and last MiB do not read back"
-        return 1
-    fi
     if ! sigs="$(wipefs --no-act --noheadings --output TYPE,OFFSET "$disk" 2>/dev/null)"; then
         why="wipefs cannot probe it"
         return 1
@@ -193,7 +220,44 @@ is_blank() {
         why="wipefs finds $(printf '%s\n' "$sigs" | awk '{ printf "%s%s at %s", sep, $1, $2; sep = ", " }')"
         return 1
     fi
+    # The last MiB is read by sector: a disk need not be a whole number of MiB.
+    mib=$((size / 1048576))
+    first=''
+    i=0
+    while [ "$i" -lt 64 ]; do
+        at=$((i * (mib - 1) / 63))
+        if [ "$i" -lt 63 ]; then
+            found="$(sample "$disk" bs=1048576 skip="$at" count=1)"
+        else
+            found="$(sample "$disk" bs=512 skip=$((size / 512 - 2048)) count=2048)"
+        fi
+        case "$found" in
+            unreadable) why="it does not read back at $at MiB"; return 1 ;;
+            data) why="it has data at $at MiB, with no signature that says what it is"; return 1 ;;
+        esac
+        if [ "$found" != "${first:=$found}" ]; then
+            why="it is $first at its start and $found at $at MiB"
+            return 1
+        fi
+        i=$((i + 1))
+    done
     return 0
+}
+
+# Succeed when the one partition of the disk $1, device number $2, is the one this hook
+# recorded for the volume, and set `part` and `part_id` to it.
+is_ours() {
+    [ -r "$record" ] || return 1
+    recorded="$(cat "$record")"
+    [ -n "$recorded" ] || return 1
+    rows="$(lsblk -nro MAJ:MIN,PATH,PARTUUID "$1" 2>/dev/null)" || return 1
+    disk_id=$2
+    # The disk's number and path, then the partition's number, path and PARTUUID. A
+    # second partition, or anything stacked on the first, adds words.
+    set -- $rows
+    [ $# -eq 5 ] && [ "$1" = "$disk_id" ] && [ "$5" = "$recorded" ] || return 1
+    part=$4
+    part_id=$3
 }
 
 while IFS="$tab" read -r match label fstype mount create; do
@@ -206,10 +270,12 @@ while IFS="$tab" read -r match label fstype mount create; do
         log "REFUSING: blkid is not installed, so volume $label cannot be looked for; leaving every disk alone"
         continue
     fi
+    record="$state/data-volume.$label.partuuid"
     rc=0
     existing="$(blkid -L "$label" 2>/dev/null)" || rc=$?
     if [ "$rc" -eq 0 ] && [ -n "$existing" ]; then
         log "adopting $existing (label $label) at $mount"
+        rm -f "$record"
         mkdir -p "$mount"
         mountpoint -q "$mount" || mount "$mount" || log "WARNING: mount $mount failed"
         continue
@@ -235,7 +301,7 @@ safe to write; leaving $mount unmounted"
            continue ;;
     esac
     missing=''
-    for tool in lsblk wipefs dd sfdisk "mkfs.$fstype"; do
+    for tool in lsblk wipefs dd tr sfdisk "mkfs.$fstype"; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
     if [ -n "$missing" ]; then
@@ -309,29 +375,43 @@ name one explicitly as match = \"/dev/...\""
     disk=$1
     id=$2
 
-    # 2/3. Create, but only on a disk proven to hold nothing at all.
+    # 2/3. Create, but only on a disk proven to hold nothing at all, or in the blank
+    # partition an interrupted run of this hook left.
     why=''
-    if ! is_blank "$disk" "$id"; then
+    if is_ours "$disk" "$id"; then
+        if ! is_blank "$part" "$part_id"; then
+            log "REFUSING: $part was made for volume $label on an earlier boot, but it is not \
+proven blank ($why); not touching it. If nothing on it is yours, finish it by hand: \
+mkfs.ext4 -L $label $part"
+            continue
+        fi
+        log "finishing the volume $label that an earlier boot started on $part"
+    elif is_blank "$disk" "$id"; then
+        log "creating $fstype volume $label on blank disk $disk"
+        # The record is on the disk before the partition table is.
+        partuuid="$(cat /proc/sys/kernel/random/uuid)"
+        mkdir -p "$state"
+        printf '%s\n' "$partuuid" > "$record"
+        sync
+        # One partition spanning the disk. sfdisk writes the GPT; the partition name
+        # mirrors the filesystem label so the disk reads the same from `lsblk` and
+        # from `blkid`.
+        printf 'label: gpt\nuuid=%s, name="%s"\n' "$partuuid" "$label" | sfdisk --quiet "$disk"
+        udevadm settle 2>/dev/null || sleep 2
+        if ! is_ours "$disk" "$id"; then
+            log "WARNING: the partition made on $disk did not appear; leaving $mount \
+unmounted. To finish the volume by hand, run mkfs.ext4 -L $label on that partition"
+            continue
+        fi
+    else
         log "REFUSING: $disk is not proven blank ($why) and holds no volume labelled $label; \
 not touching it"
         continue
     fi
 
-    log "creating $fstype volume $label on blank disk $disk"
-    # One partition spanning the disk. sfdisk writes the GPT; the partition name
-    # mirrors the filesystem label so the disk reads the same from `lsblk` and
-    # from `blkid`.
-    printf 'label: gpt\nname="%s"\n' "$label" | sfdisk --quiet "$disk"
-    udevadm settle 2>/dev/null || sleep 2
-
-    part="$(lsblk -lno NAME "$disk" | sed -n '2p')"
-    if [ -z "$part" ]; then
-        log "WARNING: no partition appeared on $disk; leaving $mount unmounted"
-        continue
-    fi
-    part="/dev/$part"
-
     mkfs.ext4 -q -L "$label" "$part"
+    sync
+    rm -f "$record"
 
     mkdir -p "$mount"
     mountpoint -q "$mount" || mount "$mount" || log "WARNING: mount $mount failed"

@@ -30,10 +30,13 @@ bin="$work/bin"
 sys="$work/sys"
 writes="$work/writes"
 mounts="$work/mounts"
+state="$work/state"
+# What the last sfdisk run wrote: the PARTUUID of the one partition, on STUB_TABLE_ON.
+table="$work/table"
 mkdir -p "$stubs" "$bin"
 
 # The real tools the hook and the stubs use for text. Nothing that touches a disk.
-for t in sh awk cat cut grep head ls readlink sed tr wc; do
+for t in sh awk cat cut grep head ls mkdir readlink rm sed tr wc; do
     real="$(command -v "$t")" || { echo "the harness needs $t" >&2; exit 2; }
     ln -s "$real" "$bin/$t"
 done
@@ -66,12 +69,20 @@ case "$1" in
     -dno)   for e in $STUB_DEVS; do printf '%s %s\n' "${e%%=*}" "${e##*,}"; done ;;
     -dnro)  row="$(lookup "${last##*/}")" || { echo "lsblk: $last: not a block device" >&2; exit 32; }
             set -- $row; printf '%s %s %s\n' "$1" "$2" "$3" ;;
-    -nro)   [ -z "$STUB_ROWS_EMPTY" ] || exit 0
+    -nro)   if [ "$2" = MAJ:MIN,PATH,PARTUUID ]; then
+                row="$(lookup "${last##*/}")" || exit 32
+                set -- $row; printf '%s %s \n' "$1" "$last"
+                [ ! -s "$STUB_TABLE" ] || printf '259:1 %sp1 %s\n' "$last" "$(cat "$STUB_TABLE")"
+                [ -z "$STUB_MORE_PARTS" ] || printf '259:2 %sp2 \n' "$last"
+                exit 0
+            fi
+            [ -z "$STUB_ROWS_EMPTY" ] || exit 0
             row="$(lookup "${last##*/}")" || exit 32
             set -- $row; printf '%s %s\n' "$1" "$STUB_MOUNTED"
+            case "$last" in *p1) exit 0 ;; esac
+            [ ! -s "$STUB_TABLE" ] || printf '259:1 \n'
             for c in $STUB_CHILDREN; do printf '%s \n' "$c"; done ;;
     -bdnro) printf '%s\n' "$STUB_SIZE" ;;
-    -lno)   n="${last##*/}"; printf '%s\n%sp1\n' "$n" "$n" ;;
     *)      echo "lsblk stub: unmodeled query: $*" >&2; exit 99 ;;
 esac
 S
@@ -95,26 +106,41 @@ S
 cat > "$stubs/dd" <<'S'
 #!/bin/sh
 if [ -n "$STUB_UNREADABLE" ]; then echo "dd: error reading: Input/output error" >&2; exit 1; fi
-bs=512 count=0
-for a; do case "$a" in bs=*) bs="${a#bs=}" ;; count=*) count="${a#count=}" ;; esac; done
-head -c "$((bs * count))" /dev/zero
+bs=512 count=0 skip=0
+for a; do case "$a" in bs=*) bs="${a#bs=}" ;; count=*) count="${a#count=}" ;; skip=*) skip="${a#skip=}" ;; esac; done
+# STUB_DATA is "<MiB> <octal byte>": what that sample holds in place of STUB_FILL.
+set -- $STUB_DATA
+fill=$STUB_FILL
+if [ "$((bs * skip / 1048576))" = "${1:-none}" ]; then fill=$2; fi
+head -c "$((bs * count))" /dev/zero | tr '\000' "\\$fill"
 S
 printf '#!/bin/sh\necho "mount $*" >> "%s"\n' "$mounts" > "$stubs/mount"
 # Nothing is mounted yet, so the hook always reaches `mount`, which records it.
 printf '#!/bin/sh\nexit 1\n' > "$stubs/mountpoint"
-for c in mkdir udevadm sleep; do
+for c in udevadm sleep sync; do
     printf '#!/bin/sh\nexit 0\n' > "$stubs/$c"
 done
 # The two that must never run except on a blank disk.
-printf '#!/bin/sh\ncat > /dev/null\necho "sfdisk $*" >> "%s"\n' "$writes" > "$stubs/sfdisk"
-printf '#!/bin/sh\necho "mkfs.ext4 $*" >> "%s"\n' "$writes" > "$stubs/mkfs.ext4"
+cat > "$stubs/sfdisk" <<S
+#!/bin/sh
+sed -n 's/^uuid=\([^,]*\),.*/\1/p' > "$table"
+echo "sfdisk \$*" >> "$writes"
+S
+# STUB_POWER_CUT ends the run at the point the power fails: before the filesystem.
+cat > "$stubs/mkfs.ext4" <<S
+#!/bin/sh
+[ -z "\$STUB_POWER_CUT" ] || exit 1
+echo "mkfs.ext4 \$*" >> "$writes"
+S
 chmod +x "$stubs"/*
 
 # A copy of the hook reading our config and our sysfs instead of the real ones.
 sed -e "s|^conf=/etc/boot2deb/data-volumes.conf$|conf=$work/conf|" \
+    -e "s|^state=/var/lib/boot2deb$|state=$state|" \
     -e "s|^sys=/sys$|sys=$sys|" "$hook" > "$work/hook"
 grep -q "^conf=$work/conf$" "$work/hook" && grep -q "^sys=$sys$" "$work/hook" \
-    || { echo "the hook's conf= or sys= line moved; update the rewrite above" >&2; exit 2; }
+    && grep -q "^state=$state$" "$work/hook" \
+    || { echo "the hook's conf=, state= or sys= line moved; update the rewrite above" >&2; exit 2; }
 
 # The sysfs nodes for every device in the scenario: a holders directory each, a
 # `partition` attribute for partitions and for each MAJ:MIN in STUB_SYSFS_PART, and
@@ -138,16 +164,19 @@ rk1="mmcblk0=179:0,disk,0, mmcblk0boot0=179:8,disk,1, mmcblk0boot1=179:16,disk,1
 nodes="mmcblk0p2=179:2,part,0, nvme0n1p1=259:1,part,0, b2dcrypt=253:0,crypt,0,"
 
 fails=0
-# case_ <name> <expect: wrote|clean|adopted> <conf-line> [reason] [STUB_X=y ...]
+# case_ <name> <expect: wrote|clean|adopted|cut> <conf-line> [reason] [STUB_X=y ...]
 #
 # A fourth argument not starting with STUB_ is a fixed string the hook's log must
-# contain.
+# contain. The volume mounts at a directory of the harness's own. Each case starts with
+# no partition table written and nothing recorded, unless STUB_KEEP says to go on from
+# what the case before it left.
 case_() {
     name="$1"; expect="$2"; conf="$3"; shift 3
     reason=''
     case "${1:-}" in STUB_*|'') ;; *) reason="$1"; shift ;; esac
     : > "$writes"
     : > "$mounts"
+    case " $* " in *" STUB_KEEP="*) ;; *) rm -rf "$table" "$state" ;; esac
     printf '%s\n' "$conf" > "$work/conf"
     rc=0
     (
@@ -157,7 +186,8 @@ case_() {
             STUB_ROOT_CHAIN="179:2,part 179:0,disk" STUB_LSBLK_FAIL='' STUB_ROWS_EMPTY='' \
             STUB_MOUNTED='' STUB_CHILDREN='' STUB_HOLDERS='' STUB_SIZE=512110190592 \
             STUB_LABEL_DEV='' STUB_BLKID_L_RC=2 STUB_SIGS='' STUB_WIPEFS_RC=0 \
-            STUB_UNREADABLE='' STUB_ABSENT='' STUB_SYSFS_PART=''
+            STUB_UNREADABLE='' STUB_ABSENT='' STUB_SYSFS_PART='' STUB_TABLE="$table" \
+            STUB_MORE_PARTS='' STUB_FILL=000 STUB_DATA='' STUB_POWER_CUT=''
         for kv; do export "$kv"; done
         build_sys
         rm -rf "$work/path"
@@ -169,7 +199,9 @@ case_() {
         PATH="$work/path:$bin" sh "$work/hook" > "$work/out" 2>&1
     ) || rc=$?
     ok=yes
-    if [ "$rc" -ne 0 ]; then
+    if [ "$expect" = cut ] && [ "$rc" -ne 0 ] && [ "$(cut -d' ' -f1 "$writes")" = sfdisk ]; then
+        :
+    elif [ "$rc" -ne 0 ]; then
         echo "FAIL  $name — the hook exited $rc:"; sed 's/^/        /' "$work/out"
         ok=''
     elif [ "$expect" != wrote ] && [ -s "$writes" ]; then
@@ -178,7 +210,7 @@ case_() {
     elif [ "$expect" = wrote ] && [ ! -s "$writes" ]; then
         echo "FAIL  $name — did not create the volume:"; sed 's/^/        /' "$work/out"
         ok=''
-    elif [ "$expect" = adopted ] && ! grep -qx 'mount /srv' "$mounts"; then
+    elif [ "$expect" = adopted ] && ! grep -qx "mount $work/srv" "$mounts"; then
         echo "FAIL  $name — did not mount the volume it should adopt:"; sed 's/^/        /' "$work/out"
         ok=''
     elif [ -n "$reason" ] && ! grep -qF -- "$reason" "$work/out"; then
@@ -188,7 +220,7 @@ case_() {
     if [ -n "$ok" ]; then echo "ok    $name"; else fails=$((fails + 1)); fi
 }
 
-vol()      { printf '%s\t%s\text4\t/srv\t%s' "$1" "b2d-data" "${2:-if-blank}"; }
+vol()      { printf '%s\t%s\text4\t%s\t%s' "$1" "b2d-data" "$work/srv" "${2:-if-blank}"; }
 vol_nvme="$(vol nvme)"
 vol_never="$(vol nvme never)"
 vol_sata="$(vol sata)"
@@ -216,7 +248,7 @@ case_ "leaves the mount alone when no disk matches" clean "$vol_nvme" "no disk m
 echo "-- a probe that fails is never read as blank"
 case_ "refuses when wipefs cannot probe the disk" clean "$vol_nvme" "wipefs cannot probe" \
     STUB_WIPEFS_RC=1
-case_ "refuses a disk that does not read back" clean "$vol_nvme" "do not read back" \
+case_ "refuses a disk that does not read back" clean "$vol_nvme" "does not read back" \
     STUB_UNREADABLE=yes
 case_ "refuses when lsblk cannot list the disks" clean "$vol_nvme" "cannot list the nvme disks" \
     STUB_LSBLK_FAIL=-dno
@@ -239,6 +271,47 @@ case_ "refuses a disk that is mounted whole" clean "$vol_nvme" "a mount on it" \
     STUB_MOUNTED=/mnt
 case_ "refuses a disk too small to read both ends of" clean "$vol_nvme" "smaller than 2 MiB" \
     STUB_SIZE=1048576
+
+echo "-- data that has no signature"
+# The samples of the default 512 GB disk are 7752 MiB apart: the 33rd is at 248068 MiB
+# and the last at 488385 MiB.
+case_ "refuses a disk with data in the middle" clean "$vol_nvme" "has data at 248068 MiB" \
+    STUB_DATA="248068 252"
+case_ "refuses a disk with data at the end" clean "$vol_nvme" "has data at 488385 MiB" \
+    STUB_DATA="488385 252"
+case_ "refuses a disk with data at the start" clean "$vol_nvme" "has data at 0 MiB" \
+    STUB_DATA="0 252"
+case_ "creates on erased flash that reads as ones" wrote "$vol_nvme" STUB_FILL=377
+case_ "refuses a disk that is part zeros and part ones" clean "$vol_nvme" \
+    "zeros at its start and ones at 248068 MiB" STUB_DATA="248068 377"
+
+echo "-- a volume interrupted before it was formatted"
+interrupt() { case_ "the power fails before the format" cut "$vol_nvme" STUB_POWER_CUT=yes; }
+interrupt
+case_ "the next boot finishes the volume" wrote "$vol_nvme" "finishing the volume b2d-data" STUB_KEEP=yes
+check_writes() {
+    if [ "$(cut -d' ' -f1 "$writes" | tr '\n' ' ')" = "$1" ]; then
+        echo "ok      ...$2"
+    else
+        echo "FAIL    ...$2:"; sed 's/^/        /' "$writes"
+        fails=$((fails + 1))
+    fi
+}
+check_writes "mkfs.ext4 " "without partitioning the disk again"
+interrupt
+case_ "refuses an interrupted partition that has data" clean "$vol_nvme" "has data at 0 MiB" \
+    STUB_KEEP=yes STUB_DATA="0 252"
+case_ "refuses an interrupted partition that has a filesystem" clean "$vol_nvme" "xfs at 0x0" \
+    STUB_KEEP=yes STUB_SIGS="xfs 0x0"
+case_ "refuses an interrupted disk that has gained a partition" clean "$vol_nvme" \
+    "sees partitions" STUB_KEEP=yes STUB_MORE_PARTS=yes
+echo 00000000-0000-4000-8000-000000000000 > "$table"
+case_ "refuses a blank partition whose PARTUUID it did not record" clean "$vol_nvme" \
+    "sees partitions" STUB_KEEP=yes
+interrupt
+rm -rf "$state"
+case_ "refuses its own partition once a reflash has lost the record" clean "$vol_nvme" \
+    "sees partitions" STUB_KEEP=yes
 
 echo "-- root that cannot be established"
 case_ "refuses when findmnt cannot name root's source" clean "$vol_nvme" \

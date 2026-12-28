@@ -91,11 +91,23 @@ A disk only counts as blank if the image can prove it. It has to be readable, wi
 mounted from it, and with no trace of a partition table, filesystem, RAID or encryption. If a
 check can't run, or the disk is smaller than 2 MiB, the image leaves the disk alone.
 
+The image also reads 64 samples of 1 MiB, spread from the start of the disk to the end. Every
+one has to be empty. This finds most data that has no label of its own, such as a disk that's
+encrypted without a header.
+
+> [!CAUTION]
+> The samples don't cover the whole disk. If a disk could have data like that, don't connect it
+> for the first boot, or use `create = "never"`.
+
 To see what it decided, run this on the board:
 
 ```sh
 journalctl -u boot2deb-firstboot | grep data-volume
 ```
+
+If the power fails while the image is creating a volume, the next boot finishes the job. It
+only does that if the new partition is still blank. Otherwise it leaves the disk alone, and the
+log has the command to finish by hand.
 
 A missing or broken data disk never stops the board from booting. The mount point is just
 empty.

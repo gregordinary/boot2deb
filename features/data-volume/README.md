@@ -67,10 +67,19 @@ A disk is blank only if all of these are true:
 - It is not under the root filesystem. The script follows LUKS, RAID and device-mapper
   layers down to the disk. If it cannot, it creates no volume on that boot.
 - Nothing on it is mounted, it has no partitions, and nothing else uses it.
-- Its first and last MiB can be read.
 - `wipefs` finds no signature: no partition table, filesystem, RAID or LUKS header.
+- 64 samples of 1 MiB, spread evenly from its first MiB to its last, are all zeros or all
+  ones.
 
 If a check fails to run, or its tool is missing, the disk does not count as blank.
+
+The samples find data that has no signature, such as encryption without a header. They do
+not cover the whole disk, so data that lies only between two samples is not found.
+
+Before it writes the partition table, the script records the new partition's PARTUUID in
+`/var/lib/boot2deb`. If the power fails before the filesystem is ready, the next boot
+recognizes the partition by that record. It formats the partition only if that is still
+blank, and otherwise logs the command to run by hand.
 
 ## Changing the label
 

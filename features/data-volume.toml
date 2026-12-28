@@ -22,6 +22,6 @@ description = "Mount a second disk for data, adopted by label across reimaging"
 # e2fsprogs supplies mkfs.ext4 for the create step. Named outright rather than
 # assumed: the rootfs installs no Recommends and nothing at priority standard, so
 # a package that happens to be pulled in today is not a package that is there.
-# Everything else the hook uses -- sfdisk, blkid, lsblk, findmnt, wipefs -- is
-# util-linux, which is essential.
+# sfdisk is in `fdisk`, which the base layer installs, and blkid, lsblk, findmnt and
+# wipefs are in util-linux, which is essential.
 packages = ["e2fsprogs"]
