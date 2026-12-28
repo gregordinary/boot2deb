@@ -26,6 +26,7 @@ A fragment's name is its path without `.config`, such as `soc/rk3588`.
 | `base/debian-rpi` | Generated | Debian's general ARMv6 options, as the difference from `bcm2835_defconfig`. |
 | `soc/bcm2835` | Curated | The drivers a BCM2835 board needs to boot, connect and restart. |
 | `soc/rk3288` | Curated | RK3288 drivers. It also turns off the other SoC families in `multi_v7_defconfig`, PCI and raw NAND. |
+| `soc/rk3328` | Curated | RK3328 and RK3228H drivers. |
 | `soc/rk3566` | Curated | RK3566 drivers. |
 | `soc/rk3576` | Curated | RK3576 drivers. |
 | `soc/rk3588` | Curated | RK3588 drivers for clocks, PHYs, PCIe, thermal, crypto, sound and display. |

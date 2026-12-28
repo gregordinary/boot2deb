@@ -1,0 +1,71 @@
+# socs/rk3328.toml — RK3328 SoC invariants shared across RK3328 and RK3228H boards:
+# arch, DT directory, and the BL31 defaults.
+#
+# The RK3228H is the RK3328 to every piece of software here: Linux, u-boot and TF-A have
+# one platform for both, and rkbin's RKTRUST/RK3328TRUST.ini names the `rk322xh` BL31.
+# The RK3228 without the H is a different, 32-bit part.
+description = "Rockchip RK3328 / RK3228H (4x Cortex-A53, Mali-450 MP2)"
+arch        = "arm64"
+dt_dir      = "rockchip"                 # arch/arm64/boot/dts/<dt_dir>
+
+# The tooling for the video nodes every RK3328 image has: rkvdec and hantro are enabled
+# in the SoC's device tree, so the tool that inspects them is homed with the SoC.
+#   v4l-utils -- v4l2-ctl and media-ctl.
+# No firmware package: lima drives the Mali-450 with no blob, and the SoC's GMACs and
+# internal Ethernet PHY need none.
+packages = [
+    "v4l-utils",
+]
+
+# What no build on this silicon lifts. Rendered in the support matrix and printed at the
+# end of a build; the board layer adds what is true of one board rather than the part.
+caveats = [
+  "There is no mainline hardware video encoder. The SoC's encoders have no driver in Linux 7.4, so all encoding runs in software.",
+  "The GPU is a Mali-450, which has OpenGL ES 2.0 and no Vulkan.",
+]
+
+# rkbin's BL31 for both parts. No `tpl` default: rkbin has separate DDR files for the
+# RK3328 (`rk3328_ddr_*`) and the RK3228H (`rk322xh_ddr_*`), so each board names its own.
+# There is no BL32/OP-TEE.
+[rkbin]
+atf = "rk322xh_bl31_v1.49.elf"
+
+# The repository the blobs above are fetched from. The lock pins a commit of it and
+# each file's sha256, and the u-boot stage fetches only the named files at that commit.
+[rkbin.upstream]
+git = "https://github.com/rockchip-linux/rkbin.git"
+ref = "master"
+dir = "bin/rk33"
+
+# Trusted Firmware-A, the BL31 a board selects with `bl31 = "tfa"` in place of the rkbin
+# blob above. `submodules` names what the BL31 build reads of the tree's submodules:
+# libfdt, from contrib/dtc.
+[tfa]
+git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+ref        = "v2.16.0"
+plat       = "rk3328"
+submodules = ["contrib/dtc"]
+
+# What every booted RK3328 image must have, checked by boot2deb-selftest. Both decoders
+# are enabled in the SoC device tree itself. The GPU node has no `status` there, so it is
+# on for every board too.
+[[expect]]
+check  = "driver-bound"
+device = "ff350000.video-codec"
+driver = "hantro-vpu"
+
+[[expect]]
+check  = "driver-bound"
+device = "ff360000.video-codec"
+driver = "rkvdec"
+
+[[expect]]
+check  = "driver-bound"
+device = "ff300000.gpu"
+driver = "lima"
+
+# A power-domain or bus fault that leaves a block dead while the boot looks clean.
+# Either spelling in the kernel log is a failed boot.
+[[expect]]
+check   = "no-dmesg-match"
+pattern = "SError|Synchronous External Abort"

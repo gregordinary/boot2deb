@@ -10,7 +10,7 @@ copyright notices.
 
 This repository contains none of these files. A Rockchip build fetches them at build
 time from Rockchip's `rkbin` repository, <https://github.com/rockchip-linux/rkbin>
-(`bin/rk35`), at the commit its lock pins, and checks each one against the sha256 the
+(`bin/rk35` and `bin/rk33`), at the commit its lock pins, and checks each one against the sha256 the
 lock records:
 
 - `rk3588_bl31_v1.56.elf` — Rockchip's prebuilt BL31 for RK3588 (passed to the
@@ -20,6 +20,10 @@ lock records:
 - `rk3568_bl31_v1.46.elf` — Rockchip's prebuilt BL31 for RK3566 and RK3568, passed
   the same way.
 - `rk3566_ddr_1056MHz_v1.26.bin` — DDR init TPL for RK3566 (passed as
+  `ROCKCHIP_TPL=`).
+- `rk322xh_bl31_v1.49.elf` — Rockchip's prebuilt BL31 for RK3328 and RK3228H, passed
+  the same way.
+- `rk322xh_ddr_333MHz_v1.22.bin` — DDR init TPL for RK3228H (passed as
   `ROCKCHIP_TPL=`).
 - `rk3576_bl31_v1.25.elf` — Rockchip's prebuilt BL31 for RK3576 (passed to the
   u-boot build as `BL31=` when the `rkbin` BL31 provider is selected).

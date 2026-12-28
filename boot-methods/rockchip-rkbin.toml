@@ -4,7 +4,7 @@
 description = "Rockchip idbloader + u-boot.itb in the raw gap (rkbin DDR TPL, selected BL31)"
 
 # The SoCs that boot this way. rkbin has a DDR blob for each of them.
-supported_socs = ["rk3588", "rk3576", "rk3566"]
+supported_socs = ["rk3588", "rk3576", "rk3566", "rk3328"]
 
 # u-boot's canonical upstream, run by the project itself. `github.com/u-boot/u-boot`
 # is a mirror containing byte-identical tag objects, so `--uboot-src` reaches the same

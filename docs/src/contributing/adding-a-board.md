@@ -45,7 +45,7 @@ Three lists are fixed in the code, in `crates/core/src/model.rs`:
 | List | Values |
 | --- | --- |
 | `Arch` | `arm64`, `armv7`, `armv6`, `riscv64` |
-| `Soc` | `rk3588`, `rk3576`, `rk3566`, `rk3288`, `bcm2835` |
+| `Soc` | `rk3588`, `rk3576`, `rk3566`, `rk3328`, `rk3288`, `bcm2835` |
 | `BootMethod` | `rockchip-rkbin`, `depthcharge`, `rpi-firmware` |
 
 If your board uses values from these lists, you don't need any code.

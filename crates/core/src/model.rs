@@ -184,6 +184,9 @@ pub enum Soc {
     Rk3576,
     /// Rockchip RK3566.
     Rk3566,
+    /// Rockchip RK3328, and the RK3228H, which Linux, u-boot and TF-A treat as the same
+    /// SoC.
+    Rk3328,
     /// Rockchip RK3288 (armv7).
     Rk3288,
     /// Broadcom BCM2835 (armv6): the original Raspberry Pi and the Pi Zero family's
@@ -520,8 +523,8 @@ macro_rules! kebab_enum {
 
 kebab_enum!(Arch { Arm64 => "arm64", Armv7 => "armv7", Armv6 => "armv6", Riscv64 => "riscv64" });
 kebab_enum!(Soc {
-    Rk3588 => "rk3588", Rk3576 => "rk3576", Rk3566 => "rk3566", Rk3288 => "rk3288",
-    Bcm2835 => "bcm2835" });
+    Rk3588 => "rk3588", Rk3576 => "rk3576", Rk3566 => "rk3566", Rk3328 => "rk3328",
+    Rk3288 => "rk3288", Bcm2835 => "bcm2835" });
 kebab_enum!(BootMethod {
     RockchipRkbin => "rockchip-rkbin", Depthcharge => "depthcharge", RpiFirmware => "rpi-firmware" });
 kebab_enum!(Layout { Combined => "combined", Split => "split" });

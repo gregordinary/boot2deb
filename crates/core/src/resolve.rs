@@ -5108,6 +5108,7 @@ mod tests {
             "h96-max-m9/media-accel",
             "rk3576-evb1-v10/forky",
             "radxa-zero-3e/forky",
+            "eaidk-310/forky",
         ] {
             let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
             let fragments = image_of(&build)

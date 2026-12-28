@@ -1,0 +1,71 @@
+# devices/eaidk-310.toml — OPEN AI LAB / ARM China EAIDK-310 (RK3228H).
+# Hardware invariants + defaults; a device states only its deltas.
+#
+# A single-board computer with 1 GB of LPDDR3, 8 GB of eMMC and a microSD slot, 10/100
+# Ethernet on the SoC's internal PHY, HDMI, three USB 2.0 ports behind a hub, one USB 3.0
+# port, and an AP6255 Wi-Fi and Bluetooth module. The micro-USB port is the power input.
+description             = "OPEN AI LAB EAIDK-310 (RK3228H)"
+soc                     = "rk3328"                 # -> arch, dt_dir, rkbin, tfa
+boot_method             = "rockchip-rkbin"         # default within supported_boot_methods
+supported_boot_methods  = ["rockchip-rkbin"]
+
+# u-boot has no target for the board. Its generic RK3328 one drives what an image needs
+# to start: eMMC, microSD and the console. It has no network and no USB host.
+uboot_defconfig         = "generic-rk3328_defconfig"
+# u-boot boots the generic RK3328 tree and names it as its `fdtfile`. Under the efi
+# loader the kernel's DTB goes onto the EFI system partition under that name, which
+# is the one u-boot's UEFI boot reads and hands the kernel.
+uboot_fdtfile           = "rockchip/rk3328-generic.dtb"
+
+# The board DTS is not upstream, so the kernel builds its DTB from the device_dts source
+# below. Its wiring is the board schematic's (EAIDK310_MAINBOARD V0.1).
+kernel_dtb              = "rockchip/rk3328-eaidk-310.dtb"
+device_dts              = ["devices/eaidk-310/dts/rk3328-eaidk-310.dts"]
+
+# No board kconfig: the SoC fragment and defconfig cover every driver the board uses.
+device_config_fragments = []
+
+supported_kernels       = ["rk3328-mainline-7.4"]
+default_kernel          = "rk3328-mainline-7.4"
+
+# The BL31 is its own axis: rkbin's prebuilt one, or Trusted Firmware-A built from the
+# SoC layer's [tfa] source. The board defaults to rkbin, the BL31 the SoC's DDR init is
+# paired with.
+supported_bl31          = ["rkbin", "tfa"]
+default_bl31            = "rkbin"
+
+supported_suites        = ["forky"]
+default_suite           = "forky"
+default_layout          = "combined"               # combined | split
+hostname                = "eaidk-310"
+image_size              = "2G"
+
+# What no build lifts on this board. Rendered in the support matrix and printed at the
+# end of a build.
+caveats = [
+  "A bootloader on the eMMC starts before one on the microSD card. With the factory bootloader in place, the board starts the factory system from the eMMC even with this image's card in the slot. To start the card, hold the Maskrom button while you press and release Reset.",
+  "Wi-Fi and Bluetooth are not set up. The device tree describes the AP6255 module, but the image has neither its firmware nor a calibration file for this board.",
+  "The microSD slot runs in high-speed mode (50 MHz). Its UHS modes are wired and not enabled.",
+]
+
+# The RK3228H's own DDR init, at the frequency the factory loader uses. Its BL31 is
+# inherited from socs/rk3328.toml.
+[rkbin]
+tpl = "rk322xh_ddr_333MHz_v1.22.bin"
+
+# The board's Ethernet port is the SoC's second GMAC, the one with the internal PHY.
+[[expect]]
+check  = "driver-bound"
+device = "ff550000.ethernet"
+driver = "rk_gmac-dwmac"
+
+# The eMMC and the microSD slot, which only the board's device tree enables.
+[[expect]]
+check  = "driver-bound"
+device = "ff520000.mmc"
+driver = "dwmmc_rockchip"
+
+[[expect]]
+check  = "driver-bound"
+device = "ff500000.mmc"
+driver = "dwmmc_rockchip"

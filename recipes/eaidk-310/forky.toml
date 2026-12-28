@@ -1,0 +1,21 @@
+# recipes/eaidk-310/forky.toml — the EAIDK-310 base image on Debian forky.
+# A minimal image: Debian's base system, no feature, and the rk3328-mainline-7.4
+# kernel, which applies no patch series. The board's device tree is built from the
+# device layer's source.
+#
+# u-boot v2026.10 builds from its generic RK3328 defconfig, unpatched, with rkbin's DDR
+# init and BL31.
+# Constraints only; the exact resolution is written to the sibling .lock.
+device     = "eaidk-310"
+kernel     = "rk3328-mainline-7.4"       # omit -> device default_kernel
+suite      = "forky"                     # omit -> device default_suite
+features   = []
+layout     = "combined"                  # omit -> device default_layout
+image_size = "2G"
+
+# An image from this pin boots on the board from microSD, through the card's own
+# bootloader, and passes its self-test. The claim is `experimental` until an image from a
+# committed tree does the same: a `validated` claim names the commit it rests on.
+[support]
+status = "experimental"
+date   = "2026-12-28"

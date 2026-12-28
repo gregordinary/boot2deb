@@ -65,7 +65,7 @@ in a rolling suite change often, so you can also pin a build to a date on
 
 ## Shipped boards
 
-The ten boards are different from each other on purpose. If yours isn't here, start from the
+The eleven boards are different from each other on purpose. If yours isn't here, start from the
 one that's closest to it.
 
 | Board | SoC / arch | What this example shows |
@@ -77,6 +77,7 @@ one that's closest to it.
 | [ASUS C100P](https://gregordinary.github.io/boot2deb/boards/asus-c100p.html) · [Chromebit CS10](https://gregordinary.github.io/boot2deb/boards/asus-chromebit-cs10.html) | RK3288 / armhf | Adding a board from a family that's already supported. Each one is a single device file, and everything else comes from the SoC layer |
 | [RK3576 EVB1 v10](https://gregordinary.github.io/boot2deb/boards/rk3576-evb1-v10.html) | RK3576 / arm64 | Rockchip's reference board, whose device tree is already in mainline. It shares its SoC layer and kernel with the H96 |
 | [Radxa ZERO 3E](https://gregordinary.github.io/boot2deb/boards/radxa-zero-3e.html) | RK3566 / arm64 | Adding a new SoC with config only: an SoC layer, an unpatched mainline kernel, and a device file |
+| [EAIDK-310](https://gregordinary.github.io/boot2deb/boards/eaidk-310.html) | RK3328 / arm64 | A board that neither Linux nor u-boot supports by name. The config includes its device tree, and u-boot is the generic RK3328 build, with no patches |
 | [Raspberry Pi Zero W](https://gregordinary.github.io/boot2deb/boards/raspberrypi-zero-w.html) | BCM2835 / armv6 | A different distribution and a different way to boot. It runs Raspbian, which is Debian rebuilt for ARMv6. The GPU firmware loads the kernel from a FAT partition |
 
 ### Hardware video
