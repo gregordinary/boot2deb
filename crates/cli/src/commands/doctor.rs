@@ -295,7 +295,9 @@ fn report(
     println!();
     println!("trust anchors (apt keyrings verified against blobs/keyrings/*.fingerprints):");
     if anchors.is_empty() {
-        println!("  none vendored — bootstrapping against the host's apt trust store");
+        println!(
+            "  none vendored — a build stops without the keyring its distribution's layer names"
+        );
     }
     for (name, keys) in anchors {
         let warned = keys.iter().filter(|k| k.warning(now).is_some()).count();

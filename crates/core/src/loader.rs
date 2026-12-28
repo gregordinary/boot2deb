@@ -54,6 +54,7 @@ pub const BUILD_INPUT_PATHS: &[&str] = &[
     "fragments",
     "kernels",
     "kmods",
+    "loaders",
     "recipes",
     "socs",
 ];
@@ -194,14 +195,14 @@ impl ConfigRoot {
             .find(|p| p.exists())
     }
 
-    /// Resolve a *trust anchor* asset (the Debian archive keyring) that overlays
+    /// Resolve a *trust anchor* asset (a distribution's archive keyring) that overlays
     /// must not be able to swap. Unlike [`find_asset`](Self::find_asset),
     /// which lets the highest-precedence overlay win, this resolves from the primary
     /// (shipped) root only and treats an overlay copy as a fail-closed error:
     ///  - `Ok(Some(path))` — the shipped root's copy (no overlay ships one, or
     ///    `allow_overlay` is set — the explicit `--unsafe-overlay-keyring` opt-in,
     ///    in which case the highest-precedence copy wins like `find_asset`).
-    ///  - `Ok(None)` — no root has it (the caller falls back to the host trust store).
+    ///  - `Ok(None)` — no root has it (the build's callers treat that as an error).
     ///  - `Err(OverlayTrustAnchor)` — an overlay ships the asset and `allow_overlay`
     ///    is false: a swap attempt, refused rather than silently trusted.
     pub fn find_trust_anchor(
@@ -1904,6 +1905,31 @@ packages = [
         assert!(root.find_asset("absent").is_none());
     }
 
+    /// A layer directory missing from the list would let an untracked layer or overlay
+    /// file ship in an image that is still recorded as clean.
+    #[test]
+    fn build_input_paths_list_every_layer_directory_of_the_shipped_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let is_layer_dir = std::fs::read_dir(entry.path())
+                .unwrap()
+                .any(|f| f.unwrap().path().extension().is_some_and(|e| e == "toml"));
+            let name = entry.file_name().into_string().unwrap();
+            // `docs/` and the hidden directories contain tool configuration (`book.toml`,
+            // `.cargo/config.toml`), which no build reads as a layer.
+            if is_layer_dir && name != "docs" && !name.starts_with('.') {
+                assert!(
+                    BUILD_INPUT_PATHS.contains(&name.as_str()),
+                    "{name}/ contains layer files and is not in BUILD_INPUT_PATHS"
+                );
+            }
+        }
+    }
+
     #[test]
     fn find_trust_anchor_refuses_overlay_shadow_by_default() {
         let p = tempfile::tempdir().unwrap();
@@ -1935,7 +1961,7 @@ packages = [
             .unwrap()
             .unwrap()
             .starts_with(o.path()));
-        // Absent everywhere → None (caller falls back to the host trust store).
+        // Absent everywhere → None.
         assert!(root
             .find_trust_anchor("absent.gpg", false)
             .unwrap()

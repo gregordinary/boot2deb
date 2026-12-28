@@ -579,15 +579,14 @@ pub(crate) struct BuildArgs {
     /// the lock's sha256 pin. For an offline build or a blob under test.
     #[arg(long)]
     pub(crate) blobs_dir: Option<PathBuf>,
-    /// Debian archive keyring every root this build provisions is verified
-    /// against (default: the vendored
-    /// blobs/keyrings/debian-archive-keyring.gpg). Omit it on a Debian host to use
-    /// its apt trust store.
+    /// Archive keyring the roots this build provisions from the recipe's distribution
+    /// are verified against. Default: the one the distribution's layer names, under
+    /// `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
-    /// Trust an overlay-shipped copy of the archive keyring. By default an overlay
-    /// that ships blobs/keyrings/debian-archive-keyring.gpg is refused as a
-    /// trust-anchor swap. This opts into the overlay's copy explicitly.
+    /// Trust an overlay-shipped copy of a distribution's archive keyring. By default an
+    /// overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is
+    /// refused as a trust-anchor swap. This opts into the overlay's copy explicitly.
     #[arg(long)]
     pub(crate) unsafe_overlay_keyring: bool,
     /// Scratch dir for clones + builds (default: `<root>/build/RECIPE`).
@@ -809,8 +808,8 @@ pub(crate) struct ShellArgs {
     /// different mode than the build ran under would therefore enter a different tree.
     #[arg(long, value_parser = parse_snapshot_mode)]
     pub(crate) snapshot: Option<SnapshotMode>,
-    /// Debian archive keyring for the bootstrap, if the root has to be provisioned.
-    /// Default: the vendored `blobs/keyrings/debian-archive-keyring.gpg`.
+    /// Archive keyring for the bootstrap, if the root has to be provisioned. Default:
+    /// the one the distribution's layer names, under `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
     /// The command to run in the root, and its arguments. Default: an interactive
@@ -921,8 +920,8 @@ pub(crate) struct SeedKeyArgs {
     pub(crate) wifi_psk: Option<String>,
     /// Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the
     /// seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the
-    /// wired interface otherwise. It goes through NetworkManager or dhcpcd, whichever
-    /// the image contains. Omit for DHCP.
+    /// wired interface otherwise. It goes through NetworkManager, netplan or
+    /// dhcpcd, whichever the image contains. Omit for DHCP.
     #[arg(long = "static-ip", value_name = "ADDR/PREFIX[,GW[,DNS...]]")]
     pub(crate) static_ip: Option<String>,
 }
@@ -1058,8 +1057,8 @@ pub(crate) struct TryArgs {
     /// `<work-dir>/artifacts`.
     #[arg(long)]
     pub(crate) out_dir: Option<PathBuf>,
-    /// Debian archive keyring for the fixture-kernel root's bootstrap (default:
-    /// the vendored `debian-archive-keyring.gpg`).
+    /// Archive keyring for the fixture-kernel root's bootstrap. Default: the one the
+    /// distribution's layer names, under `blobs/keyrings/`.
     #[arg(long)]
     pub(crate) keyring: Option<PathBuf>,
     /// File whose first line is the plaintext of a supplied first-boot password
@@ -1314,7 +1313,7 @@ pub(crate) enum PatchAction {
 #[derive(Args)]
 pub(crate) struct PatchImportArgs {
     /// Series to slot the patch into (e.g. rk3588-accel) — names
-    /// `series/<name>/series.toml` in the patches repo.
+    /// `series/<name>.toml` in the patches repo.
     #[arg(long)]
     pub(crate) series: String,
     /// Which source tree's ordered list to insert into.

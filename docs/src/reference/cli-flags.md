@@ -280,7 +280,7 @@ Fetch a patch (patchwork/mbox URL, a file, or `-` for stdin), normalize it to ca
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--series` | `<SERIES>` | Series to slot the patch into (e.g. rk3588-accel) — names `series/<name>/series.toml` in the patches repo |
+| `--series` | `<SERIES>` | Series to slot the patch into (e.g. rk3588-accel) — names `series/<name>.toml` in the patches repo |
 | `--scope` | `<SCOPE>` | Which source tree's ordered list to insert into |
 | `--position` | `<POSITION>` | 1-based position in the scope list to insert at (default: append to the end). 0 or a value past one-beyond-the-end is an error, not a clamp |
 | `--dest-dir` | `<DEST_DIR>` | Repo subdirectory to write the patch into (default: `media-accel/<scope>`). Use e.g. `rocket` to target the NPU scope of the kernel list |
@@ -317,8 +317,8 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series is read from. Omit to use the config root's sibling `../patches` (if present, with the lock's `patches.commit` enforced), else auto-fetch the series at the pinned commit from `--patches-url`/the repo the pin names. Pass an explicit path to co-develop the series from a working checkout, which downgrades a pin mismatch to a loud warning |
 | `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo the lock's patch pin names. The series is fetched at the lock's `patches.commit` into a durable cache and its pin enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
 | `--blobs-dir` | `<BLOBS_DIR>` | Read the rkbin blobs from this directory instead of fetching them from the rkbin repository at the locked commit. Each file is still verified against the lock's sha256 pin. For an offline build or a blob under test |
-| `--keyring` | `<KEYRING>` | Debian archive keyring every root this build provisions is verified against (default: the vendored blobs/keyrings/debian-archive-keyring.gpg). Omit it on a Debian host to use its apt trust store |
-| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of the archive keyring. By default an overlay that ships blobs/keyrings/debian-archive-keyring.gpg is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
+| `--keyring` | `<KEYRING>` | Archive keyring the roots this build provisions from the recipe's distribution are verified against. Default: the one the distribution's layer names, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
 | `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact is named for the recipe, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
@@ -364,8 +364,8 @@ Rebuild an image from the plan document a previous build published, then judge e
 | `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series is read from. Omit to use the config root's sibling `../patches` (if present, with the lock's `patches.commit` enforced), else auto-fetch the series at the pinned commit from `--patches-url`/the repo the pin names. Pass an explicit path to co-develop the series from a working checkout, which downgrades a pin mismatch to a loud warning |
 | `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo the lock's patch pin names. The series is fetched at the lock's `patches.commit` into a durable cache and its pin enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
 | `--blobs-dir` | `<BLOBS_DIR>` | Read the rkbin blobs from this directory instead of fetching them from the rkbin repository at the locked commit. Each file is still verified against the lock's sha256 pin. For an offline build or a blob under test |
-| `--keyring` | `<KEYRING>` | Debian archive keyring every root this build provisions is verified against (default: the vendored blobs/keyrings/debian-archive-keyring.gpg). Omit it on a Debian host to use its apt trust store |
-| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of the archive keyring. By default an overlay that ships blobs/keyrings/debian-archive-keyring.gpg is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
+| `--keyring` | `<KEYRING>` | Archive keyring the roots this build provisions from the recipe's distribution are verified against. Default: the one the distribution's layer names, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
 | `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
 | `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact is named for the recipe, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
@@ -488,7 +488,7 @@ Open an interactive shell in the root a build stage compiles in. It has the same
 | `--out-dir` | `<OUT_DIR>` | Directory holding the `.deb`s the compile stages staged (default: `WORK_DIR/artifacts`). Read only by `--stage ffmpeg`, whose root layers this build's own userspace packages out of it |
 | `--userspace` | `<NAME>`, repeatable | Enter the userspace root as a build naming these optional trees would see it, containing the development packages their own probes need. This is the same set the userspace stage ran under |
 | `--snapshot` | `<SNAPSHOT>` | Snapshot activation, as `build` takes it. Default: the lock's captured mode. It is in every provisioned root's cache key. A session opened under a different mode than the build ran under would therefore enter a different tree |
-| `--keyring` | `<KEYRING>` | Debian archive keyring for the bootstrap, if the root has to be provisioned. Default: the vendored `blobs/keyrings/debian-archive-keyring.gpg` |
+| `--keyring` | `<KEYRING>` | Archive keyring for the bootstrap, if the root has to be provisioned. Default: the one the distribution's layer names, under `blobs/keyrings/` |
 
 
 ## clean
@@ -530,7 +530,7 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 | `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
 | `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key |
-| `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager or dhcpcd, whichever the image contains. Omit for DHCP |
+| `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager, netplan or dhcpcd, whichever the image contains. Omit for DHCP |
 | `--copy` | `<SRC:DEST>`, repeatable | Copy a host file into the image at an absolute path (`SRC:DEST`), repeatable — a site config, a one-off script. Mode 0644 (0755 when the source is executable), owner root. Re-assembles the image from the kept rootfs tar, so the build must have run. A source named `*.tmpl` is a template: its `{{image.<name>}}` references (hostname, PARTUUIDs, suite, …) are expanded at press time and it is written to DEST |
 | `--copy-tree` | `<DIR>`, repeatable | Copy a whole directory that mirrors the target rootfs, repeatable — `DIR/etc/site.conf` is placed at `/etc/site.conf`. Every regular file and symlink under it is placed. Directories are not, since the parents each file needs are created root-owned 0755. Same modes as `--copy`, and a `*.tmpl` file is expanded and placed without the suffix |
 | `--deb` | `<PATH>`, repeatable | Stage a local .deb (repeatable) for installation at first boot via `dpkg -i`. Dependencies already in the image resolve immediately. Missing ones are fetched only if the board has network by then |
@@ -560,7 +560,7 @@ Rewrite the per-unit seed partition of an already-pressed image file — the sam
 | `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
 | `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key |
-| `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager or dhcpcd, whichever the image contains. Omit for DHCP |
+| `--static-ip` | `<ADDR/PREFIX[,GW[,DNS...]]>` | Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the wired interface otherwise. It goes through NetworkManager, netplan or dhcpcd, whichever the image contains. Omit for DHCP |
 | `--dry-run` |  | Print what the seed would say without writing anything |
 
 
@@ -579,6 +579,6 @@ Boot the built image under QEMU before it is flashed, and assert the userland wo
 | `--refresh-fixture` |  | Discard the cached fixture kernel and harvest the suite's current one. This is how a new point release of the generic kernel is picked up |
 | `--work-dir` | `<WORK_DIR>` | Build scratch directory (default `build/<recipe>` under the config root), where the disk copy and the fixture kernel live |
 | `--out-dir` | `<OUT_DIR>` | Where the build's artifacts were written, when not the default `<work-dir>/artifacts` |
-| `--keyring` | `<KEYRING>` | Debian archive keyring for the fixture-kernel root's bootstrap (default: the vendored `debian-archive-keyring.gpg`) |
+| `--keyring` | `<KEYRING>` | Archive keyring for the fixture-kernel root's bootstrap. Default: the one the distribution's layer names, under `blobs/keyrings/` |
 | `--password-file` | `<PATH>` | File whose first line is the plaintext of a supplied first-boot password (`first_boot_password = "supplied"`), which `try` logs in with. Required for a supplied password, since the build never saw it. Refused for a generated one, whose credential document beside the image is its only source. A file rather than a value, so the password never appears in a command line other users can read |
 
