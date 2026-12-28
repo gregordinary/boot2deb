@@ -18,22 +18,27 @@
 //! ([`entries`] is what that sweep reads), and the
 //! `--all-caches` sweep of the tree it sits in empties it.
 //!
-//! The store is self-verifying like [`crate::debstore`]. An entry is a directory
-//! `<node>/<signature>/` holding the artifact files plus a `manifest.toml`. It is
-//! written atomically, assembled in a temp dir and renamed into place, so a present
-//! entry is always complete.
+//! An entry is a directory `<node>/<signature>/` that contains the artifact files plus a
+//! `manifest.toml`. It is written atomically, assembled in a temp dir and renamed into
+//! place, so a present entry is always complete.
 //!
-//! A restore whose manifest is unreadable or whose files are not all present is
-//! treated as a **miss**. That is the same fail-safe bias as the signature stamps: a
-//! spurious miss only wastes time, and a spurious hit ships a stale artifact.
+//! The store verifies itself, like [`crate::debstore`]. The manifest records the size and
+//! sha256 of each file, and a restore hashes the bytes that it delivers. An entry that is
+//! unreadable, incomplete or altered is a **miss**, and the
+//! [`put`](ArtifactStore::put) after the rebuild replaces it. That is the same fail-safe
+//! bias as the signature stamps: a spurious miss only wastes time, and a spurious hit
+//! ships a stale artifact.
 //!
 //! This is the signature-keyed restore half of Tier 2. The output-hash *early
 //! cutoff* (skipping a dependent when a changed input reproduces a byte-identical
 //! output) is a separate future addition that waits on byte-reproducible outputs
 //! — it is not implemented here.
 
+use crate::blobs::Sha256Writer;
 use crate::error::EngineError;
+use crate::publish;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// One stored artifact: the role its producing node assigns it (e.g. `image_deb`,
@@ -47,6 +52,17 @@ pub struct StoredArtifact {
     pub role: String,
     /// The file's name (basename), shared by the store copy and the restored copy.
     pub file: String,
+    /// The file's length in bytes.
+    pub size: u64,
+    /// The file's sha256, as 64 lowercase hex characters. A restore checks it.
+    pub sha256: String,
+}
+
+impl StoredArtifact {
+    /// Whether `file` is a bare name, so that joining it to a directory stays inside.
+    fn has_bare_name(&self) -> bool {
+        Path::new(&self.file).file_name() == Some(std::ffi::OsStr::new(&self.file))
+    }
 }
 
 /// The `manifest.toml` beside a stored node output: which node + output signature
@@ -115,28 +131,61 @@ impl ArtifactStore {
         self.node_dir(node).join(signature)
     }
 
-    /// Whether the store has a complete entry for `(node, signature)`. This is a
-    /// cheap stat of its manifest, used to decide up front whether a stage needs to
-    /// build anything at all (e.g. skip a sandbox bootstrap when every package is
-    /// cached).
+    /// The manifest of `(node, signature)`, or `None` when no restore can use the entry:
+    /// it is absent or unparseable, or it records another signature or a file name that
+    /// is not bare.
+    fn manifest(&self, node: &str, signature: &str) -> Option<StoreManifest> {
+        let text =
+            std::fs::read_to_string(self.entry_dir(node, signature).join("manifest.toml")).ok()?;
+        toml::from_str::<StoreManifest>(&text).ok().filter(|man| {
+            man.signature == signature && man.artifacts.iter().all(StoredArtifact::has_bare_name)
+        })
+    }
+
+    /// Whether the store has an entry for `(node, signature)` with every file at its
+    /// recorded size.
+    ///
+    /// It reads no contents, so it is cheap enough for a prediction such as
+    /// `why-rebuild`. Only [`restore`](Self::restore) checks the hashes, so a build must
+    /// act on what `restore` returns and never on this.
     pub fn has(&self, node: &str, signature: &str) -> bool {
-        self.entry_dir(node, signature)
-            .join("manifest.toml")
-            .is_file()
+        let dir = self.entry_dir(node, signature);
+        self.manifest(node, signature).is_some_and(|man| {
+            man.artifacts.iter().all(|a| {
+                std::fs::metadata(dir.join(&a.file))
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == a.size)
+            })
+        })
+    }
+
+    /// Whether every file of `(node, signature)` still has its recorded sha256.
+    fn verifies(&self, node: &str, signature: &str) -> bool {
+        let dir = self.entry_dir(node, signature);
+        self.has(node, signature)
+            && self.manifest(node, signature).is_some_and(|man| {
+                man.artifacts.iter().all(|a| {
+                    matches!(
+                        copy_hashed(&dir.join(&a.file), None),
+                        Ok(Some((_, sha256))) if sha256 == a.sha256
+                    )
+                })
+            })
     }
 
     /// Restore a stored `(node, signature)` output into `dest`, returning the ordered
     /// `(role, restored-path)` list, or `None` on a miss.
     ///
-    /// A hit is treated as a **miss** (fail-safe) in any of three cases:
+    /// An entry is a **miss** in any of these cases, so the caller rebuilds:
     ///
     /// - Its manifest is unreadable.
     /// - Its recorded signature does not match.
-    /// - Its files are not all present.
+    /// - One of its files is missing, or cannot be read.
+    /// - The sha256 of one of its files is not the recorded one.
     ///
-    /// A partial or foreign entry is never trusted, so the caller rebuilds. Files are
-    /// copied into `dest` (created if needed) under their stored names, matching the
-    /// paths a fresh build would stage there.
+    /// Files are copied into `dest` (created if needed) under their stored names,
+    /// matching the paths a fresh build would stage there. Each copy is hashed as it is
+    /// written, to a temporary name. Nothing appears in `dest` until every file has
+    /// verified, so a damaged entry restores none of its artifacts.
     pub fn restore(
         &self,
         node: &str,
@@ -144,92 +193,184 @@ impl ArtifactStore {
         dest: &Path,
     ) -> Result<Option<Vec<(String, PathBuf)>>, EngineError> {
         let dir = self.entry_dir(node, signature);
-        let Ok(text) = std::fs::read_to_string(dir.join("manifest.toml")) else {
+        let Some(man) = self.manifest(node, signature) else {
             return Ok(None);
         };
-        let man: StoreManifest = match toml::from_str(&text) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
-        };
-        if man.signature != signature {
-            return Ok(None);
-        }
-        // Verify every file is present before touching `dest`, so a partial entry
-        // never restores half its artifacts.
-        if man.artifacts.iter().any(|a| !dir.join(&a.file).is_file()) {
-            return Ok(None);
-        }
         std::fs::create_dir_all(dest).map_err(|s| EngineError::io(dest, s))?;
-        let mut out = Vec::with_capacity(man.artifacts.len());
+        let mut copies: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(man.artifacts.len());
+        let discard = |copies: &[(PathBuf, PathBuf)]| {
+            for (tmp, _) in copies {
+                let _ = std::fs::remove_file(tmp);
+            }
+        };
         for a in &man.artifacts {
-            let src = dir.join(&a.file);
             let dst = dest.join(&a.file);
-            std::fs::copy(&src, &dst).map_err(|s| EngineError::io(&src, s))?;
-            out.push((a.role.clone(), dst));
+            let tmp = publish::temp_sibling(&dst);
+            copies.push((tmp.clone(), dst));
+            match copy_hashed(&dir.join(&a.file), Some(&tmp)) {
+                Ok(Some((_, sha256))) if sha256 == a.sha256 => {}
+                Ok(_) => {
+                    discard(&copies);
+                    return Ok(None);
+                }
+                Err(e) => {
+                    discard(&copies);
+                    return Err(e);
+                }
+            }
         }
-        Ok(Some(out))
+        for (tmp, dst) in &copies {
+            if let Err(e) = std::fs::rename(tmp, dst) {
+                discard(&copies);
+                return Err(EngineError::io(dst, e));
+            }
+        }
+        Ok(Some(
+            man.artifacts
+                .into_iter()
+                .zip(copies)
+                .map(|(a, (_, dst))| (a.role, dst))
+                .collect(),
+        ))
     }
 
     /// Store `artifacts` (role, source-file pairs) under `(node, signature)`.
     ///
     /// Atomic: the files + manifest are assembled in a uniquely-named sibling temp
     /// dir and renamed into place, so a present entry directory is always complete.
-    /// A re-put of an entry that already exists (idempotent rebuild, or a concurrent
-    /// build that won the rename race) keeps the existing complete entry and discards
-    /// the temp. The content is signature-keyed, so any complete entry is equivalent.
+    ///
+    /// An entry that exists and still verifies is kept, since any sound entry of one
+    /// signature is equivalent. That is an idempotent rebuild, or a concurrent build that
+    /// won the rename race. An entry that does not verify, or that lists other roles, is
+    /// replaced. A damaged one then costs one rebuild and not one per build.
     pub fn put(
         &self,
         node: &str,
         signature: &str,
         artifacts: &[(&str, &Path)],
     ) -> Result<(), EngineError> {
-        if self.has(node, signature) {
+        let same_roles = self.manifest(node, signature).is_some_and(|man| {
+            man.artifacts
+                .iter()
+                .map(|a| a.role.as_str())
+                .eq(artifacts.iter().map(|(role, _)| *role))
+        });
+        if same_roles && self.verifies(node, signature) {
             return Ok(());
         }
         let node_dir = self.node_dir(node);
         std::fs::create_dir_all(&node_dir).map_err(|s| EngineError::io(&node_dir, s))?;
-        let tmp = node_dir.join(format!(".{signature}.{}.partial", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).map_err(|s| EngineError::io(&tmp, s))?;
-
-        let mut entries = Vec::with_capacity(artifacts.len());
-        for (role, src) in artifacts {
-            let file = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("staged artifact has a file name")
-                .to_string();
-            std::fs::copy(src, tmp.join(&file)).map_err(|s| EngineError::io(src, s))?;
-            entries.push(StoredArtifact {
-                role: role.to_string(),
-                file,
-            });
-        }
-        let man = StoreManifest {
-            node: node.to_string(),
-            signature: signature.to_string(),
-            artifacts: entries,
-        };
-        let man_text =
-            toml::to_string(&man).map_err(|e| EngineError::io(&tmp, std::io::Error::other(e)))?;
-        std::fs::write(tmp.join("manifest.toml"), man_text)
-            .map_err(|s| EngineError::io(&tmp, s))?;
-
         let final_dir = self.entry_dir(node, signature);
-        match std::fs::rename(&tmp, &final_dir) {
-            Ok(()) => Ok(()),
-            // Lost the race to a concurrent put of the same key: theirs is complete
-            // and equivalent, so drop ours.
-            Err(_) if final_dir.join("manifest.toml").is_file() => {
-                let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = publish::temp_sibling(&final_dir);
+        let stored = assemble(&tmp, node, signature, artifacts)
+            .and_then(|()| self.publish_entry(&tmp, &final_dir, node, signature));
+        if stored.is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        stored
+    }
+
+    /// Rename the assembled entry `tmp` to `final_dir`, moving a damaged entry there out
+    /// of the way first.
+    fn publish_entry(
+        &self,
+        tmp: &Path,
+        final_dir: &Path,
+        node: &str,
+        signature: &str,
+    ) -> Result<(), EngineError> {
+        // Renamed aside rather than deleted in place: a deletion cut short would leave
+        // half an entry at the final path.
+        let damaged = publish::temp_sibling(final_dir);
+        if std::fs::rename(final_dir, &damaged).is_ok() {
+            let _ = std::fs::remove_dir_all(&damaged);
+        }
+        match std::fs::rename(tmp, final_dir) {
+            Ok(()) => publish::sync_dir(&self.node_dir(node)),
+            // Lost the race to a concurrent put of the same key. Theirs is equivalent.
+            Err(_) if self.verifies(node, signature) => {
+                let _ = std::fs::remove_dir_all(tmp);
                 Ok(())
             }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp);
-                Err(EngineError::io(&final_dir, e))
-            }
+            Err(e) => Err(EngineError::io(final_dir, e)),
         }
     }
+}
+
+/// Write a whole entry, files and manifest, into the new directory `dir` and sync it.
+fn assemble(
+    dir: &Path,
+    node: &str,
+    signature: &str,
+    artifacts: &[(&str, &Path)],
+) -> Result<(), EngineError> {
+    std::fs::create_dir_all(dir).map_err(|s| EngineError::io(dir, s))?;
+    let mut entries = Vec::with_capacity(artifacts.len());
+    for (role, src) in artifacts {
+        let file = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                EngineError::io(src, std::io::Error::other("the artifact has no file name"))
+            })?
+            .to_string();
+        let copy = dir.join(&file);
+        let (size, sha256) = copy_hashed(src, Some(&copy))?.ok_or_else(|| {
+            EngineError::io(src, std::io::Error::other("the artifact cannot be read"))
+        })?;
+        std::fs::File::open(&copy)
+            .and_then(|f| f.sync_all())
+            .map_err(|s| EngineError::io(&copy, s))?;
+        entries.push(StoredArtifact {
+            role: role.to_string(),
+            file,
+            size,
+            sha256,
+        });
+    }
+    let man = StoreManifest {
+        node: node.to_string(),
+        signature: signature.to_string(),
+        artifacts: entries,
+    };
+    let text = toml::to_string(&man).map_err(|e| EngineError::io(dir, std::io::Error::other(e)))?;
+    publish::write(&dir.join("manifest.toml"), text.as_bytes())
+}
+
+/// Hash `src`, copying it to `dst` where one is given, and return its size and sha256.
+///
+/// `None` is a source that cannot be read, which to the store is a missing file. An
+/// error is always about `dst`: a full disk must not look like a cache miss.
+fn copy_hashed(src: &Path, dst: Option<&Path>) -> Result<Option<(u64, String)>, EngineError> {
+    let Ok(mut from) = std::fs::File::open(src) else {
+        return Ok(None);
+    };
+    let mut to = match dst {
+        Some(path) => Some((
+            path,
+            std::fs::File::create(path).map_err(|e| EngineError::io(path, e))?,
+        )),
+        None => None,
+    };
+    let mut hasher = Sha256Writer::default();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        };
+        // Writing into a hash cannot fail.
+        let _ = hasher.write_all(&buf[..n]);
+        size += n as u64;
+        if let Some((path, file)) = &mut to {
+            file.write_all(&buf[..n])
+                .map_err(|e| EngineError::io(path, e))?;
+        }
+    }
+    Ok(Some((size, hasher.hex())))
 }
 
 /// Every entry directory the store rooted at `root` contains, sorted by path, with the
@@ -456,5 +597,89 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".partial"))
             .collect();
         assert!(strays.is_empty(), "left a partial temp: {strays:?}");
+    }
+
+    /// A stored file whose bytes changed after the store wrote it is a miss, delivers
+    /// nothing, and is repaired by the next put.
+    #[test]
+    fn an_altered_file_is_a_miss_until_a_put_replaces_the_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::open(&tmp.path().join("store")).unwrap();
+        let good = write(tmp.path(), "a.deb", b"good");
+        let second = write(tmp.path(), "b.deb", b"more");
+        let files: [(&str, &Path); 2] = [("deb", &good), ("deb", &second)];
+        store.put("kernel", "sigA", &files).unwrap();
+        // The same length, so only the hash can tell.
+        let stored = tmp.path().join("store/kernel/sigA/b.deb");
+        std::fs::write(&stored, b"MORE").unwrap();
+
+        let dest = tmp.path().join("out");
+        assert!(store.restore("kernel", "sigA", &dest).unwrap().is_none());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+
+        store.put("kernel", "sigA", &files).unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), b"more");
+        assert!(store.restore("kernel", "sigA", &dest).unwrap().is_some());
+        // The damaged entry is gone, not set aside for good.
+        let node_dir = tmp.path().join("store/kernel");
+        assert_eq!(std::fs::read_dir(node_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_put_replaces_an_entry_that_lacks_a_file_or_a_readable_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::open(&tmp.path().join("store")).unwrap();
+        let src = write(tmp.path(), "a.deb", b"x");
+        let entry = tmp.path().join("store/kernel/sigA");
+        let dest = tmp.path().join("out");
+
+        store.put("kernel", "sigA", &[("deb", &src)]).unwrap();
+        std::fs::remove_file(entry.join("a.deb")).unwrap();
+        assert!(!store.has("kernel", "sigA"));
+        store.put("kernel", "sigA", &[("deb", &src)]).unwrap();
+        assert!(store.restore("kernel", "sigA", &dest).unwrap().is_some());
+
+        std::fs::write(entry.join("manifest.toml"), b"not toml [").unwrap();
+        assert!(!store.has("kernel", "sigA"));
+        store.put("kernel", "sigA", &[("deb", &src)]).unwrap();
+        assert!(store.restore("kernel", "sigA", &dest).unwrap().is_some());
+    }
+
+    /// The manifest is a file on disk like any other, so a name in it that leaves the
+    /// entry is refused rather than followed.
+    #[test]
+    fn a_manifest_that_names_a_path_is_a_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::open(&tmp.path().join("store")).unwrap();
+        let src = write(tmp.path(), "a.deb", b"x");
+        store.put("kernel", "sigA", &[("deb", &src)]).unwrap();
+        let manifest = tmp.path().join("store/kernel/sigA/manifest.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, text.replace("a.deb", "../../../a.deb")).unwrap();
+        let dest = tmp.path().join("out");
+        assert!(store.restore("kernel", "sigA", &dest).unwrap().is_none());
+    }
+
+    /// An entry that lists other files than the build now stores is replaced, so a node
+    /// whose set of packages grew is not left with the shorter set.
+    #[test]
+    fn a_put_replaces_an_entry_that_lists_other_roles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::open(&tmp.path().join("store")).unwrap();
+        let image = write(tmp.path(), "a.deb", b"a");
+        let headers = write(tmp.path(), "b.deb", b"b");
+        store
+            .put("kernel", "sigA", &[("image_deb", &image)])
+            .unwrap();
+        store
+            .put(
+                "kernel",
+                "sigA",
+                &[("image_deb", &image), ("headers_deb", &headers)],
+            )
+            .unwrap();
+        let dest = tmp.path().join("out");
+        let restored = store.restore("kernel", "sigA", &dest).unwrap().unwrap();
+        assert_eq!(restored.len(), 2);
     }
 }

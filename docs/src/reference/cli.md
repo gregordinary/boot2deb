@@ -354,8 +354,11 @@ A build saves time with two caches:
 | Artifact cache, `<root>/cache/artifacts` | Compiled packages | Every input is the same: sources, patches, config and build environment |
 | Root filesystem cache, in the work directory | The installed packages | The package versions and account settings are the same |
 
-Every recipe shares the artifact cache, and `clean <recipe>` leaves it in place. The root
-filesystem cache never contains the first-boot password.
+Every recipe shares the artifact cache, and `clean <recipe>` leaves it in place. The build
+checks the sha256 of each file that it takes from this cache. If a file is damaged or missing,
+the build compiles the package again and replaces the stored copy.
+
+The root filesystem cache never contains the first-boot password.
 
 [`why-rebuild`](#rebuild-planning-and-cleanup) shows what the artifact cache can supply. To
 build without the caches, pass `--no-artifact-cache` or `--refresh-rootfs`.
