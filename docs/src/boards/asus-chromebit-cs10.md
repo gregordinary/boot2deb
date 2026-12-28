@@ -65,11 +65,12 @@ You only have to do this once.
 ## Flash and boot
 
 Press the image with your Wi-Fi network in it, so that the Chromebit gets online on its
-first boot. Check which device your stick is, then write it:
+first boot. Put the Wi-Fi password in a file, here `wifi.txt`. Check which device your stick
+is, then write it:
 
 ```sh
 boot2deb press asus-chromebit-cs10/forky stick.img --embed-image \
-    --hostname cs10-01 --wifi-ssid "your network" --wifi-psk '...'
+    --hostname cs10-01 --wifi-ssid "your network" --wifi-psk-file wifi.txt
 lsblk
 sudo dd if=stick.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```

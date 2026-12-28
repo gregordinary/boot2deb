@@ -403,7 +403,7 @@ to files only, never to a disk. `--dry-run` shows what it would do. See
 ## seed
 
 ```sh
-boot2deb seed rk1-03.img --hostname rk1-04 --wifi-ssid lab --wifi-psk '...'
+boot2deb seed rk1-03.img --hostname rk1-04 --wifi-ssid lab --wifi-psk-file wifi.txt
 ```
 
 `seed` replaces the settings in an image file that `press` wrote. It needs no recipe.
@@ -615,6 +615,8 @@ reports that and stops. It then checks these things:
 | Partition table | It is valid, and the disk has the recorded size. On a GPT disk, both copies agree |
 | Root filesystem | It fills its partition exactly. The partition has the right type and identifier |
 | Boot partition | The partition that the bootloader looks for is marked. An EFI or Raspberry Pi boot partition is valid and has the files it needs |
+| Seed partition | It has the name or type that the board looks for, and a valid FAT volume with `seed.txt` |
+| Kernel partition | On a `depthcharge` board, the first one has a signed kernel that starts this image. The spare one is empty |
 | Bootloader | On a Rockchip board, the bootloader files are in place and unchanged |
 | Free space | An image with a `fit` size has the free space that was asked for |
 | Files | The root filesystem has exactly the files in its [file manifest](reproducibility.md#the-rootfs-file-manifest) |

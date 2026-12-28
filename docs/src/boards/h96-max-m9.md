@@ -30,11 +30,11 @@ You need a USB-A to USB-A cable. Plug it into the box's **blue USB 3.0 port**, o
 panel beside HDMI. That's the only port that lets another computer see the box.
 
 First, press the image. If you give it your Wi-Fi network, the box joins it on the first
-boot:
+boot. Put the Wi-Fi password in a file, here `wifi.txt`:
 
 ```sh
 boot2deb press h96-max-m9/forky h96.img --hostname h96-01 \
-    --wifi-ssid "your network" --wifi-psk '...'
+    --wifi-ssid "your network" --wifi-psk-file wifi.txt
 ```
 
 [Producing images](../press.md) covers the other options. Then use one of the two methods

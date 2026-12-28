@@ -31,11 +31,12 @@ Bluetooth. It also has the firmware that this board's radio needs, from Raspbian
 ## Flash the card
 
 If you'll use the board without a screen, give it your Wi-Fi network when you press the
-image. It has no Ethernet port, so that's the only way to reach it over the network:
+image. It has no Ethernet port, so that's the only way to reach it over the network.
+Put the Wi-Fi password in a file, here `wifi.txt`:
 
 ```sh
 boot2deb press raspberrypi-zero-w/forky card.img \
-    --wifi-ssid lab --wifi-psk 'the passphrase'
+    --wifi-ssid lab --wifi-psk-file wifi.txt
 ```
 
 If you'll use a screen and keyboard, leave the two `--wifi` options out and join a network

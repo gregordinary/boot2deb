@@ -14,6 +14,9 @@ big a disk or card the image needs, add `--dry-run`.
 
 If the output file already exists, `press` stops. Add `--overwrite` to replace it.
 
+The output is a raw disk image, so give it a name such as `card.img`. `press` refuses a name
+that ends like a compressed file, such as `card.img.xz`.
+
 A recipe that only builds a bootloader, such as `turing-rk1/util`, works the same way. You get
 its boot image, without the options below that change the system.
 
@@ -55,14 +58,26 @@ The board applies them once, on its first boot:
 | `--hostname` | `hostname=` | The hostname |
 | `--ssh-key` | `authorized_key=` | An SSH key that can log in. You can repeat it |
 | `--wifi-ssid` | `wifi_ssid=` | The Wi-Fi network to join |
-| `--wifi-psk` | `wifi_psk=` | The Wi-Fi password. Leave it out for an open network |
+| `--wifi-psk-file` | `wifi_psk=` | The Wi-Fi password, from the first line of a file. Leave it out for an open network |
 | `--static-ip` | `static_ip=` | A fixed IPv4 address. See [Setting a fixed address](#setting-a-fixed-address) |
+
+For a board on Wi-Fi, put the password in a file that only you can read, and give `press` the
+name of the file:
+
+```sh
+boot2deb press h96-max-m9/forky h96.img --wifi-ssid lab --wifi-psk-file wifi.txt
+```
+
+With `-` as the name, `press` reads the password from standard input. You can also write it on
+the command line with `--wifi-psk`. Anyone else who is logged in to your computer can then see
+it while the command runs.
 
 The Wi-Fi settings need NetworkManager, which the image of every board with Wi-Fi has. If an
 image can't apply a setting, it skips it and says so in the log.
 
 The settings are plain text on a small FAT partition called `B2D-SEED`. Anyone who has the card
-can read them, including the Wi-Fi password.
+can read them, including the Wi-Fi password. On your computer, only you can read the pressed
+image. A plain copy with no settings has the usual file permissions.
 
 ### Changing the settings later
 
@@ -75,6 +90,7 @@ You can change them any time before the board's first boot:
   ```
 
   It replaces all of the settings, not only the ones you name. With no flags, it clears them.
+  If you give it a Wi-Fi password, it also makes the file readable by you only.
 
 - **On a card that you've already written**, plug it into any computer. Open `seed.txt` on the
   `B2D-SEED` volume, edit it and eject the card. The file explains each key.
@@ -116,7 +132,8 @@ boot2deb press turing-rk1/forky site.img \
 | `--embed-image` | The image itself, so that the board can install it. See [Installing to internal storage](#installing-to-internal-storage) |
 
 You can repeat the first three. Copied files belong to root. They're executable if the
-originals are.
+originals are. If a file that you replace has other names in the image (hard links), those
+names keep the original.
 
 `--deb` is best for a package that you built yourself and that needs nothing extra. If one of
 its dependencies isn't in the image, the board tries to download it on the first boot. That
@@ -152,6 +169,10 @@ It stops with an error if:
 - The directory contains no files.
 - Something in it isn't a file, a directory or a symlink.
 - A file would replace `/etc/shadow` or `/etc/boot2deb/image.toml`, or go under `/dev`.
+- Two files would have the same path, or one would be inside another, such as `/opt/x` and
+  `/opt/x/y`.
+
+The last two also apply to `--copy`.
 
 ### Templates
 
@@ -191,7 +212,7 @@ You can use these names:
 | `{{image.rootfs_partuuid}}` | The root partition's PARTUUID, for `root=PARTUUID=` or `/etc/fstab` |
 | `{{image.rootfs_uuid}}` | The root filesystem's UUID, for `UUID=` |
 | `{{image.seed_partuuid}}` | The seed partition's PARTUUID |
-| `{{image.disk_guid}}` | The disk's GUID |
+| `{{image.disk_guid}}` | The disk's GUID. On a disk with an MBR, its disk signature |
 
 `press` stops if a name isn't in the table. It leaves any other `{{` alone, so templates for
 Go, Helm or Jinja pass through unchanged. That also means it can't spot a typo in `image`
@@ -274,7 +295,7 @@ Whether a pressed image has a new password depends on how it was made:
 | What you pressed | The first password |
 | --- | --- |
 | A plain image, or one with only the settings from [Personalizing each unit](#personalizing-each-unit) | The build's, from the build's credentials file |
-| An image with added files, `--embed-image` or `--fresh-identity` | A new one, in `<output>.credentials.toml` beside the image |
+| An image with added files, `--embed-image` or `--fresh-identity` | A new one, in a credentials file beside the image. For `card.img`, that's `card.img.credentials.toml` |
 | Any image of a recipe with a [supplied password](access.md#supplying-your-own-password) | The one you supplied. There's no credentials file |
 
 All of the boards that you flash from plain copies share one password. For more than a couple
@@ -310,7 +331,10 @@ There are two kinds of press:
   files and your additions. If the recipe sets a fixed image size, everything has to fit.
   Otherwise the image grows.
 
-Neither one changes the build.
+Neither one changes the build. You can press several images of one recipe at the same time.
+
+`--rootfs-label` sets the name of the new filesystem in a re-assembly. A copy keeps the
+build's, so `press` refuses the flag there.
 
 ### What gets checked
 
@@ -318,18 +342,21 @@ Neither one changes the build.
   present lock, and only if they haven't changed since. If the build is out of date or
   unfinished, the error says which stage to run again.
 - **The result is right.** A copied image is read back and compared with the build. A
-  re-assembled one goes through the same filesystem checks as a build.
+  re-assembled one goes through the same filesystem checks as a build. Then `press` reads the
+  finished image back. The partition table, the filesystem's ID and `/etc/fstab` have to agree,
+  and every file has to match the list.
 - **The outputs are safe to write.** Each has to be a regular file or not exist yet. It can't be
   a symlink or a device, or one of the files that the press reads.
 
-A file only gets its final name once everything has succeeded, so a failed press never leaves
-half an image behind.
+A file only gets its name once everything has succeeded, so a press that fails or is
+interrupted never leaves half an image behind. A re-assembly that is interrupted can leave its
+unfinished filesystem in the recipe's work directory. The next re-assembly removes it.
 
 ### What a pressed image records
 
 Beside each image that has a root filesystem, `press` writes its
 [file manifest](reference/reproducibility.md#the-rootfs-file-manifest). For `card.img`, that's
-`card.rootfs.uapi16`.
+`card.img.rootfs.uapi16`.
 
 A re-assembled image also records where it came from, in a `[pressed]` table in its
 `/etc/boot2deb/image.toml`. It lists the build it was made from and where each added file went,
