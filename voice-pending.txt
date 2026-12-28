@@ -86,14 +86,8 @@ docs/src/data-volumes.md correction 1
 docs/src/data-volumes.md heading 2
 docs/src/data-volumes.md history 1
 docs/src/data-volumes.md self_assessment 1
-docs/src/getting-started.md chain 10
-docs/src/getting-started.md characters 11
-docs/src/getting-started.md contrast_and 1
-docs/src/getting-started.md correction 1
-docs/src/getting-started.md inverted 1
-docs/src/getting-started.md self_assessment 4
-docs/src/introduction.md inverted 3
-docs/src/introduction.md restatement 1
+docs/src/getting-started.md restatement 1
+docs/src/introduction.md restatement 6
 docs/src/jellyfin.md chain 5
 docs/src/jellyfin.md characters 7
 docs/src/jellyfin.md coinage 1
@@ -202,7 +196,7 @@ docs/src/tutorials/adapting-a-recipe.md coinage 1
 docs/src/tutorials/adapting-a-recipe.md correction 1
 docs/src/tutorials/adapting-a-recipe.md heading 1
 docs/src/tutorials/adapting-a-recipe.md inverted 1
-docs/src/tutorials/adapting-a-recipe.md restatement 9
+docs/src/tutorials/adapting-a-recipe.md restatement 8
 docs/src/tutorials/adapting-a-recipe.md self_assessment 1
 docs/src/tutorials/authoring-a-recipe.md chain 2
 docs/src/tutorials/authoring-a-recipe.md characters 7
@@ -455,7 +449,7 @@ crates/engine/src/build/userspace.rs restatement 7
 crates/engine/src/checks.rs chain 7
 crates/engine/src/checks.rs characters 6
 crates/engine/src/checks.rs inverted 3
-crates/engine/src/checks.rs restatement 7
+crates/engine/src/checks.rs restatement 2
 crates/engine/src/checks.rs self_assessment 1
 crates/engine/src/debfile.rs chain 2
 crates/engine/src/debfile.rs restatement 2
@@ -589,7 +583,7 @@ crates/engine/src/sandbox.rs history 1
 crates/engine/src/sandbox.rs house_word 1
 crates/engine/src/sandbox.rs inverted 11
 crates/engine/src/sandbox.rs method 1
-crates/engine/src/sandbox.rs restatement 12
+crates/engine/src/sandbox.rs restatement 11
 crates/engine/src/sandbox.rs self_assessment 3
 crates/engine/src/secret.rs chain 2
 crates/engine/src/secret.rs characters 2

@@ -19,7 +19,7 @@ listed, so rootfs, initramfs, suite and pocket have no entry.
 | lock | The file `update` writes beside a recipe (`<leaf>.lock`). It records the exact pin of every source the build depends on. | Coined | Cargo's `Cargo.lock` |
 | overlay | A directory of config layers merged over the shipped tree (`--overlay <dir>`), where the later one wins. Not a layer's rootfs tree `overlay/`, which is laid into the image. | Coined | Buildroot's `BR2_EXTERNAL` tree |
 | patch series | A named, ordered set of patches applied to a source tree before it compiles, defined by a manifest in the separate `patches` repository. A kernel definition names its series. | Linux kernel documentation | |
-| pin | The exact revision of a source that a lock records: a commit for a git source, or a content hash for a vendored blob. Not apt pinning, which sets a package's priority. | Coined | Locked revision |
+| pin | The exact revision of a source that a lock records: a commit for a git source, or a content hash for a firmware blob. Not apt pinning, which sets a package's priority. | Coined | Locked revision |
 | press | The step that writes a built image to a file for flashing (`boot2deb press`), optionally personalized per unit. Pressing reuses the build's artifact rather than rebuilding it. | Coined | Image customization |
 | recipe | A file that names one build point (`recipes/<device>/<leaf>.toml`). Any axis it leaves out is taken from the device, and its lock records the exact pins. | Coined | Yocto image recipe |
 | seed | The small FAT partition every image has (`b2d-seed`), whose `seed.txt` first boot applies to the system. `press` writes it per unit. | Coined | cloud-init NoCloud seed |

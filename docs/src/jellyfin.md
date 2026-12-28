@@ -195,7 +195,7 @@ from software frames and through `hwupload` alike. That was verified against a s
 FFmpeg on another machine, rather than against the build that produced them.
 
 Hardware decode through `-hwaccel v4l2request` cuts decode CPU cost by 53x at 1080p
-and by 70-162x at 4K, and HEVC decode is bit-exact against software.
+and by 63-143x at 4K, and HEVC decode is bit-exact against software.
 
 Driving that path *from Jellyfin* has been measured on the board too. A patched
 server supporting a `v4l2request` acceleration type played files through the API on

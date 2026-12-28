@@ -1,6 +1,7 @@
 # The account, sudo, and SSH keys
 
-Every image contains one account, `debian`. The settings below decide who can use it,
+Every image contains one login account: `debian`, or `ubuntu` on an Ubuntu image. This page
+writes `debian` for either. The settings below decide who can use it,
 what it costs them to become root, and what hardware they can reach. All of them are
 config, resolved before the build.
 
@@ -96,7 +97,7 @@ the board's first login.
 Three facts about the base image decide how much that password is guarding.
 `openssh-server` is installed and enabled, and a DHCP client brings the board onto the
 network before anyone has logged in. The account reaches root through `sudo`, whose
-prompt asks for that same password. The printed password is therefore root, on whatever
+prompt asks for that same password. That password is therefore root, on whatever
 network the board is plugged into, from the moment it powers on.
 
 **Expiry does not change that.** A login against an expired account is permitted and is
