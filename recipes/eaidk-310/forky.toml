@@ -13,9 +13,10 @@ features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# An image from this pin boots on the board from microSD, through the card's own
-# bootloader, and passes its self-test. The claim is `experimental` until an image from a
-# committed tree does the same: a `validated` claim names the commit it rests on.
+# The image boots on the board from microSD through the card's own bootloader, passes its
+# self-test, connects to the network over Ethernet, shows a console over HDMI, takes USB input
+# devices and powers off. Audible sound, USB 3.0 speed and an eMMC install are outside the claim.
 [support]
-status = "experimental"
+status = "validated"
 date   = "2026-12-28"
+commit = "037628d44800"

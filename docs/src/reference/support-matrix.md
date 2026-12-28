@@ -38,7 +38,7 @@ at the end of a build of that recipe.
 | `asus-c201/trixie` | asus-c201 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/forky` | asus-chromebit-cs10 | forky | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/trixie` | asus-chromebit-cs10 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
-| `eaidk-310/forky` | eaidk-310 | forky | `rk3328-mainline-7.4` `v7.4` | none | none | rkbin `rk322xh_bl31_v1.49.elf` | none | `experimental` | 2026-12-28 |
+| `eaidk-310/forky` | eaidk-310 | forky | `rk3328-mainline-7.4` `v7.4` | none | none | rkbin `rk322xh_bl31_v1.49.elf` | none | `validated` | 2026-12-28 (`037628d44800`) |
 | `h96-max-m9/forky` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
 | `h96-max-m9/media-accel` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu`, `rk3576-rga`, `rk3576-media` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
 | `h96-max-m9/util` | h96-max-m9 | — | (u-boot only) | none | `h96-max-m9-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-22 |

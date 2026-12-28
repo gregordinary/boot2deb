@@ -6,8 +6,8 @@ GPU, with 1 GB of memory. boot2deb builds a mainline Debian image for it, with a
 `v7.4` kernel and u-boot `v2026.10`.
 
 > [!NOTE]
-> This image boots on the board from a microSD card. Ethernet, USB devices and HDMI haven't
-> been tested yet. See [Status](#status).
+> This image boots on the board from a microSD card. Ethernet, HDMI and USB input devices work.
+> Installing to the eMMC hasn't been tested yet. See [Status](#status).
 
 | | |
 | --- | --- |
@@ -22,7 +22,7 @@ GPU, with 1 GB of memory. boot2deb builds a mainline Debian image for it, with a
 
 | Recipe | What it builds | Status |
 | --- | --- | --- |
-| `eaidk-310/forky` | Whole-disk Debian forky image | experimental |
+| `eaidk-310/forky` | Whole-disk Debian forky image | validated |
 
 It's a minimal image: Debian's [base system](../reference/base-image.md), with no features
 added.
@@ -113,16 +113,16 @@ the `rk322xh` ones. The board also supports Trusted Firmware-A as its BL31 (`PLA
 
 ## Status
 
-The image boots on the board from a microSD card, with the card's own bootloader. All 15
-checks of the [self-test](../reference/self-test.md) pass, the eMMC shows up, and the board
-turns off cleanly. It's still `experimental` in the
-[support matrix](../reference/support-matrix.md).
+The image is `validated` in the [support matrix](../reference/support-matrix.md). It boots on
+the board from a microSD card, with the card's own bootloader. All 15 checks of the
+[self-test](../reference/self-test.md) pass. Ethernet gets an address and connects to the internet,
+the eMMC can be read, and the board turns off cleanly. HDMI shows a picture at 3840x2160 and
+60 Hz, and USB input devices work in the USB 3.0 port and in a USB 2.0 port.
 
 These haven't been tested yet:
 
-- Ethernet with a cable connected
-- A device in any of the USB ports
-- HDMI and sound
+- A USB 3.0 device at its full speed
+- Sound, over HDMI or the analog output
 - Installing to the eMMC
 
 If you have this board, please report what you see.
