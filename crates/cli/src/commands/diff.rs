@@ -631,6 +631,7 @@ fn print_series_delta(delta: &SeriesDelta) {
             added,
             removed,
             modified,
+            reordered,
         } => {
             if delta.is_quiet() {
                 println!("    {series}: the pin moved, but no patch file in it did");
@@ -644,6 +645,9 @@ fn print_series_delta(delta: &SeriesDelta) {
                 }
             }
             print_columns(&rows);
+            if *reordered {
+                println!("      the files it lists at both commits apply in another order");
+            }
         }
     }
 }
@@ -748,9 +752,11 @@ fn delta_json((axis, delta): &(String, SeriesDelta)) -> serde_json::Value {
             added,
             removed,
             modified,
+            reordered,
         } => serde_json::json!({
             "axis": axis, "series": series, "status": "compared",
             "added": added, "removed": removed, "modified": modified,
+            "reordered": reordered,
         }),
         SeriesDelta::Unavailable { series, why } => serde_json::json!({
             "axis": axis, "series": series, "status": "unavailable", "why": why,

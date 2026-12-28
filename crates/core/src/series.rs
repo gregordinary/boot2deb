@@ -173,7 +173,7 @@ impl PatchEntry {
 /// Two ranges gate a build. [`applies_to_kernel`](Self::applies_to_kernel) is the
 /// series' overall envelope, and each entry can narrow itself further within it.
 /// Both express *declared intent*. The engine's `git am` pass is the enforcement.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSeries {
     /// Version range the kernel-family scopes (`kernel`/`ffmpeg`/`userspace`) target,

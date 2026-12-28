@@ -32,6 +32,8 @@ pub enum SeriesDelta {
         removed: Vec<String>,
         /// Patch files it lists at both, whose contents differ.
         modified: Vec<String>,
+        /// Whether some tree applies the files it lists at both in another order.
+        reordered: bool,
     },
     /// The delta could not be computed, and why — the commit moved, and this is what
     /// stands in for the file list.
@@ -53,7 +55,7 @@ impl SeriesDelta {
         }
     }
 
-    /// Whether a compared delta found no file change at all. An unavailable one is
+    /// Whether a compared delta found no change at all. An unavailable one is
     /// not quiet: it has nothing to say, which is different from having nothing to
     /// report.
     pub fn is_quiet(&self) -> bool {
@@ -62,8 +64,9 @@ impl SeriesDelta {
                 added,
                 removed,
                 modified,
+                reordered,
                 ..
-            } => added.is_empty() && removed.is_empty() && modified.is_empty(),
+            } => added.is_empty() && removed.is_empty() && modified.is_empty() && !reordered,
             SeriesDelta::Unavailable { .. } => false,
         }
     }
@@ -78,7 +81,8 @@ impl SeriesDelta {
 ///
 /// The file lists span every [`Scope`], because a series' patches are one set of
 /// files regardless of which tree each is applied to. A reader asking what moved is
-/// asking about the files.
+/// asking about the files. The order is compared within each scope, since `git am` applies
+/// one tree's list in sequence.
 pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDelta {
     let unavailable = |why: String| SeriesDelta::Unavailable {
         series: series.to_string(),
@@ -98,24 +102,28 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
         }
     }
     let path = format!("series/{series}.toml");
-    let paths_at = |commit: &str| -> Option<Result<Vec<String>, String>> {
+    let series_at = |commit: &str| -> Option<Result<PatchSeries, String>> {
         let text = git::show_file(repo, commit, &path)?;
-        Some(match toml::from_str::<PatchSeries>(&text) {
-            Ok(doc) => Ok(patch_paths(&doc)),
-            Err(e) => Err(format!(
+        Some(toml::from_str::<PatchSeries>(&text).map_err(|e| {
+            format!(
                 "{path} at {} does not parse: {e}",
                 &commit[..commit.len().min(12)]
-            )),
-        })
+            )
+        }))
     };
-    let (before, after) = match (paths_at(from), paths_at(to)) {
+    let (before, after) = match (series_at(from), series_at(to)) {
         (None, None) => return unavailable(format!("{path} exists at neither commit")),
-        (b, a) => (b.unwrap_or(Ok(Vec::new())), a.unwrap_or(Ok(Vec::new()))),
+        (b, a) => (
+            b.unwrap_or_else(|| Ok(PatchSeries::default())),
+            a.unwrap_or_else(|| Ok(PatchSeries::default())),
+        ),
     };
     let (before, after) = match (before, after) {
         (Err(why), _) | (_, Err(why)) => return unavailable(why),
         (Ok(b), Ok(a)) => (b, a),
     };
+    let reordered = reordered(&before, &after);
+    let (before, after) = (patch_paths(&before), patch_paths(&after));
     SeriesDelta::Compared {
         series: series.to_string(),
         added: after
@@ -137,19 +145,36 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
             .filter(|p| git::blob_id(repo, from, p) != git::blob_id(repo, to, p))
             .cloned()
             .collect(),
+        reordered,
     }
 }
 
 /// Every patch path a series document lists, across all scopes, in scope order and
 /// deduplicated — one tree's list may name a file another's does too.
 fn patch_paths(doc: &PatchSeries) -> Vec<String> {
-    let mut paths: Vec<String> = Scope::ALL
+    let mut seen = std::collections::BTreeSet::new();
+    Scope::ALL
         .iter()
         .flat_map(|scope| doc.scope(*scope))
         .map(|entry| entry.path().to_string())
-        .collect();
-    paths.dedup();
-    paths
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// Whether some scope lists the paths it has in both documents in another sequence. A
+/// path only one of them lists is an addition or a removal and moves nothing.
+fn reordered(before: &PatchSeries, after: &PatchSeries) -> bool {
+    Scope::ALL.iter().any(|scope| {
+        let paths = |doc: &PatchSeries| -> Vec<String> {
+            doc.scope(*scope)
+                .iter()
+                .map(|entry| entry.path().to_string())
+                .collect()
+        };
+        let (before, after) = (paths(before), paths(after));
+        let shared_before = before.iter().filter(|p| after.contains(p));
+        shared_before.ne(after.iter().filter(|p| before.contains(p)))
+    })
 }
 
 #[cfg(test)]
@@ -250,6 +275,38 @@ mod tests {
         // Listed at both ends under one name, different bytes — the case a membership
         // comparison calls unchanged and this exists to catch.
         assert_eq!(modified, &["media-accel/kernel/050-vdec.patch"]);
+        assert!(!delta.is_quiet());
+    }
+
+    /// Order is part of what a series applies, so two lists of the same files in another
+    /// sequence are a change. A file two scopes list is one file, however far apart the
+    /// two entries are.
+    #[test]
+    fn a_reordered_series_is_a_change_and_a_file_in_two_scopes_is_listed_once() {
+        let doc = |text: &str| toml::from_str::<PatchSeries>(text).unwrap();
+        let ab = doc("kernel = [\"a.patch\", \"b.patch\"]\nuboot = [\"a.patch\"]\n");
+        let ba = doc("kernel = [\"b.patch\", \"a.patch\"]\nuboot = [\"a.patch\"]\n");
+        let acb = doc("kernel = [\"a.patch\", \"c.patch\", \"b.patch\"]\nuboot = [\"a.patch\"]\n");
+        assert!(reordered(&ab, &ba));
+        assert!(!reordered(&ab, &ab));
+        assert!(!reordered(&ab, &acb), "an insertion moves nothing");
+        assert_eq!(patch_paths(&ab), ["a.patch", "b.patch"]);
+
+        let f = fixture();
+        let repo = f.repo();
+        write(
+            &repo,
+            "series/rk3588-accel.toml",
+            "kernel = [\n  \"rocket/087-task-array.patch\",\n  \
+             \"media-accel/kernel/050-vdec.patch\",\n]\n",
+        );
+        git(&repo, &["commit", "-qam", "third"]);
+        let third = git(&repo, &["rev-parse", "HEAD"]);
+        let delta = series_delta(&repo, &f.second, &third, "rk3588-accel");
+        assert!(
+            matches!(&delta, SeriesDelta::Compared { reordered: true, added, .. } if added.is_empty()),
+            "{delta:?}"
+        );
         assert!(!delta.is_quiet());
     }
 
