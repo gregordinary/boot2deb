@@ -32,7 +32,8 @@ try turing-rk1/forky: PASS
   `qemu-system-arm` for armhf. `boot2deb doctor <recipe>` checks for it and gives the
   package name for your distribution.
 - A run takes several minutes on an x86 host, which has to emulate the ARM CPU. An arm64
-  host with `/dev/kvm` runs an arm64 image much faster.
+  host runs an arm64 image much faster if you can open `/dev/kvm`. If you cannot, `try` says
+  so and emulates the CPU.
 
 `try` also needs `newuidmap`, `newgidmap` and a range of subordinate user ids, as a build
 does. `doctor` checks those too.
@@ -47,7 +48,8 @@ A run boots the same disk twice. Each boot must pass all of these checks:
 1. **The system starts.** systemd gets to the `running` state, with no failed unit.
 2. **The account logs in.** `try` logs in on the serial console with the first-boot
    password. A password that is set to expire must force a change at the first login, and
-   one that is not must not (`first_boot_password_expire`).
+   one that is not must not. See
+   [Keys and password expiry](../access.md#keys-and-password-expiry).
 3. **First boot runs once.** The `first-boot` service completes on the first boot. It
    must not run again on the second.
 4. **The self-test passes.** The [on-image self-test](self-test.md) runs in userland mode.
@@ -132,7 +134,8 @@ runs the kernel the image ships. `try` prints a note about this.
 `<work-dir>/try/` and deletes that copy after the run. Pass `--keep-disk` to keep it.
 
 The first login changes the password on that disk when the image's password is set to
-expire. The run's report prints the password a kept disk has now.
+expire. The new password is random. With `--keep-disk`, the run prints it, because no other
+copy exists. `try` never prints the image's own password.
 
 ## Guest settings
 

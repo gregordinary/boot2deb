@@ -44,13 +44,16 @@
 //!
 //! Runtime is minutes, not seconds, under TCG on an x86 host: this replaces a
 //! flash-plus-serial-console cycle, not a unit test. With KVM on a matching
-//! host it is fast, and `try` uses KVM when `/dev/kvm` is usable.
+//! host it is fast, and `try` uses KVM when `/dev/kvm` can be opened.
+//!
+//! No password of the operator's appears in what a run prints. The console driver knows
+//! every password it sends, and replaces each one in the transcript it relays and in the
+//! errors that quote it. The password a forced change sets is `try`'s own, drawn at
+//! random for the run.
 
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step, Stream};
-use crate::rootfs::{
-    initramfs_modules_drop_in, initrd_report, provisioned_dir, sweep_provisioned, ProvisionedRoot,
-};
+use crate::rootfs::{initramfs_modules_drop_in, initrd_report, provisioned_dir, ProvisionedRoot};
 use crate::sandbox::{forward_bootstrap_event, SandboxRun};
 use boot2deb_core::distro::{InitramfsGenerator, ResolvedDistro};
 use boot2deb_core::model::{Arch, Loader, ResolvedBuild, ResolvedImage, SudoPolicy};
@@ -208,8 +211,10 @@ pub struct FixtureSpec<'a> {
     /// Where downloaded `.deb`s are cached, shared with the build's own provisioner
     /// runs so a `try` after a `build` refetches nothing it already has.
     pub deb_cache: &'a Path,
-    /// The work dir the transient root is provisioned under. Not `TMPDIR`: the tree is
-    /// a Debian userland with real ownership, and `clean` reclaims it from here.
+    /// The directory the transient root is provisioned under, inside the work dir. Not
+    /// `TMPDIR`: the tree is a Debian userland with real ownership, and `clean` reclaims
+    /// it from here. The caller has it to itself, since what an earlier run left there is
+    /// removed first.
     pub scratch_dir: &'a Path,
     /// Harvest the UEFI firmware as well ([`uefi_firmware`]), for an image whose loader
     /// is `efi`.
@@ -282,10 +287,8 @@ pub fn fixture_kernel(
         spec.archive.suite()
     ));
 
-    std::fs::create_dir_all(spec.scratch_dir).map_err(|s| EngineError::io(spec.scratch_dir, s))?;
-    sweep_provisioned(spec.scratch_dir);
-    let root = provisioned_dir(spec.scratch_dir, "fixture");
-    let overlay = fixture_overlay(spec.scratch_dir)?;
+    let root = provisioned_dir(spec.scratch_dir, "fixture")?;
+    let overlay = fixture_overlay(root.parent().unwrap_or(spec.scratch_dir))?;
     let mut debian = fixture_provisioner(
         spec,
         package,
@@ -308,26 +311,17 @@ pub fn fixture_kernel(
     // command is that root, and `dir` is bound at its own path so the pair is written to the
     // host. The map's inside-root is the calling user, so the harvested pair belongs to
     // the caller rather than to a subuid.
-    let mut script = format!(
-        "set -e; cp /boot/vmlinuz-* '{dir}/vmlinuz'; cp /boot/initrd.img-* '{dir}/initrd.img'; \
-         chmod 0644 '{dir}/vmlinuz' '{dir}/initrd.img'",
-        dir = dir.display()
+    let argv = harvest_argv(
+        dir,
+        firmware.as_ref().map(|(f, path)| (f.path, path.as_path())),
     );
-    if let Some((firmware, path)) = &firmware {
-        script.push_str(&format!(
-            "; cp '{}' '{}'; chmod 0644 '{}'",
-            firmware.path,
-            path.display(),
-            path.display()
-        ));
-    }
     crate::sandbox::run_in(
         crate::sandbox::baseline(&root).identity_map(IdentityMap::Subordinate),
         &SandboxRun {
             work: dir,
             binds: &[dir.to_path_buf()],
             env: &[],
-            argv: &["sh".into(), "-c".into(), script],
+            argv: &argv,
             context: "harvest the fixture kernel from its installed deb",
             probe: None,
         },
@@ -340,6 +334,25 @@ pub fn fixture_kernel(
         initrd,
         firmware: firmware_path,
     })
+}
+
+/// The command that copies the kernel and initramfs out of the fixture root into `dir`,
+/// and the firmware at the first path of `firmware` to the second.
+///
+/// The paths are arguments of the script rather than part of its text, because a work
+/// directory's path can contain any character the shell gives a meaning to.
+fn harvest_argv(dir: &Path, firmware: Option<(&str, &Path)>) -> Vec<String> {
+    const SCRIPT: &str = "set -e; cp /boot/vmlinuz-* \"$1/vmlinuz\"; \
+         cp /boot/initrd.img-* \"$1/initrd.img\"; \
+         chmod 0644 \"$1/vmlinuz\" \"$1/initrd.img\"; \
+         if [ $# -gt 1 ]; then cp \"$2\" \"$3\"; chmod 0644 \"$3\"; fi";
+    let mut argv: Vec<String> = ["sh", "-c", SCRIPT, "sh"].map(String::from).into();
+    argv.push(dir.display().to_string());
+    if let Some((from, to)) = firmware {
+        argv.push(from.to_string());
+        argv.push(to.display().to_string());
+    }
+    argv
 }
 
 /// Rewrite the harvested kernel at `path` into a form QEMU's `-kernel` loader boots,
@@ -582,8 +595,8 @@ pub struct TryOptions<'a> {
     /// this is minutes.
     pub boot_timeout: Duration,
     /// Keep the disk copy after the run — for a post-mortem, or to boot it by
-    /// hand. Note the first login was forced to change the account password. The
-    /// report contains the one that is now set.
+    /// hand. When the first login was forced to change the account password, the report
+    /// contains the one that is now set.
     pub keep_disk: bool,
 }
 
@@ -619,22 +632,66 @@ pub struct TryReport {
     pub first: BootReport,
     /// The second boot of the same disk.
     pub second: BootReport,
-    /// The account password now set on the disk copy (the forced first-login
-    /// change replaces the generated one). Only meaningful with
+    /// The account password this run set on the disk copy, when the first login was
+    /// forced to change it. `None` when the disk still has the image's own, which the
+    /// operator has and a report must not repeat. Only meaningful with
     /// [`TryOptions::keep_disk`]. The built image is untouched.
-    pub disk_password: String,
+    pub disk_password: Option<String>,
 }
 
-/// Whether KVM can accelerate a guest of `arch` on this host: the host must be
-/// that architecture and `/dev/kvm` must exist. TCG otherwise.
-fn kvm_usable(arch: Arch) -> bool {
-    let host_matches = match arch {
-        Arch::Arm64 => std::env::consts::ARCH == "aarch64",
+/// How QEMU runs the guest's CPU.
+#[derive(Debug, PartialEq, Eq)]
+enum Accel {
+    /// The host's own CPU, through `/dev/kvm`.
+    Kvm,
+    /// Emulation. Contains why the host's KVM cannot be used, on a host whose CPU could
+    /// have run the guest.
+    Tcg(Option<String>),
+}
+
+impl Accel {
+    /// The accelerator for a guest of `arch`: KVM when the host is that architecture and
+    /// this user can open `/dev/kvm`, and emulation otherwise.
+    fn detect(arch: Arch) -> Accel {
         // 32-bit guests on an aarch64 host would need EL1 AArch32 support,
         // which recent cores dropped; TCG is the dependable answer.
-        _ => false,
-    };
-    host_matches && Path::new("/dev/kvm").exists()
+        if arch == Arch::Arm64 && std::env::consts::ARCH == "aarch64" {
+            Accel::with_device(Path::new("/dev/kvm"))
+        } else {
+            Accel::Tcg(None)
+        }
+    }
+
+    /// KVM if the device node at `kvm` opens the way QEMU opens it, for reading and
+    /// writing. The node's presence is not enough: it belongs to the `kvm` group on most
+    /// distributions, and QEMU exits when it cannot open it.
+    fn with_device(kvm: &Path) -> Accel {
+        match std::fs::OpenOptions::new().read(true).write(true).open(kvm) {
+            Ok(_) => Accel::Kvm,
+            Err(e) => Accel::Tcg(Some(format!("{} cannot be opened: {e}", kvm.display()))),
+        }
+    }
+
+    /// Whether the guest runs under KVM.
+    fn is_kvm(&self) -> bool {
+        *self == Accel::Kvm
+    }
+}
+
+impl std::fmt::Display for Accel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Accel::Kvm => f.write_str("KVM"),
+            Accel::Tcg(None) => f.write_str("TCG emulation"),
+            Accel::Tcg(Some(why)) => write!(f, "TCG emulation, since {why}"),
+        }
+    }
+}
+
+/// `path` as one value inside a comma-separated QEMU option (`-drive`, `-monitor`), where
+/// a comma of its own is written twice.
+fn option_path(path: &Path) -> String {
+    path.display().to_string().replace(',', ",,")
 }
 
 /// The kernel command line the guest boots with. `root=PARTUUID=` because the
@@ -677,7 +734,7 @@ fn fixture_masks(image: &ResolvedImage) -> Vec<&'static str> {
 const ESP_MOUNT_UNIT: &str = "boot-efi.mount";
 
 /// The QEMU invocation for one boot. Pure so the shape is testable; `kvm` is a
-/// host fact the caller supplies ([`kvm_usable`]).
+/// host fact the caller supplies ([`Accel::detect`]).
 ///
 /// An armv7 guest runs with `highmem=off`. `-M virt` otherwise places the PCIe
 /// configuration window above 4 GiB, and Debian's `armmp` kernel has no LPAE to address
@@ -713,7 +770,7 @@ fn qemu_argv(
         "-append".into(),
         append.to_string(),
         "-drive".into(),
-        format!("file={},format=raw,if=virtio", disk.display()),
+        format!("file={},format=raw,if=virtio", option_path(disk)),
         // User-mode networking: the guest gets a NIC and DHCP with no host
         // privileges, so dhcpcd/NetworkManager configure something real.
         "-netdev".into(),
@@ -861,7 +918,13 @@ struct Console {
     /// Set once the guest's end has closed and everything it wrote has been read. QEMU
     /// has exited, so nothing waited for can still arrive.
     closed: bool,
+    /// Every password sent to the guest, which [`redact`](Self::redact) takes out of
+    /// whatever leaves this driver.
+    secrets: Vec<String>,
 }
+
+/// What stands in for a password in a relayed line or an error.
+const REDACTED: &str = "<password>";
 
 impl Console {
     fn new<R, W>(reader: R, writer: W) -> Console
@@ -892,7 +955,26 @@ impl Console {
             cursor: 0,
             line_start: 0,
             closed: false,
+            secrets: Vec::new(),
         }
+    }
+
+    /// Send a password to the guest, and keep it out of everything reported from here on.
+    fn send_secret(&mut self, secret: &str) -> Result<(), EngineError> {
+        if !secret.is_empty() && !self.secrets.iter().any(|s| s == secret) {
+            self.secrets.push(secret.to_string());
+            // The longest first, so a password that contains another is replaced whole.
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+        self.send_line(secret)
+    }
+
+    /// `text` with every password this driver has sent replaced. A guest is not expected
+    /// to print one back, and this is what holds when it does.
+    fn redact(&self, text: &str) -> String {
+        self.secrets
+            .iter()
+            .fold(text.to_string(), |text, s| text.replace(s, REDACTED))
     }
 
     /// Send one line to the guest (a newline is appended).
@@ -908,7 +990,8 @@ impl Console {
     fn relay_lines(&mut self, step: &Step) {
         while let Some(nl) = self.buf[self.line_start..].find('\n') {
             let end = self.line_start + nl;
-            step.relay(Stream::Stdout, self.buf[self.line_start..end].to_string());
+            let line = self.redact(&self.buf[self.line_start..end]);
+            step.relay(Stream::Stdout, line);
             self.line_start = end + 1;
         }
     }
@@ -933,13 +1016,15 @@ impl Console {
         }
     }
 
-    /// The last of the transcript, for an error message.
-    fn tail(&self) -> &str {
-        let start = self.buf.len().saturating_sub(CONSOLE_TAIL);
-        let start = (start..=self.buf.len())
-            .find(|&at| self.buf.is_char_boundary(at))
-            .unwrap_or(self.buf.len());
-        &self.buf[start..]
+    /// The last of the transcript, for an error message. Redacted before it is cut, so
+    /// the cut cannot leave part of a password.
+    fn tail(&self) -> String {
+        let text = self.redact(&self.buf);
+        let start = text.len().saturating_sub(CONSOLE_TAIL);
+        let start = (start..=text.len())
+            .find(|&at| text.is_char_boundary(at))
+            .unwrap_or(text.len());
+        text[start..].to_string()
     }
 
     /// Wait until any of `patterns` appears in the transcript after the cursor;
@@ -995,15 +1080,14 @@ impl Console {
 // Driving the guest
 // ---------------------------------------------------------------------------
 
-/// The password the forced first-login change sets, derived from the generated
-/// one. Unrelated text on purpose: `pam_unix`'s obscure checks reject a new
-/// password that is a rotation, reversal, or case change of the old, so a
-/// derived-but-similar value would fail interactively.
-fn changed_password(original: &str) -> String {
-    format!(
-        "b2d.{}",
-        &crate::blobs::sha256_hex(original.as_bytes())[..16]
-    )
+/// The password the forced first-login change sets, drawn at random for each run.
+///
+/// Unrelated to the password it replaces, for two reasons. `pam_unix`'s obscure checks
+/// reject a new password that is a rotation, reversal, or case change of the old. And
+/// this one is printed for a disk the operator keeps, so nothing about theirs can be
+/// worked out from it.
+fn replacement_password() -> Result<String, EngineError> {
+    Ok(format!("b2d.{}", crate::secret::generate_password(16)?))
 }
 
 const P_LOGIN: &str = "login:";
@@ -1020,7 +1104,8 @@ const P_SHELL_ROOT: &str = ":~#";
 
 /// Log in on the console as `user`, handling the forced first-login password
 /// change (`chage -d 0` semantics: an image can ship the password expired).
-/// Returns the password that is active once a shell is reached.
+/// Returns the password that is active once a shell is reached: `password`, or
+/// `new_password` where the change was forced.
 ///
 /// `expect_change` is whether the image must force that change, and the login checks the
 /// guest for it in both directions. An image configured to expire the password that lets
@@ -1031,11 +1116,11 @@ fn login(
     console: &mut Console,
     user: &str,
     password: &str,
+    new_password: &str,
     expect_change: bool,
     boot_timeout: Duration,
     step: &Step,
 ) -> Result<String, EngineError> {
-    let new_password = changed_password(password);
     console.wait_for(&[P_LOGIN], boot_timeout, step)?;
     console.send_line(user)?;
     let mut active = password.to_string();
@@ -1065,19 +1150,19 @@ fn login(
                 format!(
                     "the guest forced '{user}' to change the first-boot password at login, \
                      and the image is configured not to expire it \
-                     (first_boot_password_expire = false)"
+                     (first_boot_password_expire = false, or an authorized SSH key)"
                 ),
             ));
         }
         match idx {
-            0 => console.send_line(password)?,
+            0 => console.send_secret(password)?,
             1 => {
-                console.send_line(&new_password)?;
+                console.send_secret(new_password)?;
                 changed = true;
-                active = new_password.clone();
+                active = new_password.to_string();
             }
-            2 => console.send_line(&new_password)?,
-            3 => console.send_line(&active)?,
+            2 => console.send_secret(new_password)?,
+            3 => console.send_secret(&active)?,
             4 => {
                 return Err(err(
                     "log in to the guest",
@@ -1096,7 +1181,7 @@ fn login(
                         format!(
                             "the guest let '{user}' in without forcing a password change, \
                              and the image is configured to expire the first-boot password \
-                             (first_boot_password_expire = true)"
+                             (first_boot_password_expire = true and no authorized SSH key)"
                         ),
                     ));
                 }
@@ -1125,7 +1210,27 @@ fn run_cmd(
     timeout: Duration,
     step: &Step,
 ) -> Result<(i32, String), EngineError> {
+    run_answering_sudo(console, cmd, None, timeout, step)
+}
+
+/// The prompt `sudo` asks for the password with. It is matched at a line start only
+/// ([`SUDO_PROMPT_LINE`]), where the echo of the command that sets it never is.
+const SUDO_PROMPT: &str = "B2D-SUDO:";
+
+/// [`SUDO_PROMPT`] as `sudo` writes it, on a line of its own.
+const SUDO_PROMPT_LINE: &str = "\nB2D-SUDO:";
+
+/// [`run_cmd`], answering [`SUDO_PROMPT`] with `password` if the command asks. Asking a
+/// second time means `sudo` refused the answer.
+fn run_answering_sudo(
+    console: &mut Console,
+    cmd: &str,
+    password: Option<&str>,
+    timeout: Duration,
+    step: &Step,
+) -> Result<(i32, String), EngineError> {
     console.send_line(&format!("{cmd}; echo B2D-RC-$?"))?;
+    let mut answered = false;
     let start = console.cursor;
     let deadline = Instant::now() + timeout;
     loop {
@@ -1164,7 +1269,23 @@ fn run_cmd(
                 },
                 None => output,
             };
-            return Ok((rc, output));
+            return Ok((rc, output.replace(SUDO_PROMPT, "")));
+        }
+        if let Some(password) = password {
+            match window.matches(SUDO_PROMPT_LINE).count() {
+                0 => {}
+                1 if answered => {}
+                1 => {
+                    answered = true;
+                    console.send_secret(password)?;
+                }
+                _ => {
+                    return Err(err(
+                        "run a command in the guest",
+                        format!("sudo refused the account's password for '{cmd}'"),
+                    ))
+                }
+            }
         }
         if console.closed {
             return Err(err(
@@ -1189,32 +1310,55 @@ fn run_cmd(
     }
 }
 
-/// `cmd` run as root under the image's sudo policy: `nopasswd` directly, and `password`
-/// by handing `sudo -S` the account's `active` password on stdin — the one [`login`]
-/// set, which the run's report already contains. `-p ''` keeps sudo's prompt out of the
-/// output a result is read from.
-fn as_root(sudo: SudoPolicy, active: &str, cmd: &str) -> String {
+/// The selftest, in the mode built for a guest that is not the board.
+const SELFTEST: &str = "/usr/lib/boot2deb/selftest --mode userland";
+
+/// `cmd` as root under the image's sudo policy. `nopasswd` must not ask, so `-n` turns a
+/// prompt into a failure. `password` asks with [`SUDO_PROMPT`], and `-k` makes it ask even
+/// if an earlier command authenticated.
+///
+/// The password is typed at the prompt. It is never part of the command, which the
+/// console echoes and an error quotes.
+fn sudo_command(sudo: SudoPolicy, cmd: &str) -> String {
     match sudo {
         SudoPolicy::Nopasswd => format!("sudo -n {cmd}"),
-        SudoPolicy::Password => {
-            let quoted = active.replace('\'', r"'\''");
-            format!("printf '%s\\n' '{quoted}' | sudo -S -p '' {cmd}")
-        }
+        SudoPolicy::Password => format!("sudo -k -p '{SUDO_PROMPT}' {cmd}"),
     }
 }
 
-/// The command that runs the on-image selftest as root ([`as_root`]), in the mode
-/// built for a guest that is not the board. Root is what makes dmesg and the
-/// initramfs readable.
-fn selftest_command(sudo: SudoPolicy, active: &str) -> String {
-    as_root(sudo, active, "/usr/lib/boot2deb/selftest --mode userland")
+/// Run `cmd` as root ([`sudo_command`]), giving `sudo` the account's `active` password if
+/// it asks.
+fn run_as_root(
+    console: &mut Console,
+    sudo: SudoPolicy,
+    active: &str,
+    cmd: &str,
+    step: &Step,
+) -> Result<(i32, String), EngineError> {
+    run_answering_sudo(
+        console,
+        &sudo_command(sudo, cmd),
+        Some(active),
+        COMMAND_TIMEOUT,
+        step,
+    )
 }
 
-/// The command that powers the guest off, as root ([`as_root`]). An image ships no
-/// polkit, so logind refuses a power-off asked for by the account itself, and the guest
-/// would run until the harness kills it.
-fn poweroff_command(sudo: SudoPolicy, active: &str) -> String {
-    as_root(sudo, active, "poweroff")
+/// Power the guest off, as root ([`sudo_command`]). An image ships no polkit, so logind
+/// refuses a power-off asked for by the account itself, and the guest would run until the
+/// harness kills it.
+fn power_off(
+    console: &mut Console,
+    sudo: SudoPolicy,
+    active: &str,
+    step: &Step,
+) -> Result<(), EngineError> {
+    console.send_line(&sudo_command(sudo, "poweroff"))?;
+    if sudo == SudoPolicy::Password {
+        console.wait_for(&[SUDO_PROMPT_LINE], COMMAND_TIMEOUT, step)?;
+        console.send_secret(active)?;
+    }
+    Ok(())
 }
 
 /// One boot's assertions, already logged in as the account whose password is `active`:
@@ -1252,7 +1396,7 @@ fn assert_booted(
             "reach multi-user cleanly",
             format!(
                 "the guest settled as '{state}', not 'running'; failed units:\n{}",
-                failed.trim()
+                console.redact(failed.trim())
             ),
         ));
     }
@@ -1269,8 +1413,9 @@ fn assert_booted(
         ));
     }
     let stamp = stamp_out.trim().to_string();
-    let selftest_cmd = selftest_command(image.sudo, active);
-    let (rc, selftest_out) = run_cmd(console, &selftest_cmd, COMMAND_TIMEOUT, step)?;
+    // Root is what makes dmesg and the initramfs readable.
+    let (rc, selftest_out) = run_as_root(console, image.sudo, active, SELFTEST, step)?;
+    let selftest_out = console.redact(&selftest_out);
     let summary = selftest_out
         .lines()
         .rev()
@@ -1320,38 +1465,25 @@ impl Drop for Guest {
     }
 }
 
-/// Boot the disk once, log in, assert, and power off. `password` is the
-/// password to log in with, and `expect_change` whether this login must be forced to
-/// replace it ([`login`]). The returned pair is the report and the password active after
-/// the boot (changed by a forced first login, then stable).
-fn boot_once(
-    opts: &TryOptions,
-    rootfs_partuuid: &str,
-    password: &str,
-    expect_change: bool,
+/// Start `program` with `argv` as the guest, and drive its console with `drive`. The guest
+/// is gone when this returns, however `drive` ended.
+///
+/// A failure gets what the program wrote to its standard error, under the name `phase`.
+/// That is where QEMU says why it exited: a disk it cannot open, an option it does not
+/// know. The reader runs to the end of the stream, which comes when the program exits, and
+/// is joined before the error is built. The message is therefore whole even when the
+/// program ended before anything was read from it.
+fn with_guest<T>(
+    program: &str,
+    argv: &[String],
     phase: &str,
-    step: &Step,
-) -> Result<(BootReport, String), EngineError> {
-    let program = qemu_system(opts.build.arch)?;
-    let kvm = kvm_usable(opts.build.arch);
-    let argv = qemu_argv(
-        opts.build.arch,
-        opts.fixture,
-        &opts.disk,
-        &append_line(rootfs_partuuid, &fixture_masks(opts.resolved_image)),
-        kvm,
-    )?;
-    step.log(format!(
-        "{phase}: {program} -M virt ({}), disk {}",
-        if kvm { "KVM" } else { "TCG emulation" },
-        opts.disk.display()
-    ));
+    drive: impl FnOnce(&mut Console, &mut Guest) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
     let mut child = std::process::Command::new(program)
-        .args(&argv)
+        .args(argv)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        // QEMU's own warnings join the guest transcript in the logs rather
-        // than the build host's terminal.
+        // Kept for the error, and off the build host's terminal.
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| {
@@ -1362,32 +1494,67 @@ fn boot_once(
         })?;
     let stdout = child.stdout.take().expect("piped");
     let stdin = child.stdin.take().expect("piped");
-    let stderr = child.stderr.take().expect("piped");
-    // Drain stderr so QEMU cannot block on it; keep the tail for errors.
-    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    {
-        let tail = std::sync::Arc::clone(&stderr_tail);
-        std::thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            *tail.lock().unwrap() = buf;
-        });
-    }
+    let mut stderr = child.stderr.take().expect("piped");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
     let mut guest = Guest { child };
     let mut console = Console::new(stdout, stdin);
+    let run = drive(&mut console, &mut guest);
+    drop(guest); // kills it if it still runs, which ends its stderr
+    let stderr = stderr_reader.join().unwrap_or_default();
+    run.map_err(|e| match stderr.trim().is_empty() {
+        true => e,
+        false => err(phase, format!("{e}\nQEMU stderr:\n{}", stderr.trim())),
+    })
+}
 
-    let run = (|| {
+/// How one userland boot logs in ([`login`]).
+struct Login<'a> {
+    /// The password the account has when the boot starts.
+    password: &'a str,
+    /// The password to set if the login is forced to change it.
+    new_password: &'a str,
+    /// Whether the login must be forced to change it.
+    expect_change: bool,
+}
+
+/// Boot the disk once, log in, assert, and power off. The returned pair is the report and
+/// the password active after the boot (changed by a forced first login, then stable).
+fn boot_once(
+    opts: &TryOptions,
+    rootfs_partuuid: &str,
+    credentials: &Login,
+    phase: &str,
+    step: &Step,
+) -> Result<(BootReport, String), EngineError> {
+    let program = qemu_system(opts.build.arch)?;
+    let accel = Accel::detect(opts.build.arch);
+    let argv = qemu_argv(
+        opts.build.arch,
+        opts.fixture,
+        &opts.disk,
+        &append_line(rootfs_partuuid, &fixture_masks(opts.resolved_image)),
+        accel.is_kvm(),
+    )?;
+    step.log(format!(
+        "{phase}: {program} -M virt ({accel}), disk {}",
+        opts.disk.display()
+    ));
+    with_guest(program, &argv, phase, |console, guest| {
         let active = login(
-            &mut console,
+            console,
             opts.user,
-            password,
-            expect_change,
+            credentials.password,
+            credentials.new_password,
+            credentials.expect_change,
             opts.boot_timeout,
             step,
         )?;
         let report = assert_booted(
-            &mut console,
+            console,
             opts.resolved_image,
             &active,
             opts.boot_timeout,
@@ -1395,27 +1562,13 @@ fn boot_once(
         )?;
         // Sync before poweroff so the stamp and journal survive even a shutdown
         // the harness ends up killing.
-        let _ = run_cmd(&mut console, "sync", COMMAND_TIMEOUT, step)?;
-        console.send_line(&poweroff_command(opts.resolved_image.sudo, &active))?;
+        let _ = run_cmd(console, "sync", COMMAND_TIMEOUT, step)?;
+        power_off(console, opts.resolved_image.sudo, &active, step)?;
+        if !guest.wait_exit(POWEROFF_TIMEOUT) {
+            step.log("the guest did not power off in time; killing it (disk already synced)");
+        }
         Ok((report, active))
-    })();
-
-    match run {
-        Ok(result) => {
-            if !guest.wait_exit(POWEROFF_TIMEOUT) {
-                step.log("the guest did not power off in time; killing it (disk already synced)");
-            }
-            Ok(result)
-        }
-        Err(e) => {
-            drop(guest); // kill before reading the stderr tail
-            let tail = stderr_tail.lock().unwrap();
-            Err(match tail.trim().is_empty() {
-                true => e,
-                false => err(phase, format!("{e}\nQEMU stderr:\n{}", tail.trim())),
-            })
-        }
-    }
+    })
 }
 
 /// The QEMU invocation for the UEFI phase: the firmware with `-bios`, the disk, a
@@ -1444,11 +1597,11 @@ fn qemu_uefi_argv(
         "-bios".into(),
         firmware.display().to_string(),
         "-drive".into(),
-        format!("file={},format=raw,if=virtio", disk.display()),
+        format!("file={},format=raw,if=virtio", option_path(disk)),
         "-nic".into(),
         "none".into(),
         "-monitor".into(),
-        format!("unix:{},server=on,wait=off", monitor.display()),
+        format!("unix:{},server=on,wait=off", option_path(monitor)),
     ];
     if kvm {
         argv.push("-enable-kvm".into());
@@ -1521,7 +1674,7 @@ const MAX_SOCKET_PATH: usize = 107;
 /// a work dir is free to be deeper than that.
 fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiReport, EngineError> {
     let program = qemu_system(opts.build.arch)?;
-    let kvm = kvm_usable(opts.build.arch);
+    let accel = Accel::detect(opts.build.arch);
     let socket_dir = tempfile::Builder::new()
         .prefix("b2d-try-")
         .tempdir()
@@ -1542,41 +1695,19 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
             ),
         ));
     }
-    let argv = qemu_uefi_argv(opts.build.arch, firmware, &opts.disk, &monitor, kvm)?;
+    let argv = qemu_uefi_argv(
+        opts.build.arch,
+        firmware,
+        &opts.disk,
+        &monitor,
+        accel.is_kvm(),
+    )?;
     step.log(format!(
-        "UEFI boot: {program} -M virt -bios {} ({}), disk {}",
+        "UEFI boot: {program} -M virt -bios {} ({accel}), disk {}",
         firmware.display(),
-        if kvm { "KVM" } else { "TCG emulation" },
         opts.disk.display()
     ));
-    let mut child = std::process::Command::new(program)
-        .args(&argv)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        // QEMU's own complaints, kept for the error rather than the build host's
-        // terminal.
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            err(
-                "launch QEMU",
-                format!("{program}: {e} (see `boot2deb doctor` for the package to install)"),
-            )
-        })?;
-    let stdout = child.stdout.take().expect("piped");
-    let stdin = child.stdin.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
-    // Read to the end, which comes when QEMU exits, and joined once the guest is
-    // killed, so an error contains all of it.
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf);
-        buf
-    });
-    let guest = Guest { child };
-    let mut console = Console::new(stdout, stdin);
-
-    let run = (|| {
+    with_guest(program, &argv, "UEFI boot", |console, _guest| {
         let fail = |what: &str, before: &str| {
             err(
                 "UEFI boot",
@@ -1654,12 +1785,6 @@ fn uefi_boot(opts: &TryOptions, firmware: &Path, step: &Step) -> Result<UefiRepo
                 ));
             }
         }
-    })();
-    drop(guest); // kill, which ends QEMU's stderr
-    let stderr = stderr_reader.join().unwrap_or_default();
-    run.map_err(|e| match stderr.trim().is_empty() {
-        true => e,
-        false => err("UEFI boot", format!("{e}\nQEMU stderr:\n{}", stderr.trim())),
     })
 }
 
@@ -1684,6 +1809,8 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
     }
     let partuuid = rootfs_partuuid(&opts.disk)?;
     step.log(format!("rootfs PARTUUID {partuuid}"));
+    let new_password = replacement_password()?;
+    let expect_change = opts.resolved_image.first_boot_password.expire;
 
     let run = (|| {
         // The firmware boot first, on the disk exactly as built: it reads and writes
@@ -1711,8 +1838,11 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
         let (first, active) = boot_once(
             opts,
             &partuuid,
-            opts.password,
-            opts.resolved_image.first_boot_password.expire,
+            &Login {
+                password: opts.password,
+                new_password: &new_password,
+                expect_change,
+            },
             "first boot",
             &step,
         )?;
@@ -1722,7 +1852,17 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
         ));
         // The second boot of the same disk: the check no single-boot smoke test
         // finds, and the login now runs with the changed password.
-        let (second, active) = boot_once(opts, &partuuid, &active, false, "second boot", &step)?;
+        let (second, active) = boot_once(
+            opts,
+            &partuuid,
+            &Login {
+                password: &active,
+                new_password: &new_password,
+                expect_change: false,
+            },
+            "second boot",
+            &step,
+        )?;
         if second.stamp != first.stamp {
             return Err(err(
                 "second boot",
@@ -1741,16 +1881,20 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
             uefi,
             first,
             second,
-            disk_password: active,
+            disk_password: (active == new_password).then_some(active),
         })
     })();
 
     if !opts.keep_disk {
         let _ = std::fs::remove_file(&opts.disk);
     } else if run.is_ok() {
+        step.log(format!("kept the try disk at {}", opts.disk.display()));
+    } else if expect_change {
+        // The run can have ended on either side of the change, and there is no report to
+        // say which.
         step.log(format!(
-            "kept the try disk at {} (its account password was changed at first login; \
-             the report contains it)",
+            "kept the try disk at {}: if the first login got as far as changing the \
+             account's password, it is now '{new_password}'",
             opts.disk.display()
         ));
     }
@@ -2275,8 +2419,6 @@ mod tests {
                 }
                 active = new1;
             }
-            // `sudo -S` accepts the password in force now, not the generated one.
-            let sudo_selftest = selftest_command(SudoPolicy::Password, &active);
             send("Linux testhost 6.12.0 aarch64\r\ndebian@testhost:~$ ");
             // The shell: echo each command line, answer the sentinel probes.
             loop {
@@ -2304,17 +2446,31 @@ mod tests {
                             "B2D> {line}\r\nunit.service loaded failed failed A unit\r\n\
                              B2D-RC-0\r\n{OSC_END}B2D> "
                         )),
-                        c if c == "sudo -n /usr/lib/boot2deb/selftest --mode userland"
-                            || c == sudo_selftest =>
-                        {
+                        "sudo -n /usr/lib/boot2deb/selftest --mode userland" => {
                             send(&format!("identity\r\n  ok      kernel-release    7.1.6\r\n\r\n9 ok, 4 not applicable.\r\nB2D-RC-0\r\n{OSC_END}B2D> "))
                         }
-                        c if c.contains("| sudo -S") => send(&format!(
-                            "sudo: 1 incorrect password attempt\r\nB2D-RC-1\r\n{OSC_END}B2D> "
+                        // A prompting sudo reads the password in force now, not the
+                        // generated one, and asks again when it is wrong.
+                        "sudo -k -p 'B2D-SUDO:' /usr/lib/boot2deb/selftest --mode userland" => {
+                            send("B2D-SUDO:");
+                            while read_line() != active {
+                                send("\r\nSorry, try again.\r\nB2D-SUDO:");
+                            }
+                            send(&format!("\r\nidentity\r\n  ok      kernel-release    7.1.6\r\n\r\n9 ok, 4 not applicable.\r\nB2D-RC-0\r\n{OSC_END}B2D> "))
+                        }
+                        // A program that prints the password back, which none should.
+                        "leak" => send(&format!(
+                            "the password is {active}!\r\nB2D-RC-0\r\n{OSC_END}B2D> "
                         )),
                         "sync" => send(&format!("B2D-RC-0\r\n{OSC_END}B2D> ")),
                         _ => send(&format!("B2D-RC-127\r\n{OSC_END}B2D> ")),
                     }
+                } else if line == "sudo -k -p 'B2D-SUDO:' poweroff" {
+                    send("B2D-SUDO:");
+                    if read_line() == active {
+                        send("\r\n[  OK  ] Reached target poweroff.target\r\n");
+                    }
+                    break;
                 } else if line == "sudo -n poweroff" {
                     send("[  OK  ] Reached target poweroff.target\r\n");
                     break;
@@ -2322,6 +2478,9 @@ mod tests {
             }
         });
     }
+
+    /// The password a forced change sets in these tests.
+    const NEW: &str = "b2d.replacement";
 
     fn session(password: &str, expired: bool) -> Console {
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -2338,6 +2497,7 @@ mod tests {
             &mut console,
             "debian",
             "s3cr3t-pw",
+            NEW,
             false,
             Duration::from_secs(10),
             &step,
@@ -2386,14 +2546,14 @@ mod tests {
             &mut console,
             "debian",
             "gen-pw-123",
+            NEW,
             true,
             Duration::from_secs(10),
             &step,
         )
         .unwrap();
         assert_eq!(
-            active,
-            changed_password("gen-pw-123"),
+            active, NEW,
             "the driver must report the password it set, or a kept disk is locked out"
         );
         // The shell still works after the relogin.
@@ -2440,6 +2600,7 @@ mod tests {
             &mut console,
             "debian",
             "wrong-pw",
+            NEW,
             false,
             Duration::from_secs(10),
             &step,
@@ -2461,6 +2622,7 @@ mod tests {
             &mut console,
             "debian",
             "pw",
+            NEW,
             true,
             Duration::from_secs(10),
             &step,
@@ -2475,6 +2637,7 @@ mod tests {
             &mut console,
             "debian",
             "pw",
+            NEW,
             false,
             Duration::from_secs(10),
             &step,
@@ -2499,6 +2662,7 @@ mod tests {
                 &mut console,
                 "debian",
                 "pw",
+                NEW,
                 expired,
                 Duration::from_secs(10),
                 &step,
@@ -2541,6 +2705,7 @@ mod tests {
             &mut console,
             "debian",
             "pw",
+            NEW,
             true,
             Duration::from_secs(10),
             &step,
@@ -2561,21 +2726,23 @@ mod tests {
             panic!("the selftest passed on a password that is no longer in force");
         };
         let e = e.to_string();
-        assert!(e.contains("incorrect password"), "{e}");
+        assert!(e.contains("sudo refused the account's password"), "{e}");
     }
 
+    /// Root is reached with `sudo -n` where the image must not ask, and through a prompt
+    /// where it must. The command never contains the password.
     #[test]
-    fn the_password_reaches_sudo_as_one_shell_word() {
+    fn a_command_run_as_root_follows_the_sudo_policy() {
         assert_eq!(
-            selftest_command(SudoPolicy::Password, "b2d.0123abcd"),
-            "printf '%s\\n' 'b2d.0123abcd' | sudo -S -p '' /usr/lib/boot2deb/selftest --mode userland"
-        );
-        // A quote in the password closes and reopens the quoting around an escaped one.
-        assert!(selftest_command(SudoPolicy::Password, "a'b").contains(r"'a'\''b'"));
-        assert_eq!(
-            selftest_command(SudoPolicy::Nopasswd, "ignored"),
+            sudo_command(SudoPolicy::Nopasswd, SELFTEST),
             "sudo -n /usr/lib/boot2deb/selftest --mode userland"
         );
+        assert_eq!(
+            sudo_command(SudoPolicy::Password, "poweroff"),
+            "sudo -k -p 'B2D-SUDO:' poweroff"
+        );
+        // The prompt is found at a line start, where the echoed command does not put it.
+        assert_eq!(SUDO_PROMPT_LINE, format!("\n{SUDO_PROMPT}"));
     }
 
     /// The guest is powered off as root under either policy. The account's own
@@ -2583,23 +2750,184 @@ mod tests {
     /// harness then waits out its timeout and kills the guest.
     #[test]
     fn the_guest_is_powered_off_as_root_under_either_policy() {
-        assert_eq!(
-            poweroff_command(SudoPolicy::Password, "b2d.0123abcd"),
-            "printf '%s\\n' 'b2d.0123abcd' | sudo -S -p '' poweroff"
-        );
-        assert_eq!(
-            poweroff_command(SudoPolicy::Nopasswd, "ignored"),
-            "sudo -n poweroff"
-        );
+        let sink = step_sink();
+        let step = Step::start(&sink, "test");
+        for sudo in [SudoPolicy::Nopasswd, SudoPolicy::Password] {
+            let mut console = session("pw", false);
+            let ten = Duration::from_secs(10);
+            let active = login(&mut console, "debian", "pw", NEW, false, ten, &step).unwrap();
+            power_off(&mut console, sudo, &active, &step).unwrap();
+            console
+                .wait_for(&["Reached target poweroff.target"], ten, &step)
+                .unwrap_or_else(|e| panic!("{sudo:?}: {e}"));
+        }
     }
 
+    /// Neither the live console nor an error contains a password, the operator's or
+    /// `try`'s own, even from a guest that prints one.
     #[test]
-    fn the_changed_password_is_unlike_the_original() {
-        // pam_unix's obscure checks reject similar/reversed/case-changed
-        // values; unrelated-by-construction is the property this pins.
-        let new = changed_password("Abc123xy");
-        assert!(new.starts_with("b2d."));
-        assert!(!new.contains("Abc123xy"));
-        assert_ne!(changed_password("other"), new);
+    fn no_password_is_relayed_or_quoted_in_an_error() {
+        let relayed = std::sync::Mutex::new(String::new());
+        let sink = |e: crate::event::Event| {
+            if let crate::event::Event::Log { line, .. } = e {
+                let mut relayed = relayed.lock().unwrap();
+                relayed.push_str(&line);
+                relayed.push('\n');
+            }
+        };
+        let step = Step::start(&sink, "test");
+        let ten = Duration::from_secs(10);
+        for (expired, in_force) in [(false, "hunter2-hunter2"), (true, NEW)] {
+            let mut console = session("hunter2-hunter2", expired);
+            let active = login(
+                &mut console,
+                "debian",
+                "hunter2-hunter2",
+                NEW,
+                expired,
+                ten,
+                &step,
+            )
+            .unwrap();
+            assert_eq!(active, in_force);
+            run_as_root(&mut console, SudoPolicy::Password, &active, SELFTEST, &step).unwrap();
+            run_cmd(&mut console, "leak", ten, &step).unwrap();
+            // The timeout and the exit both quote the console's end.
+            let brief = Duration::from_millis(10);
+            let timed_out = console
+                .wait_for(&["never"], brief, &step)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                timed_out.contains("the password is <password>!"),
+                "{timed_out}"
+            );
+            console.send_line("").unwrap();
+            let exited = console
+                .wait_for(&["never"], ten, &step)
+                .unwrap_err()
+                .to_string();
+            assert!(exited.contains("the guest exited"), "{exited}");
+            for text in [timed_out, exited, relayed.lock().unwrap().clone()] {
+                assert!(!text.contains("hunter2-hunter2"), "{text}");
+                assert!(!text.contains(NEW), "{text}");
+            }
+        }
+        assert!(relayed
+            .lock()
+            .unwrap()
+            .contains("the password is <password>!"));
+    }
+
+    /// The password `try` sets says nothing about the one it replaces, since it is drawn
+    /// for the run.
+    #[test]
+    fn the_replacement_password_is_random() {
+        let one = replacement_password().unwrap();
+        assert!(one.starts_with("b2d."), "{one}");
+        assert_eq!(one.len(), "b2d.".len() + 16);
+        assert_ne!(one, replacement_password().unwrap());
+    }
+
+    /// KVM is used when the device opens for reading and writing, and for nothing less: a
+    /// user outside the `kvm` group sees the node and cannot open it.
+    #[test]
+    fn kvm_is_used_only_when_the_device_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node = tmp.path().join("kvm");
+        let Accel::Tcg(Some(why)) = Accel::with_device(&node) else {
+            panic!("no device, and KVM was chosen");
+        };
+        assert!(why.contains("kvm cannot be opened"), "{why}");
+
+        std::fs::write(&node, "").unwrap();
+        assert_eq!(Accel::with_device(&node), Accel::Kvm);
+        // Present and unusable. A directory refuses a writer even from root, which a
+        // mode does not.
+        std::fs::remove_file(&node).unwrap();
+        std::fs::create_dir(&node).unwrap();
+        let accel = Accel::with_device(&node);
+        assert!(!accel.is_kvm());
+        assert!(
+            accel.to_string().starts_with("TCG emulation, since "),
+            "{accel}"
+        );
+        assert_eq!(Accel::Tcg(None).to_string(), "TCG emulation");
+        assert!(!Accel::detect(Arch::Armv7).is_kvm());
+    }
+
+    /// QEMU says on its standard error why it exited. The run reports that however fast
+    /// the exit was, including one before anything was read from it.
+    #[test]
+    fn an_early_exit_reports_what_the_program_said() {
+        let sink = step_sink();
+        let step = Step::start(&sink, "test");
+        let script = "sleep 0.1; echo 'qemu: could not open disk image' >&2; exit 1";
+        let started = Instant::now();
+        let e = with_guest(
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            "first boot",
+            |console, _| console.wait_for(&[P_LOGIN], Duration::from_secs(600), &step),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("the guest exited"), "{e}");
+        assert!(e.contains("could not open disk image"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    /// A comma in a path is QEMU's separator unless it is written twice.
+    #[test]
+    fn a_comma_in_a_path_is_doubled_in_a_qemu_option() {
+        let fixture = FixtureKernel {
+            kernel: "/a,b/vmlinuz".into(),
+            initrd: "/a,b/initrd.img".into(),
+            firmware: None,
+        };
+        let disk = Path::new("/a,b/d.img");
+        let argv = qemu_argv(Arch::Arm64, &fixture, disk, "x", false).unwrap();
+        assert!(
+            argv.contains(&"file=/a,,b/d.img,format=raw,if=virtio".to_string()),
+            "{argv:?}"
+        );
+        // Not an option string: the path is the whole argument.
+        assert!(argv.contains(&"/a,b/vmlinuz".to_string()), "{argv:?}");
+        let monitor = Path::new("/t,m/monitor");
+        let argv =
+            qemu_uefi_argv(Arch::Arm64, Path::new("/a,b/f.fd"), disk, monitor, false).unwrap();
+        assert!(argv.contains(&"unix:/t,,m/monitor,server=on,wait=off".to_string()));
+        assert!(argv.contains(&"/a,b/f.fd".to_string()));
+    }
+
+    /// The harvest script gets its paths as arguments, so a quote or a space in the work
+    /// directory is no part of the program.
+    #[test]
+    fn the_harvest_script_takes_any_work_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("it's a $(dir), really");
+        std::fs::create_dir(&dir).unwrap();
+        let firmware = dir.join("uefi-firmware.fd");
+        let argv = harvest_argv(&dir, Some(("/usr/share/f.fd", &firmware)));
+        assert_eq!(argv[0], "sh");
+        // `cp` and `chmod` stand-ins that record their operands, one to a line.
+        let log = tmp.path().join("log");
+        let shim = format!(
+            "cp() {{ printf '%s\\n' \"$@\" >> {log}; }}; chmod() {{ cp \"$@\"; }}; {}",
+            argv[2],
+            log = log.display()
+        );
+        let status = std::process::Command::new("sh")
+            .args(["-c", &shim])
+            .args(&argv[3..])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let said = std::fs::read_to_string(&log).unwrap();
+        for name in ["vmlinuz", "initrd.img", "uefi-firmware.fd"] {
+            let path = dir.join(name).display().to_string();
+            assert_eq!(said.lines().filter(|l| *l == path).count(), 2, "{said}");
+        }
+        assert!(harvest_argv(&dir, None).len() == argv.len() - 2);
     }
 }

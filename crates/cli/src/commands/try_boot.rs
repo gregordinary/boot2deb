@@ -42,6 +42,8 @@ pub(crate) fn run(
     };
 
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
+    let try_dir = work_dir.join("try");
+    let _using = crate::workdir::lock_for_trial(&work_dir, &try_dir)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
@@ -115,7 +117,6 @@ pub(crate) fn run(
     let deb_cache = work_dir.join("cache").join("provisioner-debs");
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
-    let try_dir = work_dir.join("try");
     let fixture = {
         let step = boot2deb_engine::Step::start(&sink, tryboot::FIXTURE_STAGE);
         let fixture = tryboot::fixture_kernel(
@@ -126,7 +127,7 @@ pub(crate) fn run(
                 components: &resolved.distro.components,
                 keyring: &keyring,
                 deb_cache: &deb_cache,
-                scratch_dir: &work_dir,
+                scratch_dir: &try_dir,
                 // The firmware the UEFI phase boots an efi image's ESP under.
                 uefi: resolved_image
                     .loader
@@ -182,11 +183,14 @@ pub(crate) fn run(
         report.second.state, report.second.selftest
     );
     if args.keep_disk {
+        let password = match &report.disk_password {
+            Some(password) => format!("password now '{password}'"),
+            // The operator's own or the credentials file's, and not repeated here.
+            None => "with the image's first-boot password".to_string(),
+        };
         println!(
-            "  disk kept at {} (account '{}', password now '{}')",
-            opts.disk.display(),
-            user,
-            report.disk_password
+            "  disk kept at {} (account '{user}', {password})",
+            opts.disk.display()
         );
     }
     Ok(())
