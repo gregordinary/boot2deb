@@ -1,7 +1,9 @@
 //! Source-pin durability probe — a read-only network classification of
 //! whether a locked git pin is still re-fetchable from its *configured* URL.
 //!
-//! A commit is only re-fetchable if the remote still has it. This probe
+//! A commit stays re-fetchable only while a ref of the remote reaches it. A server can
+//! serve one by its id after that, as GitHub does for any commit it still stores, until
+//! it collects its garbage. So the verdict comes from the refs. This probe
 //! reports, per pin, one of `durable | ephemeral | ORPHANED | skipped`:
 //!
 //! - **`durable`** — the commit is a tag target on the remote (immutable,
@@ -9,11 +11,12 @@
 //! - **`ephemeral`** — the commit is fetchable now but not tag-anchored: a current
 //!   branch tip, or a past commit still reachable via history. A force-push, rebase
 //!   or delete can orphan it, so pin a tag for durability.
-//! - **`ORPHANED`** — no tag and no branch contains the commit. It might exist only in
-//!   a local checkout (the mpp anti-pattern), and is not re-fetchable from the URL.
+//! - **`ORPHANED`** — no tag and no branch contains the commit. Either the server still
+//!   serves it by id for now, which the detail says, or it might exist only in a local
+//!   checkout (the mpp anti-pattern).
 //! - **`skipped`** — the probe could not complete: a network error, or the bounded
-//!   ancestry check timed out on a huge-history repo (the FFmpeg base). Reported,
-//!   never hung on.
+//!   ancestry check timed out on a huge-history repo (the FFmpeg base) that does not
+//!   serve the commit by id either. Reported, never hung on.
 //!
 //! The classification of `git ls-remote` output ([`classify_refs`]) is pure and
 //! unit-tested. The network (the `ls-remote` and the bounded ancestry fetch) is the
@@ -30,8 +33,9 @@ const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wall-clock cap on the cheap fetch-by-sha reachability attempt (one commit).
 const FETCH_BY_SHA_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wall-clock cap on the full-history ancestry fetch — bounded so a huge-history
-/// repo (the FFmpeg base) reports `skipped` rather than hanging.
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
+/// repo (the FFmpeg base) reports `skipped` rather than hanging. Also the cap on
+/// `update`'s ref resolution ([`crate::git::resolve_ref`]).
+pub(crate) const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The re-fetch durability of a source pin, from a network probe of its configured
 /// URL. `detail` contains the human explanation (which tag/branch, or
@@ -44,8 +48,8 @@ pub enum Durability {
     /// The commit is fetchable now but not tag-anchored (a branch tip, or a past
     /// commit still reachable via history) — a move upstream can orphan it.
     Ephemeral(String),
-    /// No tag and no branch contains the commit, which might exist only in a local
-    /// checkout. Not re-fetchable from the configured URL.
+    /// No tag and no branch contains the commit. The configured URL either does not have
+    /// it at all, or still serves it by id with no ref to keep it there.
     Orphaned(String),
     /// The probe could not complete (network error, or the ancestry check exceeded
     /// its timeout on a huge repo) — durability unconfirmed.
@@ -345,9 +349,10 @@ pub fn pin_warning(url: &str, reference: &str, commit: &str) -> PinWarning {
 /// Probe one pin's durability against its configured `url`.
 ///
 /// One `ls-remote` classifies tag/tip cheaply. A commit that is neither is put
-/// through a bounded ancestry check: a cheap fetch-by-sha, then a timeout-bounded
-/// full-history fetch. A reachable-but-untagged commit is thereby told from an
-/// orphaned one, while a huge-history repo reports `skipped` rather than hanging.
+/// through a bounded ancestry check: a timeout-bounded fetch of every ref's history, and
+/// a fetch of the commit by its id. A reachable-but-untagged commit is thereby told from
+/// an orphaned one, while a huge-history repo is reported on its by-id answer rather than
+/// hung on.
 /// Never mutates the configured remote and never writes the lock.
 pub fn probe(url: &str, reference: &str, commit: &str) -> Durability {
     let refs = match run_ls_remote(url) {
@@ -365,10 +370,9 @@ pub fn probe(url: &str, reference: &str, commit: &str) -> Durability {
     }
 }
 
-/// The bounded ancestry check for a commit no ref advertises: first a cheap
-/// fetch-by-sha (one commit), then a timeout-bounded full-history fetch. Reports the
-/// commit reachable (ephemeral), orphaned, or — when the history fetch times out on
-/// a huge repo — skipped.
+/// The bounded ancestry check for a commit no ref advertises: list the history of every
+/// branch and tag, then ask for the commit by its id where that history does not settle
+/// it. The two answers go to [`ancestry_verdict`].
 fn ancestry_probe(
     url: &str,
     reference: &str,
@@ -378,70 +382,97 @@ fn ancestry_probe(
     let Ok(tmp) = tempfile::tempdir() else {
         return Durability::Skipped("could not create a scratch dir for the ancestry probe".into());
     };
-    let dir = tmp.path();
-    if !matches!(run_bounded(git_init_cmd(dir), FETCH_BY_SHA_TIMEOUT), Bounded::Ok(o) if o.status.success())
-    {
+    let init = |dir: &Path| {
+        std::fs::create_dir(dir).is_ok()
+            && matches!(run_bounded(git_init_cmd(dir), FETCH_BY_SHA_TIMEOUT), Bounded::Ok(o) if o.status.success())
+    };
+    // A repository each: the by-id fetch is shallow, and it must not find the commit in
+    // what the history fetch left behind.
+    let (history_repo, by_id_repo) = (tmp.path().join("history"), tmp.path().join("by-id"));
+    if !init(&history_repo) || !init(&by_id_repo) {
         return Durability::Skipped("could not init a scratch repo for the ancestry probe".into());
     }
-
-    // Cheap first: a shallow fetch of the exact commit. Servers that honor
-    // SHA1-in-want answer immediately; others (GitHub) refuse, and we fall through.
-    if matches!(
-        run_bounded(fetch_by_sha_cmd(dir, url, commit), FETCH_BY_SHA_TIMEOUT),
-        Bounded::Ok(o) if o.status.success()
-    ) && matches!(
-        crate::build::probe_object(dir, commit),
-        crate::build::ObjectProbe::Present
-    ) {
-        return Durability::Ephemeral(
-            "reachable by direct commit fetch, but not tag-anchored (pin a tag for durability)"
-                .into(),
+    let reached = history_contains(&history_repo, url, commit);
+    let served_by_id = reached != Ok(true)
+        && matches!(
+            run_bounded(fetch_by_sha_cmd(&by_id_repo, url, commit), FETCH_BY_SHA_TIMEOUT),
+            Bounded::Ok(o) if o.status.success()
         );
-    }
+    let ref_gone = ref_branch.is_none() && !boot2deb_core::sources::is_full_sha(reference);
+    ancestry_verdict(reached, served_by_id, ref_gone.then_some(reference))
+}
 
-    // Bounded full-history fetch: definitive for a small repo, timed-out (→ skipped)
-    // for a huge one so the probe never hangs.
-    match run_bounded(fetch_history_cmd(dir, url), HISTORY_TIMEOUT) {
-        Bounded::Ok(o) if o.status.success() => match crate::build::probe_object(dir, commit) {
-            crate::build::ObjectProbe::Present => Durability::Ephemeral(
-                "a past commit still reachable via history, but not tag-anchored \
-                 (pin a tag for durability)"
-                    .into(),
-            ),
-            crate::build::ObjectProbe::Absent => {
-                let gone = match &ref_branch {
-                    Some(_) => String::new(),
-                    None => match crate::build::reject_optionlike("ref", reference) {
-                        // A bare-commit or deleted-ref pin: name that as the orphan cause.
-                        _ if boot2deb_core::sources::is_full_sha(reference) => {
-                            " (pinned by bare commit; no branch or tag reaches it)".into()
-                        }
-                        _ => format!(" (the pinned ref '{reference}' is gone from the remote)"),
-                    },
-                };
-                Durability::Orphaned(format!(
-                    "no tag or branch reaches the commit — it may exist only in a local checkout{gone}"
-                ))
-            }
-            // A probe error is not evidence of an orphan — report it as a skipped probe
-            // with git's own message, not a false ORPHANED verdict.
-            crate::build::ObjectProbe::Errored(detail) => Durability::Skipped(format!(
-                "could not probe the commit after a full-history fetch: {detail}"
-            )),
-        },
-        Bounded::Ok(o) => Durability::Skipped(format!(
-            "history fetch failed: {}",
+/// Whether any branch or tag of `url` reaches `commit`, from a bounded fetch of all their
+/// commits into the empty repository `dir`. `Err` is the human reason it is not known.
+fn history_contains(dir: &Path, url: &str, commit: &str) -> Result<bool, String> {
+    let step = |cmd: Command, what: &str| match run_bounded(cmd, HISTORY_TIMEOUT) {
+        Bounded::Ok(o) if o.status.success() => Ok(o),
+        Bounded::Ok(o) => Err(format!(
+            "{what} failed: {}",
             String::from_utf8_lossy(&o.stderr)
                 .lines()
                 .next()
                 .unwrap_or("unknown error")
                 .trim()
         )),
-        Bounded::TimedOut => Durability::Skipped(format!(
-            "ancestry check exceeded {}s (huge-history repo); pin a tag or verify by hand",
+        Bounded::TimedOut => Err(format!(
+            "{what} exceeded {}s (huge-history repo)",
             HISTORY_TIMEOUT.as_secs()
         )),
-        Bounded::Spawn(e) => Durability::Skipped(format!("could not run git fetch: {e}")),
+        Bounded::Spawn(e) => Err(format!("could not run git: {e}")),
+    };
+    step(fetch_history_cmd(dir, url), "history fetch")?;
+    // Listed, not looked up: this is a partial clone, so git answers a lookup of an
+    // object it lacks by asking the remote for it by id.
+    let mut list = crate::git::command(None);
+    list.arg("-C").arg(dir).args(["rev-list", "--all"]);
+    let commits = step(list, "history listing")?;
+    let wanted = boot2deb_core::sources::normalize_ref(commit);
+    Ok(String::from_utf8_lossy(&commits.stdout)
+        .lines()
+        .any(|c| c == wanted))
+}
+
+/// The verdict on a commit no ref advertises. Pure, so every combination is testable
+/// without a network.
+///
+/// - `reached` is whether a branch or tag reaches it, or why that is not known.
+/// - `served_by_id` is whether the server gave it out when asked by id.
+/// - `gone_ref` is the pinned ref when the remote no longer has it.
+///
+/// Being served by id proves only that the commit is there today. It decides nothing
+/// when the refs' history is known. When it is not, the commit is at least fetchable.
+fn ancestry_verdict(
+    reached: Result<bool, String>,
+    served_by_id: bool,
+    gone_ref: Option<&str>,
+) -> Durability {
+    match (reached, served_by_id) {
+        (Ok(true), _) => Durability::Ephemeral(
+            "a past commit still reachable via history, but not tag-anchored \
+             (pin a tag for durability)"
+                .into(),
+        ),
+        (Ok(false), served) => {
+            let state = if served {
+                "the server still serves it by id, until it collects its garbage"
+            } else {
+                "it might exist only in a local checkout"
+            };
+            let gone = gone_ref
+                .map(|r| format!(" (the pinned ref '{r}' is gone from the remote)"))
+                .unwrap_or_default();
+            Durability::Orphaned(format!(
+                "no tag or branch reaches the commit; {state}{gone}"
+            ))
+        }
+        (Err(reason), true) => Durability::Ephemeral(format!(
+            "served by its id, but whether a tag or branch reaches it is not known: \
+             {reason}; pin a tag for durability"
+        )),
+        (Err(reason), false) => {
+            Durability::Skipped(format!("{reason}; pin a tag or verify by hand"))
+        }
     }
 }
 
@@ -473,21 +504,28 @@ fn fetch_by_sha_cmd(dir: &Path, url: &str, commit: &str) -> Command {
     cmd
 }
 
-/// `git -C <dir> fetch --tags <url> +refs/heads/*:refs/remotes/origin/*` — full
-/// history of every branch and tag, for the ancestry check.
+/// `git -C <dir> fetch --tags --filter=tree:0 <url> +refs/heads/*:refs/remotes/origin/*`
+/// — the commits of every branch and tag and nothing under them, for the ancestry check.
+/// A server without partial-clone support sends the whole history instead.
 fn fetch_history_cmd(dir: &Path, url: &str) -> Command {
     let mut cmd = crate::git::command(None);
     crate::build::bound_git_network(&mut cmd);
     cmd.arg("-C")
         .arg(dir)
-        .args(["fetch", "--quiet", "--tags", "--end-of-options"])
+        .args([
+            "fetch",
+            "--quiet",
+            "--tags",
+            "--filter=tree:0",
+            "--end-of-options",
+        ])
         .arg(url)
         .arg("+refs/heads/*:refs/remotes/origin/*");
     cmd
 }
 
 /// The outcome of a wall-clock-bounded subprocess.
-enum Bounded {
+pub(crate) enum Bounded {
     /// The process completed within the deadline; its captured output.
     Ok(Output),
     /// The deadline elapsed and the process was killed.
@@ -507,7 +545,7 @@ enum Bounded {
 /// captured pipes, and killing only `git` would leave that helper holding the pipe
 /// open — the reader threads would block on it and the "timeout" would not return.
 /// Killing the group closes every write end, so the readers hit EOF and join.
-fn run_bounded(mut command: Command, timeout: Duration) -> Bounded {
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Bounded {
     use std::os::unix::process::CommandExt;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     // New process group led by the child (pgid == child pid), so a group kill on
@@ -742,6 +780,65 @@ abc1230000000000000000000000000000000000\trefs/heads/master\n";
             std::os::unix::process::ExitStatusExt::signal(&status),
             None::<i32>
         );
+    }
+
+    #[test]
+    fn a_commit_no_ref_reaches_is_an_orphan_even_where_the_server_gives_it_out() {
+        let verdict = |reached, served| ancestry_verdict(reached, served, None);
+        assert_eq!(verdict(Ok(true), false).label(), "ephemeral");
+        let served = verdict(Ok(false), true);
+        assert_eq!(served.label(), "ORPHANED");
+        assert!(served.detail().contains("still serves it by id"));
+        let lost = verdict(Ok(false), false);
+        assert_eq!(lost.label(), "ORPHANED");
+        assert!(lost.detail().contains("only in a local checkout"));
+        // An unknown history is never evidence of an orphan.
+        let unknown = || Err("history fetch exceeded 60s".to_string());
+        assert_eq!(verdict(unknown(), true).label(), "ephemeral");
+        assert!(verdict(unknown(), true).detail().contains("exceeded 60s"));
+        assert_eq!(verdict(unknown(), false).label(), "skipped");
+        assert!(ancestry_verdict(Ok(false), false, Some("develop"))
+            .detail()
+            .contains("the pinned ref 'develop' is gone"));
+    }
+
+    #[test]
+    fn probe_tells_a_past_commit_from_one_its_server_only_serves_by_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("origin");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@boot2deb"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        // GitHub's behavior: any commit it stores, by id, and partial clones.
+        git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git(&["config", "uploadpack.allowFilter", "true"]);
+        let commit = |message: &str| {
+            git(&["commit", "-q", "--allow-empty", "-m", message]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let past = commit("past");
+        let dropped = commit("dropped");
+        git(&["reset", "-q", "--hard", &past]);
+        commit("tip");
+
+        let url = format!("file://{}", repo.display());
+        assert_eq!(probe(&url, "main", &past).label(), "ephemeral");
+        let orphan = probe(&url, "main", &dropped);
+        assert_eq!(orphan.label(), "ORPHANED", "{}", orphan.detail());
+        assert!(orphan.detail().contains("still serves it by id"));
+        let absent = probe(&url, "main", &"0123456789".repeat(4));
+        assert_eq!(absent.label(), "ORPHANED", "{}", absent.detail());
+        assert!(absent.detail().contains("only in a local checkout"));
     }
 
     #[test]

@@ -635,13 +635,14 @@ fn fetch_commit_inner(
             .args(["checkout", "-q", "--detach", commit]);
         run(checkout, "git", &format!("checkout {commit}"), step)?;
     } else {
-        // The server would not serve the bare commit shallowly: GitHub refuses an
-        // arbitrary historical SHA ("upload-pack: not our ref"), and the lock records
+        // The server would not serve the bare commit shallowly: it lacks the commit, or
+        // it serves only what it advertises. (GitHub serves any commit it still has by
+        // id, so it reaches this arm only for one it lacks.) The lock records
         // `reference == commit` for these sources, so there is no lighter
         // advertised ref to shallow-fetch. Fetch the full history of every branch and
         // tag so the pinned commit is reachable as an ancestor, then check it out.
         // This is the cost of a from-URL build of a historical pin with no local
-        // checkout; `--<pkg>-src <checkout>` takes the shallow path above instead.
+        // checkout; a source override naming one takes the shallow path above instead.
         // The gix patch-fetch fetches full history for the same reason.
         let mut fetch = crate::git::command(None);
         bound_git_network(&mut fetch);
@@ -707,7 +708,7 @@ fn fetch_commit_inner(
 
 /// Outcome of [`probe_object`]'s reachability check, distinguishing a commit that is
 /// genuinely absent from a probe that could not run. Collapsing both to a
-/// single `false` would make a git/repo error surface as `CommitUnreachable`/`Orphaned`
+/// single `false` would make a git/repo error surface as `CommitUnreachable`
 /// — a misdiagnosis — so the classifier keeps them apart.
 #[derive(Debug)]
 pub(crate) enum ObjectProbe {
@@ -724,8 +725,7 @@ pub(crate) enum ObjectProbe {
 
 /// Probe whether the object `commit` is present in the repo at `dir`
 /// (`git cat-file -e <commit>`), used after a full-history fetch to distinguish
-/// "orphaned upstream" from a checkout that would otherwise fail cryptically. Shared
-/// with the durability probe ([`crate::sources`]).
+/// "orphaned upstream" from a checkout that would otherwise fail cryptically.
 ///
 /// Returns the three-way [`ObjectProbe`] rather than a bare `bool`. The plain
 /// (unpeeled) form is deliberate: `git cat-file -e <sha>` exits **1 with empty stderr**
@@ -1936,11 +1936,19 @@ mod tests {
         let orphan = "0123456789abcdef0123456789abcdef01234567";
         let sink = |_: Event| {};
         let step = Step::start(&sink, "t");
-        let err =
-            fetch_commit(src.to_str().unwrap(), orphan, orphan, "mpp", &dst, &step).unwrap_err();
+        let err = fetch_commit(
+            src.to_str().unwrap(),
+            orphan,
+            orphan,
+            "userspace mpp",
+            &dst,
+            &step,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("with --userspace-src,"), "{err}");
         match err {
             EngineError::CommitUnreachable { what, commit, .. } => {
-                assert_eq!(what, "mpp");
+                assert_eq!(what, "userspace mpp");
                 assert_eq!(commit, orphan);
             }
             other => panic!("expected CommitUnreachable, got {other:?}"),

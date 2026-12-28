@@ -346,7 +346,7 @@ fn build_one(
             pkg.source,
             &pkg.pin.reference,
             &pkg.pin.commit,
-            pkg.name(),
+            &format!("userspace {}", pkg.name()),
             &tree,
             step,
         )?;

@@ -390,7 +390,22 @@ pub(crate) fn pin_relation(repo: &Path, expected: &str, actual: &str) -> PinRela
 /// tags. A value that is already a full 40-hex commit is canonicalized to lowercase
 /// and returned. That is the form git's own `rev-parse HEAD` emits, so the build
 /// stage's `HEAD == pinned` check passes even for an uppercase sha a user pins.
+///
+/// The query has 60 seconds to answer. A remote that accepts the connection and then
+/// says nothing is therefore an [`EngineError::GitFailed`] rather than a hang, whatever
+/// the transport: git's own low-speed abort covers only http. git is also told never to
+/// prompt, since a prompt would use that time up with nobody to answer it.
 pub fn resolve_ref(url: &str, reference: &str) -> Result<String, EngineError> {
+    resolve_ref_within(url, reference, crate::sources::HISTORY_TIMEOUT)
+}
+
+/// [`resolve_ref`] with its time limit as an argument.
+fn resolve_ref_within(
+    url: &str,
+    reference: &str,
+    timeout: std::time::Duration,
+) -> Result<String, EngineError> {
+    use crate::sources::Bounded;
     if boot2deb_core::sources::is_full_sha(reference) {
         return Ok(boot2deb_core::sources::normalize_ref(reference));
     }
@@ -402,12 +417,34 @@ pub fn resolve_ref(url: &str, reference: &str) -> Result<String, EngineError> {
     let tag = format!("refs/tags/{reference}");
     let head = format!("refs/heads/{reference}");
     let ctx = format!("ls-remote {url} {reference}");
+    let mut cmd = command(None);
+    crate::build::bound_git_network(&mut cmd);
     // `--end-of-options` keeps the URL positional from being parsed as a flag.
-    let out = checked(
-        None,
-        &["ls-remote", "--end-of-options", url, &peeled, &tag, &head],
-        &ctx,
-    )?;
+    cmd.args(["ls-remote", "--end-of-options", url, &peeled, &tag, &head])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = match crate::sources::run_bounded(cmd, timeout) {
+        Bounded::Ok(out) if out.status.success() => out,
+        Bounded::Ok(out) => {
+            return Err(EngineError::GitFailed {
+                context: ctx,
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            })
+        }
+        Bounded::TimedOut => {
+            return Err(EngineError::GitFailed {
+                context: ctx,
+                status: None,
+                stderr: format!("no answer within {}s", timeout.as_secs()),
+            })
+        }
+        Bounded::Spawn(source) => {
+            return Err(EngineError::GitSpawn {
+                context: ctx,
+                source,
+            })
+        }
+    };
     pick_commit(&String::from_utf8_lossy(&out.stdout), reference).ok_or_else(|| {
         EngineError::RefNotFound {
             url: url.to_string(),
@@ -887,6 +924,24 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
             resolve_ref("unused://url", upper).unwrap(),
             "c9acdc466e9aa96352f658b9276aa8a45b8e817d"
         );
+    }
+
+    #[test]
+    fn resolve_ref_gives_up_on_a_remote_that_never_answers() {
+        // The connection is accepted by the listener's backlog and nothing is ever sent,
+        // over a transport git's http low-speed abort does not cover.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://{}/r.git", silent.local_addr().unwrap());
+        let start = std::time::Instant::now();
+        match resolve_ref_within(&url, "main", std::time::Duration::from_secs(1)) {
+            Err(EngineError::GitFailed {
+                status: None,
+                stderr,
+                ..
+            }) => assert!(stderr.contains("no answer within 1s"), "{stderr}"),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

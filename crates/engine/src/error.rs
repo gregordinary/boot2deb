@@ -531,11 +531,13 @@ pub enum EngineError {
     /// longer advertises.
     #[error(
         "{what} commit {commit} is not reachable from {url} \
-         (the upstream branch may have been rebased, force-pushed, or deleted); \
-         supply a local checkout with --{what}-src or mirror the commit to a durable remote"
+         (the upstream branch may have been rebased, force-pushed, or deleted); {}",
+        unreachable_remedy(what)
     )]
     CommitUnreachable {
-        /// What was being fetched (e.g. `mpp`, `librga`, `ffmpeg base`).
+        /// What was being fetched: `kernel`, `u-boot`, `ffmpeg base`, `kmod <name>`,
+        /// `userspace <name>`, or an app's tree. The message names the flag that
+        /// overrides the source of each, so a fetch has to use exactly these labels.
         what: String,
         /// The source URL the commit was sought from.
         url: String,
@@ -1227,6 +1229,29 @@ fn pin_mismatch_remedy(relation: PinRelation, dirty: bool, root: &str, expected:
              `boot2deb update <recipe>`; to build the locked series instead, \
              re-checkout the patches repo at {expected}"
         ),
+    }
+}
+
+/// The remedy of [`EngineError::CommitUnreachable`] for the source labelled `what`: the
+/// flag that builds it from a local checkout, where one exists. An app's trees have no
+/// such flag, so the lock has to pin a source that has the commit.
+fn unreachable_remedy(what: &str) -> String {
+    let flag = match what {
+        "kernel" => Some("--kernel-src"),
+        "u-boot" => Some("--uboot-src"),
+        "ffmpeg base" => Some("--ffmpeg-base-src"),
+        _ if what.starts_with("userspace ") => Some("--userspace-src"),
+        _ if what.starts_with("kmod ") => Some("--kmod-src"),
+        _ => None,
+    };
+    match flag {
+        Some(flag) => format!(
+            "supply a local checkout that has it with {flag}, or mirror the commit to a \
+             durable remote"
+        ),
+        None => "push the commit to a remote that keeps it, set that remote as the \
+                 source, and re-pin with `boot2deb update <recipe>`"
+            .to_string(),
     }
 }
 

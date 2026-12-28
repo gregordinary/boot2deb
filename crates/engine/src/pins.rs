@@ -583,14 +583,15 @@ fn assemble_lock(
 /// lock records *from the resolved build*:
 ///
 /// - The kernel definition id
-/// - Every commit pin's source repo (kernel / u-boot / TF-A / rkbin / userspace /
-///   ffmpeg / out-of-tree modules)
+/// - Every other commit pin's source repo (kernel / u-boot / TF-A / rkbin / GPU firmware
+///   / userspace / ffmpeg / out-of-tree modules / apps)
 /// - The BL31 provider, which decides whether `[blobs].atf` or `[tfa]` exists
-/// - The rkbin blob file names
-/// - The patch series
+/// - The rkbin blob file names, and the GPU firmware's ref and file names
+/// - The patch series, for the kernel and for u-boot
 /// - The distro and the suite
 /// - The resolved extra-deb set
 /// - The out-of-tree module set
+/// - The app set, with each app's ref, SDK and patch series, which are config
 /// - Media-accel presence
 ///
 /// Those are the exact fields `assemble_lock` copies out of the [`ResolvedBuild`].
@@ -610,8 +611,13 @@ fn assemble_lock(
 /// counterpart), the manifest name (update-derived), and layout/image-size (not
 /// recorded in the lock, because `build` accepts them as per-invocation overrides).
 ///
-/// Kept beside `assemble_lock` so the two stay in lockstep — every resolved-derived
-/// field written there is checked here.
+/// Nor is the URL of either `patches` pin compared, though a kernel definition or a boot
+/// method sets it. The build fetches a series from the URL the pin records, next to the
+/// commit it records, so a changed setting cannot send an old commit to a new
+/// repository. The new URL takes effect at the next `update`.
+///
+/// Kept beside `assemble_lock` so the two stay in lockstep — every other
+/// resolved-derived field written there is checked here.
 pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), EngineError> {
     // Every image-axis check reads through this: a u-boot deliverable has none of them,
     // and the pins that describe them must then be absent rather than merely unequal —

@@ -52,8 +52,12 @@ pub struct Resolved {
 /// `upstream.git_ref` is pinned (the tag's commit, for a tag). rkbin deletes a blob's
 /// older versions when it publishes a newer one. Following the branch on every update
 /// would therefore make the next blob release fail the update of every recipe still
-/// naming the old file. A `keep` commit the server will not serve falls through to the
+/// naming the old file. A `keep` commit the repository has dropped falls through to the
 /// head too: the hashes are recomputed from whichever commit is pinned.
+///
+/// Dropped means the server refused the commit by its id, and the ref's whole history,
+/// fetched to ask, lacks it. A fetch that failed for any other reason says nothing about
+/// the commit, so it is an error. The pin never moves because the network did not answer.
 ///
 /// # Errors
 ///
@@ -67,7 +71,7 @@ pub fn resolve(
 ) -> Result<Resolved, EngineError> {
     let scratch = Scratch::new()?;
     if let Some(commit) = keep {
-        if scratch.fetch_commit(upstream, commit).is_ok()
+        if scratch.fetch_commit(upstream, commit)?
             && scratch.missing(commit, &upstream.dir, files)?.is_empty()
         {
             return scratch.read_all(upstream, commit, files);
@@ -140,7 +144,16 @@ pub fn ensure_files(
         short(commit)
     ));
     let scratch = Scratch::new()?;
-    scratch.fetch_commit(upstream, commit)?;
+    if !scratch.fetch_commit(upstream, commit)? {
+        return Err(EngineError::GitFailed {
+            context: format!("fetch commit {commit} from {}", upstream.git),
+            status: None,
+            stderr: format!(
+                "the server does not serve it by id, and it is not in the history of {}",
+                upstream.git_ref
+            ),
+        });
+    }
     let names: Vec<&str> = absent.iter().map(|(f, _)| *f).collect();
     if let Some(file) = scratch.missing(commit, &upstream.dir, &names)?.first() {
         return Err(missing(upstream, commit, file));
@@ -276,6 +289,17 @@ fn missing(upstream: &BlobUpstream, commit: &str, file: &str) -> EngineError {
     }
 }
 
+/// Whether `error` is a server's answer that it does not serve the commit asked for by
+/// id, rather than a fetch that failed on the way. The three are git's own texts: from a
+/// server that lacks the commit or hides it, and from the client when the server's
+/// protocol only serves what it advertises.
+fn refused_by_id(error: &EngineError) -> bool {
+    matches!(error, EngineError::GitFailed { stderr, .. }
+        if ["not our ref", "unadvertised object", "couldn't find remote ref"]
+            .iter()
+            .any(|refusal| stderr.contains(refusal)))
+}
+
 /// The first 12 hex digits of a commit, for log lines.
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
@@ -342,24 +366,37 @@ impl Scratch {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// Fetch exactly `commit`. A server that serves a reachable commit by its id
-    /// (GitHub does) takes one depth-1 fetch. One that does not is asked for the
-    /// whole history of the upstream's ref, still without file contents, and the
-    /// commit must be in it.
-    fn fetch_commit(&self, upstream: &BlobUpstream, commit: &str) -> Result<(), EngineError> {
-        if self
-            .fetch(&upstream.git, commit, &["--depth", "1"])
-            .is_ok_and(|got| got == commit)
-        {
-            return Ok(());
-        }
+    /// Fetch exactly `commit`, or answer `false` when the repository does not have it. A
+    /// server that serves a commit by its id (GitHub does) takes one depth-1 fetch. One
+    /// that does not is asked for the whole history of the upstream's ref, still without
+    /// file contents, and the commit has to be in it.
+    ///
+    /// `false` needs both halves to be conclusive: a refusal by the server, and a
+    /// complete history without the commit. Any other failure is returned as the error
+    /// it is.
+    fn fetch_commit(&self, upstream: &BlobUpstream, commit: &str) -> Result<bool, EngineError> {
+        let by_id = match self.fetch(&upstream.git, commit, &["--depth", "1"]) {
+            Ok(_) => return Ok(true),
+            Err(e) => e,
+        };
         self.fetch(&upstream.git, &upstream.git_ref, &[])?;
-        self.git(
-            &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-            &format!("find commit {commit} in {} history", upstream.git_ref),
+        // Listed, not looked up: a lookup of a commit this partial clone lacks makes git
+        // ask the remote for it, so its failure could be the network's again.
+        let history = self.git(
+            &["rev-list", "FETCH_HEAD"],
+            &format!("list the history of {}", upstream.git_ref),
             false,
-        )
-        .map(drop)
+        )?;
+        if String::from_utf8_lossy(&history.stdout)
+            .lines()
+            .any(|c| c == commit)
+        {
+            Ok(true)
+        } else if refused_by_id(&by_id) {
+            Ok(false)
+        } else {
+            Err(by_id)
+        }
     }
 
     /// The names in `files` that `commit` has no regular file for under `dir`, in the
@@ -484,6 +521,42 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_that_failed_on_the_way_is_not_the_repository_lacking_the_commit() {
+        let failed = |stderr: &str| EngineError::GitFailed {
+            context: "fetch".into(),
+            status: Some(128),
+            stderr: stderr.into(),
+        };
+        assert!(refused_by_id(&failed(
+            "fatal: remote error: upload-pack: not our ref 0123"
+        )));
+        assert!(refused_by_id(&failed(
+            "error: Server does not allow request for unadvertised object 0123"
+        )));
+        for network in [
+            "fatal: unable to access 'https://example.com/': Could not resolve host: example.com",
+            "error: RPC failed; curl 28 Operation too slow",
+            "fatal: early EOF",
+        ] {
+            assert!(!refused_by_id(&failed(network)), "{network}");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_repository_is_an_error_whatever_was_pinned() {
+        let up = BlobUpstream {
+            git: "file:///nonexistent/rkbin".into(),
+            git_ref: "main".into(),
+            dir: "bin/rk35".into(),
+        };
+        let keep = "0123456789".repeat(4);
+        assert!(matches!(
+            resolve(&up, Some(&keep), &["ddr_v1.bin"]),
+            Err(EngineError::GitFailed { .. })
+        ));
+    }
+
+    #[test]
     fn update_keeps_a_commit_that_still_has_every_file_and_moves_when_it_does_not() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("rkbin");
@@ -514,6 +587,11 @@ mod tests {
 
         // A layer naming the new file moves the pin to the head.
         let r = resolve(&up, Some(&first), &["bl31_v2.elf", "ddr_v1.bin"]).unwrap();
+        assert_eq!(r.commit, second);
+
+        // A commit the repository dropped is replaced by the head.
+        let dropped = "0123456789".repeat(4);
+        let r = resolve(&up, Some(&dropped), &["ddr_v1.bin"]).unwrap();
         assert_eq!(r.commit, second);
 
         // A file the head no longer has is named in the error.
