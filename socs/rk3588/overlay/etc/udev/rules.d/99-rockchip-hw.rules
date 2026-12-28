@@ -26,6 +26,6 @@ SUBSYSTEM=="accel", GROUP="render", MODE="0660"
 KERNEL=="mpp_service", GROUP="video", MODE="0660"
 
 # Vendor multicore RGA — registered as a misc device by rga3.ko (the OOT
-# driver carried in 070-rga-multicore-vendor-oot.patch + 071-rga-multicore-7.1-fixups.patch).
+# driver carried in 070-rga-multicore-vendor-oot.patch + 071-rga-multicore-fixups.patch).
 # librga2 / scale_rkrga / vpp_rkrga open this directly.
 KERNEL=="rga", GROUP="video", MODE="0660"

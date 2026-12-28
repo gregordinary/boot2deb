@@ -28,8 +28,9 @@ u-boot `v2026.10`.
 boot2deb build nanopi-r6s/forky
 ```
 
-Each one is a minimal image: Debian's standard userland, with no features added. The kernel
-has the video, RGA and NPU drivers, but Rockchip's media userspace isn't installed.
+Each one is a minimal image: Debian's [base system](../reference/base-image.md), with no
+features added. The kernel has the video, RGA and NPU drivers, but Rockchip's media userspace
+isn't installed.
 
 The commands on this page are for the R6S. On an R6C, use `nanopi-r6c/forky` instead.
 
@@ -145,6 +146,11 @@ Everything else is the same as in the forky recipe. The boot goes like this:
    filesystem.
 3. The kernel gets its device tree from the same EFI partition, at
    `\dtb\rockchip\rk3588s-nanopi-r6s.dtb`.
+
+> [!NOTE]
+> Don't expect `poweroff` to cut the power on this image. On a UEFI boot, the kernel uses the
+> firmware's power-off call before the power chip's own driver, and that call doesn't switch
+> the chip off. When the system has stopped, unplug the board.
 
 `boot2deb-selftest` checks the loader and the device tree too, as long as `/boot/efi` is
 mounted. See

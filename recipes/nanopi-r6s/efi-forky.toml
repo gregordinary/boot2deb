@@ -25,3 +25,6 @@ image_size = "2G"
 [support]
 status = "experimental"
 date   = "2026-12-28"
+caveats = [
+  "`poweroff` is not expected to cut the power. On a UEFI boot, the kernel uses the firmware's power-off call, which does not switch the board's power chip off. Unplug the board once the system has stopped.",
+]

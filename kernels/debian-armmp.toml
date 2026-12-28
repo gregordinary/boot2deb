@@ -15,7 +15,7 @@
 # security updates on the running board.
 #
 # One definition serves every suite. `linux-image-armmp` is a metapackage, so the
-# *suite* decides the version — forky resolves 7.1.x, trixie 6.12.x — and that
+# *suite* decides the version — 6.12.x on trixie, a newer one on forky — and that
 # resolution is captured, per recipe, in that recipe's package manifest.
 flavor         = "distro-package"
 package        = "linux-image-armmp"

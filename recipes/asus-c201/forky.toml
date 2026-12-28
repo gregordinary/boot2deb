@@ -3,7 +3,7 @@
 # [support] claim below; `boot2deb support-matrix` shows it against the exact pins.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "asus-c201"
-kernel     = "debian-armmp"    # Debian's own armhf kernel; forky resolves 7.1.x
+kernel     = "debian-armmp"    # Debian's own armhf kernel, in forky's version
 suite      = "forky"
 features   = []                # a base image: there is no Rockchip media-accel
                                # userspace for the RK3288 (MPP/RGA are RK35xx parts),
@@ -17,5 +17,6 @@ status = "validated"
 date   = "2026-07-14"
 commit = "7d1c6f5ec59975b96090c2e2e42ecc8625ff3608"
 caveats = [
+  "The kernel is whichever one Debian forky has when you build. The tested image had the kernel of 2026-07-14, and its version was not recorded. Debian has updated its kernel since, and the newer one is untested on this board.",
   "Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.",
 ]

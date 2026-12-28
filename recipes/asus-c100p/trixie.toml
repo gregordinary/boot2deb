@@ -2,7 +2,7 @@
 # (armhf).
 #
 # The same board on the stable suite, and it gains a whole kernel by it:
-# `linux-image-armmp` resolves to 6.12.x here rather than 7.1.x, because the suite
+# `linux-image-armmp` resolves to 6.12.x here, because the suite
 # decides the version — which is exactly why a distro kernel needs no definition of
 # its own per release.
 #

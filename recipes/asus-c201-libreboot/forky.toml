@@ -12,7 +12,7 @@
 # It is a separate build point, so it gets its own PARTUUID and can be flashed to a
 # second card without the kernel mistaking one image for the other.
 device     = "asus-c201-libreboot"
-kernel     = "debian-armmp"    # Debian's own armhf kernel; forky resolves 7.1.x
+kernel     = "debian-armmp"    # Debian's own armhf kernel, in forky's version
 suite      = "forky"
 features   = []                # a base image, exactly as asus-c201/forky
 layout     = "combined"

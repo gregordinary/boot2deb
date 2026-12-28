@@ -1,5 +1,5 @@
 # recipes/radxa-zero-3e/forky.toml — the Radxa ZERO 3E base image on Debian forky.
-# A minimal image: Debian's standard userland, no feature, and the rk3566-mainline-7.4
+# A minimal image: Debian's base system, no feature, and the rk3566-mainline-7.4
 # kernel, which applies no patch series. Hantro, the RGA2 and panfrost are in the
 # kernel.
 #

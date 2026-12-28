@@ -1,7 +1,7 @@
 # recipes/asus-c100p/forky.toml — the ASUS Chromebook Flip C100P on Debian forky
 # (armhf). Constraints only; the exact resolution is written to the sibling .lock.
 device     = "asus-c100p"
-kernel     = "debian-armmp"    # Debian's own armhf kernel; forky resolves 7.1.x
+kernel     = "debian-armmp"    # Debian's own armhf kernel, in forky's version
 suite      = "forky"
 features   = []                # a base image: there is no Rockchip media-accel
                                # userspace for the RK3288 (MPP/RGA are RK35xx parts),

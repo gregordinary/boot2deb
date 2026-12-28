@@ -1,5 +1,5 @@
 # recipes/nanopi-r6s/forky.toml — the NanoPi R6S base image on Debian forky.
-# A minimal image: Debian's standard userland, no feature, and the
+# A minimal image: Debian's base system, no feature, and the
 # rk3588-mainline-7.4 kernel with the rk3588-accel series and the accel/full kconfig.
 # The video, RGA and NPU drivers are in the kernel and the Rockchip media userspace is
 # not in the image.
