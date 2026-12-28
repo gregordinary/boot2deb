@@ -22,21 +22,20 @@ use serde::Deserialize;
 use std::path::Path;
 use std::str::FromStr;
 
-/// The `patch_series` a kernel definition authors when it applies no patch series at
-/// all. That is a stock mainline kernel whose SoC is fully upstream, or a vendor
-/// kernel that already ships its patches. Such a build never reads the `patches`
-/// repo, so its lock records no `[patches]` table.
+/// The `uboot_series` value that selects u-boot without patches on a board whose
+/// `supported_uboot_series` lists some. Such a build's lock records no
+/// `[uboot_patches]` table. A kernel definition needs no such value: its `patch_series`
+/// is a list, and an empty one applies nothing.
 ///
 /// The spelling is config-facing. [`patch_series`] maps it to the `None` the rest of
 /// the code reasons about, so no other module compares against this string.
 pub const NO_PATCH_SERIES: &str = "none";
 
-/// Interpret a kernel definition's authored `patch_series`: `None` for the
-/// [`NO_PATCH_SERIES`] sentinel, `Some(name)` for a real series in the `patches`
-/// repo.
+/// Interpret an authored u-boot series: `None` for the [`NO_PATCH_SERIES`] sentinel,
+/// `Some(name)` for a real series in the `patches` repo.
 ///
-/// Resolution calls this once, so an absent series flows through
-/// [`ResolvedKernel`](crate::model::ResolvedKernel) and the lock as a typed absence
+/// Resolution calls this, so an absent series flows through
+/// [`ResolvedRkbinBoot`](crate::model::ResolvedRkbinBoot) and the lock as a typed absence
 /// rather than a magic string.
 pub fn patch_series(authored: &str) -> Option<&str> {
     (authored != NO_PATCH_SERIES).then_some(authored)

@@ -1,9 +1,10 @@
 //! Standard base64 (RFC 4648 section 4, the `+/` alphabet with `=` padding), both ways.
 //!
-//! Pure. Two readers of one alphabet share it. [`authkeys`](crate::authkeys) decodes an
-//! SSH key blob to read its type name. [`files`](crate::files) encodes a symlink target
-//! and an extended attribute's value into a manifest. A table lookup in the
-//! dependency-light config layer, rather than a crate, because that is all either needs.
+//! Pure. Three readers of one alphabet share it. [`authkeys`](crate::authkeys) decodes an
+//! SSH key blob to read its fields. [`files`](crate::files) encodes a symlink target
+//! and an extended attribute's value into a manifest. [`mbox`](crate::mbox) decodes an
+//! encoded mail subject. A table lookup in the dependency-light config layer, rather than
+//! a crate, because that is all they need.
 
 /// The standard alphabet, indexed by sextet value.
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

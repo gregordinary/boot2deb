@@ -976,7 +976,7 @@ mod tests {
     fn file(name: &str, content: &[u8]) -> FileEntry {
         use std::fmt::Write;
         // A stand-in digest: the tests need a well-formed, content-dependent hex string,
-        // not SHA-256 itself, which core does not link.
+        // and not SHA-256 itself.
         let mut hex = String::new();
         for i in 0..32 {
             let _ = write!(hex, "{:02x}", content.get(i).copied().unwrap_or(i as u8));
