@@ -71,6 +71,7 @@
 use crate::build::{ffmpeg, kernel, kmod, tfa, uboot, userspace};
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step};
+use crate::lockfile::LockFile;
 use crate::repo::LocalDistsRepo;
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, PackagingSandbox, SandboxRun};
 use boot2deb_core::lock::Lock;
@@ -310,6 +311,22 @@ pub fn open(
         })?),
     };
 
+    // One session per stage: its layer and its pool are at fixed paths, and staging a
+    // layer first removes the one that is there. A session in the packaging root has
+    // neither.
+    let _session = match sandbox {
+        None => None,
+        Some(_) => Some(LockFile::exclusive(
+            &session_lock_path(opts.work_dir, opts.stage),
+            || {
+                step.log(format!(
+                    "waiting for another {} session in this work directory to end",
+                    opts.stage.as_str()
+                ));
+            },
+        )?),
+    };
+
     // Held for the whole session: dropping a build root discards the overlay upper the
     // session is running in, which would pull the filesystem out from under it.
     let held: Option<BuildRoot>;
@@ -358,6 +375,13 @@ pub fn open(
     // is reclaimed when the session ends, not when the process does.
     drop(held);
     Ok(end)
+}
+
+/// The lock one session of `stage` has for as long as it is open.
+fn session_lock_path(work_dir: &Path, stage: ShellStage) -> PathBuf {
+    work_dir
+        .join("shell")
+        .join(format!("{}.lock", stage.as_str()))
 }
 
 /// The command to run: the caller's, or [`DEFAULT_COMMAND`] where it gave none.

@@ -6,8 +6,12 @@
 //!
 //! The lock is the kernel's, on an open file. It ends when the holder drops it, or with the
 //! holder and the children it started, however they end. A killed run never leaves one
-//! behind, so nothing has to judge whether a lock is stale. The file itself stays, because
-//! removing it would let a waiting run lock a file that has lost its name.
+//! behind, so nothing has to judge whether a lock is stale. The file itself stays.
+//!
+//! One run does remove it: a run that deletes the directory the file is in, while it
+//! has that lock alone. A run that waited then finds that its file has lost the name,
+//! and locks the file that has the name instead. Two runs therefore never both have the
+//! lock through two different files.
 //!
 //! # Order
 //!
@@ -60,6 +64,9 @@ impl LockFile {
     /// Take the lock at `path` together with any other shared holder, waiting for an
     /// exclusive one to finish. For a reader of a directory another run could replace.
     ///
+    /// A file that exists and that this user can only read is enough, so one account can
+    /// read what another one builds.
+    ///
     /// # Errors
     ///
     /// As [`exclusive`](Self::exclusive).
@@ -67,48 +74,90 @@ impl LockFile {
         Self::acquire(path, Mode::Shared, waiting)
     }
 
-    /// Take the lock at `path` alone if it is free, and return `None` if it is not. For work that is optional while the directory is in use, such as a sweep.
+    /// Take the lock at `path` alone if it is free, and return `None` if it is not. For
+    /// work that is optional while the directory is in use, such as a sweep.
     ///
     /// # Errors
     ///
     /// As [`exclusive`](Self::exclusive).
     pub fn try_exclusive(path: &Path) -> Result<Option<Self>, EngineError> {
-        let file = Self::open(path)?;
-        Ok(Self::try_lock(&file, Mode::Exclusive, path)?.then_some(Self { file }))
+        loop {
+            let file = Self::open(path, Mode::Exclusive)?;
+            if !Self::try_lock(&file, Mode::Exclusive, path)? {
+                return Ok(None);
+            }
+            let lock = Self { file };
+            if lock.is_at(path) {
+                return Ok(Some(lock));
+            }
+        }
     }
 
     fn acquire(path: &Path, mode: Mode, waiting: impl FnOnce()) -> Result<Self, EngineError> {
-        let file = Self::open(path)?;
-        if !Self::try_lock(&file, mode, path)? {
-            waiting();
-            loop {
-                let locked = match mode {
-                    Mode::Exclusive => file.lock(),
-                    Mode::Shared => file.lock_shared(),
-                };
-                match locked {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(EngineError::io(path, e)),
+        let mut waiting = Some(waiting);
+        loop {
+            let file = Self::open(path, mode)?;
+            if !Self::try_lock(&file, mode, path)? {
+                if let Some(waiting) = waiting.take() {
+                    waiting();
+                }
+                loop {
+                    let locked = match mode {
+                        Mode::Exclusive => file.lock(),
+                        Mode::Shared => file.lock_shared(),
+                    };
+                    match locked {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(EngineError::io(path, e)),
+                    }
                 }
             }
+            let lock = Self { file };
+            if lock.is_at(path) {
+                return Ok(lock);
+            }
         }
-        Ok(Self { file })
+    }
+
+    /// Whether `path` still leads to the file this lock is on. It does not when the
+    /// previous holder removed the file between this run's open and its lock.
+    fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.file.metadata(), std::fs::metadata(path)) {
+            (Ok(held), Ok(named)) => (held.dev(), held.ino()) == (named.dev(), named.ino()),
+            _ => false,
+        }
     }
 
     /// Open the lock file, creating it and its directory. Never truncated, since another
     /// run may hold it.
-    fn open(path: &Path) -> Result<File, EngineError> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
+    fn open(path: &Path, mode: Mode) -> Result<File, EngineError> {
+        loop {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
+            }
+            let opened = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path);
+            match opened {
+                Ok(file) => return Ok(file),
+                // The directory went between the two calls, with the run that removed it.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && path.parent().is_some_and(|dir| !dir.exists()) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && matches!(mode, Mode::Shared) =>
+                {
+                    return File::open(path).map_err(|_| EngineError::io(path, e))
+                }
+                Err(e) => return Err(EngineError::io(path, e)),
+            }
         }
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| EngineError::io(path, e))
     }
 
     fn try_lock(file: &File, mode: Mode, path: &Path) -> Result<bool, EngineError> {
@@ -152,6 +201,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_this_user_can_only_read_is_shared_and_not_taken_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".lock");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root writes to it regardless, so only another user sees the refusal.
+        if OpenOptions::new().write(true).open(&path).is_err() {
+            assert!(LockFile::try_exclusive(&path).is_err());
+        }
+        let _one = LockFile::shared(&path, || panic!("nothing holds it")).unwrap();
+        let _two = LockFile::shared(&path, || panic!("a shared holder is no wait")).unwrap();
+    }
+
+    #[test]
     fn a_waiter_reports_the_wait_once_and_then_proceeds() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(".lock");
@@ -168,6 +232,26 @@ mod tests {
             assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
             drop(held);
             assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("locked"));
+        });
+    }
+
+    #[test]
+    fn a_waiter_does_not_take_a_file_that_was_removed_under_it() {
+        // The run that deletes a directory removes the lock file with it. A waiter on that
+        // file must not proceed on it, or a third run would lock the new file beside it.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dir/.lock");
+        let held = LockFile::exclusive(&path, || {}).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let path = &path;
+            let waiter = s.spawn(move || LockFile::exclusive(path, || tx.send(()).unwrap()));
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            drop(held);
+            let _lock = waiter.join().unwrap().unwrap();
+            assert!(path.exists());
+            assert!(LockFile::try_exclusive(path).unwrap().is_none());
         });
     }
 }
