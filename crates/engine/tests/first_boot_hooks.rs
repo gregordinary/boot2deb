@@ -150,7 +150,7 @@ fn seed_hook_checks_agree_with_core() {
         eprintln!("skipping: /bin/sh is absent");
         return;
     }
-    use boot2deb_core::{authkeys, hostname, staticip, wifi};
+    use boot2deb_core::{authkeys, base64, hostname, staticip, wifi};
     let checks = seed_hook_checks();
 
     let long = |c: &str, n: usize| c.repeat(n);
@@ -313,7 +313,7 @@ fn seed_hook_checks_agree_with_core() {
 
     let ed25519 =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9dY/aLK4WVQ5c4tYlYCkkC1J3Ry+d0nc3TgtDe";
-    let keys: Vec<String> = vec![
+    let mut keys: Vec<String> = vec![
         format!("{ed25519} operator@workstation"),
         ed25519.to_string(),
         format!("{ed25519} a comment with words"),
@@ -345,6 +345,55 @@ fn seed_hook_checks_agree_with_core() {
         format!("ssh-ed25519  {}", &ed25519["ssh-ed25519 ".len()..]),
         format!("ssh-rsa {}", &ed25519["ssh-ed25519 ".len()..]),
     ];
+    // A whole key of every type, and blobs with the right type name that are not a whole
+    // key: a field cut short, missing or empty, one too many, and bytes left over.
+    let blob = |fields: &[&[u8]]| -> Vec<u8> {
+        fields
+            .iter()
+            .flat_map(|f| [&(f.len() as u32).to_be_bytes()[..], f].concat())
+            .collect()
+    };
+    let point = |len: usize| [&[4][..], &vec![7; len - 1]].concat();
+    let (p256, p384, p521) = (point(65), point(97), point(133));
+    let compressed = [&[2][..], &p256[1..]].concat();
+    let key = [7u8; 32];
+    let entries: [(&str, &[&[u8]]); 21] = [
+        ("ssh-ed25519", &[&key]),
+        ("ssh-rsa", &[&[1, 0, 1], &[7; 385]]),
+        ("ecdsa-sha2-nistp256", &[b"nistp256", &p256]),
+        ("ecdsa-sha2-nistp384", &[b"nistp384", &p384]),
+        ("ecdsa-sha2-nistp521", &[b"nistp521", &p521]),
+        ("sk-ssh-ed25519@openssh.com", &[&key, b"ssh:"]),
+        (
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            &[b"nistp256", &p256, b"ssh:"],
+        ),
+        ("ssh-ed25519", &[]),
+        ("ssh-ed25519", &[&key[..31]]),
+        ("ssh-ed25519", &[&key, b"extra"]),
+        ("sk-ssh-ed25519@openssh.com", &[&key]),
+        ("sk-ssh-ed25519@openssh.com", &[&key, b""]),
+        ("ssh-rsa", &[&[1, 0, 1]]),
+        ("ssh-rsa", &[&[1, 0, 1], b""]),
+        ("ssh-rsa", &[b"", &[7; 385]]),
+        ("ecdsa-sha2-nistp256", &[b"nistp256"]),
+        ("ecdsa-sha2-nistp256", &[b"nistp384", &p256]),
+        ("ecdsa-sha2-nistp256", &[b"nistp256", &p256[..64]]),
+        ("ecdsa-sha2-nistp256", &[b"nistp256", &compressed]),
+        ("ecdsa-sha2-nistp384", &[b"nistp384", &p256]),
+        ("sk-ecdsa-sha2-nistp256@openssh.com", &[b"nistp256", &p256]),
+    ];
+    for (key_type, fields) in entries {
+        let whole = [&blob(&[key_type.as_bytes()])[..], &blob(fields)].concat();
+        keys.push(format!("{key_type} {}", base64::encode(&whole)));
+    }
+    let whole = blob(&[b"ssh-ed25519", &key]);
+    for bytes in [&whole[..whole.len() - 3], &[&whole[..], &[0, 0]].concat()] {
+        keys.push(format!("ssh-ed25519 {}", base64::encode(bytes)));
+    }
+    let mut long_length = whole.clone();
+    long_length[0] = 1;
+    keys.push(format!("ssh-ed25519 {}", base64::encode(&long_length)));
 
     let mut disagreements = Vec::new();
     let mut compare = |func: &str, value: &str, rust: bool| {

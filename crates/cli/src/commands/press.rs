@@ -1628,6 +1628,7 @@ mod tests {
                 wifi_psk: None,
                 wifi_psk_file: Some(path.clone()),
                 static_ip: None,
+                static_ip_interface: None,
             })
             .map(|k| k.unwrap().wifi_psk)
             .map_err(|e| e.to_string())

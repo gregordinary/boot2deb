@@ -431,6 +431,8 @@ key_blob_fault() {
         }
         { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
         END {
+            # An unset variable is an empty subscript and not 0.
+            at = 0
             while (at < n) {
                 len = n - at < 4 ? n : ((b[at] * 256 + b[at + 1]) * 256 + b[at + 2]) * 256 + b[at + 3]
                 at += 4
