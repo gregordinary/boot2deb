@@ -34,9 +34,7 @@
 //! other package and needs no separate fetch step.
 
 mod provisioner;
-pub use provisioner::{
-    build_rootfs, read_plan_record, read_plan_weights, sweep_provisioned, PlanRecord, PlanWeights,
-};
+pub use provisioner::{build_rootfs, read_plan_record, read_plan_weights, PlanRecord, PlanWeights};
 pub(crate) use provisioner::{
     feature_repositories, initrd_report, provisioned_dir, ProvisionedRoot,
 };
@@ -113,7 +111,9 @@ pub struct RootfsOptions<'a> {
     /// one recipe's userland be formatted into another's image.
     pub stem: &'a str,
     /// The build's scratch tree — where this node stages the overlays and provisions
-    /// the rootfs before exporting it.
+    /// the rootfs before exporting it. The caller has it locked against every other run.
+    /// The node uses one fixed directory in it, and first removes what a killed run left
+    /// there.
     ///
     /// Deliberately **not** `TMPDIR`, for the same reason as
     /// [`build_root_uppers`](crate::sandbox::build_root_uppers). The provisioned tree
@@ -551,8 +551,8 @@ fn set_times(path: &Path, secs: i64) -> Result<(), EngineError> {
 /// rootfs **before any package is configured**.
 ///
 /// Only config that a package's own maintainer scripts must *see while they run*
-/// belongs here. On a depthcharge board that is `/etc/depthcharge-tools/config` and
-/// `/etc/kernel/cmdline`, and the reason is not tidiness:
+/// belongs here. That is the localization config on every image, and on a depthcharge
+/// board also `/etc/depthcharge-tools/config` and `/etc/kernel/cmdline`:
 ///
 ///  - `depthcharge-tools`' kernel hook re-signs and re-writes a ChromeOS kernel
 ///    partition. With no config present it runs at its defaults and goes looking for
@@ -563,7 +563,7 @@ fn set_times(path: &Path, secs: i64) -> Result<(), EngineError> {
 ///    read with a plain `read_text()` + `shlex.split()`, so it is the one place a
 ///    cmdline can safely live.
 ///
-/// The localization config is here for the same reason, and it is the difference
+/// The localization config is the difference
 /// between an image that merely *has* a locale and one that can be *re-configured* to
 /// another. Debian's `locales`, `keyboard-configuration`, and `tzdata` all seed their
 /// debconf answers from these exact files when they configure: `locales` reads
@@ -799,9 +799,8 @@ fn stage_overlay(
     )?;
     // Empty machine-id → systemd regenerates it on first boot.
     write_staged(staging, "etc/machine-id", "")?;
-    // The sudoers drop-in is written by the customize-hook directly into the chroot,
-    // not staged here: at mode 0440 it would be unreadable to the hook's mapped uid
-    // when it copies the overlay in.
+    // The sudoers drop-in is not staged here. It needs mode 0440, and the normalization
+    // below gives every staged file 0644 or 0755, so the customize script writes it.
     strip_overlay_attributes(staging)?;
     normalize_overlay_modes(staging)?;
     restrict_root_only_files(staging)?;
@@ -1043,7 +1042,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), EngineError> {
 /// built during the install has neither the image's initramfs configuration nor the
 /// `modules.dep` the `depmod` hook writes; the rootfs stage discards it and builds
 /// the real one afterwards, in
-/// [`customize_script`](crate::rootfs::provisioner). Suppressing them costs
+/// `customize.sh`. Suppressing them costs
 /// nothing and saves every install-time initramfs build, which on a cross host runs
 /// under `qemu-user` like everything else a maintainer script invokes.
 ///
@@ -1579,7 +1578,7 @@ mod config {
     ///
     /// Generated rather than shipped as an overlay file because the compressor is not a
     /// free choice: it follows from the kernel slot's size
-    /// ([`InitramfsCompress`](boot2deb_core::model::InitramfsCompress)), and a static
+    /// ([`InitramfsCompress`]), and a static
     /// file would make every board take the narrowest board's answer.
     ///
     /// A drop-in, not `/etc/initramfs-tools/initramfs.conf`, which is a conffile:
@@ -1870,7 +1869,7 @@ mod config {
     /// `KERNEL_CMDLINE` contains the arguments the boot files start the kernel with
     /// after `root=`: `rootwait`, then the base console gate
     /// ([`CONSOLE_LOGLEVEL_ARG`]), then any extra arguments the board asked for
-    /// ([`ResolvedImage::kernel_cmdline`]). It replaces `mk_extlinux`'s own
+    /// (the resolved image's `kernel_cmdline`). It replaces `mk_extlinux`'s own
     /// `rootwait` default, so the assignment contains `rootwait` itself. The board's
     /// arguments come last so a board can override the gate. Resolution guarantees
     /// every value is safe to embed in this double-quoted, shell-sourced assignment.

@@ -15,7 +15,7 @@
 //! miss the `security.*` xattrs a setcap'd binary has. Device nodes are
 //! excluded, as the runtime provides its own.
 //!
-//! The pipeline, keyed by the resolved [`Plan`](ferroday_cage::provision::debian::Plan):
+//! The pipeline, keyed by the resolved [`Plan`]:
 //!
 //! 1. **Resolve** the plan (`Debian::resolve`) — the exact install set with each
 //!    `.deb`'s archive-recorded sha256, without downloading. The build resolves
@@ -39,10 +39,10 @@
 //!    both in the shared [`RootfsStore`].
 //!
 //! The account is created **locked**. The unique per-image first-boot password is
-//! spliced into `/etc/shadow` at image assembly, keeping the cached tree reusable. Its
-//! `sudoers` drop-in and `authorized_keys` *are* part of the tree, and so part of the
-//! [`cache_key`](crate::rootcache::cache_key). They are resolved config, identical for
-//! every image built from one build point, unlike the password.
+//! spliced into `/etc/shadow` at image assembly, keeping the cached tree reusable.
+//! Everything else the customize step writes *is* part of the tree. The whole
+//! environment that step receives is therefore part of the
+//! [`cache_key`](crate::rootcache::cache_key), and so is the program it runs.
 
 use super::{
     config, stage_overlay, stage_preinstall_overlay, AptRepo, BootConfig, Partitions,
@@ -116,19 +116,19 @@ pub fn build_rootfs(
     // as the caller, not under a separate mapped `_apt` uid, so nothing here has
     // to be traversable by another identity. Removed on drop.
     //
-    // Rooted in the build's scratch tree rather than `TMPDIR` — see
-    // [`RootfsOptions::scratch_dir`] for why this node keeps off it.
-    std::fs::create_dir_all(opts.scratch_dir).map_err(|s| EngineError::io(opts.scratch_dir, s))?;
-    let work = tempfile::Builder::new()
-        .prefix("boot2deb-prov-")
-        .tempdir_in(opts.scratch_dir)
-        .map_err(|s| EngineError::io(opts.scratch_dir, s))?;
+    // It sits in this node's own directory in the build's scratch tree, beside the
+    // provisioned rootfs — see [`provisioned_dir`]. What a killed run left there goes
+    // first, so its overlays, its pool and its half-provisioned tree all go together.
+    let rootfs_dir = provisioned_dir(opts.scratch_dir, "image")?;
+    let staging = rootfs_dir.with_file_name("staging");
+    std::fs::create_dir(&staging).map_err(|s| EngineError::io(&staging, s))?;
+    let work = StagingDir(staging);
 
     // 1. Overlays: the pre-install tree (laid before maintainer scripts run,
     //    via the provisioner's pre-configure hook) and the customize tree
     //    (laid after, so it wins). Both merge the layer overlays plus this
     //    node's generated config.
-    let preinstall = work.path().join("overlay-pre");
+    let preinstall = work.0.join("overlay-pre");
     stage_preinstall_overlay(
         &preinstall,
         opts.preinstall_overlay_dirs,
@@ -137,7 +137,7 @@ pub fn build_rootfs(
         opts.source_date_epoch,
         &step,
     )?;
-    let overlay = work.path().join("overlay");
+    let overlay = work.0.join("overlay");
     stage_overlay(
         &overlay,
         opts.overlay_dirs,
@@ -153,25 +153,16 @@ pub fn build_rootfs(
     //    builds), beside boot2deb's own rootfs cache when one is configured.
     let deb_cache = match opts.cache_dir {
         Some(dir) => dir.join("provisioner-debs"),
-        None => work.path().join("debs"),
+        None => work.0.join("debs"),
     };
 
     // 3. The build's own `.deb`s as a trusted `dists/` local mirror, and the
     //    feature repositories, both merged into the provisioner's resolution.
     //
-    //    The pool sits beside the download cache rather than in `work`, so it is placed
-    //    on the volume sized for build artifacts instead of `TMPDIR`, and on a
-    //    filesystem that can share extents with the build tree it keeps each `.deb`
-    //    as a reflink rather than a second copy. It is named per-build because
-    //    [`LocalDistsRepo::assemble`] clears the directory first: two builds sharing
-    //    one cache directory would otherwise wipe each other's pool, which is a
-    //    collision no lock inside `Pool` can resolve. The guard removes it when the
-    //    node returns.
-    let pool_dir = match opts.cache_dir {
-        Some(dir) => dir.join(format!("provisioner-pool-{}", std::process::id())),
-        None => work.path().join("localrepo"),
-    };
-    let _pool = PoolDir(pool_dir.clone());
+    //    The pool is staged in the work dir too, on a filesystem that can share extents
+    //    with the build tree, so it keeps each `.deb` as a reflink rather than a second
+    //    copy where the filesystem can.
+    let pool_dir = work.0.join("localrepo");
     let localrepo = LocalDistsRepo::assemble(
         &pool_dir,
         opts.repo_debs,
@@ -243,9 +234,28 @@ pub fn build_rootfs(
     // 5. Early-cutoff cache, keyed by the plan's solved set plus the overlay
     //    and local-repo content: a moved mirror resolves a different plan, so a
     //    hit can never be stale.
+    //    What the customize step runs with is computed here, once: the key folds the
+    //    value the step is given further down.
+    let customize_env = customize_env(
+        image,
+        &CustomizeInputs {
+            boot: opts.boot_config,
+            partitions: &opts.partitions,
+            apt_replaced: &apt_replaced(opts.archive),
+            source_date_epoch: opts.source_date_epoch,
+        },
+    );
     let cache = match opts.cache_dir {
         Some(dir) => {
-            let key = rootfs_key(ib, opts, &plan, &preinstall, &overlay)?;
+            let key = rootfs_key(
+                ib,
+                opts,
+                &plan,
+                &preinstall,
+                &overlay,
+                CUSTOMIZE,
+                &customize_env,
+            )?;
             step.log(format!("rootfs cache key {}", key.short()));
             Some((RootfsStore::new(dir), key))
         }
@@ -272,14 +282,8 @@ pub fn build_rootfs(
             "bootstrapping {} {} rootfs into a staging tree (subordinate id-map, real ownership)",
             build.arch, image.suite,
         ));
-        // A transient provisioned tree having subordinate-mapped ownership
-        // the caller cannot unlink; the guard removes it through the map. Kept
-        // out of `work` so its TempDir drop is not asked to remove ids it
-        // cannot, and out of `TMPDIR` because it is the whole target userland —
-        // see [`RootfsOptions::scratch_dir`]. Placement and sweeping are
-        // [`provisioned_dir`]'s.
-        let rootfs_dir = provisioned_dir(opts.scratch_dir, "image");
-        sweep_provisioned(opts.scratch_dir);
+        // The provisioned tree has subordinate-mapped ownership, which the caller cannot
+        // unlink; the guard removes it through the map once the tar is written.
         // The bootstrap installs the plan resolved above, verbatim. That is what
         // makes the cache key, the installed set, and the manifest one claim
         // rather than three: a bootstrap left to resolve for itself could pick up
@@ -306,18 +310,7 @@ pub fn build_rootfs(
         let _provisioned = ProvisionedRoot::new(rootfs_dir.clone());
         step.progress(55);
 
-        customize(
-            &rootfs_dir,
-            &overlay,
-            image,
-            &CustomizeInputs {
-                boot: opts.boot_config,
-                partitions: &opts.partitions,
-                apt_replaced: &apt_replaced(opts.archive),
-                source_date_epoch: opts.source_date_epoch,
-            },
-            &step,
-        )?;
+        customize(&rootfs_dir, &overlay, image, &customize_env, &step)?;
         step.progress(65);
 
         export_rootfs_tar(&rootfs_dir, &tarball, opts.source_date_epoch, &step)?;
@@ -521,63 +514,43 @@ impl Drop for ProvisionedRoot {
     }
 }
 
-/// Where a transient provisioned tree goes: under `scratch_dir`, named for the node
-/// that asked (`label`) and the process that made it.
+/// Where a transient provisioned tree goes: a directory named for the node that asked
+/// (`label`), inside a private one under `scratch_dir` that this creates empty.
 ///
-/// Per-pid so two concurrent builds of one recipe do not collide, and under the
-/// [`PROVISIONED_PREFIX`] so [`sweep_provisioned`] reclaims whichever node left one
-/// behind. The caller sweeps before it provisions: `provision::ensure` requires a
-/// destination that does not exist, and a hard-killed run's tree is one only the map
-/// can remove.
-pub(crate) fn provisioned_dir(scratch_dir: &Path, label: &str) -> PathBuf {
-    scratch_dir.join(format!(
-        "{PROVISIONED_PREFIX}{label}-{}",
-        std::process::id()
-    ))
+/// The private directory contains everything the node leaves on disk if it is killed:
+///
+/// - The tree itself.
+/// - What the provisioner keeps beside a tree while it builds one: its staging copy and
+///   its lock.
+/// - The node's own staging.
+///
+/// An earlier run's is removed here, before anything new is written. `provision::ensure`
+/// takes a tree that is already at its destination as finished, so a leftover would
+/// otherwise become this run's rootfs. A leftover that cannot be removed is an error for
+/// that reason.
+///
+/// The caller has `scratch_dir` to itself. `build` and `try` each lock the directory they
+/// pass, so what is there belongs to a run that has ended. A tree's files belong to
+/// subuids outside the caller's own, and [`reclaim_tree`](crate::sandbox::reclaim_tree)
+/// removes them through the id-map that owns them.
+///
+/// It is private because a tree contains setuid programs owned by the calling user.
+pub(crate) fn provisioned_dir(scratch_dir: &Path, label: &str) -> Result<PathBuf, EngineError> {
+    let dir = scratch_dir.join(PROVISIONED_DIR);
+    crate::sandbox::reclaim_tree(&dir, crate::sandbox::PublicationLock::Keep)?;
+    crate::sandbox::private_dir(&dir)?;
+    Ok(dir.join(label))
 }
 
-/// Name prefix of a transient provisioned rootfs under the build's scratch tree.
-///
-/// Public through [`sweep_provisioned`] because such a tree is the one thing in the
-/// work dir the calling user **cannot** delete: the provisioner gives it real
-/// ownership through a subordinate id-map, so its files belong to subuids outside the
-/// caller's own. Only `provision::remove` — which re-enters that map — can reclaim it.
-/// A run that completes removes its own through [`ProvisionedRoot`]; one that is
-/// hard-killed does not, and a later `clean` would then fail on a directory it has no
-/// permission to unlink.
-const PROVISIONED_PREFIX: &str = "prov-rootfs-";
+/// The directory [`provisioned_dir`] keeps under a scratch tree.
+const PROVISIONED_DIR: &str = "prov-rootfs";
 
-/// Reclaim every provisioned rootfs left in `scratch_dir` by an earlier run, through
-/// the id-map that owns them (those named `prov-rootfs-*`).
-///
-/// Best-effort and quiet. A tree that resists removal is not a reason to fail the
-/// operation that called this. A live concurrent build's own tree is skipped
-/// naturally, because `provision::remove` on a directory another process still has open
-/// fails and leaves it alone. Called at the start of the rootfs node and by `clean`,
-/// so the user-facing rule is simply that the work dir is always removable.
-pub fn sweep_provisioned(scratch_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(scratch_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(PROVISIONED_PREFIX)
-        {
-            let _ = provision::remove(entry.path());
-        }
-    }
-}
+/// A node's staged overlays and `.deb` pool, removed on drop. Every file in it belongs to
+/// the caller, so a plain recursive delete reaches all of it. Best-effort: what a failure
+/// leaves, the next run removes.
+struct StagingDir(PathBuf);
 
-/// Removes the build's local `.deb` pool on drop. The pool lives beside the download
-/// cache rather than under the node's `TempDir`, so nothing else would reclaim it.
-/// Every file in it is the pool's own — `Pool::publish` gives each package its own
-/// inode rather than aliasing the build's — so a plain recursive delete cannot reach a
-/// build artifact. Best-effort, as a destructor has nothing to do with a failure.
-struct PoolDir(PathBuf);
-
-impl Drop for PoolDir {
+impl Drop for StagingDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -709,25 +682,25 @@ pub(crate) fn feature_repositories(
 
 /// The rootfs cache key: the plan's solved set plus the two staged overlay trees'
 /// content, the local-repo `.deb`s' content, the feature repositories, the
-/// interpreter that configures the tree, and the account policy the customize step
-/// writes into it. Keying on the *solved* set is what makes a hit safe — a moved mirror
-/// resolves a different plan, hence a different key, and rebuilds.
+/// interpreter that configures the tree, and the customize step. Keying on the *solved*
+/// set is what makes a hit safe — a moved mirror resolves a different plan, hence a
+/// different key, and rebuilds.
 ///
-/// The account policy and the loader's install values have to be folded explicitly
-/// because they are the parts of the tree the customize script writes from resolved
-/// config rather than from a staged file: the overlay fingerprints below cannot see
-/// them, so without them a build that added an authorized key, tightened `sudo`, or
-/// moved its rootfs partition would key alike with one that had not, and be served the
-/// older tree.
+/// `program` and `customize_env` are what [`customize`] runs and the value it is given, not a list drawn up for the key.
+/// The step writes parts of the tree from resolved config rather than from a staged file,
+/// and the overlay fingerprints cannot see them. A build that took the account out of a
+/// group, or moved its rootfs partition, would otherwise be served the older tree.
 fn rootfs_key(
     ib: ImageBuild,
     opts: &RootfsOptions,
     plan: &Plan,
     preinstall: &Path,
     overlay: &Path,
+    program: &str,
+    customize_env: &[(String, String)],
 ) -> Result<crate::signature::Signature, EngineError> {
     let ImageBuild { build, image } = ib;
-    let solved = plan_solved(plan);
+    let solved = plan_solved(plan)?;
     let mut overlay_fp = Vec::new();
     for (stage, dir) in [("overlay", overlay), ("overlay-pre", preinstall)] {
         overlay_fp.extend(
@@ -739,11 +712,8 @@ fn rootfs_key(
     let repo_fp = rootcache::file_fingerprints(opts.repo_debs)?;
     let apt_fp = apt_source_records(opts.apt_sources)?;
     let arch = build.arch.to_string();
-    // What the customize step installs the boot files from, as it hands the values over.
-    // Empty under a boot that takes none, which keys like a tree with no such step.
-    let loader: Vec<String> = boot_env(image, &opts.partitions)
-        .into_iter()
-        .filter(|(_, value)| !value.is_empty())
+    let customize: Vec<String> = customize_env
+        .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     Ok(rootcache::cache_key(&rootcache::CacheKeyInputs {
@@ -754,11 +724,9 @@ fn rootfs_key(
         arch: &arch,
         suite: &image.suite,
         components: &image.components.join(","),
-        user: &image.user,
+        customize: &customize,
+        customize_sha256: &crate::blobs::sha256_hex(program.as_bytes()),
         interpreter: opts.interpreter_id,
-        sudo: image.sudo.as_str(),
-        authorized_keys: &image.ssh_authorized_keys,
-        loader: &loader,
         source_date_epoch: opts.source_date_epoch,
     }))
 }
@@ -794,13 +762,13 @@ fn apt_source_records(sources: &[AptRepo]) -> Result<Vec<String>, EngineError> {
         .collect()
 }
 
-/// The plan's packages as `name version arch` lines — the solved set folded into
-/// the cache key. Order-insensitive there, so this does not sort.
-fn plan_solved(plan: &Plan) -> Vec<String> {
-    plan.packages
+/// The plan's packages as `name version arch sha256` lines — the solved set folded into
+/// the cache key. Order-insensitive there.
+fn plan_solved(plan: &Plan) -> Result<Vec<String>, EngineError> {
+    Ok(crate::manifest::packages(plan)?
         .iter()
-        .map(|p| format!("{} {} {}", p.name, p.version, p.architecture))
-        .collect()
+        .map(|p| format!("{} {} {} {}", p.name, p.version, p.architecture, p.sha256))
+        .collect())
 }
 
 /// Write the content-pinned manifest from the resolved plan, the lock's
@@ -835,14 +803,15 @@ fn apt_replaced(archive: &crate::Archive) -> Vec<String> {
 /// back. No host tool is on this path — the same posture the filesystem write and the
 /// bootstrap hold to.
 ///
-/// The customize program runs with `SOURCE_DATE_EPOCH` set to `source_date_epoch`.
+/// The customize program runs with `env`, from [`customize_env`]. That includes the
+/// rootfs build's `SOURCE_DATE_EPOCH`.
 /// `mkinitramfs` then stamps the initrd's members with it and builds with single-threaded
 /// compression, and `useradd` records it as the new account's last password change.
 fn customize(
     rootfs: &Path,
     overlay: &Path,
     image: &ResolvedImage,
-    inputs: &CustomizeInputs,
+    env: &[(String, String)],
     step: &Step,
 ) -> Result<(), EngineError> {
     // Lay the customize overlay (layer trees + generated config) into the rootfs
@@ -888,7 +857,7 @@ fn customize(
     // (`useradd`, `run-parts`, `depthchargectl`) run directly, or via the host's
     // `qemu-user` binfmt when cross-arch — as the build sandbox's do.
     step.log("running the target-chroot customize steps in a cage");
-    run_customize_cage(rootfs, &customize_env(image, inputs), step)?;
+    run_customize_cage(rootfs, env, step)?;
     check_initrd(
         rootfs,
         image.initramfs_generator,
@@ -1161,7 +1130,7 @@ const GRUB_ROOTFS_MODULE: &str = "ext2";
 /// write. Each is the empty string under any other loader, which is what skips the step.
 ///
 /// The partition values reach GRUB's core image and update-grub's menu, which the tree
-/// keeps, so [`rootfs_key`] folds these same records into the cache key.
+/// keeps.
 fn boot_env(image: &ResolvedImage, partitions: &Partitions) -> Vec<(String, String)> {
     let efi = image.loader.as_ref().and_then(|l| l.efi());
     let value =
@@ -1211,7 +1180,7 @@ fn boot_env(image: &ResolvedImage, partitions: &Partitions) -> Vec<(String, Stri
 
 /// Run [`CUSTOMIZE`] in a subordinate-mapped cage rooted at `rootfs`, streaming its
 /// output to `step`. Customize needs no network, and the profile's
-/// [`Network::Isolated`] gives it none.
+/// isolated network gives it none.
 ///
 /// It runs under the same [`baseline`](crate::sandbox::baseline) profile as the package
 /// stages, and adds only the subordinate map its ownership-preserving tree needs. The
@@ -1787,8 +1756,6 @@ mod tests {
         assert!(apt_source_records(&[]).unwrap().is_empty());
     }
 
-    /// The customize script is built by string formatting and handed to `sh` ~10
-    /// minutes into a build, so parse it here with `sh -n` — a syntax error caught
     /// A value the customize environment contains, by name.
     fn env_of(pairs: &[(String, String)], key: &str) -> String {
         pairs
@@ -1854,6 +1821,84 @@ mod tests {
             read, supplied,
             "the program's variables and the environment's must be the same set"
         );
+    }
+
+    /// Every value the customize step receives moves the rootfs key, and so does the hash
+    /// of a package. The step is what writes the account's groups, among others, and no
+    /// other part of the key sees them.
+    ///
+    /// Each variable is changed in turn, so one the key left out would be named here.
+    #[test]
+    fn every_customize_value_and_package_hash_moves_the_rootfs_key() {
+        let build = rk1();
+        let (archive, _) = crate::bootstrap::test_archive("forky");
+        let keyring = crate::bootstrap::test_keyring();
+        let identity = sample_identity();
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = sample_options(&archive, &keyring, tmp.path(), &identity);
+        let ib = build.as_image().unwrap();
+        let plan = sample_plan("forky", "arm64");
+        let absent = tmp.path().join("no-overlay");
+        let key = |plan: &Plan, env: &[(String, String)]| {
+            rootfs_key(ib, &opts, plan, &absent, &absent, CUSTOMIZE, env).unwrap()
+        };
+        let env = customize_env(image_of(&build), &inputs(None));
+        let base = key(&plan, &env);
+        assert_eq!(base, key(&plan, &env), "the same inputs key alike");
+        for i in 0..env.len() {
+            let mut changed = env.clone();
+            changed[i].1.push('x');
+            assert_ne!(base, key(&plan, &changed), "{} is not in the key", env[i].0);
+        }
+
+        let edited = format!("{CUSTOMIZE}\n");
+        assert_ne!(
+            base,
+            rootfs_key(ib, &opts, &plan, &absent, &absent, &edited, &env).unwrap(),
+            "the customize program is not in the key"
+        );
+
+        // The account taken out of its groups, which nothing but the environment says.
+        let mut ungrouped = build.clone();
+        ungrouped.image.as_mut().unwrap().groups.clear();
+        assert_ne!(
+            base,
+            key(&plan, &customize_env(image_of(&ungrouped), &inputs(None)))
+        );
+
+        // One version, other bytes: what a repository that republishes serves.
+        let document = plan.to_document().unwrap();
+        let sha = format!("\nSHA256: {}", "0".repeat(64));
+        assert_eq!(document.matches(&sha).count(), 1, "{document}");
+        let republished =
+            Plan::parse_document(&document.replace(&sha, &format!("\nSHA256: {}", "1".repeat(64))))
+                .unwrap();
+        assert_ne!(base, key(&republished, &env));
+    }
+
+    /// Everything a killed run leaves is gone before the next one writes, including the
+    /// provisioner's hidden staging copy, and the directory is the owner's alone.
+    #[test]
+    fn a_provisioned_dir_starts_empty_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = provisioned_dir(tmp.path(), "image").unwrap();
+        assert!(!dir.exists(), "the provisioner needs an absent destination");
+        let parent = dir.parent().unwrap().to_path_buf();
+        for left in [
+            "image/usr/bin",
+            ".image.staging/usr/bin",
+            "staging/localrepo",
+        ] {
+            std::fs::create_dir_all(parent.join(left)).unwrap();
+        }
+        std::fs::write(parent.join("image.lock"), "").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(provisioned_dir(tmp.path(), "image").unwrap(), dir);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     /// The tools the program runs read the lock's epoch rather than the wall clock:

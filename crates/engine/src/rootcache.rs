@@ -10,19 +10,27 @@
 //! different versions → a different key → an automatic fresh bootstrap, so a cache
 //! hit can never reflect an out-of-date mirror.
 //!
-//! **Soundness of keying on the solved set.** Debian archive versions are
-//! immutable — a given `name version` is byte-identical across every mirror and
-//! forever — so `name version arch` uniquely identifies a mirror `.deb`'s content.
-//! The build's own accel `.deb`s (from the local repo) are *not* archive
-//! packages, so their bytes are folded in directly ([`RootfsStore`] callers pass
-//! their sha256s), as is the assembled overlay tree. What is deliberately **not**
-//! folded is the first-boot password. It is image config rather than rootfs content,
-//! and a generated one is unique per image by design. It is applied *after* restore,
-//! when the image stage splices it into `/etc/shadow` ([`splice_shadow`]), which keeps
-//! the cached tree reusable.
+//! **What the key covers.** The solved set folds as `name version arch sha256`, with the
+//! digest the archive's signed index gives each `.deb`. A version alone does not identify
+//! a package. A feature repository belongs to its vendor, who can publish different bytes
+//! under a version that is already out. The build's own `.deb`s are folded by content as
+//! well ([`RootfsStore`] callers pass their sha256s), as is the assembled overlay tree.
+//!
+//! What is deliberately **not** folded is the first-boot password. It is image config
+//! rather than rootfs content, and a generated one is unique per image by design. It is
+//! applied *after* restore, when the image stage splices it into `/etc/shadow`
+//! ([`splice_shadow`]), which keeps the cached tree reusable.
 //!
 //! **The tree is not only its packages.** Three further inputs shape it without moving
-//! any package version, so all three are folded.
+//! any package.
+//!
+//! The **customize step** writes the parts of the tree that come from resolved config
+//! rather than from a staged file. Those are the account and its groups, its sudoers
+//! drop-in, its `authorized_keys` and the boot files. The key folds the program it runs and every
+//! environment variable it runs with, from the same list the step receives. A value
+//! added to the step is therefore in the key without anyone adding it there. None of them
+//! is a secret: the account's password is not among them, and an authorized key is a
+//! public one.
 //!
 //! The **interpreter**: on a cross host every maintainer script runs under the host's
 //! `qemu-user`, and so does everything they invoke. That covers the initramfs
@@ -33,13 +41,9 @@
 //! `sources.list.d` entry and its keyring into the tree. A re-pointed URI or a rotated
 //! key therefore changes the image while the solve stands still.
 //!
-//! The **account policy**: the `sudoers` drop-in and `authorized_keys`, which the
-//! customize step writes from resolved config. It appears in no overlay fingerprint
-//! and would otherwise be invisible to the key.
-//!
-//! Both fold only when present, and an absent fold contributes nothing rather than an
-//! empty record. A native build can therefore never key alike with a cross build whose
-//! interpreter is merely missing. A build with no feature repository folds no such
+//! The last two fold only when present, and an absent fold contributes nothing rather
+//! than an empty record. A native build can therefore never key alike with a cross build
+//! whose interpreter is merely missing. A build with no feature repository folds no such
 //! record at all. Labels and values are length-prefixed
 //! ([`SignatureBuilder`]), so an absent fold cannot be forged by a present one.
 //!
@@ -72,7 +76,7 @@ use std::path::{Path, PathBuf};
 /// bootstrapped tree's dpkg state, apt configuration, and configure ordering, so a
 /// dependency bump that changes the emitted tree for unchanged inputs is a bump here
 /// too.
-const ROOTFS_STAGE_VERSION: u32 = 17;
+const ROOTFS_STAGE_VERSION: u32 = 18;
 
 /// Everything that determines the produced rootfs tree *except* the per-image
 /// password (applied on restore) — the inputs [`cache_key`] hashes.
@@ -83,7 +87,7 @@ const ROOTFS_STAGE_VERSION: u32 = 17;
 /// recover from on its own.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheKeyInputs<'a> {
-    /// The solved package set, `name version arch` per package, from the resolved
+    /// The solved package set, `name version arch sha256` per package, from the resolved
     /// [`Plan`](ferroday_cage::provision::debian::Plan). Order-insensitive: apt gets to
     /// the same set either way.
     pub solved: &'a [String],
@@ -91,7 +95,7 @@ pub struct CacheKeyInputs<'a> {
     /// including the config the node generates into them.
     pub overlay: &'a [String],
     /// Content hashes of the build's local-repo `.deb`s ([`file_fingerprints`]) — the
-    /// non-archive packages whose version has no immutability guarantee.
+    /// packages no archive index vouches for.
     pub repo_debs: &'a [String],
     /// One opaque record per feature apt repository: its identity and the content of
     /// the keyring it is verified against. The provisioner writes both into the tree.
@@ -111,38 +115,21 @@ pub struct CacheKeyInputs<'a> {
     /// none. They would then share a key, serving one a tree the other's apt
     /// configuration produced.
     pub components: &'a str,
-    /// The image account's login, from the distro layer. The customize step creates
-    /// the account and uses the login for its home and its sudoers drop-in. The same
-    /// package set therefore builds a different tree under a different name.
-    pub user: &'a str,
+    /// Every environment variable the customize step runs with, as `NAME=value` in the
+    /// order it receives them. It is the whole list, taken from the value the step itself
+    /// is given. Each entry decides something in the tree, such as the account, its
+    /// groups, `sudo`'s policy, the authorized keys or the boot files.
+    ///
+    /// Order-sensitive, unlike the package set. Some values are the lines of a file, and
+    /// the key must describe the bytes rather than the intent.
+    pub customize: &'a [String],
+    /// sha256 of the customize program, so a changed program is a changed tree.
+    pub customize_sha256: &'a str,
     /// Identity of the interpreter that executes the target's maintainer scripts
     /// ([`RootfsOptions::interpreter_id`](crate::rootfs::RootfsOptions::interpreter_id)).
     /// It is `None` on a native host, where nothing is interpreted and no such input
     /// exists.
     pub interpreter: Option<&'a str>,
-    /// The resolved sudo policy, as
-    /// [`SudoPolicy::as_str`](boot2deb_core::model::SudoPolicy::as_str) writes it — the
-    /// `/etc/sudoers.d/<user>` drop-in the customize step writes.
-    ///
-    /// Folded unconditionally: every rootfs has this file, and the two policies produce
-    /// two different trees from the same package set. Without it a build that tightened
-    /// `sudo` would be served the cached tree that had not.
-    pub sudo: &'a str,
-    /// The `authorized_keys` entries written into the default account's home, in config
-    /// order. Empty when no config root authorizes anyone, and an empty set folds
-    /// nothing at all. The common case therefore keys identically to a tree with no
-    /// such file, which is what it is.
-    ///
-    /// Order-sensitive, unlike the package set. These are lines in a file, so a
-    /// different order is a different file, and the key must describe the bytes rather
-    /// than the intent.
-    pub authorized_keys: &'a [String],
-    /// What the customize step installs the image's loader from, as `NAME=value`
-    /// records in the order it receives them. Under the `efi` loader these are the GRUB
-    /// platform, and the rootfs partition's number and identifiers. GRUB's core image and
-    /// update-grub's menu name them. The list is empty under a loader that takes none.
-    /// An empty list folds nothing, so such a tree keys as it would with no loader step.
-    pub loader: &'a [String],
     /// The rootfs `SOURCE_DATE_EPOCH`
     /// ([`RootfsOptions::source_date_epoch`](crate::rootfs::RootfsOptions::source_date_epoch)).
     ///
@@ -159,7 +146,8 @@ pub fn cache_key(inputs: &CacheKeyInputs) -> Signature {
     b.fold_scalar("arch", inputs.arch);
     b.fold_scalar("suite", inputs.suite);
     b.fold_scalar("components", inputs.components);
-    b.fold_scalar("user", inputs.user);
+    b.fold_ordered("customize", inputs.customize);
+    b.fold_scalar("customize_sha256", inputs.customize_sha256);
     b.fold_set("solved", inputs.solved);
     b.fold_set("overlay", inputs.overlay);
     b.fold_set("repo_debs", inputs.repo_debs);
@@ -171,14 +159,7 @@ pub fn cache_key(inputs: &CacheKeyInputs) -> Signature {
     if let Some(interpreter) = inputs.interpreter {
         b.fold_scalar("interpreter", interpreter);
     }
-    b.fold_scalar("sudo", inputs.sudo);
     b.fold_scalar("source_date_epoch", &inputs.source_date_epoch.to_string());
-    if !inputs.authorized_keys.is_empty() {
-        b.fold_ordered("authorized_keys", inputs.authorized_keys);
-    }
-    if !inputs.loader.is_empty() {
-        b.fold_ordered("loader", inputs.loader);
-    }
     b.finish()
 }
 
@@ -224,8 +205,8 @@ fn walk_fingerprints(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(
 }
 
 /// sha256 of each file in `files`, sorted + de-duplicated — the content identity of
-/// the build's local-repo `.deb`s folded into [`cache_key`]. Non-archive packages
-/// have no immutable-version guarantee, so their bytes are the key.
+/// the build's local-repo `.deb`s folded into [`cache_key`]. No archive index vouches for
+/// these packages, so their bytes are the key.
 pub fn file_fingerprints(files: &[PathBuf]) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::with_capacity(files.len());
     for f in files {
@@ -439,11 +420,9 @@ mod tests {
             arch: "arm64",
             suite: "forky",
             components: "main,contrib,non-free,non-free-firmware",
-            user: "debian",
+            customize: &[],
+            customize_sha256: "ccc",
             interpreter: None,
-            sudo: "nopasswd",
-            authorized_keys: &[],
-            loader: &[],
             source_date_epoch: 1_790_347_034,
         }
     }
@@ -451,8 +430,8 @@ mod tests {
     #[test]
     fn cache_key_reacts_to_every_folded_input_but_not_order() {
         let solved = vec![
-            "libc6 2.41-2 arm64".to_string(),
-            "bash 5.2-1 arm64".to_string(),
+            "libc6 2.41-2 arm64 aa".to_string(),
+            "bash 5.2-1 arm64 bb".to_string(),
         ];
         let overlay = vec!["ov1".to_string()];
         let debs = vec!["deb1".to_string()];
@@ -460,8 +439,8 @@ mod tests {
         let key = cache_key(&base);
         // Order-insensitive in the solved set (apt resolves the same set either way).
         let reordered = vec![
-            "bash 5.2-1 arm64".to_string(),
-            "libc6 2.41-2 arm64".to_string(),
+            "bash 5.2-1 arm64 bb".to_string(),
+            "libc6 2.41-2 arm64 aa".to_string(),
         ];
         assert_eq!(
             key,
@@ -472,8 +451,8 @@ mod tests {
         );
         // A different solved version, overlay, repo deb, arch, or suite each moves it.
         let bumped = vec![
-            "libc6 2.41-3 arm64".to_string(),
-            "bash 5.2-1 arm64".to_string(),
+            "libc6 2.41-3 arm64 cc".to_string(),
+            "bash 5.2-1 arm64 bb".to_string(),
         ];
         let other_overlay = vec!["ov2".to_string()];
         let other_deb = vec!["deb2".to_string()];
@@ -532,12 +511,38 @@ mod tests {
                 ..base
             })
         );
-        // The account's name decides its home, its sudoers drop-in and its /etc/passwd
-        // line, none of which the solved set sees.
+        // The same version with other bytes, which a repository that republishes serves.
+        let republished = vec![
+            "libc6 2.41-2 arm64 dd".to_string(),
+            "bash 5.2-1 arm64 bb".to_string(),
+        ];
         assert_ne!(
             key,
             cache_key(&CacheKeyInputs {
-                user: "ubuntu",
+                solved: &republished,
+                ..base
+            })
+        );
+        // The customize step, by its program and by its environment, whose order is the
+        // order of the lines it writes.
+        assert_ne!(
+            key,
+            cache_key(&CacheKeyInputs {
+                customize_sha256: "ddd",
+                ..base
+            })
+        );
+        let env = ["A=1".to_string(), "B=2".to_string()];
+        let reversed = ["B=2".to_string(), "A=1".to_string()];
+        let with_env = cache_key(&CacheKeyInputs {
+            customize: &env,
+            ..base
+        });
+        assert_ne!(key, with_env);
+        assert_ne!(
+            with_env,
+            cache_key(&CacheKeyInputs {
+                customize: &reversed,
                 ..base
             })
         );
@@ -545,7 +550,7 @@ mod tests {
 
     #[test]
     fn the_interpreter_and_feature_repositories_key_only_when_present() {
-        let solved = vec!["libc6 2.41-2 arm64".to_string()];
+        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
         let overlay = vec!["ov1".to_string()];
         let debs = vec!["deb1".to_string()];
         let base = inputs(&solved, &overlay, &debs);
@@ -600,89 +605,20 @@ mod tests {
         );
     }
 
-    /// The account policy the customize step writes from resolved config — the one part
-    /// of the tree no overlay fingerprint can see. Every assertion here is a tree that
-    /// would otherwise be served for a *different* build's access rules.
-    #[test]
-    fn the_account_policy_keys() {
-        const ED25519: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9dY/aLK4WVQ5c4tYlYCkkC1J3Ry+d0nc3TgtDe operator@workstation";
-        const OTHER: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnUiJTPBhP0rBnCEWEuMcnLRuxHhKzKXjXjnaMdtE7d laptop";
-
-        let solved = vec!["libc6 2.41-2 arm64".to_string()];
-        let overlay = vec!["ov1".to_string()];
-        let debs = vec!["deb1".to_string()];
-        let base = inputs(&solved, &overlay, &debs);
-        let nopasswd_no_keys = cache_key(&base);
-
-        // Tightening sudo rewrites `/etc/sudoers.d/<user>` and nothing else, so without
-        // this fold the tightened build would restore the permissive tree.
-        assert_ne!(
-            nopasswd_no_keys,
-            cache_key(&CacheKeyInputs {
-                sudo: "password",
-                ..base
-            }),
-            "the sudo policy must key"
-        );
-
-        // Authorizing a key adds a file the solve knows nothing about.
-        let one = vec![ED25519.to_string()];
-        let with_one = cache_key(&CacheKeyInputs {
-            authorized_keys: &one,
-            ..base
-        });
-        assert_ne!(
-            nopasswd_no_keys, with_one,
-            "authorizing a key must key — else the image authorizes nobody"
-        );
-
-        // Swapping *which* key is authorized is the dangerous case: same count, same
-        // everything else, and a stale hit would authorize the wrong person.
-        let other = vec![OTHER.to_string()];
-        assert_ne!(
-            with_one,
-            cache_key(&CacheKeyInputs {
-                authorized_keys: &other,
-                ..base
-            }),
-            "a different key must key"
-        );
-
-        // Revoking one of two keys must key, in both directions.
-        let both = vec![ED25519.to_string(), OTHER.to_string()];
-        let with_both = cache_key(&CacheKeyInputs {
-            authorized_keys: &both,
-            ..base
-        });
-        assert_ne!(with_both, with_one, "revoking a key must key");
-        assert_ne!(with_both, nopasswd_no_keys);
-
-        // Order *is* a property here, unlike the package set: these are lines in a file.
-        let reversed = vec![OTHER.to_string(), ED25519.to_string()];
-        assert_ne!(
-            with_both,
-            cache_key(&CacheKeyInputs {
-                authorized_keys: &reversed,
-                ..base
-            }),
-            "authorized_keys is ordered — the key describes the file's bytes"
-        );
-    }
-
     #[test]
     fn the_key_is_stable_for_a_fixed_input_set() {
         // A golden key, and the guard on the rule above: an absent optional fold must
-        // contribute *nothing*, so a build with neither an interpreter, a feature
-        // repository, nor an authorized key keys on exactly these bytes however many
-        // optional inputs are added later. This hash may only move with a deliberate
+        // contribute *nothing*, so a build with neither an interpreter nor a feature
+        // repository keys on exactly these bytes however many optional inputs are added
+        // later. This hash may only move with a deliberate
         // ROOTFS_STAGE_VERSION bump — any other change to it orphans every stored rootfs
         // on every host.
-        let solved = vec!["libc6 2.41-2 arm64".to_string()];
+        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
         let overlay = vec!["etc/hostname\x00644\0abc".to_string()];
         let debs = vec!["def".to_string()];
         assert_eq!(
             cache_key(&inputs(&solved, &overlay, &debs)).as_str(),
-            "1542dbfcb0a02e8091e97e543df8c432f07e61288677bf95cfe43804d42d9b7e"
+            "2f9d7c1e09926a567b44f2a71108633e66f8ebf8a03b3656f791e80e19193e81"
         );
     }
 
@@ -759,7 +695,7 @@ mod tests {
     fn store_round_trips_and_publishes_atomically() {
         let tmp = tempfile::tempdir().unwrap();
         let store = RootfsStore::new(tmp.path());
-        let solved = vec!["libc6 2.41-2 arm64".to_string()];
+        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
         let key = cache_key(&inputs(&solved, &[], &[]));
         // Miss before anything is stored.
         assert!(store.get(&key).is_none());
@@ -785,7 +721,7 @@ mod tests {
             .join(format!("{}.partial", key.as_str()))
             .exists());
         // A different key is still a miss.
-        let other_solved = vec!["bash 5.2-1 arm64".to_string()];
+        let other_solved = vec!["bash 5.2-1 arm64 bb".to_string()];
         let other = cache_key(&inputs(&other_solved, &[], &[]));
         assert!(store.get(&other).is_none());
     }
@@ -794,7 +730,7 @@ mod tests {
     fn store_get_requires_both_tar_and_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let store = RootfsStore::new(tmp.path());
-        let solved = vec!["libc6 2.41-2 arm64".to_string()];
+        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
         let key = cache_key(&inputs(&solved, &[], &[]));
         // Only the tarball present (a torn write) → miss, never a partial hit.
         let entry = tmp.path().join("rootfs").join(key.as_str());
