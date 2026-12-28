@@ -99,7 +99,7 @@ Debian's `armhf` port is built for ARMv7. The older `armel` port ends at trixie.
 Raspbian rebuilds Debian for ARMv6, with hardware floating point. It uses the same release
 names, and it also calls the architecture `armhf`. When you build a forky image for this
 board, you therefore get Raspbian's forky. See
-[A suite names its distribution](../reference/config-model.md#a-suite-names-its-distribution).
+[Suites and distributions](../reference/config-model.md#suites-and-distributions).
 
 The kernel and the image's own `.deb`s are still built with Debian's tools on your build
 host. Raspbian only publishes `armhf`, so it has no compiler that runs there natively.

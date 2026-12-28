@@ -64,7 +64,7 @@ kernel panic, ends the run at once.
 
 ## The UEFI boot of an `efi` image
 
-An image whose [loader](config-model.md#the-loader-is-its-own-axis) is `efi` gets one more
+An image whose [loader](config-model.md#the-loader) is `efi` gets one more
 boot, before the two above. The guest has only the disk and a UEFI firmware. The firmware
 is edk2's ArmVirtQemu, from the distribution's `qemu-efi-aarch64` package. The boot passes
 when:

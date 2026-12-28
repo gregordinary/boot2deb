@@ -125,8 +125,7 @@ loader's files up to date after a kernel upgrade are in `loaders/<loader>/overla
 
 Name the file with letters, digits and dashes, up to 64 characters. The name has to work as a
 host name, so use `my-board` and not `my_board`. `new-device` accepts only lowercase. See
-[A value that becomes a file or a line is checked at
-resolve](../reference/config-model.md#a-value-that-becomes-a-file-or-a-line-is-checked-at-resolve).
+[Value checks](../reference/config-model.md#value-checks).
 
 #### Bootloader fields
 
@@ -166,7 +165,7 @@ hostname    = "rk1-variant"
 
 Your board gets the other one's keys and its `overlay/` files. To replace one of those files,
 put your own copy at the same path. Most lists replace the inherited one, and a few add to it.
-See [A variant board extends another](../reference/config-model.md#a-variant-board-extends-another).
+See [Variant boards](../reference/config-model.md#variant-boards).
 
 ### The kmod layer
 
@@ -183,7 +182,7 @@ directory to build in, and the modules to install. Your own patches for it go in
 
 Keep board details out of that file, because a device can't override it. If a board needs
 different build options, write a second kmod. See
-[Out-of-tree modules are their own layer](../reference/config-model.md#out-of-tree-modules-are-their-own-layer).
+[Out-of-tree modules](../reference/config-model.md#out-of-tree-modules).
 
 ### The kernel layer
 
@@ -207,7 +206,7 @@ Any layer can include directories of files for the image:
 | --- | --- |
 | `overlay/` | After every package is installed, so your file replaces the package's |
 | `overlay-pre/` | Before any package is installed, so an install script can see the file |
-| `overlay-nonfree/` | With `overlay/`, but not in a [libre](../reference/config-model.md#a-deblobbed-kernel-decides-the-whole-image) build. SoC and device layers only |
+| `overlay-nonfree/` | With `overlay/`, but not in a [libre](../reference/config-model.md#deblobbed-kernels) build. SoC and device layers only |
 
 Use `overlay/` unless a package's install script needs the file. Jellyfin's
 `/etc/jellyfin/encoding.xml` is one that does. Jellyfin has to be able to write to that file,
@@ -320,7 +319,7 @@ default_bl31            = "rkbin"
 The last two lines choose the BL31, which is the Arm firmware that runs before the kernel. It's
 either Rockchip's prebuilt file or Trusted Firmware-A built from source. Keep the default on
 `rkbin` until the board has booted with `tfa`. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+[The BL31](../reference/config-model.md#the-bl31).
 
 `recipes/my-board/forky.toml`:
 

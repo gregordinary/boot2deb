@@ -89,7 +89,7 @@ uboot_series = "rk3576-util"
 
 Leave out the suite, kernel, layout and image size, because this kind of recipe doesn't use
 them. See
-[The bootloader is its own axis](../reference/config-model.md#the-bootloader-is-its-own-axis)
+[The bootloader](../reference/config-model.md#the-bootloader)
 and [RK3576 u-boot images](../reference/rk3576-uboot-images.md).
 
 ## Naming the recipe

@@ -86,8 +86,8 @@ overwrites the recipe's files. Before you use one, note that:
   features is a different build. Variants don't appear in `list-recipes` or the support
   matrix.
 
-For the full rules, see [A feature selection is a build
-point](../reference/config-model.md#a-feature-selection-is-a-build-point-not-a-new-recipe).
+For the full rules, see
+[Feature selections](../reference/config-model.md#feature-selections).
 
 ### Write your own feature
 
@@ -232,7 +232,7 @@ and systemd units. To replace one of those files, put your own copy at the same 
 Most lists replace the inherited one, so include the entries you want to keep. Six lists add
 to it instead: `caveats`, `expect`, `nonfree_firmware_packages`, `packages`, `exclude` and
 `initramfs.modules`. See
-[A variant board extends another](../reference/config-model.md#a-variant-board-extends-another).
+[Variant boards](../reference/config-model.md#variant-boards).
 
 Only write a device when the difference is in the hardware. If you only need packages, kernel
 options or patches, write a feature instead, because you can combine a feature with others.

@@ -44,7 +44,7 @@ built.
   for Debian.
 
 The FFmpeg in these images is safe to redistribute. See
-[The FFmpeg a build ships is redistributable](../reference/config-model.md#the-ffmpeg-a-build-ships-is-redistributable)
+[The FFmpeg license](../reference/config-model.md#the-ffmpeg-license)
 for the nonfree option, which no hardware feature needs.
 
 ### Jellyfin with everything
@@ -554,7 +554,7 @@ switch to mainline's:
 The bootloader uses Rockchip's prebuilt BL31 and DDR init. You can build the BL31 from
 Trusted Firmware-A's source instead, by setting `bl31 = "tfa"` in your own recipe. The DDR
 init is Rockchip's either way. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+[The BL31](../reference/config-model.md#the-bl31).
 
 u-boot has one fix for the RK3588 itself. It sets the clock called SPLL, which drives the
 connection between the memory and the rest of the chip. Without the fix, u-boot `v2026.10`

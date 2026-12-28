@@ -10,7 +10,7 @@ To make an existing series work with a newer kernel, see
 > [!NOTE]
 > If your kernel has `patch_series = "none"`, it doesn't use the `patches` repository. Write a
 > series for it first. See
-> [Patch series belong to the kernel](../reference/config-model.md#patch-series-belong-to-the-kernel).
+> [Patch series](../reference/config-model.md#patch-series).
 
 ## The steps
 

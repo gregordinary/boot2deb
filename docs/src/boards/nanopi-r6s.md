@@ -148,7 +148,7 @@ Everything else is the same as in the forky recipe. The boot goes like this:
 
 `boot2deb-selftest` checks the loader and the device tree too, as long as `/boot/efi` is
 mounted. See
-[The loader is its own axis](../reference/config-model.md#the-loader-is-its-own-axis).
+[The loader](../reference/config-model.md#the-loader).
 
 ## Firmware and patches
 
@@ -174,7 +174,7 @@ If the two don't work together, the board could come up with half its memory, or
 at all. If that happens, build with rkbin's BL31 v1.56 instead. To do that, make
 [your own recipe](../tutorials/adapting-a-recipe.md#level-3-author-your-own-recipe) with
 `bl31 = "rkbin"`. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+[The BL31](../reference/config-model.md#the-bl31).
 
 ## Status
 

@@ -88,7 +88,7 @@ because the image always gives Linux the 3E's tree.
 The DDR init and the BL31 come from rkbin. They are `rk3566_ddr_1056MHz_v1.26.bin` and
 `rk3568_bl31_v1.46.elf`, which rkbin uses for both the RK3566 and the RK3568. The board
 also supports Trusted Firmware-A as its BL31 (`PLAT=rk3568`). See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+[The BL31](../reference/config-model.md#the-bl31).
 
 ## Status
 

@@ -59,7 +59,7 @@ copied, and in whether they are:
 |---|---|---|
 | `overlay-pre/` | Before any package is installed, so a package's install scripts can read the files | Any layer |
 | `overlay/` | After every package, so its files replace the packages' own | Any layer |
-| `overlay-nonfree/` | With `overlay/`, but not in a [libre](config-model.md#a-deblobbed-kernel-decides-the-whole-image) build | A SoC or device layer |
+| `overlay-nonfree/` | With `overlay/`, but not in a [libre](config-model.md#deblobbed-kernels) build | A SoC or device layer |
 
 Put non-free firmware that Debian does not package in `overlay-nonfree/`. The RK3288 layer
 has two Broadcom files in its tree. This keeps a layer's non-free files in one directory,

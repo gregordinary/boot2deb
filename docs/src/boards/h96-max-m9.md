@@ -181,7 +181,7 @@ which hasn't been tested with this image.
 The AIC8800D80 has no driver in mainline Linux, so boot2deb builds one as a separate module
 and installs it as a `.deb`. The device file asks for it with
 `device_kmods = ["aic8800"]`. See
-[Out-of-tree modules](../reference/config-model.md#out-of-tree-modules-are-their-own-layer).
+[Out-of-tree modules](../reference/config-model.md#out-of-tree-modules).
 
 ### Bluetooth audio
 
@@ -472,7 +472,7 @@ You only need these details if you're working on the NPU itself:
 The two image recipes build their BL31 from Trusted Firmware-A's source, at `v2.16.0`. The
 `util` recipe uses Rockchip's prebuilt BL31, which is the board's default. All three use
 Rockchip's DDR init. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+[The BL31](../reference/config-model.md#the-bl31).
 
 [RK3576 u-boot images](../reference/rk3576-uboot-images.md) compares the u-boot in the image
 with the one in `util`.

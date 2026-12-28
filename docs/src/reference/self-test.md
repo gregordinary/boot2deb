@@ -116,7 +116,7 @@ A kernel pinned to a branch or a bare commit has none either.
 ### `initramfs-module`
 
 There is one line for each module in the board's
-[`[initramfs] modules`](config-model.md#the-modules-the-initramfs-must-contain) lists. The
+[`[initramfs] modules`](config-model.md#initramfs-modules) lists. The
 build checks its own initramfs for them. This check repeats that test on the board, where
 a kernel upgrade builds a new initramfs. To add a module, add it to that list.
 
