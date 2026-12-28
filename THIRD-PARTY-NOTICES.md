@@ -82,9 +82,9 @@ Each keyring holds the public keys that verify one package repository:
 
 - `debian-archive-keyring.gpg` — from Debian's `debian-archive-keyring` package, which is
   distributed under the GNU General Public License, version 2.
-- `ubuntu-archive-keyring.gpg` — archive keys from Ubuntu's `ubuntu-keyring` package. Its copyright file
-  states that the keys fall under no copyright, and that the rest of the package is under
-  the GNU General Public License, version 2 or later.
+- `ubuntu-archive-keyring.gpg` — archive keys from Ubuntu's `ubuntu-keyring` package. Its
+  copyright file states that the keys fall under no copyright, and that the rest of the
+  package is under the GNU General Public License, version 2 or later.
 - `raspbian-archive-keyring.gpg` — from Raspbian's `raspbian-archive-keyring` package.
 - `jellyfin.gpg` — the Jellyfin project's published repository signing key.
 
