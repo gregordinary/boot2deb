@@ -374,7 +374,7 @@ pub(crate) enum Command {
     /// same base tree, the same layered build-dependencies, and the same mounts and
     /// environment the compile has. The way to diagnose a failed compile by looking at
     /// it rather than by reading what it printed. Provisions the root if this work dir
-    /// has none. Needs a terminal.
+    /// has none. Can be opened during a build of the same recipe. Needs a terminal.
     Shell {
         /// Recipe whose root to enter (e.g. turing-rk1/forky). Its `.lock` must exist.
         recipe: String,
@@ -383,7 +383,7 @@ pub(crate) enum Command {
     },
     /// Remove a recipe's build scratch (clones, sandbox, rootfs cache) under its work
     /// dir, or sweep the durable caches every recipe shares. Either reclaims disk or
-    /// forces a clean rebuild.
+    /// forces a clean rebuild. Waits for any command that is using the work dir.
     Clean {
         /// Recipe whose build scratch to remove (e.g. turing-rk1/forky). Optional
         /// when every selector given is root-scoped (`--artifacts`,
@@ -423,8 +423,11 @@ pub(crate) enum Command {
     /// that the first-boot password logs in, and that first-boot completes. The first
     /// login must force a change exactly when the image is configured to expire it. The
     /// on-image selftest must pass in userland mode, and a second boot of the same disk
-    /// must still do all of that. Boots the suite's generic kernel as a fixture. The
-    /// shipped kernel and the board are not under test.
+    /// must still do all of that.
+    ///
+    /// Uses KVM where the image's CPU matches the host's and `/dev/kvm` opens. Boots
+    /// the suite's generic kernel as a fixture. The shipped kernel and the board are not
+    /// under test.
     Try {
         /// Recipe whose built image to boot (e.g. turing-rk1/forky). Run
         /// `boot2deb build` first.
@@ -923,7 +926,8 @@ pub(crate) struct SeedKeyArgs {
     #[arg(long)]
     pub(crate) hostname: Option<String>,
     /// SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable —
-    /// appended to the default account's `authorized_keys` at first boot.
+    /// appended to the default account's `authorized_keys` at first boot. The image's
+    /// password still expires, so the first login asks for it and for a new one.
     #[arg(long = "ssh-key")]
     pub(crate) ssh_keys: Vec<String>,
     /// Wi-Fi network the device joins at first boot (images with NetworkManager
@@ -1495,8 +1499,8 @@ pub(crate) struct OverrideArgs {
     /// Length of the generated per-image first-boot password. Default: the recipe/base
     /// `first_boot_password_length`. Shorter is friendlier to transcribe at a console,
     /// and weaker in exactly one way: an attack on the password hash inside a shared
-    /// image. If the goal is to stop typing it, authorize an SSH key
-    /// (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose
+    /// image. To log in without it, authorize an SSH key (`ssh_authorized_keys`) rather
+    /// than shortening this. `sudo` and the console still ask for it. Refused on a point whose
     /// password is supplied (`first_boot_password = "supplied"`), which draws none.
     #[arg(long = "password-length")]
     pub(crate) password_length: Option<u8>,

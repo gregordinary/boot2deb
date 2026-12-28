@@ -17,13 +17,14 @@ use crate::artifacts::published_packages;
 use crate::config::{device_dts_paths, fragment_paths};
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, Verbosity};
-use crate::sandboxes::{host_deb_arch, keyring, roots, RootInputs};
-use crate::workdir::mark_work_dir;
+use crate::sandboxes::{host_deb_arch, keyring, roots_when_busy, RootInputs};
+use crate::workdir::open_session;
 use boot2deb_core::inventory::Stage;
 use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::event::Event;
+use boot2deb_engine::sandbox::BusyBase;
 use boot2deb_engine::shell::{ShellOptions, ShellRoots, ShellStage};
 use std::path::PathBuf;
 
@@ -80,8 +81,9 @@ pub(crate) fn run(
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir);
     // The session's working directory and its bind, so it exists and is stamped before
     // anything enters it — a session opened before this recipe's first build is a valid
-    // thing to want, and it starts in an empty work dir rather than failing.
-    mark_work_dir(&work_dir)?;
+    // thing to want, and it starts in an empty work dir rather than failing. The session
+    // keeps `clean` out, and nothing else: it can run beside a build of the same recipe.
+    let _session = open_session(&work_dir)?;
     let out_dir = absolutize(args.out_dir.unwrap_or_else(|| work_dir.join("artifacts")));
 
     let pf = boot2deb_engine::preflight(resolved.arch);
@@ -98,7 +100,9 @@ pub(crate) fn run(
         keyring,
         deb_cache: work_dir.join("cache").join("provisioner-debs"),
     };
-    let provisioned = roots(&resolved, &inputs);
+    // A build that is using a root can take an hour, so a session does not wait for one to
+    // be set up again.
+    let provisioned = roots_when_busy(&resolved, &inputs, BusyBase::UseExisting);
 
     // What lives outside the work dir and a compile in this root still reads by absolute
     // path: the kernel's config fragments and the board's own device-tree sources, both

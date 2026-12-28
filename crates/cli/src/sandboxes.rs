@@ -3,7 +3,7 @@
 //! Two commands enter these roots: `build`, which compiles in them, and `shell`, which
 //! opens a session in one. They must land on the *same trees*. A root's directory is
 //! keyed by its role, architecture, suite, mirror list and package set.
-//! `ensure_ready` reuses an existing directory without re-checking any of it.
+//! `ensure_ready` uses the directory with that name, whatever else is in the work dir.
 //!
 //! So a second site that composed the key from the image suite, where this one
 //! composes it from the packaging suite, would not fail. It would quietly bootstrap a
@@ -21,8 +21,8 @@ use boot2deb_core::model::ResolvedBuild;
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::build::BuildEnv;
 use boot2deb_engine::sandbox::{
-    build_root_uppers, build_sandbox_dir, packaging_root_dir, BuildSandbox, PackagingSandbox,
-    RootlessSandbox, SandboxRole, SandboxSpec,
+    build_root_uppers, build_sandbox_dir, packaging_root_dir, BuildSandbox, BusyBase,
+    PackagingSandbox, RootlessSandbox, SandboxRole, SandboxSpec,
 };
 use std::path::PathBuf;
 
@@ -79,8 +79,19 @@ pub(crate) struct RootInputs<'a> {
     pub(crate) deb_cache: PathBuf,
 }
 
-/// Construct the three roots for `build`.
+/// Construct the three roots for `build`. Where the archive has moved past a root that
+/// another run is using, a build waits for that run and then sets the root up again.
 pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
+    roots_when_busy(build, inputs, BusyBase::Wait)
+}
+
+/// The three roots as [`roots`] constructs them, with `when_busy` deciding what happens
+/// to one that has to be set up again while another run is using it.
+pub(crate) fn roots_when_busy(
+    build: &ResolvedBuild,
+    inputs: &RootInputs,
+    when_busy: BusyBase,
+) -> Roots {
     // The image's suite and the packaging suite are one suite on every build that has
     // an image, so the one archive serves all three roots.
     let target = build.image.as_ref().map(|_| {
@@ -90,7 +101,7 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
             build.arch.debian_arch(),
             inputs.archive,
         );
-        Box::new(RootlessSandbox::new(
+        let sandbox = RootlessSandbox::new(
             SandboxRole::Target,
             SandboxSpec {
                 rootfs,
@@ -103,7 +114,8 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
             // The same directory `doctor`'s overlay check probes, so a build root is
             // established where the host was cleared to establish one.
             build_root_uppers(inputs.work_dir),
-        )) as Box<dyn BuildSandbox>
+        );
+        Box::new(sandbox.when_busy(when_busy)) as Box<dyn BuildSandbox>
     });
 
     let cross_role = SandboxRole::Cross {
@@ -125,7 +137,8 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
             cache_dir: Some(inputs.deb_cache.clone()),
         },
         build_root_uppers(inputs.work_dir),
-    );
+    )
+    .when_busy(when_busy);
 
     let packaging = PackagingSandbox::new(SandboxSpec {
         rootfs: packaging_root_dir(inputs.work_dir, inputs.host_deb_arch, inputs.host_archive),
@@ -134,7 +147,8 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
         components: build.host_distro.components.clone(),
         keyring: inputs.host_keyring.clone(),
         cache_dir: Some(inputs.deb_cache.clone()),
-    });
+    })
+    .when_busy(when_busy);
 
     Roots {
         target,

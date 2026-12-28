@@ -17,7 +17,7 @@ use crate::render::{
     emit_artifact, emit_credential, note, print_event_at, print_event_json, short, Verbosity,
 };
 use crate::timing::Timeline;
-use crate::workdir::mark_work_dir;
+use crate::workdir::lock_for_writing;
 use boot2deb_core::inventory::{role, Stage as Published, StageEntry};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
 use boot2deb_core::model::{
@@ -30,6 +30,7 @@ use boot2deb_engine::build::{app, ffmpeg, kernel, kmod, uboot, userspace};
 use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::image::{self, ImageOutput};
+use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::rootfs;
 use boot2deb_engine::sandbox::BuildSandbox;
 use boot2deb_engine::secret::CredentialGroup;
@@ -124,7 +125,8 @@ pub(crate) fn run_many(
 /// `pinned_plan` is [`reproduce`](super::reproduce)'s one addition: a published plan
 /// document the rootfs replays instead of resolving. Every other input is the same, so
 /// the two commands share one pipeline rather than one of them being a second
-/// implementation of it. `None` is an ordinary build.
+/// implementation of it. `None` is an ordinary build. With it comes the lock `reproduce`
+/// already has on the work dir, so this takes none of its own.
 ///
 /// Once the point's lock has been read and its arguments fit it, the build is *accepted*,
 /// and its outcome is recorded beside its artifacts ([`boot2deb_core::buildrecord`]):
@@ -135,7 +137,7 @@ pub(crate) fn run(
     root: &ConfigRoot,
     recipe: &str,
     args: BuildArgs,
-    pinned_plan: Option<&std::path::Path>,
+    pinned_plan: Option<Replay>,
     json: bool,
     verbosity: Verbosity,
 ) -> Result<RunOutputs, Box<dyn std::error::Error>> {
@@ -178,21 +180,36 @@ pub(crate) struct RunOutputs {
     pub(crate) provenance: bool,
 }
 
+/// What [`reproduce`](super::reproduce) adds to a build.
+#[derive(Clone, Copy)]
+pub(crate) struct Replay<'a> {
+    /// The published plan document the rootfs installs.
+    pub(crate) plan: &'a Path,
+    /// The caller's lock on the work dir, from [`lock_for_writing`]. The caller keeps it
+    /// until it has read what this build wrote.
+    pub(crate) lock: &'a LockFile,
+}
+
 /// The build record of one accepted build, and where it is written.
 struct RecordFile {
     /// `<out_dir>/<stem>.build.toml`.
     path: PathBuf,
     /// The record as written at admission.
     record: boot2deb_core::buildrecord::BuildRecord,
+    /// The lock on the work dir, released once the record has ended. `None` when the
+    /// caller has it.
+    _work: Option<LockFile>,
 }
 
 impl RecordFile {
     /// Record the admission of `point`'s build of `stage` into `out_dir`, creating it.
+    /// `work` is the build's lock on the work dir, which is kept until the record ends.
     fn start(
         out_dir: &std::path::Path,
         stem: &str,
         point: &str,
         stage: StageArg,
+        work: Option<LockFile>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(out_dir)
             .map_err(|e| format!("cannot create {} ({e})", out_dir.display()))?;
@@ -202,6 +219,7 @@ impl RecordFile {
         let file = RecordFile {
             path: out_dir.join(boot2deb_core::buildrecord::record_name(stem)),
             record: boot2deb_core::buildrecord::BuildRecord::started(point, &stage, now_rfc3339()),
+            _work: work,
         };
         file.write(&file.record)?;
         Ok(file)
@@ -538,7 +556,7 @@ fn run_point(
     root: &ConfigRoot,
     recipe: &str,
     args: BuildArgs,
-    pinned_plan: Option<&std::path::Path>,
+    replay: Option<Replay>,
     json: bool,
     verbosity: Verbosity,
     record: &mut Option<RecordFile>,
@@ -559,8 +577,7 @@ fn run_point(
     // board, so several recipes can share one `--out-dir` without folding each
     // other's rootfs or bootloader into an image.
     let stem = point.artifact_stem();
-    let lock = root
-        .lock(recipe)
+    root.lock(recipe)
         .map_err(|err| -> Box<dyn std::error::Error> {
             // A variant whose lock was never written is the one likely mistake here, and
             // the generic "lock not found" would leave the operator guessing that `update`
@@ -610,15 +627,24 @@ fn run_point(
     // recorded beside the artifacts, a refusal below included, so a check of the
     // directory never mistakes the previous build's image for this one's.
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
-    // Stamp the scratch tree as boot2deb-owned before anything writes into it:
-    // `clean` removes only stamped work dirs.
-    mark_work_dir(&work_dir)?;
+    // Stamped as boot2deb-owned before anything writes into it, since `clean` removes
+    // only stamped work dirs, and locked against every other command that uses it.
+    let work_lock = match replay {
+        Some(Replay { lock: _held, .. }) => None,
+        None => Some(lock_for_writing(&work_dir, json)?),
+    };
+    let pinned_plan = replay.map(|r| r.plan);
+    // Read again under the lock: the wait can be as long as another build, and the lock
+    // file can have been re-pinned in it.
+    let lock = root.lock(recipe)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
             .unwrap_or_else(|| work_dir.join("artifacts")),
     );
-    *record = Some(RecordFile::start(&out_dir, &stem, recipe, args.stage)?);
+    *record = Some(RecordFile::start(
+        &out_dir, &stem, recipe, args.stage, work_lock,
+    )?);
     // The generation every artifact this run publishes belongs to, read once at
     // admission: the artifact inventory binds each stage's files to it, and a consumer
     // takes them only under the same lock ([`boot2deb_core::inventory`]).

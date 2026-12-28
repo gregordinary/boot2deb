@@ -42,8 +42,7 @@ pub(crate) fn run(
     };
 
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
-    let try_dir = work_dir.join("try");
-    let _using = crate::workdir::lock_for_trial(&work_dir, &try_dir)?;
+    let reading = crate::workdir::lock_for_reading(&work_dir, false)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
@@ -113,7 +112,9 @@ pub(crate) fn run(
         None,
         boot2deb_core::lock::SnapshotMode::Off,
     )?;
-    crate::workdir::mark_work_dir(&work_dir)?;
+    let _reading = crate::workdir::lock_for_scratch(&work_dir, reading)?;
+    let try_dir = work_dir.join("try");
+    let _trial = crate::workdir::lock_trial(&try_dir)?;
     let deb_cache = work_dir.join("cache").join("provisioner-debs");
 
     let sink = move |e: Event| print_event_at(verbosity, &e);

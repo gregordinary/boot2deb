@@ -211,6 +211,25 @@ pub(crate) fn emit_credential(
     });
 }
 
+/// Say what this command waits for before it does.
+///
+/// On stderr, since it is about the run rather than its result. Under `--json` it is an
+/// [`Event::Log`] on the event stream, where a consumer can tell a wait from a stall.
+/// `--quiet` does not silence it: a command that waits for another one can take as long
+/// as that one does.
+pub(crate) fn waiting(json: bool, line: String) {
+    if json {
+        print_event_json(&Event::Log {
+            step: "lock".to_string(),
+            stream: Stream::Stderr,
+            origin: LogOrigin::Stage,
+            line,
+        });
+    } else {
+        eprintln!("{line}");
+    }
+}
+
 /// A build status line: printed for a human, or written to the `--json` stream
 /// as a stdout-tagged [`Event::Log`] under `step` — scripted consumers see the
 /// same facts without stdout mixing plain text into the NDJSON.

@@ -36,6 +36,10 @@
 //! only route that gets past the mode-`0` work area an overlay leaves and past a
 //! subuid-owned tree.
 //!
+//! Nothing is removed from under a command that is using it. `clean` takes the locks of
+//! every work dir it removes from ([`lock_for_removal`]), and waits for the builds,
+//! readers and `shell` sessions that have them. `--dry-run` takes none.
+//!
 //! Each target has its own [`PublicationLock`]. The removal can take the
 //! `<target>.lock` a published rootfs has beside it, and only this module knows
 //! which targets are such trees. `--build-roots` selects base trees, so its targets are
@@ -74,7 +78,7 @@ use crate::config::{
 };
 use crate::fsutil::dir_size;
 use crate::render::human_size;
-use crate::workdir::{check_work_dir_removable, work_dir_for};
+use crate::workdir::{check_work_dir_removable, lock_for_removal, work_dir_for, Removal};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::{resolve_recipe, ConfigRoot};
@@ -277,6 +281,37 @@ fn publication_lock(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(name))
 }
 
+/// The directories directly under `dir`, sorted. None where `dir` does not exist.
+fn subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Remove `target`. A work dir in `held` that is `target`, or is inside it, goes through
+/// [`Removal::remove`], which removes the lock files after everything else.
+fn remove(
+    target: &Path,
+    lock: PublicationLock,
+    held: &mut Vec<Removal>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut whole = false;
+    for removal in held.extract_if(.., |r| r.dir().starts_with(target)) {
+        whole |= removal.dir() == target;
+        removal.remove()?;
+    }
+    if !whole {
+        boot2deb_engine::sandbox::reclaim_tree(target, lock)?;
+    }
+    Ok(())
+}
+
 /// Run `clean [RECIPE]`.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -302,6 +337,9 @@ pub(crate) fn run(
     // which of them are rootfs trees the provisioner published and which merely hold
     // some, and `reclaim_tree` cannot tell them apart from the path.
     let mut targets: Vec<(PathBuf, PublicationLock)> = Vec::new();
+    // The work dirs this run removes from, each locked against every other command until
+    // the run ends or the directory is gone.
+    let mut held: Vec<Removal> = Vec::new();
 
     if work_scoped {
         let Some(recipe) = recipe else {
@@ -320,6 +358,9 @@ pub(crate) fn run(
         // ownership stamp gates all of them. The root-scoped stores are exempt: their
         // paths come from `--root`, not from a caller-supplied directory name.
         check_work_dir_removable(&work_dir, args.force)?;
+        if !args.dry_run {
+            held.extend(lock_for_removal(&work_dir)?);
+        }
         if !(args.cache || args.sandbox || args.build_roots) {
             targets.push((work_dir, PublicationLock::Keep));
         } else {
@@ -351,6 +392,11 @@ pub(crate) fn run(
     // kconfig cache has a work dir with a provisioned cross root under it, the checkout
     // caches have git trees — so none of their `.lock` siblings is this removal's to
     // take.
+    if (args.all_caches || args.kconfig) && !args.dry_run {
+        for scratch in subdirectories(&kconfig_cache(root)) {
+            held.extend(lock_for_removal(&scratch)?);
+        }
+    }
     if args.all_caches {
         targets.push((cache_dir(root), PublicationLock::Keep));
     }
@@ -455,13 +501,10 @@ pub(crate) fn run(
             // A hard-killed build leaves two kinds of directory the caller cannot
             // delete on its own: a provisioned rootfs whose files belong to
             // subordinate uids, and the mode-`0` work area an unprivileged overlay
-            // leaves under every layer. `sweep_provisioned` reclaims the first through
-            // the id-map whose uids own it; `reclaim_tree` then removes what is left by the
-            // same route, which is what makes `clean` proof against both. The kconfig
-            // scratch needs exactly this: each work dir contains a provisioned cross
-            // root.
-            boot2deb_engine::rootfs::sweep_provisioned(target);
-            boot2deb_engine::sandbox::reclaim_tree(target, *lock)
+            // leaves under every layer. `reclaim_tree` removes both, through the id-map
+            // whose uids own them. The kconfig scratch needs this too: each of its work
+            // dirs contains a provisioned cross root.
+            remove(target, *lock, &mut held)
                 .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
             // Only a removal that was asked to take the lock did; recording one that
             // was not would report a still-standing file as already gone.

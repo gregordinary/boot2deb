@@ -208,6 +208,8 @@ pub(crate) fn run(
     }));
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
+    // Two gates of one recipe write the same generated configs.
+    let _work = crate::workdir::lock_scratch(&work_dir, false)?;
 
     // The root kbuild runs in, provisioned exactly as a build would provision it —
     // same role, same host arch, same archive — so the gate runs

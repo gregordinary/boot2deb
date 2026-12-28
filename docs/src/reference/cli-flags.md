@@ -137,7 +137,7 @@ Resolve a device or recipe to a complete build (no build work)
 | `--ntp-server` | `<NTP_SERVERS>`, repeatable | NTP server the image prefers, repeatable (`--ntp-server ntp.lan`). Default: the recipe/base `ntp_servers`. When any is given, replaces that list. The distribution's own servers are kept either way, so this sets a preference rather than the only source. It is worth setting for a board that boots on a network the public servers cannot be reached from |
 | `--keymap` | `<KEYMAP>` | Console keyboard layout (e.g. `gb`). Default: the recipe/device `keymap`, and none at all on a headless board. Sets `XKBLAYOUT`. The model, variant, and options keep their defaults — set those in the device's `[keymap]` table |
 | `--sudo` | `<SUDO>` | What `sudo` asks of the default account: `nopasswd` (root with no prompt) or `password` (prompts for the account's own). Default: the recipe/base `sudo` |
-| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
+| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. To log in without it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. `sudo` and the console still ask for it. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
 
 
 ## doctor
@@ -167,7 +167,7 @@ Preflight the host: arch/OS facts, and whether every tool a build needs is prese
 | `--ntp-server` | `<NTP_SERVERS>`, repeatable | NTP server the image prefers, repeatable (`--ntp-server ntp.lan`). Default: the recipe/base `ntp_servers`. When any is given, replaces that list. The distribution's own servers are kept either way, so this sets a preference rather than the only source. It is worth setting for a board that boots on a network the public servers cannot be reached from |
 | `--keymap` | `<KEYMAP>` | Console keyboard layout (e.g. `gb`). Default: the recipe/device `keymap`, and none at all on a headless board. Sets `XKBLAYOUT`. The model, variant, and options keep their defaults — set those in the device's `[keymap]` table |
 | `--sudo` | `<SUDO>` | What `sudo` asks of the default account: `nopasswd` (root with no prompt) or `password` (prompts for the account's own). Default: the recipe/base `sudo` |
-| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. If the goal is to stop typing it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
+| `--password-length` | `<PASSWORD_LENGTH>` | Length of the generated per-image first-boot password. Default: the recipe/base `first_boot_password_length`. Shorter is friendlier to transcribe at a console, and weaker in exactly one way: an attack on the password hash inside a shared image. To log in without it, authorize an SSH key (`ssh_authorized_keys`) rather than shortening this. `sudo` and the console still ask for it. Refused on a point whose password is supplied (`first_boot_password = "supplied"`), which draws none |
 
 
 ## update
@@ -473,7 +473,7 @@ Explain, per compile node, what the next `build` will actually redo. It says whe
 
 ## shell
 
-Open an interactive shell in the root a build stage compiles in. It has the same base tree, the same layered build-dependencies, and the same mounts and environment the compile has. The way to diagnose a failed compile by looking at it rather than by reading what it printed. Provisions the root if this work dir has none. Needs a terminal
+Open an interactive shell in the root a build stage compiles in. It has the same base tree, the same layered build-dependencies, and the same mounts and environment the compile has. The way to diagnose a failed compile by looking at it rather than by reading what it printed. Provisions the root if this work dir has none. Can be opened during a build of the same recipe. Needs a terminal
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -493,7 +493,7 @@ Open an interactive shell in the root a build stage compiles in. It has the same
 
 ## clean
 
-Remove a recipe's build scratch (clones, sandbox, rootfs cache) under its work dir, or sweep the durable caches every recipe shares. Either reclaims disk or forces a clean rebuild
+Remove a recipe's build scratch (clones, sandbox, rootfs cache) under its work dir, or sweep the durable caches every recipe shares. Either reclaims disk or forces a clean rebuild. Waits for any command that is using the work dir
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -527,7 +527,7 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 | `--boot-out` | `<BOOT_OUT>` | The boot image's output file, for a `split` build — what goes onto the eMMC/SPI medium the board boots from |
 | `--rootfs-out` | `<ROOTFS_OUT>` | The rootfs image's output file, for a `split` build — what goes onto the disk the OS lives on |
 | `--hostname` | `<HOSTNAME>` | Per-unit hostname, written into the image's seed partition and applied by the device at first boot |
-| `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
+| `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot. The image's password still expires, so the first login asks for it and for a new one |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
 | `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key. Any user of this machine can read the value in the process list while the command runs. `--wifi-psk-file` keeps it out of there |
 | `--wifi-psk-file` | `<PATH>` | File whose first line is the WPA passphrase for `--wifi-ssid`, or `-` to read it from standard input |
@@ -559,7 +559,7 @@ Rewrite the per-unit seed partition of an already-pressed image file — the sam
 | flag | value | what it does |
 | --- | --- | --- |
 | `--hostname` | `<HOSTNAME>` | Per-unit hostname, written into the image's seed partition and applied by the device at first boot |
-| `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot |
+| `--ssh-key` | `<SSH_KEYS>`, repeatable | SSH public key (the full `ssh-ed25519 AAAA... comment` line), repeatable — appended to the default account's `authorized_keys` at first boot. The image's password still expires, so the first login asks for it and for a new one |
 | `--wifi-ssid` | `<WIFI_SSID>` | Wi-Fi network the device joins at first boot (images with NetworkManager only — every Wi-Fi-capable board's has it). The per-site value that never belongs in a committed recipe |
 | `--wifi-psk` | `<WIFI_PSK>` | WPA passphrase for `--wifi-ssid` (8-63 characters, or 64 hex digits). Omit for an open network. Stored as plain text in the seed partition, like every seed key. Any user of this machine can read the value in the process list while the command runs. `--wifi-psk-file` keeps it out of there |
 | `--wifi-psk-file` | `<PATH>` | File whose first line is the WPA passphrase for `--wifi-ssid`, or `-` to read it from standard input |
@@ -570,7 +570,7 @@ Rewrite the per-unit seed partition of an already-pressed image file — the sam
 
 ## try
 
-Boot the built image under QEMU before it is flashed, and assert the userland works. It checks that systemd gets to multi-user with no failed unit, that the first-boot password logs in, and that first-boot completes. The first login must force a change exactly when the image is configured to expire it. The on-image selftest must pass in userland mode, and a second boot of the same disk must still do all of that. Boots the suite's generic kernel as a fixture. The shipped kernel and the board are not under test
+Boot the built image under QEMU before it is flashed, and assert the userland works. It checks that systemd gets to multi-user with no failed unit, that the first-boot password logs in, and that first-boot completes. The first login must force a change exactly when the image is configured to expire it. The on-image selftest must pass in userland mode, and a second boot of the same disk must still do all of that
 
 | argument | required | what it is |
 | --- | --- | --- |

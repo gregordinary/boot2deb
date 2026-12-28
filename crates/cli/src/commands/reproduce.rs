@@ -67,9 +67,8 @@ pub(crate) fn run(
 
     // Where the earlier build published. Defaulted to where this build point's own
     // artifacts land, so checking a build made on this machine needs no flag.
-    let own_artifacts =
-        crate::workdir::work_dir_for(root, reference.as_str(), args.work_dir.clone())
-            .join("artifacts");
+    let work_dir = crate::workdir::work_dir_for(root, reference.as_str(), args.work_dir.clone());
+    let own_artifacts = work_dir.join("artifacts");
     let published = crate::fsutil::absolutize(from.unwrap_or_else(|| own_artifacts.clone()));
     // Where the rebuild writes: a directory of its own, so the originals it is judged
     // against are still there afterwards.
@@ -95,6 +94,10 @@ pub(crate) fn run(
         args.no_artifact_cache = true;
         args.refresh_rootfs = true;
     }
+
+    // Kept through the judgment: the originals and the rebuild are both in this work dir
+    // unless a flag says otherwise, and another build would replace either.
+    let work_lock = crate::workdir::lock_for_writing(&work_dir, json)?;
 
     let plan = published.join(format!("{stem}.plan"));
     if !plan.exists() {
@@ -150,7 +153,11 @@ pub(crate) fn run(
         .transpose()?;
 
     let stage = args.stage;
-    let run = super::build::run(root, recipe, args, Some(&plan), json, verbosity)?;
+    let replay = super::build::Replay {
+        plan: &plan,
+        lock: &work_lock,
+    };
+    let run = super::build::run(root, recipe, args, Some(replay), json, verbosity)?;
 
     let Some(mut original) = original else {
         return Err(format!(

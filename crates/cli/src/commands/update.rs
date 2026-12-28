@@ -22,6 +22,7 @@ use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::dotnet::DotnetCache;
 use boot2deb_engine::error::EngineError;
 use boot2deb_engine::event::{Event, Step};
+use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::publish::{self, Staged};
 use boot2deb_engine::sandbox::RootlessSandbox;
 use boot2deb_engine::{extradebs, pins, sources};
@@ -44,6 +45,8 @@ struct AppNuget<'a> {
     dotnet: DotnetCache,
     host_deb_arch: &'static str,
     work_dir: PathBuf,
+    /// The lock on `work_dir`, which the restore writes into as a build does.
+    _work: LockFile,
     verbosity: Verbosity,
     /// The sidecars resolved so far, written but not in place: they replace the committed
     /// ones together with the lock that names their digests.
@@ -73,7 +76,7 @@ impl AppNuget<'_> {
         pf.ensure_can_build()?;
         let host_deb_arch = crate::sandboxes::host_deb_arch(&pf)?;
         let work_dir = crate::workdir::work_dir_for(root, recipe, None);
-        crate::workdir::mark_work_dir(&work_dir)?;
+        let work = crate::workdir::lock_for_writing(&work_dir, false)?;
         // The live archive, as a build without a snapshot uses: the root only has to run
         // the SDK, and the package set the restore resolves comes from NuGet, not the
         // distribution's archive.
@@ -105,6 +108,7 @@ impl AppNuget<'_> {
             dotnet: DotnetCache::open(&crate::config::cache_dir(root))?,
             host_deb_arch,
             work_dir,
+            _work: work,
             verbosity,
             staged: RefCell::default(),
         }))

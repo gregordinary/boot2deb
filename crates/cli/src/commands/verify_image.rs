@@ -226,10 +226,13 @@ fn verify_point(
     let point = crate::config::build_point(recipe, Vec::new())?;
     let reference = point.reference();
     let stem = point.artifact_stem();
-    let dir = match out_dir {
-        Some(d) => d,
-        None => crate::workdir::work_dir_for(root, reference.as_str(), None).join("artifacts"),
+    let work_dir = crate::workdir::work_dir_for(root, reference.as_str(), None);
+    // On stderr under `--json` too: that output is one report, not an event stream.
+    let _reading = match &out_dir {
+        Some(_) => None,
+        None => crate::workdir::lock_for_reading(&work_dir, false)?,
     };
+    let dir = out_dir.unwrap_or_else(|| work_dir.join("artifacts"));
 
     // 0. The newest build of this point wrote this directory, whole.
     let record_check = build_record_check(&dir, &stem);

@@ -340,6 +340,27 @@ build went. The command exits with an error if any of them failed.
 Flags that apply to one build, such as `--work-dir`, `--kernel-src` and `--json`, are refused
 here.
 
+### Two commands on one recipe
+
+A build uses the same files in the recipe's work directory every time, so only one command can
+write there. A second `build` of the recipe waits for the first. While it waits, it says so on
+stderr, or as a `log` event with `--json`.
+
+| Command | What it waits for |
+| --- | --- |
+| `build`, `reproduce`, and `update` on a recipe with an [application](config-model.md#applications) | Every other command in this table except `shell` |
+| `press`, `verify-image`, `sbom` | `build`, `reproduce` and `clean` |
+| `try` | `build`, `reproduce`, `clean` and another `try` |
+| `shell` | `clean`, and another `shell` with the same `--stage` if the build root has added packages |
+| `clean` | Every other command in this table |
+
+`build` also waits for an open `shell` when it has to replace the build root that the `shell` is
+in. That happens when the archive has newer packages for the root.
+
+Commands on different recipes do not wait for each other here. `why-rebuild`, `size` and `diff`
+never wait. A lock ends with its command, even one that was killed, so there is nothing to
+clean up.
+
 ### Single stages
 
 `--stage` runs one part of a build:
@@ -475,8 +496,9 @@ Some of your changes stay, and some do not:
   wrote outside the work directory is not in it.
 
 There is no network in a build root. You can open a shell during a build of the same recipe
-without affecting it. The first `shell` for a recipe can take several minutes, because it might
-have to create the build root.
+without affecting it. If the archive has newer packages while the build is using the root,
+`shell` uses the root as it is and says so. The first `shell` for a recipe can take several
+minutes, because it might have to create the build root.
 
 `shell` needs a terminal, even to run one command. It exits with the status of that command or
 session.
@@ -995,7 +1017,9 @@ Use `--build-roots` if a build fails with **`the <stage> build root does not sat
 dependencies`**. A build root is created once and then kept, so its packages can fall behind the
 archive. The next build creates a new one.
 
-`clean` only removes a directory that `build` marked as its own. `build` marks a work directory
+`clean` waits for any other command that is using the work directory, including an open `shell`.
+
+It only removes a directory that `build` marked as its own. `build` marks a work directory
 that is new or empty. If you point `--work-dir` at a directory with files in it, `build` uses it
 but does not mark it. `--force` turns that check off.
 

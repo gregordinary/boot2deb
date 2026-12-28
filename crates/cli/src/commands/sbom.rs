@@ -11,6 +11,7 @@
 
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
 use boot2deb_core::{manifest, provenance::ProvenanceManifest, ConfigRoot};
+use boot2deb_engine::lockfile::LockFile;
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +39,7 @@ pub(crate) fn run(
     out: Option<PathBuf>,
     features: Vec<String>,
 ) -> Result<()> {
-    let path = locate(root, target, features)?;
+    let (path, _reading) = locate(root, target, features)?;
     let manifest_text = std::fs::read_to_string(&path)
         .map_err(|e| format!("read provenance manifest {}: {e}", path.display()))?;
     let provenance =
@@ -261,24 +262,31 @@ fn without_plan(provenance: &ProvenanceManifest) -> String {
 /// A path is taken as given. A recipe resolves to the manifest in its own output
 /// directory — where a build on this machine published it — and a missing one is an
 /// error naming the build that would write it, since there is nothing to describe yet.
-fn locate(root: &ConfigRoot, target: &str, features: Vec<String>) -> Result<PathBuf> {
+///
+/// The recipe form comes with the shared lock on its work directory, so that no build
+/// replaces the documents while they are read.
+fn locate(
+    root: &ConfigRoot,
+    target: &str,
+    features: Vec<String>,
+) -> Result<(PathBuf, Option<LockFile>)> {
     let as_path = Path::new(target);
     if target.ends_with(".provenance.toml") || as_path.is_file() {
         if !as_path.is_file() {
             return Err(format!("no provenance manifest at {target}").into());
         }
-        return Ok(as_path.to_path_buf());
+        return Ok((as_path.to_path_buf(), None));
     }
     // The same point resolution `build` and `reproduce` perform: a feature variant's
     // artifacts are named for the variant, so its SBOM must not be read from the base
     // recipe's document.
     let point = crate::config::build_point(target, features)?;
     let stem = point.artifact_stem();
-    let path = crate::fsutil::absolutize(
-        crate::workdir::work_dir_for(root, point.reference().as_str(), None)
-            .join("artifacts")
-            .join(format!("{stem}.provenance.toml")),
-    );
+    let work_dir = crate::workdir::work_dir_for(root, point.reference().as_str(), None);
+    let reading = crate::workdir::lock_for_reading(&work_dir, false)?;
+    let path = work_dir
+        .join("artifacts")
+        .join(format!("{stem}.provenance.toml"));
     if !path.is_file() {
         return Err(format!(
             "no provenance manifest at {} — an SBOM describes an image that exists, so \
@@ -288,7 +296,7 @@ fn locate(root: &ConfigRoot, target: &str, features: Vec<String>) -> Result<Path
         )
         .into());
     }
-    Ok(path)
+    Ok((path, reading))
 }
 
 /// The artifact stem a published document's name starts with: `turing-rk1-forky` out of

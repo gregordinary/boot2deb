@@ -111,6 +111,7 @@ pub(crate) fn run(
     let roles = roles(&resolved);
 
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
+    let reading = crate::workdir::lock_for_reading(&work_dir, false)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
@@ -230,9 +231,11 @@ pub(crate) fn run(
     }
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
-    if plan.iter().any(|p| p.reassemble) {
-        crate::workdir::mark_work_dir(&work_dir)?;
-    }
+    let _reading = if plan.iter().any(|p| p.reassemble) {
+        Some(crate::workdir::lock_for_scratch(&work_dir, reading)?)
+    } else {
+        reading
+    };
     let mut staged = Staged::default();
     for p in &plan {
         let output = if p.reassemble {
