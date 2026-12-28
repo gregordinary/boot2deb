@@ -32,6 +32,10 @@
 //! as the process's exit code — with one exception, `shell`, whose result is a command's
 //! own exit status.
 
+// First, so its macros stand in for the standard ones in every module after it.
+#[macro_use]
+mod output;
+
 mod args;
 mod artifacts;
 mod builder;

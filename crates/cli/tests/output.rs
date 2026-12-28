@@ -162,3 +162,31 @@ fn verify_config_json_keeps_its_progress_and_warnings_off_stdout() {
     assert!(stderr.contains("warning: "), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
+
+/// `boot2deb ... | head -0`, on both streams: the reader is gone before the first line.
+#[test]
+fn a_closed_pipe_is_not_an_error() {
+    for args in [
+        &["list-recipes"][..],
+        &["support-matrix"],
+        &["cli-reference", "--markdown"],
+        &["completions", "bash"],
+        &["man"],
+        &["--help"],
+        // Fails on a missing recipe, with a line on stderr.
+        &["resolve", "no-such-board/forky"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_boot2deb"))
+            .arg("--root")
+            .arg(shipped())
+            .args(args)
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        let expected = i32::from(args[0] == "resolve");
+        assert_eq!(status.code(), Some(expected), "{args:?}");
+    }
+}

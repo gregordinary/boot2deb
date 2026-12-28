@@ -19,7 +19,10 @@ pub(crate) fn completions(shell: Shell) -> Result<(), Box<dyn std::error::Error>
     let mut cmd = crate::args::Cli::command();
     // The binary is `boot2deb`; the crate is `boot2deb-cli`. Completion scripts key on
     // the *invoked* name, so the binary's is the one to emit.
-    clap_complete::generate(shell, &mut cmd, "boot2deb", &mut std::io::stdout());
+    // Into memory first: the generator panics on any failed write, a closed pipe included.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "boot2deb", &mut script);
+    print!("{}", String::from_utf8(script)?);
     Ok(())
 }
 
@@ -29,7 +32,9 @@ pub(crate) fn completions(shell: Shell) -> Result<(), Box<dyn std::error::Error>
 /// tool writing several files to stdout has to invent a delimiter for them; `boot2deb
 /// <command> --help` already covers one command.
 pub(crate) fn man() -> Result<(), Box<dyn std::error::Error>> {
-    clap_mangen::Man::new(crate::args::Cli::command()).render(&mut std::io::stdout())?;
+    let mut page = Vec::new();
+    clap_mangen::Man::new(crate::args::Cli::command()).render(&mut page)?;
+    print!("{}", String::from_utf8(page)?);
     Ok(())
 }
 
