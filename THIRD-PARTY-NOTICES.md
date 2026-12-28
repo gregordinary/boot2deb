@@ -1,7 +1,7 @@
 # Third-party notices
 
-boot2deb vendors a few third-party components so that builds are reproducible and
-work offline. Each is listed here with its origin and license. boot2deb's own
+boot2deb includes a few third-party components, and a build fetches others. Each is
+listed here with its origin and license. boot2deb's own
 sources are under the project license stated in the repository root; the
 components below retain the license of their upstream and keep their original
 copyright notices.
@@ -17,6 +17,10 @@ lock records:
   u-boot build as `BL31=` when the `rkbin` BL31 provider is selected).
 - `rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin` — DDR init TPL for RK3588
   (passed as `ROCKCHIP_TPL=`).
+- `rk3568_bl31_v1.46.elf` — Rockchip's prebuilt BL31 for RK3566 and RK3568, passed
+  the same way.
+- `rk3566_ddr_1056MHz_v1.26.bin` — DDR init TPL for RK3566 (passed as
+  `ROCKCHIP_TPL=`).
 - `rk3576_bl31_v1.25.elf` — Rockchip's prebuilt BL31 for RK3576 (passed to the
   u-boot build as `BL31=` when the `rkbin` BL31 provider is selected).
 - `rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13.bin` — DDR init TPL for RK3576
@@ -29,6 +33,23 @@ distribute modifications, on the condition that copyright, patent, and trademark
 notices are preserved; the binaries are provided as-is with no warranty. Distributing
 a built image is redistribution under those terms.
 
+## Raspberry Pi GPU firmware — fetched from `raspberrypi/firmware`
+
+This repository contains none of these files. A Raspberry Pi build fetches
+`bootcode.bin`, `start.elf`, `fixup.dat` and `LICENCE.broadcom` from
+<https://github.com/raspberrypi/firmware> at the commit its lock pins, and checks each
+against the sha256 the lock records. Copyright (c) 2006 Broadcom Corporation and (c) 2015
+Raspberry Pi (Trading) Ltd. The license permits redistribution of the unmodified binaries
+with its notice, for use with a Raspberry Pi device. The image keeps `LICENCE.broadcom`
+beside the firmware it covers.
+
+## AIC8800 Wi-Fi and Bluetooth firmware — fetched from `radxa-pkg/aic8800`
+
+This repository contains none of these files. An H96 MAX M9 build fetches them, with the
+driver, from <https://github.com/radxa-pkg/aic8800> at the commit its lock pins. The
+vendor states no license for the firmware, so review its terms before publishing an image
+that contains it. See `devices/h96-max-m9/FIRMWARE-PROVENANCE.md`.
+
 ## Boot and kernel-hook scripts — `loaders/extlinux/overlay/`
 
 - `boot/mk_extlinux`
@@ -40,12 +61,31 @@ Copyright (C) 2023 John Clark <inindev@gmail.com>. These descend from the
 GPLv3-licensed `inindev/debian-nanopi-r6s` project and are licensed under the GNU
 General Public License, version 3. Each file keeps its original copyright header.
 
-## Debian archive keyring — `blobs/keyrings/debian-archive-keyring.gpg`
+## Repository keyrings — `blobs/keyrings/`
 
-Extracted from Debian's `debian-archive-keyring` package, which is distributed
-under the GNU General Public License, version 2. The exact package version, source
-URL, and sha256 are recorded in
-`blobs/keyrings/debian-archive-keyring.README.md`.
+Each keyring holds the public keys that verify one package repository:
+
+- `debian-archive-keyring.gpg` — from Debian's `debian-archive-keyring` package, which is
+  distributed under the GNU General Public License, version 2.
+- `ubuntu-archive-keyring.gpg` — from Ubuntu's `ubuntu-keyring` package. Its copyright file
+  states that the keys fall under no copyright, and that the rest of the package is under
+  the GNU General Public License, version 2 or later.
+- `raspbian-archive-keyring.gpg` — from Raspbian's `raspbian-archive-keyring` package.
+- `jellyfin.gpg` — the Jellyfin project's published repository signing key.
+
+The `<name>.README.md` beside each one records its source URL and sha256.
+
+## AVS2 and AVS3 decoders — `debs/`
+
+- `libdavs2-16` and `libdavs2-dev` — the davs2 AVS2 decoder, from
+  <https://github.com/pkuvcl/davs2>, under the GNU General Public License, version 2 or
+  later.
+- `libuavs3d1` and `libuavs3d-dev` — the uavs3d AVS3 decoder, from
+  <https://github.com/uavs3/uavs3d>, under the BSD-3-Clause license.
+
+An image contains the runtime libraries only if its recipe selects the `avs-decode`
+feature. Each `.deb` contains its full `copyright` file. `debs/README.md` records the
+upstream commits and the packaging they were built from.
 
 ## Broadcom BCM4354 firmware — `socs/rk3288/overlay-nonfree/usr/lib/firmware/brcm/`
 

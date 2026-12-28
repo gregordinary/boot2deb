@@ -33,7 +33,7 @@ tracking each filename here.
 
 ## Bluetooth
 
-Out of scope. The combined Wi-Fi+BT firmware (`fmacfwbt_*`) is present in radxa's set but
-not enabled: the board's BT is a separate UART path, and the SDIO-to-BlueZ transport is
-unverified. Enabling it would require dropping the driver's `BROKEN` gate and validating
-the HCI path out of tree.
+Bluetooth uses the same firmware deb. The Wi-Fi driver downloads the Bluetooth patch while
+it brings the chip up, and the controller then speaks HCI over UART4.
+`aic8800-bluetooth.service` attaches it. The driver's own Bluetooth-over-SDIO path, with
+its combined `fmacfwbt_*` firmware, is not used.
