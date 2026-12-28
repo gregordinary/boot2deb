@@ -168,7 +168,8 @@ fn reject_downgrade(from: &str, to: &str) -> Result<(), FetchError> {
 /// Resolve a redirect `Location` against the current URL: an absolute `http(s)` URL
 /// is used as-is, a network-path reference (`//host/path`) takes the base's scheme,
 /// and a root-relative (`/path`) or path-relative (`sub/x`) target is joined onto
-/// the current URL's authority/path. The resulting path is dot-segment-normalized by
+/// the current URL's authority/path. A target without a path (`?query`, `#fragment` or
+/// nothing) keeps the current URL's path. The resulting path is dot-segment-normalized by
 /// [`normalize_url_path`] whichever branch produced it. Enough URL handling for the
 /// deb/patch CDNs in play, without pulling in a full URL parser.
 fn resolve_redirect(base: &str, loc: &str) -> Result<String, FetchError> {
@@ -189,6 +190,15 @@ fn resolve_redirect(base: &str, loc: &str) -> Result<String, FetchError> {
             Some(i) => &base[..scheme_end + i],
             None => base,
         };
+        // A reference with no path of its own keeps the base's whole path (RFC 3986
+        // section 5.2.2), and the base's query too unless it brings one.
+        if loc.is_empty() || loc.starts_with('#') {
+            let unfragmented = base.split('#').next().unwrap_or(base);
+            return normalize_url_path(&format!("{unfragmented}{loc}"));
+        }
+        if loc.starts_with('?') {
+            return normalize_url_path(&format!("{hierarchical}{loc}"));
+        }
         // Split scheme://authority from the path portion. No `/` after the authority
         // means the base path is empty, which merges as if it were `/` — both branches
         // below depend on knowing that, so it is the one thing measured up front.
@@ -417,6 +427,20 @@ mod tests {
             resolve_redirect("https://h/a/b#frag", "/c").unwrap(),
             "https://h/c"
         );
+    }
+
+    /// A reference with no path keeps the base's, last segment included.
+    #[test]
+    fn resolve_redirect_keeps_the_path_under_a_bare_query_or_fragment() {
+        for (base, loc, want) in [
+            ("https://h/a/b", "?token=1", "https://h/a/b?token=1"),
+            ("https://h/a/b?x=1#f", "?token=1", "https://h/a/b?token=1"),
+            ("https://h", "?token=1", "https://h?token=1"),
+            ("https://h/a/b?x=1#f", "#g", "https://h/a/b?x=1#g"),
+            ("https://h/a/b?x=1#f", "", "https://h/a/b?x=1"),
+        ] {
+            assert_eq!(resolve_redirect(base, loc).unwrap(), want, "{base} + {loc}");
+        }
     }
 
     #[test]

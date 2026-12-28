@@ -61,9 +61,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 ///
 /// Redirects are followed by the agent rather than by hand, and bounded for the reason
 /// `netfetch` bounds them: a mirror that redirects in a loop must fail rather than hang a
-/// build.
+/// build. `https_only` applies to every hop, so a redirect to `http://` is refused. That is
+/// the TLS-downgrade rule `netfetch` applies.
 fn tls_agent(io: Duration, request: Duration) -> ureq::Agent {
+    limited_agent(io, request, true)
+}
+
+/// [`tls_agent`] with the scheme rule as an argument. A test turns the rule off to fetch
+/// from a plain loopback server under the same limits.
+fn limited_agent(io: Duration, request: Duration, https_only: bool) -> ureq::Agent {
     agent_config()
+        .https_only(https_only)
         .max_redirects(MAX_REDIRECTS)
         .timeout_per_read(Some(io))
         .timeout_per_write(Some(io))
@@ -153,6 +161,15 @@ fn fetch_tls(
         // would turn a normal probe into a hard failure.
         Err(ureq::Error::StatusCode(404)) => Err(FetchError::not_found(url)),
         Err(ureq::Error::StatusCode(code)) => Err(FetchError::status(url, code)),
+        // The request itself is `https://`, so only a redirect can reach this.
+        Err(ureq::Error::RequireHttpsOnly(target)) => Err(FetchError::io(
+            "fetching over https",
+            url,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing the redirect to {target}, which drops TLS"),
+            ),
+        )),
         Err(err) => Err(FetchError::io("fetching over https", url, err.into_io())),
     }
 }
@@ -322,6 +339,15 @@ mod tests {
         ));
     }
 
+    /// The agent refuses a plain URL whatever led to it. The client applies the setting
+    /// to each hop of a redirect chain, so a direct request shows the refusal.
+    #[test]
+    fn the_tls_agent_refuses_a_plain_url() {
+        let agent = tls_agent(IO_TIMEOUT, REQUEST_TIMEOUT);
+        let err = agent.get("http://127.0.0.1:1/x").call().unwrap_err();
+        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
+    }
+
     /// And a missing one is reported as an absence, not as a transport failure — the
     /// distinction the provisioner's index fallback turns on.
     #[test]
@@ -461,7 +487,7 @@ mod tests {
             String::from_utf8_lossy(&request[..read]).into_owned()
         });
 
-        let agent = tls_agent(IO_TIMEOUT, REQUEST_TIMEOUT);
+        let agent = limited_agent(IO_TIMEOUT, REQUEST_TIMEOUT, false);
         let mut body = Vec::new();
         let outcome = fetch_tls(&agent, &FetchRequest::new(&url), &mut body);
         let request = server.join().unwrap();
@@ -477,9 +503,9 @@ mod tests {
     }
 
     /// A server that stops sending partway through a body fails the fetch at the read
-    /// bound rather than holding the build. The agent is the one the `https://` half
-    /// fetches through, at a bound short enough for a test, and loopback serves it plain
-    /// HTTP, which it fetches as readily as TLS.
+    /// bound rather than holding the build. The agent has the limits of the one the
+    /// `https://` half fetches through, at a bound short enough for a test, without the
+    /// refusal of plain HTTP, since that is what the loopback server speaks.
     #[test]
     fn a_server_that_stops_sending_fails_the_fetch_at_the_read_bound() {
         use std::io::Read;
@@ -501,7 +527,7 @@ mod tests {
             let _ = finished.recv();
         });
 
-        let agent = tls_agent(Duration::from_millis(300), Duration::from_secs(60));
+        let agent = limited_agent(Duration::from_millis(300), Duration::from_secs(60), false);
         let mut body = Vec::new();
         let started = Instant::now();
         let outcome = fetch_tls(&agent, &FetchRequest::new(&url), &mut body);

@@ -94,7 +94,9 @@ impl LocalDistsRepo {
     /// That is the same amount of determinism the rest of that build has.
     ///
     /// Any prior contents of `dir` are removed first, so the repo reflects exactly
-    /// `debs`. `Pool::publish` is incremental by design, and this repo is a
+    /// `debs`. A removal that fails is an error: a package left behind would be indexed
+    /// with the rest, and apt would install it wherever its version is the higher one.
+    /// `Pool::publish` is incremental by design, and this repo is a
     /// per-build view of one set of published packages rather than an accumulating
     /// pool.
     /// A `.deb` whose `Architecture` is neither `arch` nor `all` is rejected
@@ -108,7 +110,12 @@ impl LocalDistsRepo {
         source_date_epoch: Option<u64>,
         step: &Step,
     ) -> Result<LocalDistsRepo, EngineError> {
-        let _ = std::fs::remove_dir_all(dir);
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(EngineError::io(dir, e))
+            }
+            _ => {}
+        }
         step.log(format!(
             "assembling dists/ local apt repo from {} .deb(s) at {} ({suite}/{arch})",
             debs.len(),
@@ -336,6 +343,27 @@ mod tests {
                 .unwrap();
         assert_eq!(repo.file_url(), format!("file://{}", repo_dir.display()));
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn a_repo_that_cannot_be_cleared_is_an_error_rather_than_a_mix_of_two() {
+        use std::os::unix::fs::PermissionsExt;
+        let sink = |_: crate::event::Event| {};
+        let step = Step::start(&sink, "repo");
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("localdists");
+        let stuck = repo.join("pool/main/o/old");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("old_1_arm64.deb"), "old").unwrap();
+        let mode = |m| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        if std::fs::write(stuck.join("probe"), "").is_ok() {
+            // A privileged user ignores the mode, so nothing here is unremovable.
+            return;
+        }
+        let result = LocalDistsRepo::assemble(&repo, &[], "forky", "arm64", Some(EPOCH), &step);
+        mode(0o755).unwrap();
+        assert!(matches!(result, Err(EngineError::Io { .. })));
     }
 
     /// `path` expressed relative to the current directory, which it must be under.

@@ -144,7 +144,7 @@ impl PkgManager {
             Pkg::Tar => "tar".into(),
             Pkg::Coreutils => "coreutils".into(),
             Pkg::QemuUser => match self {
-                PkgManager::Pacman => "qemu-user-static-binfmt (AUR)".into(),
+                PkgManager::Pacman => "qemu-user-static-binfmt".into(),
                 _ => "qemu-user-static".into(),
             },
             // Debian/Ubuntu package both 32- and 64-bit Arm system emulators as
@@ -752,7 +752,7 @@ mod tests {
         );
         assert_eq!(
             PkgManager::Pacman.remedy(Pkg::QemuUser),
-            "sudo pacman -S qemu-user-static-binfmt (AUR)"
+            "sudo pacman -S qemu-user-static-binfmt"
         );
     }
 

@@ -234,7 +234,8 @@ fn trust_anchors(
 /// fingerprint manifests is that *whose keys you trust* is something you can see, and
 /// a preflight that only said "ok" would put that back behind a binary blob.
 ///
-/// A key that has lapsed, or is about to, is a warning and never blocks. The keyring does
+/// A key that has lapsed or is about to, or whose certificate is revoked, is a warning
+/// and never blocks. The keyring does
 /// not say which of its keys an archive signs with, so a lapsed one may be a superseded
 /// release's. A bootstrap that did rest on it is refused by the verifier.
 fn report(
@@ -305,7 +306,7 @@ fn report(
             println!("  ok      {name} — {} vetted key(s)", keys.len());
         } else {
             println!(
-                "  warning {name} — {} vetted key(s), {warned} expired or about to: vendor \
+                "  warning {name} — {} vetted key(s), {warned} to replace: vendor \
                  the archive's current keyring and update its .fingerprints",
                 keys.len()
             );

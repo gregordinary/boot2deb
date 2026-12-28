@@ -190,10 +190,20 @@ impl KeyHorizon {
     ///
     /// A signing key is reported once it has lapsed, and from [`LAPSE_WARNING_DAYS`]
     /// before. The keyring does not say which of its keys an archive signs with, so
-    /// every signing key follows the same rule.
+    /// every signing key follows the same rule. A certificate that grants nothing, as a
+    /// revoked one does, is reported at any time: the manifest vouches for it, and the
+    /// verifier accepts nothing it signs.
     pub fn warning(&self, now: i64) -> Option<String> {
-        let Lapse::At(at) = self.lapse else {
-            return None;
+        let at = match self.lapse {
+            Lapse::At(at) => at,
+            Lapse::Never => return None,
+            Lapse::Unknown => {
+                return Some(
+                    "revoked, or bound by no signature the verifier accepts: no release it \
+                     signs is accepted"
+                        .into(),
+                )
+            }
         };
         if !self.signs {
             return None;
@@ -626,7 +636,8 @@ mod tests {
     }
 
     /// The warning starts [`LAPSE_WARNING_DAYS`] ahead, changes once the key has lapsed,
-    /// and never reports a key whose expiry nothing rests on.
+    /// and never reports a key whose expiry nothing rests on. A certificate that grants
+    /// nothing is reported at any time.
     #[test]
     fn a_signing_key_is_named_as_its_lapse_comes_near() {
         const DAY: i64 = 86_400;
@@ -650,7 +661,30 @@ mod tests {
 
         assert_eq!(held(Lapse::At(AT), false).warning(AT), None);
         assert_eq!(held(Lapse::Never, true).warning(i64::MAX), None);
-        assert_eq!(held(Lapse::Unknown, false).warning(AT), None);
+        // What a revoked certificate reads as: it grants nothing, so it signs nothing.
+        let revoked = held(Lapse::Unknown, false).warning(AT).unwrap();
+        assert!(revoked.starts_with("revoked"), "{revoked}");
+    }
+
+    /// Every keyring the repository ships vouches only for certificates that grant
+    /// something, so none of them starts out with the revocation warning.
+    #[test]
+    fn no_shipped_keyring_vouches_for_a_certificate_that_grants_nothing() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../blobs/keyrings");
+        let mut read = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "gpg") {
+                read += 1;
+                let dead: Vec<_> = horizon(&path)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|k| k.lapse == Lapse::Unknown)
+                    .collect();
+                assert!(dead.is_empty(), "{}: {dead:?}", path.display());
+            }
+        }
+        assert!(read >= 2, "read {read} keyrings");
     }
 
     /// The dates read off the shipped Debian keyring are the ones its certificates state,
