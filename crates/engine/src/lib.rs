@@ -251,4 +251,26 @@ pub(crate) mod test_support {
     pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
         repo_root().lock(RK1_MEDIA_ACCEL).unwrap()
     }
+
+    /// Make `dir` a git repository with one commit of everything in it, dated
+    /// `epoch`, and return that commit.
+    pub(crate) fn git_repo(dir: &std::path::Path, epoch: u64) -> String {
+        let date = format!("{epoch} +0000");
+        let git = |args: &[&str]| {
+            let out = crate::git::command(Some(dir))
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", &date)
+                .env("GIT_AUTHOR_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["rev-parse", "HEAD"])
+    }
 }

@@ -468,12 +468,15 @@ pub(crate) fn am_abort(repo: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Remove untracked files and directories, so a tree reset to a commit matches it
-/// exactly. [`reset_hard`] alone leaves untracked leftovers, which [`is_clean`]
-/// counts as dirty.
+/// Remove everything the checked-out commit does not contain: untracked files and
+/// directories, the ones an ignore rule covers, and nested repositories.
+///
+/// With [`reset_hard`], the tree is then the commit and nothing else. An ignored file
+/// matters as much as any other: a `.config` or an object file that a build left is
+/// ignored, and the next build reads it. [`is_clean`] does not see one.
 pub(crate) fn clean_untracked(repo: &Path) -> Result<(), EngineError> {
-    let ctx = format!("clean -fdq in {}", repo.display());
-    checked(Some(repo), &["clean", "-fdq"], &ctx).map(|_| ())
+    let ctx = format!("clean -ffdxq in {}", repo.display());
+    checked(Some(repo), &["clean", "-ffdxq"], &ctx).map(|_| ())
 }
 
 /// The committer timestamp (Unix seconds) of `commit` in `repo`, for a
@@ -935,5 +938,28 @@ c9acdc466e9aa96352f658b9276aa8a45b8e817d\trefs/tags/v7.1.1^{}\n";
                 .unwrap(),
             repo.canonicalize().unwrap()
         );
+    }
+
+    /// A cleaned tree is the committed one: files the repository ignores go too, and a
+    /// nested checkout with them. A build's objects are exactly the ignored files.
+    #[test]
+    fn clean_untracked_removes_ignored_files_and_nested_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::write(repo.join(".gitignore"), "*.o\n/out\n").unwrap();
+        std::fs::write(repo.join("a.c"), "int a;\n").unwrap();
+        crate::test_support::git_repo(repo, 1_600_000_000);
+        std::fs::write(repo.join("a.o"), "object").unwrap();
+        std::fs::write(repo.join("new.c"), "int b;\n").unwrap();
+        std::fs::create_dir_all(repo.join("out/nested")).unwrap();
+        crate::test_support::git_repo(&repo.join("out/nested"), 1_600_000_000);
+
+        clean_untracked(repo).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(repo)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".git", ".gitignore", "a.c"]);
     }
 }
