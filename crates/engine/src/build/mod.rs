@@ -642,8 +642,7 @@ fn fetch_commit_inner(
         // tag so the pinned commit is reachable as an ancestor, then check it out.
         // This is the cost of a from-URL build of a historical pin with no local
         // checkout; `--<pkg>-src <checkout>` takes the shallow path above instead.
-        // (Mirrors the gix patch-fetch, which also fetches full history for the same
-        // reason,.)
+        // The gix patch-fetch fetches full history for the same reason.
         let mut fetch = crate::git::command(None);
         bound_git_network(&mut fetch);
         // `--end-of-options` keeps the source/refspec positionals from being read as
@@ -1268,6 +1267,24 @@ pub(crate) fn reuse_or_refresh_tree(
     Ok(false)
 }
 
+/// Reset a reused git tree to the source it was stamped as: its `HEAD`, which contains
+/// the patch series, with every file a build added removed, ignored ones included.
+///
+/// For a stage whose build writes into its own source tree and whose patches are
+/// commits. A build after this one starts from the bytes a fresh fetch would give it, so
+/// a configuration or an object file of an earlier build cannot reach the output.
+pub(crate) fn restore_pristine_tree(
+    tree: &Path,
+    what: &str,
+    step: &Step,
+) -> Result<(), EngineError> {
+    step.log(format!(
+        "{what}: removing the previous build's files from the tree"
+    ));
+    git::reset_hard(tree, "HEAD")?;
+    git::clean_untracked(tree)
+}
+
 /// The lowercase-hex sha256 of a file's contents, for folding an in-repo input
 /// (a kconfig fragment) directly into an output signature — git does not
 /// pin these for us, so their bytes are hashed.
@@ -1365,19 +1382,20 @@ pub(crate) fn series_identity<'a>(
 }
 
 /// The ordered content fingerprint of a board's loose device-tree sources — for each
-/// resolved `device_dts` path, in order, `"<basename>=<sha256 of its bytes>"`.
+/// resolved `device_dts` path, in order, `"<dt_dir>/<basename>=<sha256 of its bytes>"`.
 ///
 /// Folded into the kernel's Tier-1 tree signature, because these files are copied into
 /// the tree. Editing the board `.dts` must restamp the tree, so the next build
 /// re-copies and recompiles rather than reusing a stale one.
 ///
-/// Only the basename is folded, since that is what is copied into the kernel's DT dir. Moving
-/// a source within the config root therefore changes nothing about the resulting tree.
+/// The basename and the kernel's DT directory are what decide where a source is copied.
+/// Moving a source within the config root therefore changes nothing about the resulting
+/// tree, and a change of `dt_dir` does.
 ///
 /// Best-effort like the patch-series fingerprint. An unreadable file folds a stable
 /// `<unreadable>` sentinel, so computing a signature never fails, and the copy then
 /// fails loudly at [`kernel::build_kernel`] time.
-pub fn device_dts_fingerprint(sources: &[PathBuf]) -> Vec<String> {
+pub fn device_dts_fingerprint(dt_dir: &str, sources: &[PathBuf]) -> Vec<String> {
     sources
         .iter()
         .map(|path| {
@@ -1385,17 +1403,19 @@ pub fn device_dts_fingerprint(sources: &[PathBuf]) -> Vec<String> {
             let digest = std::fs::read(path)
                 .map(|bytes| crate::blobs::sha256_hex(&bytes))
                 .unwrap_or_else(|_| "<unreadable>".to_string());
-            format!("{name}={digest}")
+            format!("{dt_dir}/{name}={digest}")
         })
         .collect()
 }
 
 /// Fold the applied patch series' identity into a Tier-1 tree signature: the ordered
-/// series names and pinned commit, then either the pinned marker or (co-dev) the
-/// live-series fingerprint. Shared by every compile stage's `clone_manifest`
-/// so the pinned-vs-co-dev discipline is one implementation. The pinned fold is byte-
-/// identical to folding `patches_dev = "0"` alone, so a pinned tree signature is
-/// unchanged by co-dev support — only co-dev builds gain the extra fingerprint.
+/// series names, the pinned commit and `version`, then either the pinned marker or
+/// (co-dev) the live-series fingerprint. Shared by every compile stage's
+/// `clone_manifest` so the pinned-vs-co-dev discipline is one implementation.
+///
+/// `version` is the one the series' per-entry ranges select against, the value
+/// [`PatchSource::version`] contains for the scope. One series at one commit applies
+/// different patches to two versions, so the two trees must not share a stamp.
 ///
 /// A build with no patch series (`pin` is `None`) folds a single `patches = "none"`
 /// scalar: it has no series, commit, or series to identify, and the distinct label
@@ -1404,6 +1424,7 @@ pub fn device_dts_fingerprint(sources: &[PathBuf]) -> Vec<String> {
 pub(crate) fn fold_patch_series(
     b: &mut crate::signature::SignatureBuilder,
     pin: Option<&boot2deb_core::lock::PatchesPin>,
+    version: &str,
     patches: SeriesIdentity,
 ) {
     let Some(pin) = pin else {
@@ -1412,6 +1433,7 @@ pub(crate) fn fold_patch_series(
     };
     b.fold_ordered("patches.series", &pin.series);
     b.fold_scalar("patches.commit", &pin.commit);
+    b.fold_scalar("patches.version", version);
     match patches {
         SeriesIdentity::Pinned => {
             b.fold_scalar("patches_dev", "0");
@@ -1421,6 +1443,28 @@ pub(crate) fn fold_patch_series(
             b.fold_ordered("patch_series", fingerprint);
         }
     }
+}
+
+/// The version the kernel-side series (`[patches]`) selects its patches against: the
+/// lock's kernel ref, or empty for a lock that compiles no kernel and so has no such
+/// series.
+pub(crate) fn kernel_series_version(lock: &Lock) -> &str {
+    lock.kernel.as_ref().map_or("", |k| k.reference.as_str())
+}
+
+/// The `Maintainer` of every `.deb` this build writes the control text of, and of the
+/// packages the kernel's own scripts write.
+pub(crate) const DEB_MAINTAINER: &str = "boot2deb <boot2deb@localhost>";
+
+/// `epoch`, in Unix seconds, as the UTC date and time a package version contains:
+/// `YYYYMMDDhhmmss`.
+///
+/// All digits and of a fixed width, so `dpkg` orders two of them by time.
+pub(crate) fn version_timestamp(epoch: u64) -> String {
+    boot2deb_core::datetime::format_compact(epoch)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect()
 }
 
 /// Copy `src` into `out_dir` (created if needed) under its own name, returning the
@@ -1532,7 +1576,7 @@ pub(crate) fn archive_deb(
     pkg_stage: &Path,
     deb_out: &Path,
     binds: &[PathBuf],
-    source_date_epoch: Option<u64>,
+    source_date_epoch: u64,
     context: &str,
     step: &Step,
 ) -> Result<(), EngineError> {
@@ -1546,10 +1590,10 @@ pub(crate) fn archive_deb(
         pkg_stage.to_string_lossy().into_owned(),
         deb_out.to_string_lossy().into_owned(),
     ];
-    let env: Vec<(String, String)> = source_date_epoch
-        .map(|epoch| ("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()))
-        .into_iter()
-        .collect();
+    let env = [(
+        "SOURCE_DATE_EPOCH".to_string(),
+        source_date_epoch.to_string(),
+    )];
     // Which root archived it, on the line before it happens: the whole point of the
     // move is that this is an input to the output, so a build log that does not name it
     // cannot answer what produced the `.deb` it just published. The compile stages log
@@ -2722,5 +2766,66 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".partial"))
             .collect();
         assert!(strays.is_empty(), "stage left a temp behind: {strays:?}");
+    }
+
+    /// A reused tree goes back to its last commit, which for a patched tree is the end of
+    /// its series: edits, new files and ignored objects are gone, and the patches are not.
+    #[test]
+    fn restore_pristine_tree_removes_everything_a_build_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path();
+        std::fs::write(tree.join(".gitignore"), "*.o\n").unwrap();
+        std::fs::write(tree.join("targets"), "one\ntwo\n").unwrap();
+        commit_all(tree);
+        std::fs::write(tree.join("patched.c"), "int p;\n").unwrap();
+        commit_all(tree);
+
+        std::fs::write(tree.join("targets"), "one\n").unwrap();
+        std::fs::write(tree.join("patched.o"), "object").unwrap();
+        std::fs::write(tree.join("stray"), "").unwrap();
+        let sink = |_e: Event| {};
+        restore_pristine_tree(tree, "mpp", &Step::start(&sink, "t")).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(tree.join("targets")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert!(tree.join("patched.c").exists());
+        assert!(!tree.join("patched.o").exists());
+        assert!(!tree.join("stray").exists());
+    }
+
+    /// One series at one commit applies different patches to two kernel versions, so the
+    /// version that selects them is part of every patched tree's signature.
+    #[test]
+    fn the_version_a_series_selects_against_is_part_of_the_signature() {
+        let pin = boot2deb_core::lock::PatchesPin {
+            series: vec!["s".into()],
+            source: "https://example.invalid/patches.git".into(),
+            reference: "main".into(),
+            commit: "p1".into(),
+        };
+        let sig = |pin: Option<&boot2deb_core::lock::PatchesPin>, version: &str| {
+            let mut b = crate::signature::SignatureBuilder::new("t", 1);
+            fold_patch_series(&mut b, pin, version, SeriesIdentity::Pinned);
+            b.manifest().signature()
+        };
+        assert_ne!(sig(Some(&pin), "v7.3"), sig(Some(&pin), "v7.4"));
+        // With no series, no version selects anything.
+        assert_eq!(sig(None, "v7.3"), sig(None, "v7.4"));
+    }
+
+    /// A board's own device tree is copied into the directory the build names, so one
+    /// source under two directories is two trees.
+    #[test]
+    fn a_device_tree_source_is_identified_by_directory_and_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dts = tmp.path().join("board.dts");
+        std::fs::write(&dts, "/dts-v1/;").unwrap();
+        let sources = [dts.clone()];
+        let base = device_dts_fingerprint("rockchip", &sources);
+        assert_ne!(base, device_dts_fingerprint("nvidia", &sources));
+        std::fs::write(&dts, "/dts-v1/; / {};").unwrap();
+        assert_ne!(base, device_dts_fingerprint("rockchip", &sources));
     }
 }

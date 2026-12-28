@@ -68,10 +68,10 @@ pub struct Record {
 ///
 /// Every `fold_*` writes length-prefixed, labeled records into the hash stream. So
 /// `["a","b"]`, `["ab"]`, and a scalar `"ab"` never produce the same stream.
-/// Construct with the node name and its stage-recipe version (: a node's own
-/// build logic is an input, so bump the version when the stage's logic changes to
-/// force a rebuild), fold the resolved inputs, then [`finish`](Self::finish) (hash
-/// only) or [`manifest`](Self::manifest) (hash + records).
+/// Construct with the node name and its stage-recipe version. A node's own build logic
+/// is an input, so the version is raised when that logic changes, which forces a
+/// rebuild. Fold the resolved inputs, then call [`finish`](Self::finish) (hash only) or
+/// [`manifest`](Self::manifest) (hash + records).
 pub struct SignatureBuilder {
     node: String,
     stage_version: u32,

@@ -216,6 +216,9 @@ config_sha256 = "7351350728ab06ffc3ac36673f41cbf833c599902ead0e69b4c031c0882b698
 A changed kernel therefore always has a new release name. It installs beside the old kernel
 instead of overwriting it.
 
+The version of the kernel's packages ends in the revision too, as in `7.4.0-2`. On the board,
+`uname -v` starts with it, as in `#2 SMP PREEMPT`.
+
 The digest covers the base defconfig, the config fragments and the board's device tree sources.
 If those files do not match the lock, `build` stops and says to run `update`.
 `boot2deb resolve <recipe>` prints the current digest.
@@ -243,6 +246,23 @@ The digest covers these settings:
 - The Trusted Firmware-A platform and submodules, if the build uses it
 
 `build` checks this digest too, and `resolve` prints it on the `u-boot config` line.
+
+### FFmpeg and kernel module versions
+
+The `ffmpeg-rk` package, the kernel modules and their firmware have no revision in the lock.
+boot2deb makes their versions from the pinned commits:
+
+| Package | Example version | Parts |
+| --- | --- | --- |
+| `ffmpeg-rk` | `9.1+20261112190408.20261221093015.g74e4393595cf.5d0c81aa` | The `ref`, the date of the FFmpeg commit, the date of the `patches` commit, the FFmpeg commit, a digest |
+| `<name>-modules-<release>`, `<name>-firmware` | `0~main+20260418071533.gd0b8883ce132.b3f1902c` | The `ref`, the date of the commit, the commit, a digest |
+
+A date is in UTC, as `YYYYMMDDhhmmss`. A newer commit under the same `ref` therefore gives a
+higher version, and apt installs it as an upgrade.
+
+The digest covers the package's sources, patches and build settings. If you change only a build
+setting, the version is different, but it can be lower than the old one. To install a lower
+version, use `sudo dpkg -i`, or `sudo apt install --allow-downgrades`.
 
 ## Package pins
 
@@ -499,7 +519,7 @@ Each file that the build wrote has an entry:
 [[outputs]]
 step = "kmod"
 role = "deb"
-file = "aic8800-modules-7.4.0-2-arm64_0~main+gd0b8883ce132_arm64.deb"
+file = "aic8800-modules-7.4.0-2-arm64_0~main+20260418071533.gd0b8883ce132.b3f1902c_arm64.deb"
 size = 183724
 sha256 = "e670438510daffc7fa257fa13a57b12bd89a6c1e43e49ae2946a09add7a0822b"
 per_image = false

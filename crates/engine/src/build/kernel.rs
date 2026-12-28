@@ -24,6 +24,7 @@ use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::kconfig;
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot};
+use crate::signature::{Signature, SignatureManifest};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::ResolvedCompiledKernel;
 use boot2deb_core::ResolvedBuild;
@@ -41,7 +42,7 @@ pub const NODE: &str = "kernel";
 /// Stage-recipe version for the kernel tree signature: bump when the
 /// clone/patch logic that shapes the reused tree changes, so an old stamp is
 /// treated as stale and the tree is rebuilt.
-const CLONE_STAGE_VERSION: u32 = 1;
+const CLONE_STAGE_VERSION: u32 = 2;
 
 /// `.deb` name prefixes `make bindeb-pkg` drops into the work dir (beside the
 /// tree). [`build_kernel`] sweeps these before each compile so [`collect`]'s
@@ -82,7 +83,7 @@ pub const BUILD_DEPS: &[&str] = &[
 /// compile or package logic changes the produced `.deb`s in a way the folded inputs do
 /// not already capture — a changed `make` invocation, a `.config` generated under
 /// different toolchain variables, a different archive compressor.
-const OUTPUT_STAGE_VERSION: u32 = 6;
+const OUTPUT_STAGE_VERSION: u32 = 7;
 
 /// Filesystem inputs for the kernel stage. The lock and resolved build contain the
 /// pins and axes, and these are the on-disk locations.
@@ -142,15 +143,23 @@ pub fn tree_dir(work_dir: &Path) -> PathBuf {
 /// turns into the timestamps a kernel build writes. The interactive kernel shell reads it
 /// here so a command re-run by hand stamps what the stage stamped.
 ///
-/// `None` when there is no such date to read. The lock pins no kernel commit, or the
-/// tree is absent from this `work_dir`, or the commit object is unreadable.
+/// `None` when there is no such date to read: the lock pins no kernel commit, or the
+/// tree is absent from this `work_dir`.
 ///
 /// The rootfs takes its epoch from the lock instead
 /// ([`RootfsPin::source_date_epoch`](boot2deb_core::lock::RootfsPin::source_date_epoch)),
 /// because a rootfs build often has no kernel tree to read.
-pub fn source_date_epoch(work_dir: &Path, lock: &Lock) -> Option<u64> {
-    let pin = lock.kernel.as_ref()?;
-    crate::git::commit_epoch(&tree_dir(work_dir), &pin.commit).ok()
+///
+/// # Errors
+///
+/// A tree that is there and whose locked commit cannot be read. A command run without
+/// the date would write the wall clock where the stage writes the commit's time.
+pub fn source_date_epoch(work_dir: &Path, lock: &Lock) -> Result<Option<u64>, EngineError> {
+    let tree = tree_dir(work_dir);
+    match &lock.kernel {
+        Some(pin) if tree.is_dir() => crate::git::commit_epoch(&tree, &pin.commit).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Run the kernel stage, emitting its [`Event`](crate::event::Event)s to `sink`.
@@ -180,26 +189,15 @@ pub fn build_kernel(
     let step = Step::start(sink, "kernel");
     let tree = tree_dir(opts.work_dir);
 
-    // The applied patch series' identity for the Tier-1/Tier-2 signatures:
-    // pinned by `patches.commit`, or — in co-dev (`--patches-path`) mode — the
-    // fingerprint of the live series, so an edited patch restamps the tree instead of
-    // restoring a stale one. Computed once; `series_fp` outlives `patches`.
-    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Kernel);
-    let patches = build::series_identity(opts.patches, &series_fp);
-
-    // The board's own device-tree sources are copied into the tree, so their content
-    // — like a co-dev patch's — shapes it: fold it into the Tier-1 signature so an
-    // edited `.dts` restamps rather than reuses.
-    let dts_fp = build::device_dts_fingerprint(opts.device_dts);
-
     // Tier-2 output cache: if the full output signature (tree inputs +
     // config + toolchain) is already stored, restore the `.deb`s and skip the
     // clone/patch/configure/compile entirely — the whole payoff of the store.
-    let out_man = output_manifest(build, kernel, lock, opts.fragments, env, patches, &dts_fp)?;
+    let keys = keys(build, kernel, lock, opts, env)?;
+    let out_sig = keys.output.signature();
     if let Some([image_deb, headers_deb]) = build::restore_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &out_sig,
         opts.out_dir,
         &["image_deb", "headers_deb"],
         &step,
@@ -216,10 +214,7 @@ pub fn build_kernel(
 
     // Tier-1 reuse of the cloned+patched tree: a lock bump (kernel commit
     // or patch pin) rebuilds it; configure()/compile() re-run regardless.
-    let man = clone_manifest(lock, patches, &dts_fp)?;
-    build::reuse_or_refresh_tree(&tree, &man, "kernel", &step, || {
-        clone_and_patch(build, lock, opts, &tree, &step)
-    })?;
+    prepare_tree(build, lock, opts, &tree, &keys.tree, &step)?;
     step.progress(30);
 
     // Everything from here compiles, so the cross root is stood up here rather than at
@@ -242,8 +237,9 @@ pub fn build_kernel(
     // Deterministic build timestamp from the locked base commit, not the tree's
     // README mtime (= clone time) or HEAD (a patch commit stamped now).
     let pin = build::kernel_pin(lock)?;
-    let epoch = crate::git::commit_epoch(&tree, &pin.commit).ok();
+    let epoch = crate::git::commit_epoch(&tree, &pin.commit)?;
     compile(build, env, &cr, &tree, epoch, pin.revision, &step)?;
+    mark_built(opts.work_dir, &out_sig)?;
 
     let artifacts = collect(opts, &step)?;
 
@@ -252,7 +248,7 @@ pub fn build_kernel(
     build::store_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &out_sig,
         &[
             ("image_deb", artifacts.image_deb.as_path()),
             ("headers_deb", artifacts.headers_deb.as_path()),
@@ -270,12 +266,15 @@ pub fn build_kernel(
 /// CRCs) and its generated headers, both of which only a completed kernel build produces.
 ///
 /// In a normal `--stage all` build the kernel stage has already compiled this tree, so
-/// this is a near-instant reuse. The Tier-1 signature is fresh **and**
-/// `Module.symvers` is present, and the tree is returned as-is. It rebuilds only when
-/// the tree is missing its modules metadata, which means clone+patch (on a stale or
-/// absent tree), configure, and a full `make bindeb-pkg`. That happens for
-/// `--stage kmod` run in isolation, or after a kernel Tier-2 cache hit restored the
-/// `.deb`s without materializing a tree.
+/// this is a near-instant reuse. The tree records the kernel output signature it was
+/// compiled for, and it is reused only when that is this build's. The source tree alone
+/// cannot tell. The configuration, the revision and the compiler are not part of it, and
+/// each of them changes what a module links against.
+///
+/// Any other tree is compiled here, which means clone+patch (on a stale or absent
+/// tree), configure, and a full `make bindeb-pkg`. That happens for `--stage kmod` run
+/// in isolation, and after `--stage dtb` reconfigured the tree. It also happens after a
+/// kernel Tier-2 cache hit, which restores the `.deb`s and no tree.
 ///
 /// Shares `build_kernel`'s clone/configure/compile helpers so "a tree suitable for
 /// external modules" has one definition. A distro-package kernel has no tree and is a
@@ -297,16 +296,9 @@ pub fn ensure_module_tree(
               so there is no kernel tree to build an external module against",
         })?;
     let tree = tree_dir(opts.work_dir);
-    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Kernel);
-    let patches = build::series_identity(opts.patches, &series_fp);
-    let dts_fp = build::device_dts_fingerprint(opts.device_dts);
-    let man = clone_manifest(lock, patches, &dts_fp)?;
-
-    // Reuse only when the tree is both current (Tier-1 signature) and contains the
-    // modules metadata `make M=` needs. A fresh tree without `Module.symvers` — a
-    // clone that was never compiled — must still build.
-    let modules_built = tree.join("Module.symvers").exists();
-    if crate::signature::is_fresh(&tree, &man) && modules_built {
+    let keys = keys(build, kernel, lock, opts, env)?;
+    let out_sig = keys.output.signature();
+    if is_built(opts.work_dir, &keys) {
         step.log(format!(
             "reusing built kernel tree at {} for the module build",
             tree.display()
@@ -316,13 +308,7 @@ pub fn ensure_module_tree(
 
     // Re-materialize the tree if the pins moved (or it is absent), then configure and
     // run the full build so `Module.symvers` and the generated headers exist.
-    if !crate::signature::is_fresh(&tree, &man) {
-        if tree.exists() {
-            std::fs::remove_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))?;
-        }
-        clone_and_patch(build, lock, opts, &tree, step)?;
-        crate::signature::write_manifest(&tree, &man)?;
-    }
+    prepare_tree(build, lock, opts, &tree, &keys.tree, step)?;
     let (root, binds) = compile_root(opts, step)?;
     let cr = CompileRoot {
         root: &root,
@@ -330,9 +316,93 @@ pub fn ensure_module_tree(
     };
     configure(build, kernel, opts, env, &cr, &tree, step)?;
     let pin = build::kernel_pin(lock)?;
-    let epoch = crate::git::commit_epoch(&tree, &pin.commit).ok();
+    let epoch = crate::git::commit_epoch(&tree, &pin.commit)?;
     compile(build, env, &cr, &tree, epoch, pin.revision, step)?;
+    mark_built(opts.work_dir, &out_sig)?;
     Ok(tree)
+}
+
+/// The two signatures of one kernel build, computed together from the stage's options.
+pub(crate) struct Keys {
+    /// The Tier-1 manifest of the cloned and patched tree ([`clone_manifest`]).
+    pub(crate) tree: SignatureManifest,
+    /// The Tier-2 manifest of the kernel's packages ([`output_manifest`]).
+    pub(crate) output: SignatureManifest,
+}
+
+/// Compute the [`Keys`] a build with `opts` stores its kernel under.
+///
+/// The kernel stage, the module tree check and the kmod stage all call this, so what
+/// the tree records, what the store is asked for and what a module is keyed on are one
+/// value.
+pub(crate) fn keys(
+    build: &ResolvedBuild,
+    kernel: &ResolvedCompiledKernel,
+    lock: &Lock,
+    opts: &KernelOptions,
+    env: &BuildEnv,
+) -> Result<Keys, EngineError> {
+    // The applied series is identified by `patches.commit`, or in co-dev
+    // (`--patches-path`) mode by the fingerprint of the live series.
+    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Kernel);
+    let patches = build::series_identity(opts.patches, &series_fp);
+    let dts_fp = build::device_dts_fingerprint(&build.dt_dir, opts.device_dts);
+    Ok(Keys {
+        tree: clone_manifest(lock, patches, &dts_fp)?,
+        output: output_manifest(build, kernel, lock, opts.fragments, env, patches, &dts_fp)?,
+    })
+}
+
+/// Leave the cloned and patched source for `man` at `tree`, reusing the one there when
+/// it is stamped with that signature.
+fn prepare_tree(
+    build: &ResolvedBuild,
+    lock: &Lock,
+    opts: &KernelOptions,
+    tree: &Path,
+    man: &SignatureManifest,
+    step: &Step,
+) -> Result<(), EngineError> {
+    build::reuse_or_refresh_tree(tree, man, "kernel", step, || {
+        mark_unbuilt(opts.work_dir)?;
+        clone_and_patch(build, lock, opts, tree, step)
+    })?;
+    Ok(())
+}
+
+/// The record of which kernel the tree at [`tree_dir`] was last compiled as:
+/// `<work>/linux.built`, containing the output signature.
+///
+/// Beside the tree rather than in it, so `make mrproper` and a `git status` of the tree
+/// do not meet it.
+fn built_stamp(work_dir: &Path) -> PathBuf {
+    work_dir.join("linux.built")
+}
+
+/// Remove the [`built_stamp`]. Every step that replaces or reconfigures the tree does
+/// this first, so an interrupted build leaves a tree that no module is linked against.
+fn mark_unbuilt(work_dir: &Path) -> Result<(), EngineError> {
+    let stamp = built_stamp(work_dir);
+    match std::fs::remove_file(&stamp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(EngineError::io(&stamp, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Record that the tree's compile for `output` completed.
+fn mark_built(work_dir: &Path, output: &Signature) -> Result<(), EngineError> {
+    crate::publish::write(&built_stamp(work_dir), output.as_str().as_bytes())
+}
+
+/// Whether the tree under `work_dir` is the completed build of `keys`: its source is
+/// the stamped one, its last compile was for this output signature, and the symbol
+/// versions `make M=` reads are there.
+fn is_built(work_dir: &Path, keys: &Keys) -> bool {
+    let tree = tree_dir(work_dir);
+    crate::signature::is_fresh(&tree, &keys.tree)
+        && tree.join("Module.symvers").exists()
+        && std::fs::read_to_string(built_stamp(work_dir))
+            .is_ok_and(|recorded| recorded == keys.output.signature().as_str())
 }
 
 /// Rebuild only the board DTB (`make <dt_dir>/<board>.dtb`) in the already-patched
@@ -364,19 +434,8 @@ pub fn build_dtb(
     let step = Step::start(sink, "dtb");
     let tree = tree_dir(opts.work_dir);
 
-    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Kernel);
-    let patches = build::series_identity(opts.patches, &series_fp);
-    let dts_fp = build::device_dts_fingerprint(opts.device_dts);
-    let man = clone_manifest(lock, patches, &dts_fp)?;
-    if crate::signature::is_fresh(&tree, &man) {
-        step.log(format!("reusing kernel tree at {}", tree.display()));
-    } else {
-        if tree.exists() {
-            std::fs::remove_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))?;
-        }
-        clone_and_patch(build, lock, opts, &tree, &step)?;
-        crate::signature::write_manifest(&tree, &man)?;
-    }
+    let keys = keys(build, kernel, lock, opts, env)?;
+    prepare_tree(build, lock, opts, &tree, &keys.tree, &step)?;
     step.progress(40);
 
     let (root, binds) = compile_root(opts, &step)?;
@@ -398,8 +457,8 @@ pub fn build_dtb(
         build.kernel_dtb.clone(),
     ];
     let pin = build::kernel_pin(lock)?;
-    let epoch = crate::git::commit_epoch(&tree, &pin.commit).ok();
-    let mut vars = kbuild_env(build, epoch, pin.revision, &[&tree]);
+    let epoch = crate::git::commit_epoch(&tree, &pin.commit)?;
+    let mut vars = kbuild_env(build, Some(epoch), pin.revision, &[&tree]);
     vars.extend(cross_env(env));
     build::run_in_root(&cr, &tree, &argv, &vars, "make <board>.dtb", &step)?;
 
@@ -427,7 +486,7 @@ pub fn build_dtb(
 /// - The base defconfig
 /// - The kernel arch
 /// - The `KBUILD_IMAGE` path
-/// - The `LOCALVERSION` suffix
+/// - The `LOCALVERSION` suffix, which contains the lock's revision
 /// - Whether the build is cross
 /// - The host toolchain identity
 ///
@@ -435,6 +494,8 @@ pub fn build_dtb(
 /// the artifact store restores the `.deb`s instead of rebuilding, so the key must
 /// cover everything that can change them. `SOURCE_DATE_EPOCH` derives from the
 /// kernel commit, already folded via the tree dependency.
+///
+/// It is also what an out-of-tree module's key folds, and what the built tree records.
 ///
 /// Public so `why-rebuild` ([`crate::plan`]) asks the artifact store the same
 /// question this stage does, rather than reimplementing the key it is asking under.
@@ -446,8 +507,24 @@ pub fn output_manifest(
     env: &BuildEnv,
     patches: SeriesIdentity,
     device_dts: &[String],
-) -> Result<crate::signature::SignatureManifest, EngineError> {
+) -> Result<SignatureManifest, EngineError> {
     let tree_sig = clone_manifest(lock, patches, device_dts)?.signature();
+    // Destructured in full, so a field added to the kernel definition is a compile error
+    // here until its part in the key is decided.
+    let ResolvedCompiledKernel {
+        base_defconfig,
+        // The lock pins the source and the series, and the tree signature folds those.
+        id: _,
+        flavor: _,
+        source: _,
+        track: _,
+        patch_series: _,
+        patches_url: _,
+        patches_ref: _,
+        libre: _,
+        // `fragments` is these names resolved to files, folded by content.
+        config_fragments: _,
+    } = kernel;
     let mut frag_fps = Vec::with_capacity(fragments.len());
     for frag in fragments {
         let name = frag.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -456,7 +533,7 @@ pub fn output_manifest(
     let mut b = crate::signature::SignatureBuilder::new("kernel:out", OUTPUT_STAGE_VERSION);
     b.fold_dep(&tree_sig)
         .fold_ordered("fragments", &frag_fps)
-        .fold_scalar("base_defconfig", &kernel.base_defconfig)
+        .fold_scalar("base_defconfig", base_defconfig)
         .fold_scalar("kernel_arch", &build.kernel_arch)
         .fold_scalar("kbuild_image", &build.kbuild_image)
         .fold_scalar(
@@ -495,12 +572,12 @@ pub fn clone_manifest(
     lock: &Lock,
     patches: SeriesIdentity,
     device_dts: &[String],
-) -> Result<crate::signature::SignatureManifest, EngineError> {
+) -> Result<SignatureManifest, EngineError> {
     let pin = build::kernel_pin(lock)?;
     let mut b = crate::signature::SignatureBuilder::new("kernel", CLONE_STAGE_VERSION);
     b.fold_scalar("kernel.commit", &pin.commit);
     b.fold_scalar("kernel.reference", &pin.reference);
-    build::fold_patch_series(&mut b, lock.patches.as_ref(), patches);
+    build::fold_patch_series(&mut b, lock.patches.as_ref(), &pin.reference, patches);
     if !device_dts.is_empty() {
         b.fold_ordered("device_dts", device_dts);
     }
@@ -598,9 +675,8 @@ fn install_device_dts(
             });
         }
         std::fs::copy(src, &dest).map_err(|s| EngineError::io(src, s))?;
-        if name.ends_with(".dts") {
-            let dtb = name.replace(".dts", ".dtb");
-            register_dtb(&dt_dir, &dtb)?;
+        if let Some(board) = name.strip_suffix(".dts") {
+            register_dtb(&dt_dir, &format!("{board}.dtb"))?;
         }
     }
     step.log(format!(
@@ -690,6 +766,8 @@ fn compile_root(
 
 /// Generate the fragment-merged `.config` (identical to the parity check's)
 /// and copy it into the tree as `.config`.
+///
+/// The tree stops being a completed build here, so its [`built_stamp`] goes first.
 fn configure(
     build: &ResolvedBuild,
     kernel: &ResolvedCompiledKernel,
@@ -699,6 +777,7 @@ fn configure(
     tree: &Path,
     step: &Step,
 ) -> Result<(), EngineError> {
+    mark_unbuilt(opts.work_dir)?;
     mrproper_if_dirty(build, env, cr, tree, step)?;
     let inputs = kconfig::ConfigInputs {
         tree,
@@ -795,7 +874,7 @@ fn compile(
     env: &BuildEnv,
     cr: &CompileRoot,
     tree: &Path,
-    source_date_epoch: Option<u64>,
+    source_date_epoch: u64,
     revision: u32,
     step: &Step,
 ) -> Result<(), EngineError> {
@@ -827,11 +906,10 @@ fn compile(
     // native build reads exactly the same database and hits the same unmet
     // `python3:native`. Gating on `cross_compile` would leave an arm64 host building an
     // arm64 board failing a check about packages its compile never opens.
-    if source_date_epoch.is_some() {
-        write_changelog_hook(tree.parent().expect("the kernel tree sits in its work dir"))?;
-    }
-    argv.push(format!("DPKG_FLAGS={}", dpkg_flags(source_date_epoch)));
-    let mut vars = kbuild_env(build, source_date_epoch, revision, &[tree]);
+    write_changelog_hook(tree.parent().expect("the kernel tree sits in its work dir"))?;
+    argv.push(format!("DPKG_FLAGS={}", dpkg_flags()));
+    let mut vars = kbuild_env(build, Some(source_date_epoch), revision, &[tree]);
+    vars.push(package_version_var(tree, revision)?);
     vars.extend(cross_env(env));
     build::run_in_root(cr, tree, &argv, &vars, "make bindeb-pkg", step)
 }
@@ -856,19 +934,16 @@ fn write_changelog_hook(dir: &Path) -> Result<(), EngineError> {
 
 /// The `DPKG_FLAGS` `make bindeb-pkg` hands `dpkg-buildpackage`.
 ///
-/// `-d` skips the build-dependency check (see [`compile`]). With an epoch, the init hook
-/// runs [`CHANGELOG_DATE_HOOK`], after the changelog is generated and before any
-/// package installs it.
+/// `-d` skips the build-dependency check (see [`compile`]). The init hook runs
+/// [`CHANGELOG_DATE_HOOK`], after the changelog is generated and before any package
+/// installs it.
 ///
 /// Every flag is one word. The kernel's makefile expands `DPKG_FLAGS` unquoted into a
 /// shell command, so a space would split a flag in two. The hook is therefore an
 /// executable run by its own path, relative to the tree `dpkg-buildpackage` runs in, and
 /// no host path passes through that word splitting.
-fn dpkg_flags(source_date_epoch: Option<u64>) -> String {
-    match source_date_epoch {
-        Some(_) => format!("-d --hook-init=../{CHANGELOG_DATE_HOOK_NAME}"),
-        None => "-d".to_string(),
-    }
+fn dpkg_flags() -> String {
+    format!("-d --hook-init=../{CHANGELOG_DATE_HOOK_NAME}")
 }
 
 /// Locate and stage the produced kernel `.deb`s from beside the tree.
@@ -901,6 +976,72 @@ fn localversion(build: &ResolvedBuild, revision: u32) -> String {
     format!("-{revision}-{}", build.arch)
 }
 
+/// The Debian version of every package the kernel in `tree` builds,
+/// `<version>-<revision>` (`7.4.0-2`).
+///
+/// The version is the source's own, from the head of its `Makefile`, so a Linux-libre
+/// tree gives `7.4.0-gnu`. A release candidate's `-rc1` is written `~rc1`, which sorts
+/// before the release. The revision is the lock's
+/// [`KernelPin::revision`](boot2deb_core::lock::KernelPin::revision).
+///
+/// # Errors
+///
+/// [`EngineError::Io`] for an unreadable `Makefile`, and
+/// [`EngineError::ArtifactMissing`] for one that states no `VERSION`.
+pub fn deb_version(tree: &Path, revision: u32) -> Result<String, EngineError> {
+    let makefile = tree.join("Makefile");
+    let text = std::fs::read_to_string(&makefile).map_err(|s| EngineError::io(&makefile, s))?;
+    let version = makefile_version(&text).ok_or_else(|| EngineError::ArtifactMissing {
+        what: "the kernel version (`VERSION =`)".into(),
+        location: makefile.display().to_string(),
+    })?;
+    // The separator before `rcN` alone: a `-gnu` or another suffix keeps its hyphen, as
+    // the kernel's own packaging script leaves it.
+    let version = match version.find("-rc") {
+        Some(at) if version[at + 3..].starts_with(|c: char| c.is_ascii_digit()) => {
+            format!("{}~{}", &version[..at], &version[at + 1..])
+        }
+        _ => version,
+    };
+    Ok(format!("{version}-{revision}"))
+}
+
+/// `KERNELVERSION` as a kernel `Makefile` composes it from the four assignments at its
+/// head, or `None` where it assigns no `VERSION`.
+fn makefile_version(makefile: &str) -> Option<String> {
+    let field = |name: &str| {
+        makefile.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim_end() == name).then(|| value.trim())
+        })
+    };
+    let mut version = field("VERSION").filter(|v| !v.is_empty())?.to_string();
+    for part in ["PATCHLEVEL", "SUBLEVEL"] {
+        match field(part) {
+            Some(value) if !value.is_empty() => {
+                version.push('.');
+                version.push_str(value);
+            }
+            _ => break,
+        }
+    }
+    version.push_str(field("EXTRAVERSION").unwrap_or_default());
+    Some(version)
+}
+
+/// The variable that gives the kernel's packages their [`deb_version`].
+///
+/// Without it `mkdebian` numbers them from the tree's `.version` file, a count of the
+/// builds in that tree which starts at 1. `debian/rules` then takes the revision back out
+/// of this version and passes it to the compile as `KBUILD_BUILD_VERSION`, overriding the
+/// environment's. So this one variable decides the `#N` of `uname -v` too.
+pub(crate) fn package_version_var(
+    tree: &Path,
+    revision: u32,
+) -> Result<(String, String), EngineError> {
+    Ok(("KDEB_PKGVERSION".to_string(), deb_version(tree, revision)?))
+}
+
 /// The reproducibility + packaging env passed to `make bindeb-pkg`. Pure so the
 /// mapping is testable. `CROSS_COMPILE` is added separately (it is a host/target
 /// fact, not a kbuild constant). Exposed so the out-of-tree module node builds its
@@ -914,14 +1055,19 @@ fn localversion(build: &ResolvedBuild, revision: u32) -> String {
 /// Nothing they execute differs.
 ///
 /// `revision` is the lock's [`KernelPin::revision`](boot2deb_core::lock::KernelPin::revision).
-/// As `KBUILD_BUILD_VERSION` it is the `#N` of `uname -v` and the Debian revision the
-/// packages are versioned with (`<version>-<N>`), matching the `N` of the release.
+/// As `KBUILD_BUILD_VERSION` it is the `#N` of `uname -v`, matching the `N` of the
+/// release. A packaging run takes that number from the packages' version instead, which
+/// [`deb_version`] ends in the same revision.
 pub fn kbuild_env(
     build: &ResolvedBuild,
     source_date_epoch: Option<u64>,
     revision: u32,
     trees: &[&Path],
 ) -> Vec<(String, String)> {
+    let (maintainer_name, maintainer_email) = build::DEB_MAINTAINER
+        .trim_end_matches('>')
+        .split_once(" <")
+        .expect("the maintainer constant is `name <address>`");
     let mut env = vec![
         ("ARCH".to_string(), build.kernel_arch.clone()),
         ("KDEB_CHANGELOG_DIST".to_string(), "stable".to_string()),
@@ -939,6 +1085,10 @@ pub fn kbuild_env(
         ),
         ("KBUILD_BUILD_USER".to_string(), "boot2deb".to_string()),
         ("KBUILD_BUILD_HOST".to_string(), "boot2deb".to_string()),
+        // The packages' `Maintainer`, which `mkdebian` otherwise composes from the two
+        // above.
+        ("DEBFULLNAME".to_string(), maintainer_name.to_string()),
+        ("DEBEMAIL".to_string(), maintainer_email.to_string()),
         ("KBUILD_BUILD_VERSION".to_string(), revision.to_string()),
     ];
     if let Some(epoch) = source_date_epoch {
@@ -1302,6 +1452,13 @@ mod tests {
         assert!(makefile.contains("dtb-$(CONFIG_ARCH_ROCKCHIP) += board.dtb"));
         assert!(!makefile.contains("board-common.dtb"));
 
+        // Only the suffix is rewritten, wherever else the name contains `.dts`.
+        let odd = src_dir.join("board.dts-v2.dts");
+        std::fs::write(&odd, "/* v2 */\n").unwrap();
+        install_device_dts(&build, &[odd], &tree, &step).unwrap();
+        let makefile = std::fs::read_to_string(dt_dir.join("Makefile")).unwrap();
+        assert!(makefile.contains("+= board.dts-v2.dtb\n"), "{makefile}");
+
         // An empty source list is the upstream-DTB case: nothing is touched.
         let untouched = std::fs::read_to_string(dt_dir.join("Makefile")).unwrap();
         install_device_dts(&build, &[], &tree, &step).unwrap();
@@ -1428,7 +1585,7 @@ mod tests {
         std::fs::write(tree.join("debian/changelog"), generated).unwrap();
         // `dpkg_flags` gives the hook's path in the tree, as the init hook runs it. The
         // makefile word-splits the flags, so the hook's flag must be one word.
-        let flags = dpkg_flags(Some(1_790_347_034));
+        let flags = dpkg_flags();
         let command = flags.strip_prefix("-d --hook-init=").unwrap();
         assert!(!command.contains(char::is_whitespace), "{flags}");
         let status = std::process::Command::new("sh")
@@ -1455,7 +1612,158 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success());
-        assert_eq!(dpkg_flags(None), "-d");
+    }
+
+    /// Write a tree whose `Makefile` starts with `head`, and return its package version
+    /// at `revision`.
+    fn version_of(head: &str, revision: u32) -> Result<String, EngineError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let makefile = format!(
+            "# SPDX-License-Identifier: GPL-2.0\n{head}NAME = Baby Opossum Posse\n\n\
+             KERNELVERSION = $(VERSION)$(if $(PATCHLEVEL),.$(PATCHLEVEL))\n"
+        );
+        std::fs::write(tmp.path().join("Makefile"), makefile).unwrap();
+        deb_version(tmp.path(), revision)
+    }
+
+    const V74: &str = "VERSION = 7\nPATCHLEVEL = 4\nSUBLEVEL = 0\nEXTRAVERSION =\n";
+
+    /// The packages' version contains the source's version and the lock's revision, and
+    /// `apt` upgrades from one revision to the next.
+    #[test]
+    fn deb_version_is_the_source_version_and_the_lock_revision() {
+        use boot2deb_core::debdep::compare_versions;
+        assert_eq!(version_of(V74, 1).unwrap(), "7.4.0-1");
+        assert_eq!(version_of(V74, 2).unwrap(), "7.4.0-2");
+        assert_eq!(
+            compare_versions("7.4.0-2", "7.4.0-10"),
+            std::cmp::Ordering::Less
+        );
+
+        let with = |extra: &str| V74.replace("EXTRAVERSION =", &format!("EXTRAVERSION = {extra}"));
+        // A release candidate sorts before its release.
+        let rc = version_of(&with("-rc3"), 1).unwrap();
+        assert_eq!(rc, "7.4.0~rc3-1");
+        assert_eq!(compare_versions(&rc, "7.4.0-1"), std::cmp::Ordering::Less);
+        // Linux-libre's suffix is part of the version.
+        assert_eq!(version_of(&with("-gnu"), 4).unwrap(), "7.4.0-gnu-4");
+
+        // A Makefile that states no version is an error, not a version without one.
+        assert!(matches!(
+            version_of("PATCHLEVEL = 4\n", 1),
+            Err(EngineError::ArtifactMissing { .. })
+        ));
+    }
+
+    /// `debian/rules` takes the text after the last `-` of the package version and hands
+    /// it to the compile as `KBUILD_BUILD_VERSION`, the `#N` of `uname -v`. For every
+    /// form of the version that text is the lock's revision.
+    #[test]
+    fn the_revision_debian_rules_extracts_is_the_locks() {
+        for extra in ["", "-rc3", "-gnu"] {
+            let head = V74.replace("EXTRAVERSION =", &format!("EXTRAVERSION = {extra}"));
+            let version = version_of(&head, 12).unwrap();
+            assert_eq!(version.rsplit_once('-').unwrap().1, "12", "{version}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Makefile"), V74).unwrap();
+        assert_eq!(
+            package_version_var(tmp.path(), 12).unwrap(),
+            ("KDEB_PKGVERSION".to_string(), "7.4.0-12".to_string())
+        );
+    }
+
+    /// The kernel's packages have the maintainer every other package of a build has.
+    #[test]
+    fn the_kernel_debs_have_the_shared_maintainer() {
+        let env = kbuild_env(&rk1_build(), None, 1, &[]);
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).unwrap().1.as_str();
+        assert_eq!(
+            format!("{} <{}>", get("DEBFULLNAME"), get("DEBEMAIL")),
+            build::DEB_MAINTAINER
+        );
+    }
+
+    /// An absent tree has no date to read. A tree whose locked commit cannot be read is
+    /// an error, since the caller would otherwise build with the wall clock.
+    #[test]
+    fn an_unreadable_commit_date_is_an_error_and_an_absent_tree_is_not() {
+        let work = tempfile::tempdir().unwrap();
+        let mut lock = lock_with("kc1", "pc1");
+        assert_eq!(source_date_epoch(work.path(), &lock).unwrap(), None);
+
+        let tree = tree_dir(work.path());
+        std::fs::create_dir_all(&tree).unwrap();
+        let commit = crate::test_support::git_repo(&tree, 1_700_000_000);
+        assert!(source_date_epoch(work.path(), &lock).is_err());
+
+        lock.kernel.as_mut().unwrap().commit = commit;
+        assert_eq!(
+            source_date_epoch(work.path(), &lock).unwrap(),
+            Some(1_700_000_000)
+        );
+    }
+
+    /// A module is linked only against a tree whose last completed compile was for the
+    /// signature being built. Another revision, another fragment, or a compile that did
+    /// not finish leaves a tree that is not that.
+    #[test]
+    fn a_tree_serves_modules_only_as_the_completed_build_of_its_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let fragment = tmp.path().join("fragment");
+        std::fs::write(&fragment, "CONFIG_A=y\n").unwrap();
+        let fragments = vec![fragment.clone()];
+        let build = rk1_build();
+        let kernel = build.image.as_ref().unwrap().kernel.compiled().unwrap();
+        let opts = KernelOptions {
+            source: "",
+            patches: None,
+            fragments: &fragments,
+            device_dts: &[],
+            work_dir: &work,
+            cross: &UnusedSandbox,
+            out_dir: &work,
+            store: None,
+        };
+        let env = BuildEnv {
+            cross_compile: None,
+            jobs: None,
+            toolchain_id: "gcc-1".into(),
+            sandbox_id: String::new(),
+            packaging_id: String::new(),
+        };
+        let keys_for = |revision: u32| {
+            let mut lock = lock_with("kc1", "pc1");
+            lock.kernel.as_mut().unwrap().revision = revision;
+            keys(&build, kernel, &lock, &opts, &env).unwrap()
+        };
+        let one = keys_for(1);
+
+        // Cloned and stamped, with a symbol table from some compile, but no completed
+        // build recorded.
+        let tree = tree_dir(&work);
+        std::fs::create_dir_all(&tree).unwrap();
+        crate::signature::write_manifest(&tree, &one.tree).unwrap();
+        std::fs::write(tree.join("Module.symvers"), "").unwrap();
+        assert!(!is_built(&work, &one));
+
+        mark_built(&work, &one.output.signature()).unwrap();
+        assert!(is_built(&work, &one));
+        // The source tree is the same for a new revision; the build is not.
+        let two = keys_for(2);
+        assert_eq!(one.tree.signature(), two.tree.signature());
+        assert!(!is_built(&work, &two));
+        // An edited fragment changes the `.config` the tree would be compiled with.
+        std::fs::write(&fragment, "CONFIG_A=n\n").unwrap();
+        assert!(!is_built(&work, &keys_for(1)));
+        std::fs::write(&fragment, "CONFIG_A=y\n").unwrap();
+        assert!(is_built(&work, &keys_for(1)));
+
+        // What starts a compile withdraws the record, and doing so twice is harmless.
+        mark_unbuilt(&work).unwrap();
+        mark_unbuilt(&work).unwrap();
+        assert!(!is_built(&work, &one));
     }
 
     #[test]

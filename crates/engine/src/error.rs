@@ -571,6 +571,22 @@ pub enum EngineError {
         dest: String,
     },
 
+    /// A file a kmod's firmware directory lists is a symbolic link to a file outside the
+    /// driver's own tree, or to none.
+    ///
+    /// The firmware package ships what the pinned commit contains. A link out of the
+    /// tree would ship a file of the build host instead.
+    #[error(
+        "firmware file '{path}' of kmod '{kmod}' is a symbolic link that does not lead to a \
+         file in the driver's own tree"
+    )]
+    FirmwareLinkLeavesTree {
+        /// The kmod whose firmware it is.
+        kmod: String,
+        /// The link.
+        path: String,
+    },
+
     /// The in-tree device-tree directory's `Makefile` has no `dtb-$(CONFIG_…) += …`
     /// rule to model the board's DTB entry on. The engine therefore cannot teach
     /// kbuild to build the copied `.dts`, and a `.dts` compiled by nothing yields no

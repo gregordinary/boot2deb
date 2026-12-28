@@ -38,7 +38,7 @@ pub const NODE: &str = "uboot";
 
 /// Stage-recipe version for the u-boot tree signature: bump when the
 /// clone/patch logic that shapes the reused tree changes.
-const CLONE_STAGE_VERSION: u32 = 1;
+const CLONE_STAGE_VERSION: u32 = 2;
 
 /// The u-boot source tree the [`build_uboot`] stage clones and reuses under `work_dir`
 /// (`<work_dir>/u-boot`). Exposed for the same reason
@@ -84,7 +84,7 @@ pub const UBOOT_BUILD_DEPS: &[&str] = &[
 /// folded inputs do not already capture. That covers a defconfig generated with
 /// different `make` variables, a change to which artifacts the stage emits, and a
 /// different archive compressor.
-const OUTPUT_STAGE_VERSION: u32 = 8;
+const OUTPUT_STAGE_VERSION: u32 = 9;
 
 /// Where the u-boot stage reads the lock's rkbin blobs from. Either way each file is
 /// verified against its sha256 pin and the verified bytes are what `make` reads.
@@ -389,7 +389,7 @@ pub fn build_uboot(
 
     // Deterministic build timestamp from the locked commit, so `u-boot.itb` does
     // not embed wall-clock time.
-    let epoch = crate::git::commit_epoch(&tree, &uboot.commit).ok();
+    let epoch = crate::git::commit_epoch(&tree, &uboot.commit)?;
     compile(env, &cr, &tree, &blobs, epoch, &step)?;
 
     let (idbloader, uboot_itb) = collect(opts, &tree, &step)?;
@@ -515,7 +515,8 @@ pub fn output_manifest(
 
 /// The Tier-1 signature manifest of the cloned and patched u-boot tree. It folds the
 /// pinned inputs that determine its content: the u-boot commit and the patch series
-/// (`build::fold_patch_series`). The source URL is excluded, since the commit
+/// (`build::fold_patch_series`). The u-boot ref is one of them, because it selects
+/// patches from the series. The source URL is excluded, since the commit
 /// content-addresses the tree.
 ///
 /// The [`SeriesIdentity`] fold covers the pinned patch commit and, in co-dev mode, the
@@ -536,7 +537,7 @@ pub fn clone_manifest(
     // independent axis from the kernel's `[patches]`. Folding the wrong pin here would
     // make every u-boot series on one u-boot commit share a signature — the display,
     // util, and loader builds would collide in the artifact cache.
-    build::fold_patch_series(&mut b, lock.uboot_patches.as_ref(), patches);
+    build::fold_patch_series(&mut b, lock.uboot_patches.as_ref(), &pin.reference, patches);
     Ok(b.manifest())
 }
 
@@ -629,7 +630,7 @@ fn compile(
     cr: &CompileRoot,
     tree: &Path,
     blobs: &BlobPaths,
-    source_date_epoch: Option<u64>,
+    source_date_epoch: u64,
     step: &Step,
 ) -> Result<(), EngineError> {
     let mut argv = vec![
@@ -640,9 +641,10 @@ fn compile(
     ];
     blob_vars(&mut argv, blobs);
     let mut vars = cross(env);
-    if let Some(epoch) = source_date_epoch {
-        vars.push(("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()));
-    }
+    vars.push((
+        "SOURCE_DATE_EPOCH".to_string(),
+        source_date_epoch.to_string(),
+    ));
     build::run_in_root(cr, tree, &argv, &vars, "make u-boot", step)
 }
 
@@ -940,7 +942,7 @@ fn package_deb(
     boot: &ResolvedRkbinBoot,
     lock: &Lock,
     opts: &UbootOptions,
-    source_date_epoch: Option<u64>,
+    source_date_epoch: u64,
     payloads: Payloads,
     bl31: &DebBl31,
     step: &Step,
@@ -1160,13 +1162,14 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
 /// The `DEBIAN/control` stanza. Pure, so it is testable. No `Depends:` — the
 /// package ships only data files — and no maintainer script.
 fn control_text(pkg: &str, version: &str, arch: &str, description: &str, soc: &str) -> String {
+    let maintainer = build::DEB_MAINTAINER;
     format!(
         "Package: {pkg}\n\
          Version: {version}\n\
          Section: admin\n\
          Priority: optional\n\
          Architecture: {arch}\n\
-         Maintainer: boot2deb <build@boot2deb>\n\
+         Maintainer: {maintainer}\n\
          Description: U-Boot bootloader payloads for {description}\n\
         \x20Stages the SPL (idbloader.img) and U-Boot FIT (u-boot.itb) for the\n\
         \x20{soc} under /usr/lib/u-boot, with the raw offsets recorded in\n\
@@ -1834,7 +1837,7 @@ mod tests {
                 boot,
                 &lock_with("uc1", "pc1"),
                 &opts,
-                Some(1_600_000_000),
+                1_600_000_000,
                 Payloads {
                     idbloader: &idb,
                     uboot_itb: &itb,

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 /// Stage-recipe version for a userspace tree signature: bump when the
 /// fetch/build logic that shapes a reused tree changes.
-const FETCH_STAGE_VERSION: u32 = 1;
+const FETCH_STAGE_VERSION: u32 = 2;
 
 /// Where this stage's package trees and its produced `.deb`s live under `work_dir`
 /// (`<work_dir>/userspace`) — one directory per package inside it. Exposed for the same
@@ -39,7 +39,7 @@ pub fn stage_dir(work_dir: &Path) -> PathBuf {
 /// Stage-recipe version for a userspace **output** signature (Tier-2 artifact cache):
 /// bump when the build/package logic changes a package's `.deb`s in a way the
 /// folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 2;
+const OUTPUT_STAGE_VERSION: u32 = 3;
 
 /// Where the lookup probe appends, relative to the stage root — a bound host path, so
 /// the record outlives the cage that wrote it and is not itself in the overlay under
@@ -115,8 +115,8 @@ impl Package<'_> {
     /// `<name>_<version>_<arch>.deb`, so the trailing underscore is what keeps
     /// `librga2_` from also matching `librga2-foo_`.
     ///
-    /// Resume skips the package only when **every** prefix is already staged: a crash
-    /// between a multi-binary package's outputs must not look finished.
+    /// A package is complete only when **every** prefix is staged. A multi-binary
+    /// package with one output missing must not reach a later stage.
     fn deb_prefixes(&self) -> Vec<String> {
         self.tree.debs.iter().map(|d| format!("{d}_")).collect()
     }
@@ -158,8 +158,8 @@ pub struct UserspaceArtifacts {
 ///
 /// Reads only the [`Lock`] for the source pins. The `sandbox` supplies the userland
 /// for the build's suite + arch ([`RootlessSandbox`](crate::sandbox::RootlessSandbox)).
-/// This stage is agnostic to the backend. A package whose `.deb`s are already staged
-/// in the work dir is skipped (resume).
+/// This stage is agnostic to the backend. A package is restored from the artifact store
+/// when it has this build's output, and compiled otherwise.
 pub fn build_userspace(
     lock: &Lock,
     opts: &UserspaceOptions,
@@ -214,11 +214,9 @@ pub fn build_userspace(
         series_fp,
     };
 
-    // Tier-2 output cache: decide each package's hit/miss up front, so a
-    // fully-cached userspace stage skips the sandbox bootstrap entirely (the real
-    // payoff after a `clean --sandbox`). The per-package output signature folds the
-    // fetch pin + patch series (MPP) + build recipe + suite/arch (
-    // `package_output_manifest`).
+    // Tier-2 output cache: restore every package it has before anything is compiled, so
+    // a fully-cached userspace stage skips the sandbox bootstrap entirely (the real
+    // payoff after a `clean --sandbox`). `package_output_manifest` is the key.
     let store = opts
         .store
         .map(crate::artstore::ArtifactStore::open)
@@ -233,34 +231,36 @@ pub fn build_userspace(
     let out_sigs: Vec<String> = packages
         .iter()
         .map(|p| {
-            let pi = patch_ctx.inputs_for(p.tree);
+            let pi = patch_ctx.inputs_for(lock, p.tree);
             package_output_manifest(p, suite, arch, &env.sandbox_id, opts.trees, pi.as_ref())
                 .signature()
                 .as_str()
                 .to_string()
         })
         .collect();
-    let cached: Vec<bool> = packages
-        .iter()
-        .zip(&out_sigs)
-        .map(|(p, sig)| store.as_ref().is_some_and(|s| s.has(&node_name(p), sig)))
-        .collect();
-    let all_cached = store.is_some() && cached.iter().all(|&c| c);
-
     step.log(format!("sandbox: {}", sandbox.describe()));
+    std::fs::create_dir_all(&stage_root).map_err(|s| EngineError::io(&stage_root, s))?;
+    // What each package actually restores, and not what the store seems to contain:
+    // whether a compile is owed is decided once the bytes have verified.
+    let mut to_build = Vec::new();
+    for (pkg, sig) in packages.iter().zip(&out_sigs) {
+        if !restore_package(store.as_ref(), pkg, sig, &stage_root, &step)? {
+            to_build.push((pkg, sig));
+        }
+    }
+
     // The build root is acquired only where a compile happens. A fully-cached stage
     // restores every `.deb` from the artifact store and never enters the sandbox, so it
     // neither bootstraps the base nor stages an increment — which is also why the
     // layered shape costs a warm rebuild nothing.
-    let root = if all_cached {
+    if to_build.is_empty() {
         step.log("all userspace packages cached — skipping sandbox setup");
-        None
     } else {
         sandbox.ensure_ready(&step)?;
         step.progress(15);
         let deps = layer_packages(opts.trees);
         let deps: Vec<&str> = deps.iter().map(String::as_str).collect();
-        Some(sandbox.build_root(
+        let root = sandbox.build_root(
             &BuildRootSpec {
                 packages: &deps,
                 // The userspace packages build against the suite alone: they are the
@@ -270,47 +270,18 @@ pub fn build_userspace(
                 stage: "userspace",
             },
             &step,
-        )?)
-    };
-    step.progress(25);
-
-    // Build (or restore) each package, spreading coarse progress across 25..90.
-    let span = 65u8;
-    std::fs::create_dir_all(&stage_root).map_err(|s| EngineError::io(&stage_root, s))?;
-    for (i, pkg) in packages.iter().enumerate() {
-        let restored = if cached[i] {
-            let store = store.as_ref().expect("cached implies a store");
-            // The restore is written beside whatever is already in the shared stage
-            // dir, and `collect` copies *every* matching name — sweep the
-            // package's stale-version `.deb`s first so a leftover from a build
-            // at different pins cannot ride along with the restored set.
-            build::purge_stage_debs(&stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
-            store
-                .restore(&node_name(pkg), &out_sigs[i], &stage_root)?
-                .inspect(|_| {
-                    // Per package, not per step: this stage is the one that can restore
-                    // some of its `.deb`s and compile the rest, so it reports both.
-                    step.restored();
-                    step.log(format!("{}: restored from artifact cache", pkg.name()))
-                })
-                .is_some()
-        } else {
-            false
-        };
-        if !restored {
-            // `build_one` is reached only on a miss, a miss implies `!all_cached`, and
-            // that is exactly the branch that acquired the root — so a compile always
-            // has one and a fully-cached stage never stages one.
-            let root = root
-                .as_ref()
-                .expect("a cache miss implies the branch that acquires the build root");
-            build_one(pkg, &stage_root, env, root, &patch_ctx, &step)?;
+        )?;
+        step.progress(25);
+        // Coarse progress across 25..90.
+        let span = 65usize;
+        for (i, (pkg, sig)) in to_build.iter().enumerate() {
+            build_one(pkg, lock, &stage_root, env, &root, &patch_ctx, &step)?;
             step.compiled();
             if let Some(s) = store.as_ref() {
-                store_package(s, pkg, &node_name(pkg), &out_sigs[i], &stage_root, &step)?;
+                store_package(s, pkg, &node_name(pkg), sig, &stage_root, &step)?;
             }
+            step.progress((25 + span * (i + 1) / to_build.len()) as u8);
         }
-        step.progress(25 + span * (i as u8 + 1) / packages.len() as u8);
     }
 
     let artifacts = collect(&packages, &stage_root, opts.out_dir, &step)?;
@@ -319,14 +290,48 @@ pub fn build_userspace(
     Ok(artifacts)
 }
 
+/// Restore one package's `.deb`s from the artifact store into `stage_root`, returning
+/// whether they are all there. With no store nothing is restored.
+fn restore_package(
+    store: Option<&crate::artstore::ArtifactStore>,
+    pkg: &Package,
+    sig: &str,
+    stage_root: &Path,
+    step: &Step,
+) -> Result<bool, EngineError> {
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    // The restore is written beside whatever is already in the shared stage dir, and
+    // `collect` copies *every* matching name — sweep the package's own `.deb`s first so
+    // a leftover from a build at different pins cannot ride along with the restored set.
+    build::purge_stage_debs(stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
+    if store.restore(&node_name(pkg), sig, stage_root)?.is_none()
+        || !package_staged(stage_root, pkg)?
+    {
+        return Ok(false);
+    }
+    // Per package, not per step: this stage is the one that can restore some of its
+    // `.deb`s and compile the rest, so it reports both.
+    step.restored();
+    step.log(format!("{}: restored from artifact cache", pkg.name()));
+    Ok(true)
+}
+
 /// Fetch (if needed), apply the package's patch scope, and build one package in `root`,
 /// leaving its `.deb`s in `stage_root`.
 ///
 /// `root` is the stage's build root — the sandbox base plus the userspace build-deps —
 /// so `dpkg-buildpackage` sees exactly the packages this stage declared and nothing an
 /// earlier build left behind.
+///
+/// It always compiles. The artifact store is the one place a finished package is reused
+/// from, because its key covers the sandbox, the architecture and the packaging recipe.
+/// A `.deb` an earlier build left in `stage_root` says nothing about those, so it is
+/// removed before the build and a run without the store packages everything again.
 fn build_one(
     pkg: &Package,
+    lock: &Lock,
     stage_root: &Path,
     env: &BuildEnv,
     root: &BuildRoot,
@@ -334,19 +339,9 @@ fn build_one(
     step: &Step,
 ) -> Result<(), EngineError> {
     let tree = stage_root.join(pkg.name());
-    let man = package_signature(pkg, patches.inputs_for(pkg.tree).as_ref());
-    // Skip the whole build only when the fetched+patched tree still matches the
-    // locked commit *and* patch series and **all** of the package's `.deb`s are
-    // staged: a crash between compile and staging re-runs the
-    // package rather than skipping to a later stage that misses a `.deb`.
-    if crate::signature::is_fresh(&tree, &man) && package_staged(stage_root, pkg)? {
-        step.log(format!("{}: already built, skipping", pkg.name()));
-        return Ok(());
-    }
-    build::reuse_or_refresh_tree(&tree, &man, pkg.name(), step, || {
-        // Purge stale-version `.deb`s so `collect` cannot ship an old one and
-        // `package_staged` cannot be fooled by it.
-        build::purge_stage_debs(stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
+    build::purge_stage_debs(stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
+    let man = package_signature(pkg, patches.inputs_for(lock, pkg.tree).as_ref());
+    let reused = build::reuse_or_refresh_tree(&tree, &man, pkg.name(), step, || {
         build::fetch_commit(
             pkg.source,
             &pkg.pin.reference,
@@ -368,6 +363,11 @@ fn build_one(
         }
         Ok(())
     })?;
+    if reused {
+        // An earlier build's objects, and its filtered `debian/targets`, which a second
+        // filter would narrow again rather than read whole.
+        build::restore_pristine_tree(&tree, pkg.name(), step)?;
+    }
 
     if let Some(variant) = &pkg.tree.targets_filter {
         filter_targets(&tree.join("debian/targets"), variant, step)?;
@@ -376,7 +376,7 @@ fn build_one(
     // Deterministic build timestamp from the locked *base* commit. For
     // MPP the tree now includes the patch series, so — like the kernel/ffmpeg stages —
     // read the base pin explicitly (still reachable after `git am`), not HEAD.
-    let epoch = crate::git::commit_epoch(&tree, &pkg.pin.commit).ok();
+    let epoch = crate::git::commit_epoch(&tree, &pkg.pin.commit)?;
     let dpkg_env = dpkg_env(env.jobs(), epoch);
     let build: Vec<String> = ["dpkg-buildpackage", "-us", "-uc", "-b"]
         .iter()
@@ -397,6 +397,16 @@ fn build_one(
         probe: Some(&report),
     };
     root.run(&spec, step)?;
+    if !package_staged(stage_root, pkg)? {
+        return Err(EngineError::ArtifactMissing {
+            what: format!(
+                "one of {}'s packages ({})",
+                pkg.name(),
+                pkg.tree.debs.join(", ")
+            ),
+            location: stage_root.display().to_string(),
+        });
+    }
     step.log(format!("{}: built", pkg.name()));
     Ok(())
 }
@@ -459,9 +469,24 @@ pub struct PatchInputs<'a> {
     /// The lock's patch pin (series + `patches` repo commit), or `None` when the
     /// build's kernel lists no patch series and nothing is applied.
     pub pin: Option<&'a boot2deb_core::lock::PatchesPin>,
+    /// The kernel version the series' per-entry ranges select against
+    /// ([`PatchSource::version`]).
+    pub version: &'a str,
     /// The applied series' identity: pinned by commit, or (co-dev) the live-series
     /// fingerprint so an edited userspace patch restamps the MPP tree.
     pub patches: SeriesIdentity<'a>,
+}
+
+impl<'a> PatchInputs<'a> {
+    /// The inputs `lock` pins for the `userspace` scope. This stage, the ffmpeg stage
+    /// and [`crate::plan`] all read them here, so the three compute one key.
+    pub fn from_lock(lock: &'a Lock, patches: SeriesIdentity<'a>) -> PatchInputs<'a> {
+        PatchInputs {
+            pin: lock.patches.as_ref(),
+            version: build::kernel_series_version(lock),
+            patches,
+        }
+    }
 }
 
 /// The userspace stage's patch context: the checkout + pin to apply from — shared
@@ -480,10 +505,9 @@ struct UserspacePatchCtx<'a> {
 impl UserspacePatchCtx<'_> {
     /// The [`PatchInputs`] a package folds into its signature — `Some` iff it
     /// receives the userspace scope, `None` otherwise.
-    fn inputs_for(&self, tree: &UserspaceTree) -> Option<PatchInputs<'_>> {
-        receives_userspace_patches(tree).then_some(PatchInputs {
-            pin: self.patches.map(|p| p.pin),
-            patches: build::series_identity(self.patches, &self.series_fp),
+    fn inputs_for<'s>(&'s self, lock: &'s Lock, tree: &UserspaceTree) -> Option<PatchInputs<'s>> {
+        receives_userspace_patches(tree).then(|| {
+            PatchInputs::from_lock(lock, build::series_identity(self.patches, &self.series_fp))
         })
     }
 }
@@ -523,7 +547,7 @@ fn apply_patches(
 /// Tier-1 signature manifest of a fetched userspace source tree. It is keyed by
 /// package `name` and its locked `commit`, which content-addresses the fetched tree.
 /// A package that receives the `userspace` scope also folds the patch series with its
-/// pinned commit. A patch change therefore restamps the tree just as a pin bump does.
+/// pinned commit and the kernel version that selects from it. A patch change therefore restamps the tree just as a pin bump does.
 /// Public and parameterized so `why-rebuild` ([`crate::plan`]) recomputes the same
 /// per-package signature this stage stamps — the node is `userspace:<name>`.
 pub fn signature_manifest(
@@ -535,7 +559,7 @@ pub fn signature_manifest(
         crate::signature::SignatureBuilder::new(&format!("userspace:{name}"), FETCH_STAGE_VERSION);
     b.fold_scalar("commit", commit);
     if let Some(p) = patches {
-        build::fold_patch_series(&mut b, p.pin, p.patches);
+        build::fold_patch_series(&mut b, p.pin, p.version, p.patches);
     }
     b.manifest()
 }
@@ -616,12 +640,33 @@ pub fn output_manifest_for(
         // [`layer_packages`] for why one tree's `build_deps` are an input to every
         // package of the stage rather than to its own alone.
         .fold_set("build_deps", &layer_packages(trees));
-    if let Some(variant) = trees
-        .iter()
-        .find(|t| t.name == name)
-        .and_then(|t| t.targets_filter.as_deref())
-    {
-        b.fold_scalar("targets_filter", variant);
+    if let Some(tree) = trees.iter().find(|t| t.name == name) {
+        // Destructured in full, so a field added to the model is a compile error here
+        // until its part in the key is decided.
+        let UserspaceTree {
+            debs,
+            targets_filter,
+            // The stage's layer, folded above for every tree at once.
+            build_deps: _,
+            // Whether `patches` is given at all.
+            patched: _,
+            // The node's name, and the lock's pin.
+            name: _,
+            git: _,
+            git_ref: _,
+            // How ffmpeg uses the package, which is an input of ffmpeg's own key.
+            links: _,
+            ffmpeg_flag: _,
+            ffmpeg_requires: _,
+            // Whether the tree is in the build, which its presence here already says.
+            optional: _,
+        } = tree;
+        // The packages an entry contains, so one stored for a shorter list is not asked
+        // for the rest.
+        b.fold_ordered("debs", debs);
+        if let Some(variant) = targets_filter {
+            b.fold_scalar("targets_filter", variant);
+        }
     }
     b.manifest()
 }
@@ -674,10 +719,9 @@ fn store_package(
     Ok(())
 }
 
-/// True only if **all** of `pkg`'s `.deb`s already sit in `stage_root` (resume
-/// check). Requiring every prefix — not just one — means a crash partway through a
-/// multi-binary package's outputs re-runs it rather than skipping to a later stage
-/// that then fails on the missing `.deb`.
+/// True only if **all** of `pkg`'s `.deb`s sit in `stage_root`: the check that a build or
+/// a restore delivered the whole package. Requiring every prefix, not just one, stops an
+/// incomplete multi-binary package here and not at a later stage.
 fn package_staged(stage_root: &Path, pkg: &Package) -> Result<bool, EngineError> {
     if !stage_root.exists() {
         return Ok(false);
@@ -690,18 +734,17 @@ fn package_staged(stage_root: &Path, pkg: &Package) -> Result<bool, EngineError>
 }
 
 /// The env for a `dpkg-buildpackage` run: the gcc-14 warning relaxation, a
-/// `parallel=` matching the resolved job count, and — when known — the locked
-/// commit's `SOURCE_DATE_EPOCH` for a reproducible build timestamp. Pure,
-/// so it is testable.
-fn dpkg_env(jobs: usize, source_date_epoch: Option<u64>) -> Vec<(String, String)> {
-    let mut env = vec![
+/// `parallel=` matching the resolved job count, and the locked commit's
+/// `SOURCE_DATE_EPOCH` for a reproducible build timestamp. Pure, so it is testable.
+fn dpkg_env(jobs: usize, source_date_epoch: u64) -> Vec<(String, String)> {
+    vec![
         ("DEB_CFLAGS_APPEND".to_string(), RELAX_CFLAGS.to_string()),
         ("DEB_BUILD_OPTIONS".to_string(), format!("parallel={jobs}")),
-    ];
-    if let Some(epoch) = source_date_epoch {
-        env.push(("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()));
-    }
-    env
+        (
+            "SOURCE_DATE_EPOCH".to_string(),
+            source_date_epoch.to_string(),
+        ),
+    ]
 }
 
 /// Borrow a prefix list as `&str`s, for the helpers that take a slice of them.
@@ -810,7 +853,7 @@ mod tests {
 
     #[test]
     fn dpkg_env_sets_relax_cflags_and_parallel() {
-        let env = dpkg_env(8, Some(1_700_000_000));
+        let env = dpkg_env(8, 1_700_000_000);
         assert!(env
             .iter()
             .any(|(k, v)| k == "DEB_CFLAGS_APPEND" && v.contains("incompatible-pointer-types")));
@@ -821,10 +864,6 @@ mod tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "SOURCE_DATE_EPOCH" && v == "1700000000"));
-        // Absent when unknown.
-        assert!(!dpkg_env(8, None)
-            .iter()
-            .any(|(k, _)| k == "SOURCE_DATE_EPOCH"));
     }
 
     #[test]
@@ -908,15 +947,18 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let (pin1, pin2) = (pin_at("p1"), pin_at("p2"));
         let p1 = PatchInputs {
             pin: Some(&pin1),
+            version: "v7.4",
             patches: SeriesIdentity::Pinned,
         };
         let p2 = PatchInputs {
             pin: Some(&pin2),
+            version: "v7.4",
             patches: SeriesIdentity::Pinned,
         };
         let empty: Vec<String> = vec![];
         let p1_dev = PatchInputs {
             pin: Some(&pin1),
+            version: "v7.4",
             patches: SeriesIdentity::Dev(&empty),
         };
         // Folding a patch series changes the tree signature vs an unpatched fetch...
@@ -939,10 +981,12 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let fp2 = vec!["media-accel/userspace/001.patch=bbb".to_string()];
         let dev1 = PatchInputs {
             pin: Some(&pin1),
+            version: "v7.4",
             patches: SeriesIdentity::Dev(&fp1),
         };
         let dev2 = PatchInputs {
             pin: Some(&pin1),
+            version: "v7.4",
             patches: SeriesIdentity::Dev(&fp2),
         };
         assert_ne!(
@@ -954,6 +998,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         // records that the scope was considered.
         let none = PatchInputs {
             pin: None,
+            version: "v7.4",
             patches: SeriesIdentity::Pinned,
         };
         assert_ne!(
@@ -1018,10 +1063,10 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
             source: "",
             pin: &pin,
         };
-        // Only the runtime lib present: a crash before the -dev deb → NOT staged.
+        // Only the runtime lib present: the package is incomplete.
         std::fs::write(stage_root.join("librockchip-mpp1_1.5.0_arm64.deb"), b"x").unwrap();
         assert!(!package_staged(&stage_root, &mpp).unwrap());
-        // Both binaries present → staged (resume may skip).
+        // Both binaries present: complete.
         std::fs::write(stage_root.join("librockchip-mpp-dev_1.5.0_arm64.deb"), b"x").unwrap();
         assert!(package_staged(&stage_root, &mpp).unwrap());
     }
@@ -1106,6 +1151,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         };
         let patches = PatchInputs {
             pin: Some(&pc1),
+            version: "v7.4",
             patches: SeriesIdentity::Pinned,
         };
         assert_ne!(
@@ -1190,5 +1236,130 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let widened = layer_packages(&wide);
         assert!(widened.contains(&"libgbm-dev".to_string()));
         assert!(widened.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
+    }
+
+    /// A sandbox whose provisioning fails with a recognisable error, so a test can tell
+    /// that the stage went to compile rather than reuse something.
+    struct RefusingSandbox;
+
+    impl BuildSandbox for RefusingSandbox {
+        fn describe(&self) -> String {
+            "refusing (test)".into()
+        }
+        fn ensure_ready(&self, _step: &Step) -> Result<(), EngineError> {
+            Err(EngineError::ArtifactMissing {
+                what: "compile".into(),
+                location: "test".into(),
+            })
+        }
+        fn base_manifest(&self) -> Option<PathBuf> {
+            None
+        }
+        fn build_root(&self, _: &BuildRootSpec, _: &Step) -> Result<BuildRoot, EngineError> {
+            unreachable!("provisioning fails first")
+        }
+    }
+
+    /// The whole stage against one `librga` tree: `store` as given, and `sandbox_id` as
+    /// the identity of the sandbox it would compile in.
+    fn run_stage(
+        work: &Path,
+        store: Option<&Path>,
+        sandbox_id: &str,
+        sandbox: &dyn BuildSandbox,
+    ) -> Result<UserspaceArtifacts, EngineError> {
+        let mut lock = crate::test_support::rk1_lock();
+        lock.userspace = vec![pin_at("librga", "c1")];
+        let trees = [tree("librga")];
+        let out_dir = work.join("out");
+        let opts = UserspaceOptions {
+            trees: &trees,
+            sources: &[],
+            patches: None,
+            work_dir: work,
+            out_dir: &out_dir,
+            store,
+        };
+        let env = BuildEnv {
+            cross_compile: None,
+            jobs: None,
+            toolchain_id: String::new(),
+            sandbox_id: sandbox_id.into(),
+            packaging_id: String::new(),
+        };
+        let sink = |_e: crate::event::Event| {};
+        build_userspace(&lock, &opts, "arm64", &env, sandbox, &sink)
+    }
+
+    fn compiles(result: Result<UserspaceArtifacts, EngineError>) -> bool {
+        matches!(result, Err(EngineError::ArtifactMissing { what, .. }) if what == "compile")
+    }
+
+    /// The `.deb`s an earlier build left in the stage directory are never a result. They
+    /// say nothing about the sandbox that compiled them, and a run without the store asks
+    /// for a compile.
+    #[test]
+    fn a_staged_package_is_reused_only_through_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let store_root = tmp.path().join("store");
+        let staged = stage_dir(&work);
+        std::fs::create_dir_all(&staged).unwrap();
+        let deb = staged.join("liblibrga_1_arm64.deb");
+        std::fs::write(&deb, b"from sandbox A").unwrap();
+        assert!(compiles(run_stage(&work, None, "A", &RefusingSandbox)));
+
+        // Stored under sandbox A's key, it is restored for A and for nothing else.
+        let store = crate::artstore::ArtifactStore::open(&store_root).unwrap();
+        let sig = output_manifest_for(
+            "librga",
+            "c1",
+            &crate::test_support::rk1_lock().rootfs.unwrap().suite,
+            "arm64",
+            "A",
+            &[tree("librga")],
+            None,
+        )
+        .signature();
+        let source = tmp.path().join("liblibrga_1_arm64.deb");
+        std::fs::write(&source, b"from sandbox A").unwrap();
+        store
+            .put(&node_name_for("librga"), sig.as_str(), &[("deb", &source)])
+            .unwrap();
+        let unused = crate::test_support::UnusedSandbox;
+        let built = run_stage(&work, Some(&store_root), "A", &unused).unwrap();
+        assert_eq!(std::fs::read(&built.debs[0]).unwrap(), b"from sandbox A");
+        assert!(deb.exists());
+        assert!(compiles(run_stage(
+            &work,
+            Some(&store_root),
+            "B",
+            &RefusingSandbox
+        )));
+
+        // A damaged entry is compiled again rather than delivered or refused.
+        let entry = store_root
+            .join("userspace-librga")
+            .join(sig.as_str())
+            .join("liblibrga_1_arm64.deb");
+        std::fs::write(&entry, b"from sandbox !").unwrap();
+        assert!(compiles(run_stage(
+            &work,
+            Some(&store_root),
+            "A",
+            &RefusingSandbox
+        )));
+    }
+
+    /// The packages an entry contains are part of its key. A tree that declares one more
+    /// `.deb` does not restore the entry stored without it.
+    #[test]
+    fn the_declared_packages_split_the_output_key() {
+        let mut longer = tree("librga");
+        longer.debs.push("librga-dev".into());
+        let sig = |t: UserspaceTree| {
+            output_manifest_for("librga", "c1", "forky", "arm64", SANDBOX, &[t], None).signature
+        };
+        assert_ne!(sig(tree("librga")), sig(longer));
     }
 }

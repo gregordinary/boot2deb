@@ -286,7 +286,7 @@ pub fn open(
     let step = Step::start(sink, "shell");
 
     let argv = argv(opts);
-    let env = session_env(build, lock, opts);
+    let env = session_env(build, lock, opts)?;
     let work = start_dir(opts);
     let mut binds = vec![opts.work_dir.to_path_buf()];
     binds.extend(opts.binds.iter().cloned());
@@ -388,16 +388,28 @@ fn start_dir(opts: &ShellOptions) -> PathBuf {
 /// The caller's last, so a `TERM` it passes is the one the shell sees. Both are applied
 /// over the profile's declared [`SANDBOX_ENV`](crate::sandbox), which is what a compile
 /// in this root sees.
-fn session_env(build: &ResolvedBuild, lock: &Lock, opts: &ShellOptions) -> Vec<(String, String)> {
+///
+/// # Errors
+///
+/// A kernel tree in the work dir whose locked commit or version cannot be read.
+fn session_env(
+    build: &ResolvedBuild,
+    lock: &Lock,
+    opts: &ShellOptions,
+) -> Result<Vec<(String, String)>, EngineError> {
     let mut env = stage_env(
         build,
         opts,
-        kernel::source_date_epoch(opts.work_dir, lock),
+        kernel::source_date_epoch(opts.work_dir, lock)?,
         lock.kernel.as_ref().map(|k| k.revision),
         opts.cross_compile,
     );
+    let tree = kernel::tree_dir(opts.work_dir);
+    if let (ShellStage::Kernel, Some(pin), true) = (opts.stage, &lock.kernel, tree.is_dir()) {
+        env.push(kernel::package_version_var(&tree, pin.revision)?);
+    }
     env.extend(opts.env.iter().cloned());
-    env
+    Ok(env)
 }
 
 /// The build variables the stage's own `make` invocations pass, so a command re-run by
@@ -853,7 +865,7 @@ mod tests {
         ];
         let mut o = opts(ShellStage::Kernel, tmp.path(), &[], &[]);
         o.env = &env;
-        let resolved = session_env(&build, &lock, &o);
+        let resolved = session_env(&build, &lock, &o).unwrap();
         // Applied over the stage's, so the last entry for a key is the caller's — which
         // is the entry `SandboxRun` applies last too.
         assert_eq!(

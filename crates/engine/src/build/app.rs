@@ -39,11 +39,11 @@ use std::path::{Path, PathBuf};
 
 /// Recipe version of the prepared tree, bumped when how the trees are fetched,
 /// laid out or patched changes, so a stale tree is not reused.
-const TREE_STAGE_VERSION: u32 = 1;
+const TREE_STAGE_VERSION: u32 = 2;
 
 /// Recipe version of the built `.deb`, bumped when how the build runs changes, so an
 /// artifact built the old way is not restored.
-const OUTPUT_STAGE_VERSION: u32 = 1;
+const OUTPUT_STAGE_VERSION: u32 = 2;
 
 /// MSBuild targets that make a publish independent of when and where it ran. They
 /// stamp the static web assets the SDK compresses with `SOURCE_DATE_EPOCH`, so the
@@ -143,8 +143,9 @@ pub fn dotnet_pins<'a>(
 }
 
 /// Tier-1 signature of an app's prepared tree: the two commits, where the app tree
-/// sits, and the applied series. A pin or patch change restamps it, so the tree is
-/// re-fetched rather than reused.
+/// sits, and the applied series. The app's ref selects patches from the series, so it is
+/// folded with it. A pin or patch change restamps the tree, which is then re-fetched
+/// rather than reused.
 pub fn tree_manifest(
     name: &str,
     pin: &AppPin,
@@ -156,7 +157,7 @@ pub fn tree_manifest(
     b.fold_scalar("commit", &pin.commit)
         .fold_scalar("packaging.commit", &dotnet.packaging.commit)
         .fold_scalar("source_dir", source_dir);
-    fold_patch_series(&mut b, pin.patches.as_ref(), series);
+    fold_patch_series(&mut b, pin.patches.as_ref(), &pin.reference, series);
     b.manifest()
 }
 
@@ -374,7 +375,8 @@ fn changelog(source: &str, version: &str, pin: &AppPin, epoch: u64) -> String {
         ));
     }
     format!(
-        "{source} ({version}) unstable; urgency=medium\n\n  * {what}.\n\n -- boot2deb <boot2deb@localhost>  {}\n",
+        "{source} ({version}) unstable; urgency=medium\n\n  * {what}.\n\n -- {}  {}\n",
+        super::DEB_MAINTAINER,
         boot2deb_core::datetime::format_rfc2822(epoch)
     )
 }
@@ -500,7 +502,15 @@ pub fn build_app(
     })?;
     let epoch = match epoch {
         Some(e) => e,
-        None => crate::git::commit_epoch(&tree.join(&build.source_dir), &pin.commit)?,
+        None => {
+            // MSBuild writes its objects into the app's tree and reuses them. The
+            // packaging's own output is `debian/rules clean`'s to remove.
+            let app_dir = tree.join(&build.source_dir);
+            super::restore_pristine_tree(&app_dir, name, &step)?;
+            let epoch = crate::git::commit_epoch(&app_dir, &pin.commit)?;
+            set_source_mtimes(&tree, epoch)?;
+            epoch
+        }
     };
     step.progress(25);
 

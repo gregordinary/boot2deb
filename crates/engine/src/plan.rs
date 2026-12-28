@@ -245,7 +245,7 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
     let ffmpeg_fp = fingerprint(lock.patches.as_ref(), crate::build::PatchScope::Ffmpeg);
     let userspace_fp = fingerprint(lock.patches.as_ref(), crate::build::PatchScope::Userspace);
 
-    let dts_fp = crate::build::device_dts_fingerprint(inputs.device_dts);
+    let dts_fp = crate::build::device_dts_fingerprint(&inputs.build.dt_dir, inputs.device_dts);
 
     // A node exists only where the build has one, and the lock is the record of
     // that: it pins a kernel commit iff the kernel is compiled, and a u-boot commit
@@ -260,13 +260,12 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
     // manifest that cannot be computed (a fragment that no longer reads, say) yields
     // `None` and reports the artifact status as unknown rather than as a miss.
     let mut nodes = Vec::new();
-    // Held for the kmod nodes below: a module's output key folds the kernel *tree*
-    // signature, since a kernel commit or patch bump changes module vermagic.
-    let mut kernel_tree_sig = None;
+    // Used by the kmod nodes below: a module's output key folds the kernel's *output*
+    // signature, since the module links against one built kernel.
+    let mut kernel_output_sig = None;
     if let Ok(man) =
         crate::build::kernel::clone_manifest(lock, patch_series(dev, &kernel_fp), &dts_fp)
     {
-        kernel_tree_sig = Some(man.signature());
         let kernel_out = inputs
             .build
             .image
@@ -284,6 +283,7 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
                 )
                 .ok()
             });
+        kernel_output_sig = kernel_out.as_ref().map(SignatureManifest::signature);
         nodes.push(NodePlan::evaluate(
             crate::build::kernel::NODE,
             crate::build::kernel::tree_dir(w),
@@ -333,10 +333,8 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
         // The userspace `git am` scope (the MPP CMA fix) folds into the patched tree's
         // signature, so recompute it the same way the stage stamps it —
         // `receives_userspace_patches` is the shared source of truth for which tree.
-        let patch_inputs = crate::build::userspace::PatchInputs {
-            pin: lock.patches.as_ref(),
-            patches: patch_series(dev, &userspace_fp),
-        };
+        let patch_inputs =
+            crate::build::userspace::PatchInputs::from_lock(lock, patch_series(dev, &userspace_fp));
         // The sandbox-built packages key their output on the suite they are built for,
         // which a media-accel build always has; a lock without one contributes no
         // output manifest rather than a wrong key.
@@ -404,11 +402,7 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
         nodes.push(NodePlan::evaluate(
             crate::build::ffmpeg::NODE,
             crate::build::ffmpeg::tree_dir(w),
-            &crate::build::ffmpeg::clone_manifest(
-                ff_pins,
-                lock.patches.as_ref(),
-                patch_series(dev, &ffmpeg_fp),
-            ),
+            &crate::build::ffmpeg::clone_manifest(lock, ff_pins, patch_series(dev, &ffmpeg_fp)),
             out.as_ref(),
             store,
         ));
@@ -438,10 +432,10 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
         };
         let man = crate::build::kmod::tree_signature_manifest(k, pin, &local_fps);
         // A kmod's compile is skipped only when *every* deb it produces is cached: the
-        // modules deb, keyed on the kernel tree signature (which embeds the kver), and
+        // modules deb, keyed on the kernel's output signature (which embeds the kver), and
         // — for a driver that ships one — the firmware deb. So the node reports a hit
         // only if both do, which is exactly the condition the stage returns early on.
-        let mod_man = kernel_tree_sig.as_ref().map(|ksig| {
+        let mod_man = kernel_output_sig.as_ref().map(|ksig| {
             crate::build::kmod::output_manifest(
                 k,
                 pin,
@@ -807,10 +801,10 @@ mod tests {
         std::fs::create_dir_all(&mpp).unwrap();
         // Stamp mpp exactly as plan_nodes recomputes it: the MPP tree folds the patch
         // series, so include the same PatchInputs.
-        let old_patches = crate::build::userspace::PatchInputs {
-            pin: old.patches.as_ref(),
-            patches: crate::build::SeriesIdentity::Pinned,
-        };
+        let old_patches = crate::build::userspace::PatchInputs::from_lock(
+            &old,
+            crate::build::SeriesIdentity::Pinned,
+        );
         write_manifest(
             &mpp,
             &crate::build::userspace::signature_manifest(
@@ -976,5 +970,102 @@ mod tests {
         );
         let off_kernel = off.iter().find(|n| n.node == "kernel").unwrap();
         assert_eq!(off_kernel.keys, kernel.keys);
+    }
+
+    /// `why-rebuild` and `clean --artifacts` ask the store by the keys the stages store
+    /// under. For a board with an out-of-tree module that is the kernel's key, the
+    /// module's, which folds the kernel's, and the firmware's.
+    #[test]
+    fn the_predicted_keys_are_the_ones_the_stages_store_under() {
+        use crate::build::{kernel, kmod};
+        const RECIPE: &str = "h96-max-m9/media-accel";
+        let root = crate::test_support::repo_root();
+        let build =
+            boot2deb_core::resolve_recipe(&root, RECIPE, &boot2deb_core::Overrides::default())
+                .unwrap();
+        let lock = root.lock(RECIPE).unwrap();
+        let image = build.image.as_ref().unwrap();
+        let env = env_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let fragment = tmp.path().join("fragment");
+        std::fs::write(&fragment, "CONFIG_A=y\n").unwrap();
+        let dts = tmp.path().join("board.dts");
+        std::fs::write(&dts, "/dts-v1/;").unwrap();
+        let (fragments, device_dts) = (vec![fragment.clone()], vec![dts]);
+        let kernel_opts = kernel::KernelOptions {
+            source: "",
+            patches: None,
+            fragments: &fragments,
+            device_dts: &device_dts,
+            work_dir: tmp.path(),
+            cross: &crate::test_support::UnusedSandbox,
+            out_dir: tmp.path(),
+            store: None,
+        };
+        let predicted = |lock: &Lock| {
+            plan_nodes(&PlanInputs {
+                lock,
+                work_dir: tmp.path(),
+                patches_dev: false,
+                patches_root: None,
+                userspace: &image.userspace,
+                device_dts: &device_dts,
+                device_kmods: &image.device_kmods,
+                kmod_local_patches: &[],
+                build: &build,
+                env: &env,
+                fragments: &fragments,
+                artifact_store: None,
+                host_arch: "amd64",
+            })
+        };
+        let keys_of = |plan: &[NodePlan], node: &str| {
+            plan.iter()
+                .find(|n| n.node == node)
+                .unwrap_or_else(|| panic!("no {node}"))
+                .keys
+                .clone()
+                .unwrap()
+        };
+        let plan = predicted(&lock);
+
+        let compiled = image.kernel.compiled().unwrap();
+        let stage = kernel::keys(&build, compiled, &lock, &kernel_opts, &env).unwrap();
+        assert_eq!(
+            keys_of(&plan, kernel::NODE)[0].signature,
+            stage.output.signature().as_str()
+        );
+
+        let ib = boot2deb_core::model::ImageBuild {
+            build: &build,
+            image,
+        };
+        let kernel_sig = kmod::kernel_output_signature(ib, &lock, &kernel_opts, &env).unwrap();
+        assert_eq!(kernel_sig, stage.output.signature());
+        assert!(!image.device_kmods.is_empty());
+        for k in &image.device_kmods {
+            let pin = lock.kmods.iter().find(|p| p.name == k.name).unwrap();
+            let modules = kmod::output_manifest(
+                k,
+                pin,
+                &[],
+                &kernel_sig,
+                build.arch.debian_arch(),
+                &env.toolchain_id,
+                &env.packaging_id,
+            );
+            let keys = keys_of(&plan, &kmod::node_name(&k.name));
+            assert_eq!(keys[0].signature, modules.signature().as_str());
+        }
+
+        // What moves the kernel's packages moves its modules' too: the lock's revision,
+        // and a fragment's content.
+        let module = kmod::node_name(&image.device_kmods[0].name);
+        let base = keys_of(&plan, &module);
+        let mut bumped = lock.clone();
+        bumped.kernel.as_mut().unwrap().revision += 1;
+        assert_ne!(base[0], keys_of(&predicted(&bumped), &module)[0]);
+        std::fs::write(&fragment, "CONFIG_A=n\n").unwrap();
+        assert_ne!(base[0], keys_of(&predicted(&lock), &module)[0]);
     }
 }
