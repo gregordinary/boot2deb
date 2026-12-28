@@ -299,6 +299,10 @@ fn check_sha512crypt(fields: &[&str]) -> Result<(), CryptHashError> {
             if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
                 return bad("its round count is not a decimal number");
             }
+            // libxcrypt refuses to hash with such a setting, so no password would match.
+            if n.starts_with('0') {
+                return bad("its round count starts with a zero, which crypt does not read");
+            }
             match n.parse::<u64>() {
                 Ok(n) if SHA512CRYPT_ROUNDS.contains(&n) => {}
                 _ => return bad("its round count is outside 1000..=999999999"),
@@ -438,9 +442,19 @@ mod tests {
         assert!(malformed(
             "$6$WYejYK-2EumNZL76$4zEK.INdhPcf9raavyyrVWeRuh2xedu.pO4TwGllspDn9o06zL21F4DtfoyeMSd2GlaORiFJ4K9SNX6JxJi4s."
         ));
-        // Round counts glibc would clamp, and ones that are not numbers.
+        // Round counts glibc would clamp, ones it refuses for a leading zero, and ones
+        // that are not numbers.
         let digest = &SHA512_ROUNDS["$6$rounds=10000$".len()..];
-        for rounds in ["999", "1000000000", "", "1e4", "+5000", "rounds"] {
+        for rounds in [
+            "999",
+            "1000000000",
+            "010000",
+            "0",
+            "",
+            "1e4",
+            "+5000",
+            "rounds",
+        ] {
             assert!(
                 malformed(&format!("$6$rounds={rounds}${digest}")),
                 "rounds={rounds}"

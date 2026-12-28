@@ -45,9 +45,11 @@ pub const KEY_TYPES: &[&str] = &[
 ///    and this does not. Their syntax is quoted, comma-separated, and shell-adjacent,
 ///    and a builder that half-understood them would silently write a weaker restriction
 ///    than the author wrote. An entry here is a bare key.
-///  - **A blob disagreeing with its type name.** The wire encoding of every accepted
-///    key repeats the type as its first field. A truncated or line-wrapped paste is
-///    therefore caught here rather than at first login.
+///  - **A blob that is not a whole key of its type.** The wire encoding of every accepted
+///    key is a list of length-prefixed fields that starts with the type. Every field is
+///    read, and they must use up the blob exactly and have the type's own sizes. A
+///    truncated or line-wrapped paste is therefore caught here rather than at first
+///    login.
 ///  - **Embedded newlines.** One entry is one line. A value containing a newline would
 ///    become two lines in the file, the second of them unvalidated.
 pub fn check_authorized_key(entry: &str) -> Result<(), &'static str> {
@@ -96,38 +98,76 @@ pub fn check_authorized_key(entry: &str) -> Result<(), &'static str> {
     let decoded = crate::base64::decode(blob)
         .filter(|d| !d.is_empty())
         .ok_or("key blob is not valid base64")?;
-    match embedded_type(&decoded) {
-        None => Err("key blob is truncated or not an SSH key encoding"),
-        Some(embedded) if embedded != key_type.as_bytes() => {
-            Err("key blob does not match its type name — the value looks truncated or re-wrapped")
+    check_key_blob(key_type, &decoded)?;
+    // The comment is passed to no shell as source (the build writes the file with
+    // `printf '%s'`), so it only has to be printable and single-line.
+    match comment {
+        Some(c) if c.chars().any(|ch| ch.is_control()) => {
+            Err("comment contains a control character")
         }
-        Some(_) => match comment {
-            // The comment is passed to no shell (the build writes the file with a quoted
-            // heredoc), so it only has to be printable and single-line.
-            Some(c) if c.chars().any(|ch| ch.is_control()) => {
-                Err("comment contains a control character")
-            }
-            _ => Ok(()),
-        },
+        _ => Ok(()),
     }
 }
 
-/// The type name an SSH key blob contains as its own first field, or `None` if the
-/// bytes are not a plausible SSH wire encoding.
+/// Check that `decoded` is one whole public key of type `key_type`, in the SSH wire
+/// encoding: the type name, then the fields that type has.
 ///
-/// Every accepted key's blob begins with a 32-bit big-endian length followed by that
-/// many bytes of type name, which is what makes the [`check_authorized_key`]
-/// type/blob cross-check possible. The length is bounded before it is used as a slice
-/// index, so arbitrary bytes cannot ask this for a huge read.
-fn embedded_type(decoded: &[u8]) -> Option<&[u8]> {
-    let (len, rest) = decoded.split_at_checked(4)?;
-    let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-    // The longest name in KEY_TYPES is 34 bytes; a length beyond that is not one of
-    // ours regardless of what the rest of the buffer contains.
-    if len == 0 || len > 64 {
-        return None;
+///  - `ssh-ed25519`: a 32-byte key.
+///  - `sk-ssh-ed25519@openssh.com`: a 32-byte key and an application string.
+///  - `ecdsa-sha2-<curve>`: the curve name and an uncompressed point of its size.
+///  - `sk-ecdsa-sha2-nistp256@openssh.com`: the same, and an application string.
+///  - `ssh-rsa`: an exponent and a modulus.
+///
+/// Whether the numbers are a usable key (a point on the curve, a modulus long enough for
+/// `sshd`) is not checked.
+fn check_key_blob(key_type: &str, decoded: &[u8]) -> Result<(), &'static str> {
+    let fields = wire_fields(decoded).ok_or("key blob is truncated or not an SSH key encoding")?;
+    let (embedded, rest) = fields
+        .split_first()
+        .ok_or("key blob is truncated or not an SSH key encoding")?;
+    if *embedded != key_type.as_bytes() {
+        return Err(
+            "key blob does not match its type name — the value looks truncated or re-wrapped",
+        );
     }
-    rest.get(..len)
+    let whole = match (key_type, rest) {
+        ("ssh-ed25519", [key]) => key.len() == 32,
+        ("sk-ssh-ed25519@openssh.com", [key, app]) => key.len() == 32 && !app.is_empty(),
+        ("ssh-rsa", [e, n]) => !e.is_empty() && !n.is_empty(),
+        ("ecdsa-sha2-nistp256", [curve, point]) => is_curve_point(curve, point, b"nistp256", 65),
+        ("ecdsa-sha2-nistp384", [curve, point]) => is_curve_point(curve, point, b"nistp384", 97),
+        ("ecdsa-sha2-nistp521", [curve, point]) => is_curve_point(curve, point, b"nistp521", 133),
+        ("sk-ecdsa-sha2-nistp256@openssh.com", [curve, point, app]) => {
+            is_curve_point(curve, point, b"nistp256", 65) && !app.is_empty()
+        }
+        _ => false,
+    };
+    if whole {
+        Ok(())
+    } else {
+        Err("key blob is not a whole key of its type — the value looks truncated")
+    }
+}
+
+/// Whether `curve` is the name `name`, and `point` an uncompressed point (`0x04`, then
+/// both coordinates) of `len` bytes.
+fn is_curve_point(curve: &[u8], point: &[u8], name: &[u8], len: usize) -> bool {
+    curve == name && point.len() == len && point[0] == 4
+}
+
+/// The fields of an SSH wire encoding: each a 32-bit big-endian length and that many
+/// bytes. `None` when a length runs past the end, or bytes are left over that hold no
+/// whole field.
+fn wire_fields(mut data: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut fields = Vec::new();
+    while !data.is_empty() {
+        let (len, rest) = data.split_first_chunk::<4>()?;
+        let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+        let (field, rest) = rest.split_at_checked(len)?;
+        fields.push(field);
+        data = rest;
+    }
+    Some(fields)
 }
 
 #[cfg(test)]
@@ -152,7 +192,9 @@ mod tests {
     fn reads_the_type_name_out_of_a_real_key_blob() {
         let blob = ED25519.split(' ').nth(1).unwrap();
         let decoded = crate::base64::decode(blob).expect("a real key blob decodes");
-        assert_eq!(embedded_type(&decoded), Some(&b"ssh-ed25519"[..]));
+        let fields = wire_fields(&decoded).expect("a real key blob is whole fields");
+        assert_eq!(fields[0], b"ssh-ed25519");
+        assert_eq!((fields.len(), fields[1].len()), (2, 32));
     }
 
     /// The catastrophic paste: a private key would otherwise be baked into every copy
@@ -173,10 +215,10 @@ mod tests {
         // An rsa blob under an ed25519 type name. Both halves are individually
         // well-formed — the base64 decodes, and it decodes to a real SSH encoding whose
         // own first field reads `ssh-rsa` — so only the cross-check catches it.
-        let mismatched = "ssh-ed25519 AAAAB3NzaC1yc2EA";
+        let mismatched = "ssh-ed25519 AAAAB3NzaC1yc2E=";
         assert_eq!(
-            embedded_type(&crate::base64::decode("AAAAB3NzaC1yc2EA").unwrap()),
-            Some(&b"ssh-rsa"[..]),
+            wire_fields(&crate::base64::decode("AAAAB3NzaC1yc2E=").unwrap()),
+            Some(vec![&b"ssh-rsa"[..]]),
             "the fixture must really contain the other type"
         );
         let why = check_authorized_key(mismatched).expect_err("mismatch is refused");
@@ -193,6 +235,83 @@ mod tests {
             check_authorized_key("ssh-ed25519 not-base64!!"),
             Err("key blob is not valid base64")
         );
+    }
+
+    /// An entry of type `key_type` whose blob encodes `fields` after the type name.
+    fn entry(key_type: &str, fields: &[&[u8]]) -> String {
+        let mut blob = Vec::new();
+        for field in std::iter::once(key_type.as_bytes()).chain(fields.iter().copied()) {
+            blob.extend((field.len() as u32).to_be_bytes());
+            blob.extend(field);
+        }
+        format!("{key_type} {}", crate::base64::encode(&blob))
+    }
+
+    /// An uncompressed point of `len` bytes.
+    fn point(len: usize) -> Vec<u8> {
+        let mut p = vec![7; len];
+        p[0] = 4;
+        p
+    }
+
+    #[test]
+    fn accepts_a_whole_key_of_every_type() {
+        let key = [7u8; 32];
+        let app = b"ssh:";
+        let (p256, p384, p521) = (point(65), point(97), point(133));
+        let entries = [
+            entry("ssh-ed25519", &[&key]),
+            entry("ssh-rsa", &[&[1, 0, 1], &[7; 385]]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp256", &p256]),
+            entry("ecdsa-sha2-nistp384", &[b"nistp384", &p384]),
+            entry("ecdsa-sha2-nistp521", &[b"nistp521", &p521]),
+            entry("sk-ssh-ed25519@openssh.com", &[&key, app]),
+            entry(
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                &[b"nistp256", &p256, app],
+            ),
+        ];
+        assert_eq!(entries.len(), KEY_TYPES.len());
+        for e in entries {
+            assert_eq!(check_authorized_key(&e), Ok(()), "{e}");
+        }
+    }
+
+    /// A type name with no key after it, a field cut short, a field missing, one too
+    /// many, and bytes left over: each has the right type name and is no key.
+    #[test]
+    fn rejects_a_blob_that_is_not_a_whole_key_of_its_type() {
+        let key = [7u8; 32];
+        let p256 = point(65);
+        let mut compressed = p256.clone();
+        compressed[0] = 2;
+        let mut refused = vec![
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_string(),
+            entry("ssh-ed25519", &[&key[..31]]),
+            entry("ssh-ed25519", &[&key, b"extra"]),
+            entry("sk-ssh-ed25519@openssh.com", &[&key]),
+            entry("sk-ssh-ed25519@openssh.com", &[&key, b""]),
+            entry("ssh-rsa", &[&[1, 0, 1]]),
+            entry("ssh-rsa", &[&[1, 0, 1], b""]),
+            entry("ssh-rsa", &[b"", &[7; 385]]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp256"]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp384", &p256]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp256", &p256[..64]]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp256", b""]),
+            entry("ecdsa-sha2-nistp256", &[b"nistp256", &compressed]),
+            entry("ecdsa-sha2-nistp384", &[b"nistp384", &p256]),
+            entry("sk-ecdsa-sha2-nistp256@openssh.com", &[b"nistp256", &p256]),
+        ];
+        // The real key with its last bytes cut off, and with bytes after it.
+        let blob = crate::base64::decode(ED25519.split(' ').nth(1).unwrap()).unwrap();
+        let mut longer = blob.clone();
+        longer.extend([0, 0]);
+        for bytes in [&blob[..blob.len() - 3], &longer] {
+            refused.push(format!("ssh-ed25519 {}", crate::base64::encode(bytes)));
+        }
+        for e in refused {
+            assert!(check_authorized_key(&e).is_err(), "accepted {e}");
+        }
     }
 
     #[test]
