@@ -16,6 +16,7 @@ use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_device, resolve_recipe, BuildPoint, ConfigRoot, RangeMatch};
 use boot2deb_engine::event::Step;
 use boot2deb_engine::rootfs;
+use boot2deb_engine::srcfetch::CachedTree;
 use boot2deb_engine::{image, patchfetch, pins, EngineError, EventSink};
 use std::path::{Path, PathBuf};
 
@@ -712,7 +713,8 @@ pub(crate) fn kconfig_cache(root: &ConfigRoot) -> PathBuf {
 /// Auto-fetch a pinned source tree for verification, wrapping
 /// [`boot2deb_engine::srcfetch::ensure_tree`] in a build step so the fetch streams.
 /// Shared by the two gates that materialize a tree they were not handed:
-/// `verify-patches` and `verify-config`.
+/// `verify-patches` and `verify-config`. The caller has the tree to itself while it keeps
+/// the returned value, and must not ask for the same commit again until it drops it.
 pub(crate) fn fetch_verify_tree(
     source: &str,
     reference: &str,
@@ -720,7 +722,7 @@ pub(crate) fn fetch_verify_tree(
     what: &str,
     cache_root: &Path,
     sink: &dyn EventSink,
-) -> Result<PathBuf> {
+) -> Result<CachedTree> {
     let step = Step::start(sink, "fetch-source");
     let tree =
         boot2deb_engine::srcfetch::ensure_tree(source, reference, commit, what, cache_root, &step)?;
@@ -753,7 +755,29 @@ pub(crate) fn default_patches_checkout(root: &ConfigRoot) -> PathBuf {
     normalize(absolutize(root.path().to_path_buf()).join("../patches"))
 }
 
-/// Resolve the patches source for a build, returning the checkout path and
+/// A `patches` checkout to read a series from.
+///
+/// Keep the value for as long as the series is read. One from the shared cache holds that
+/// entry's lock, so no other run replaces the checkout meanwhile.
+#[derive(Debug)]
+pub(crate) enum PatchesCheckout {
+    /// A working checkout of the operator's, used as it stands.
+    Local(PathBuf),
+    /// The pinned commit, fetched into the cache.
+    Cached(CachedTree),
+}
+
+impl PatchesCheckout {
+    /// The checkout's directory.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            PatchesCheckout::Local(path) => path,
+            PatchesCheckout::Cached(tree) => tree.path(),
+        }
+    }
+}
+
+/// Resolve the patches source for a build, returning the checkout and
 /// whether it is a co-development checkout (a pin mismatch is downgraded to a
 /// warning rather than a hard error). Precedence:
 ///
@@ -782,13 +806,13 @@ pub(crate) fn resolve_patches_source(
     pin: &boot2deb_core::lock::PatchesPin,
     root: &ConfigRoot,
     sink: &dyn EventSink,
-) -> Result<(PathBuf, bool)> {
+) -> Result<(PatchesCheckout, bool)> {
     if let Some(path) = patches_path {
-        return Ok((path.to_path_buf(), true));
+        return Ok((PatchesCheckout::Local(path.to_path_buf()), true));
     }
     let default_local = default_patches_checkout(root);
     if default_local.join(".git").exists() {
-        return Ok((default_local, false));
+        return Ok((PatchesCheckout::Local(default_local), false));
     }
     let url = patches_url
         .map(str::trim)
@@ -801,7 +825,7 @@ pub(crate) fn resolve_patches_source(
     let step = Step::start(sink, "patches");
     let dir = patchfetch::fetch_series(url, &pin.commit, &cache_root, &step)?;
     step.finish();
-    Ok((dir, false))
+    Ok((PatchesCheckout::Cached(dir), false))
 }
 
 /// The fetched source axes as `(name, configured upstream URL, locked ref,
@@ -1302,15 +1326,31 @@ mod tests {
         // unable to fetch the series they pin. The pin contains the repo itself, and
         // that is what the fetch takes — no ResolvedBuild is consulted.
         let (_tmp, root) = root_without_sibling_patches();
-        let pin = patches_pin("https://example.invalid/patches.git");
+        let mut pin = patches_pin("https://example.invalid/patches.git");
         // Pre-seed the commit-addressed cache so the fetch is a hit and the test
         // stays hermetic; reaching a hit at all is what today's kernel-only fallback
         // could not do.
-        let cached = root.path().join("cache/patches").join(&pin.commit);
-        std::fs::create_dir_all(&cached).unwrap();
+        let seed = root.path().join("cache/patches/seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&seed)
+                .args(["-c", "user.name=t", "-c", "user.email=t@boot2deb"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "series"]);
+        pin.commit = git(&["rev-parse", "HEAD"]);
+        let cached = seed.with_file_name(&pin.commit);
+        std::fs::rename(&seed, &cached).unwrap();
         let sink = |_: boot2deb_engine::Event| {};
         let (dir, dev) = resolve_patches_source(None, None, &pin, &root, &sink).unwrap();
-        assert_eq!(dir, cached);
+        assert_eq!(dir.path(), cached);
         assert!(!dev, "an auto-fetched checkout is not a co-dev checkout");
     }
 

@@ -70,32 +70,51 @@ impl Verbosity {
 /// log lines indented (stderr to stderr), progress and errors called out — showing
 /// only what `verbosity` allows.
 pub(crate) fn print_event_at(verbosity: Verbosity, event: &Event) {
-    if !verbosity.shows(event) {
-        return;
+    match event_line(verbosity, event) {
+        Some((Stream::Stdout, line)) => println!("{line}"),
+        Some((Stream::Stderr, line)) => eprintln!("{line}"),
+        None => {}
     }
-    match event {
-        Event::StepStarted { step } => println!("==> [{step}] started"),
-        Event::Progress { step, pct } => println!("--> [{step}] {pct}%"),
-        Event::Log { stream, line, .. } => match stream {
-            Stream::Stdout => println!("    {line}"),
-            Stream::Stderr => eprintln!("    {line}"),
-        },
+}
+
+/// [`print_event_at`] with every line on stderr. For a command whose stdout is one JSON
+/// document under `--json`: the work it does to reach the verdict stays visible, and
+/// stdout stays parseable.
+pub(crate) fn print_event_beside_json(verbosity: Verbosity, event: &Event) {
+    if let Some((_, line)) = event_line(verbosity, event) {
+        eprintln!("{line}");
+    }
+}
+
+/// The human line for `event` and the stream it belongs on, or `None` where `verbosity`
+/// hides it.
+fn event_line(verbosity: Verbosity, event: &Event) -> Option<(Stream, String)> {
+    if !verbosity.shows(event) {
+        return None;
+    }
+    let line = match event {
+        Event::StepStarted { step } => format!("==> [{step}] started"),
+        Event::Progress { step, pct } => format!("--> [{step}] {pct}%"),
+        Event::Log { stream, line, .. } => return Some((*stream, format!("    {line}"))),
         // The outcome, not the duration: the per-step time is the timing summary's
         // job, and repeating it on every boundary would put it twice on one screen.
         Event::StepFinished { step, outcome, .. } => {
-            println!("==> [{step}] done ({})", outcome.as_str())
+            format!("==> [{step}] done ({})", outcome.as_str())
         }
         Event::Artifact { role, path, .. } => {
-            println!("{role:<width$}: {path}", width = LABEL_WIDTH)
+            format!("{role:<width$}: {path}", width = LABEL_WIDTH)
         }
-        Event::Credential { .. } => println!(
+        Event::Credential { .. } => format!(
             "{:<width$}: {}",
             "first-boot pw",
             describe_credential(event).unwrap_or_default(),
             width = LABEL_WIDTH
         ),
-        Event::Error { step, context } => eprintln!("==> [{step}] error: {context}"),
-    }
+        Event::Error { step, context } => {
+            return Some((Stream::Stderr, format!("==> [{step}] error: {context}")))
+        }
+    };
+    Some((Stream::Stdout, line))
 }
 
 /// The human half of a [`Event::Credential`] line, after its label: the document a

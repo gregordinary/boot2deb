@@ -10,7 +10,7 @@ use crate::args::{BuildArgs, StageArg};
 use crate::artifacts::{check_packages, installed_by_name, published_packages};
 use crate::config::{
     apt_source_keyrings, device_dts_paths, extra_debs_store, fragment_paths, kmod_local_patches,
-    overlay_dirs, preflight_config, resolve_patches_source, OverlayStage,
+    overlay_dirs, preflight_config, resolve_patches_source, OverlayStage, PatchesCheckout,
 };
 use crate::fsutil::absolutize;
 use crate::render::{
@@ -753,7 +753,7 @@ fn run_point(
         (&checkout, &lock.patches, &lock.kernel)
     {
         let outside = crate::config::series_outside_envelope(
-            patches_root,
+            patches_root.path(),
             &pin.series,
             Scope::Kernel,
             &kernel.reference,
@@ -778,7 +778,7 @@ fn run_point(
         (&checkout, &lock.uboot_patches, &lock.uboot)
     {
         let outside = crate::config::series_outside_envelope(
-            patches_root,
+            patches_root.path(),
             &pin.series,
             Scope::Uboot,
             &uboot.reference,
@@ -803,7 +803,7 @@ fn run_point(
         .zip(lock.kernel.as_ref())
         .map(
             |(((root, dev), pin), kernel)| boot2deb_engine::build::PatchSource {
-                root,
+                root: root.path(),
                 pin,
                 dev: *dev,
                 version: &kernel.reference,
@@ -815,7 +815,7 @@ fn run_point(
         .zip(lock.uboot.as_ref())
         .map(
             |(((root, dev), pin), uboot)| boot2deb_engine::build::PatchSource {
-                root,
+                root: root.path(),
                 pin,
                 dev: *dev,
                 version: &uboot.reference,
@@ -830,28 +830,39 @@ fn run_point(
     let media_accel = !userspace.is_empty();
     let apps = image.map(|ib| ib.image.apps.as_slice()).unwrap_or(&[]);
     // Each app's patch series is its own pin, read from the `patches` repo at that
-    // pin's commit: resolved here, once per app that applies one, for the same stages
-    // the kernel's checkout is resolved for.
-    let app_checkouts: Vec<Option<(PathBuf, bool)>> = apps
-        .iter()
-        .map(|a| -> Result<_, Box<dyn std::error::Error>> {
-            let pin = lock
-                .apps
-                .iter()
-                .find(|p| p.name == a.name)
-                .and_then(|p| p.patches.as_ref());
-            match (pin, stage_applies_patches) {
-                (Some(pin), true) => Ok(Some(resolve_patches_source(
-                    args.patches_path.as_deref(),
-                    args.patches_url.as_deref(),
-                    pin,
-                    root,
-                    &sink,
-                )?)),
-                _ => Ok(None),
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    // pin's commit. One checkout per commit, for the same stages the kernel's checkout is
+    // resolved for: an app whose pin is at the commit already resolved above reads that
+    // one, since a run must not take one cached checkout's lock twice.
+    let app_patch_pin = |name: &str| {
+        lock.apps
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.patches.as_ref())
+    };
+    let mut app_checkouts: Vec<(&str, (PatchesCheckout, bool))> = Vec::new();
+    for pin in apps.iter().filter_map(|a| app_patch_pin(&a.name)) {
+        if !stage_applies_patches
+            || (checkout.is_some() && checkout_pin.is_some_and(|p| p.commit == pin.commit))
+            || app_checkouts.iter().any(|(at, _)| *at == pin.commit)
+        {
+            continue;
+        }
+        let resolved = resolve_patches_source(
+            args.patches_path.as_deref(),
+            args.patches_url.as_deref(),
+            pin,
+            root,
+            &sink,
+        )?;
+        app_checkouts.push((&pin.commit, resolved));
+    }
+    let app_checkout = |pin: &boot2deb_core::lock::PatchesPin| {
+        app_checkouts
+            .iter()
+            .find(|(at, _)| *at == pin.commit)
+            .map(|(_, c)| c)
+            .or(checkout.as_ref())
+    };
 
     // Kernel-tree inputs, shared by the kernel/dtb stages and the kmod stage (which
     // builds its modules against the same `<work>/linux` tree). Resolved once when the
@@ -1199,7 +1210,7 @@ fn run_point(
                 // One entry for every application, published once the last is built, so
                 // a run that fails part way leaves none of them current.
                 let mut debs = Vec::with_capacity(apps.len());
-                for (a, checkout) in apps.iter().zip(&app_checkouts) {
+                for a in apps {
                     let (pin, pins) = app::dotnet_pins(&lock, &a.name)?;
                     // The sidecar beside the lock, checked against the digest the lock
                     // pins before anything is fetched from it, then published beside the
@@ -1214,16 +1225,15 @@ fn run_point(
                         &out_dir.join(boot2deb_core::nuget::sidecar_name(&stem, &a.name)),
                         &nuget,
                     )?;
-                    let patches =
-                        checkout
-                            .as_ref()
-                            .zip(pin.patches.as_ref())
-                            .map(|((root, dev), p)| boot2deb_engine::build::PatchSource {
-                                root,
-                                pin: p,
-                                dev: *dev,
-                                version: &pin.reference,
-                            });
+                    let patches = pin.patches.as_ref().and_then(|p| {
+                        let (root, dev) = app_checkout(p)?;
+                        Some(boot2deb_engine::build::PatchSource {
+                            root: root.path(),
+                            pin: p,
+                            dev: *dev,
+                            version: &pin.reference,
+                        })
+                    });
                     let artifacts = app::build_app(
                         &lock,
                         &app::AppOptions {

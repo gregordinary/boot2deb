@@ -26,20 +26,19 @@
 
 use crate::args::VerifyArgs;
 use crate::config::{fetch_verify_tree, resolve_patches_source, verify_trees_cache};
-use crate::render::{print_event_at, Verbosity};
+use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;
 use boot2deb_core::{load_series, resolve_recipe, ConfigRoot, PatchSeries, RangeMatch};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::patches::VerifyTree;
-use boot2deb_engine::{patches, pins, EventSink};
+use boot2deb_engine::{patches, pins};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// One tree resolved for verification, owning its checkout and narrowed series so
-/// the borrowed [`VerifyTree`] list can be assembled once at the end.
+/// One tree to verify: its narrowed series, and where the tree to apply it to is from.
 #[derive(Debug)]
 struct ResolvedTree {
     /// Tree label for messages (`"kernel"`, `"uboot"`, `"app jellyfin"`, …).
@@ -47,17 +46,29 @@ struct ResolvedTree {
     /// Patches-repo-relative labels this version selects, in apply order.
     series: Vec<String>,
     /// The checkout to apply them to.
-    checkout: PathBuf,
+    checkout: Checkout,
     /// What that checkout is at, for messages.
     target: String,
 }
 
+/// The tree a series is applied to.
+#[derive(Debug, PartialEq)]
+enum Checkout {
+    /// An explicit `--<tree>-path`, used as it stands.
+    Given(PathBuf),
+    /// The locked pin, from the shared cache. Fetched when its turn comes and released
+    /// once its verdict is in, so a run has one cached tree at a time: two commands
+    /// that verify the same trees then queue for each one rather than each waiting for
+    /// the tree the other has.
+    Pinned(VerifySource),
+}
+
 /// Run `verify-patches <recipe>`.
 ///
-/// Under `--json` the *verdict* is one document on stdout — per axis, how many
-/// patches applied and every one that did not. The `git am` runs still stream to the
-/// terminal like a build stage, because what `git` said is the evidence a failing CI
-/// log has to contain.
+/// Under `--json` the *verdict* is one document and the only thing on stdout — per axis,
+/// how many patches applied and every one that did not. The fetches and `git am` runs
+/// still stream like a build stage, on stderr, because what `git` said is the evidence a
+/// failing CI log has to contain.
 pub(crate) fn run(
     root: &ConfigRoot,
     recipe: &str,
@@ -67,7 +78,13 @@ pub(crate) fn run(
 ) -> Result<()> {
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
     let lock = root.lock(recipe)?;
-    let sink = move |e: Event| print_event_at(verbosity, &e);
+    let sink = move |e: Event| {
+        if json_out {
+            print_event_beside_json(verbosity, &e)
+        } else {
+            print_event_at(verbosity, &e)
+        }
+    };
 
     // Both axes read the same `patches` checkout at the same commit, so resolve it
     // once from whichever pin this recipe has. Nothing to verify when it has
@@ -95,20 +112,21 @@ pub(crate) fn run(
         }
         return Ok(());
     };
-    let (patches_root, _dev) = resolve_patches_source(
+    let (patches, _dev) = resolve_patches_source(
         args.patches_path.as_deref(),
         args.patches_url.as_deref(),
         checkout_pin,
         root,
         &sink,
     )?;
+    let patches_root = patches.path();
     // This gate reads the series off the checkout as it stands, which is what patch
     // co-development needs — but it makes a green ambiguous, because it is then a
     // verdict on the working tree rather than on the series the lock pins. Say which
     // one was measured whenever the two can differ. Silent in the ordinary case: an
     // auto-fetched checkout is a detached tree at the pin, so it never drifts.
-    if let Some(drift) = pins::patches_drift(&patches_root, &checkout_pin.commit)? {
-        println!("warning: {drift} — verifying the working tree's series, not the pinned one");
+    if let Some(drift) = pins::patches_drift(patches_root, &checkout_pin.commit)? {
+        eprintln!("warning: {drift} — verifying the working tree's series, not the pinned one");
     }
     let cache_root = verify_trees_cache(root);
 
@@ -125,52 +143,48 @@ pub(crate) fn run(
         .flat_map(|p| &p.series)
         .collect();
     for name in &named {
-        let series = load_series(&patches_root, name)?;
+        let series = load_series(patches_root, name)?;
         report_unreachable(name, &series)?;
     }
 
     let mut trees = Vec::new();
-    trees.extend(kernel_axis(
-        &build,
-        &lock,
-        &patches_root,
-        &cache_root,
-        &args,
-        &sink,
-    )?);
-    trees.extend(uboot_axis(
-        &build,
-        &lock,
-        &patches_root,
-        &cache_root,
-        &args,
-        &sink,
-    )?);
-    trees.extend(app_axes(&lock, &patches_root, &cache_root, &sink)?);
+    trees.extend(kernel_axis(&build, &lock, patches_root, &args)?);
+    trees.extend(uboot_axis(&build, &lock, patches_root, &args)?);
+    trees.extend(app_axes(&lock, patches_root)?);
 
     let on_failure = if args.keep_going {
         patches::OnFailure::KeepGoing
     } else {
         patches::OnFailure::Stop
     };
-    // `VerifyTree::series` borrows a `&[&str]`, so the per-tree slices are built
-    // first and outlive the list that points at them.
-    let slices: Vec<Vec<&str>> = trees
-        .iter()
-        .map(|t| t.series.iter().map(String::as_str).collect())
-        .collect();
-    let borrowed: Vec<VerifyTree<'_>> = trees
-        .iter()
-        .zip(&slices)
-        .map(|(t, series)| VerifyTree {
-            label: &t.label,
-            series,
-            checkout: &t.checkout,
-            target: &t.target,
-        })
-        .collect();
-
-    let (report, failures) = patches::verify_series(&patches_root, &borrowed, on_failure)?;
+    let (mut report, mut failures) = (Vec::new(), Vec::new());
+    for tree in &trees {
+        let cached;
+        let checkout = match &tree.checkout {
+            Checkout::Given(path) => path,
+            Checkout::Pinned(src) => {
+                cached = fetch_verify_tree(
+                    &src.source,
+                    &src.reference,
+                    &src.commit,
+                    &src.what,
+                    &cache_root,
+                    &sink,
+                )?;
+                cached.path()
+            }
+        };
+        let series: Vec<&str> = tree.series.iter().map(String::as_str).collect();
+        let one = VerifyTree {
+            label: &tree.label,
+            series: &series,
+            checkout,
+            target: &tree.target,
+        };
+        let (applied, failed) = patches::verify_series(patches_root, &[one], on_failure)?;
+        report.extend(applied);
+        failures.extend(failed);
+    }
     if json_out {
         let axes: Vec<_> = report
             .iter()
@@ -247,9 +261,7 @@ fn kernel_axis(
     build: &ResolvedBuild,
     lock: &boot2deb_core::lock::Lock,
     patches_root: &Path,
-    cache_root: &Path,
     args: &VerifyArgs,
-    sink: &dyn EventSink,
 ) -> Result<Vec<ResolvedTree>> {
     let Some(pin) = lock.patches.as_ref() else {
         // A candidate kernel is meaningless without a kernel series to measure, and
@@ -295,7 +307,7 @@ fn kernel_axis(
         if !s.applies_to_under(name, reference, mode)? {
             let declared = s.applies_to_kernel.as_deref().unwrap_or("*");
             match outside_envelope(candidate.is_some(), reference, name, declared) {
-                Envelope::Measure(note) => println!("{note}"),
+                Envelope::Measure(note) => eprintln!("{note}"),
                 Envelope::Refuse(err) => return Err(err.into()),
             }
         }
@@ -303,7 +315,7 @@ fn kernel_axis(
     let target = format!("{} @ {reference}", kernel_pin.id);
 
     let kernel_tree = match args.kernel_path.clone() {
-        Some(p) => p,
+        Some(p) => Checkout::Given(p),
         None if candidate.is_some() => {
             // A candidate is a ref the lock does not pin, so there is no commit to
             // fetch it by. Requiring an explicit tree keeps this from silently
@@ -323,14 +335,12 @@ fn kernel_axis(
                 Some(s) => s,
                 None => pins::kernel_source_url(&kernel.source)?,
             };
-            fetch_verify_tree(
-                &url,
-                &kernel_pin.reference,
-                &kernel_pin.commit,
-                "kernel",
-                cache_root,
-                sink,
-            )?
+            Checkout::Pinned(VerifySource {
+                source: url,
+                reference: kernel_pin.reference.clone(),
+                commit: kernel_pin.commit.clone(),
+                what: "kernel".into(),
+            })
         }
     };
     // Narrow each scope to the entries the kernel under test selects, composing the
@@ -357,15 +367,16 @@ fn kernel_axis(
         if let Some(checkout) = tree_for_scope(
             args.ffmpeg_path.clone(),
             &ffmpeg_series,
-            &VerifySource {
-                source: args.ffmpeg_base_src.as_deref().unwrap_or(&ff.base.git),
-                reference: &ff_pins.base.reference,
-                commit: &ff_pins.base.commit,
-                what: "ffmpeg base",
+            VerifySource {
+                source: args
+                    .ffmpeg_base_src
+                    .clone()
+                    .unwrap_or_else(|| ff.base.git.clone()),
+                reference: ff_pins.base.reference.clone(),
+                commit: ff_pins.base.commit.clone(),
+                what: "ffmpeg base".into(),
             },
-            cache_root,
-            sink,
-        )? {
+        ) {
             trees.push(ResolvedTree {
                 label: "ffmpeg".into(),
                 series: ffmpeg_series,
@@ -389,15 +400,16 @@ fn kernel_axis(
         if let Some(checkout) = tree_for_scope(
             args.userspace_path.clone(),
             &userspace_series,
-            &VerifySource {
-                source: args.userspace_src.as_deref().unwrap_or(&tree.git),
-                reference: &pin.reference,
-                commit: &pin.commit,
-                what: &tree.name,
+            VerifySource {
+                source: args
+                    .userspace_src
+                    .clone()
+                    .unwrap_or_else(|| tree.git.clone()),
+                reference: pin.reference.clone(),
+                commit: pin.commit.clone(),
+                what: format!("userspace {}", tree.name),
             },
-            cache_root,
-            sink,
-        )? {
+        ) {
             trees.push(ResolvedTree {
                 label: "userspace".into(),
                 series: userspace_series,
@@ -418,9 +430,7 @@ fn uboot_axis(
     build: &ResolvedBuild,
     lock: &boot2deb_core::lock::Lock,
     patches_root: &Path,
-    cache_root: &Path,
     args: &VerifyArgs,
-    sink: &dyn EventSink,
 ) -> Result<Vec<ResolvedTree>> {
     let Some(pin) = lock.uboot_patches.as_ref() else {
         return Ok(Vec::new());
@@ -442,15 +452,16 @@ fn uboot_axis(
     let uboot_series = narrow(&series, Scope::Uboot, reference, RangeMatch::Release)?;
     let target = format!("u-boot @ {reference}");
     let checkout = match args.uboot_path.clone() {
-        Some(p) => p,
-        None => fetch_verify_tree(
-            args.uboot_src.as_deref().unwrap_or(&boot.uboot_source),
-            reference,
-            &uboot_pin.commit,
-            "u-boot",
-            cache_root,
-            sink,
-        )?,
+        Some(p) => Checkout::Given(p),
+        None => Checkout::Pinned(VerifySource {
+            source: args
+                .uboot_src
+                .clone()
+                .unwrap_or_else(|| boot.uboot_source.clone()),
+            reference: reference.clone(),
+            commit: uboot_pin.commit.clone(),
+            what: "u-boot".into(),
+        }),
     };
     Ok(vec![ResolvedTree {
         label: "uboot".into(),
@@ -464,12 +475,7 @@ fn uboot_axis(
 /// `app` scope, and its packaging tree with the `app_packaging` scope. Gated and
 /// narrowed against the app's pinned ref, which is the version `applies_to_app` makes
 /// its claim about. A scope the series leaves empty contributes no tree.
-fn app_axes(
-    lock: &boot2deb_core::lock::Lock,
-    patches_root: &Path,
-    cache_root: &Path,
-    sink: &dyn EventSink,
-) -> Result<Vec<ResolvedTree>> {
+fn app_axes(lock: &boot2deb_core::lock::Lock, patches_root: &Path) -> Result<Vec<ResolvedTree>> {
     let mut trees = Vec::new();
     for app in &lock.apps {
         let Some(pin) = &app.patches else {
@@ -483,15 +489,13 @@ fn app_axes(
         if let Some(checkout) = tree_for_scope(
             None,
             &app_series,
-            &VerifySource {
-                source: &app.source,
-                reference: &app.reference,
-                commit: &app.commit,
-                what: &app.name,
+            VerifySource {
+                source: app.source.clone(),
+                reference: app.reference.clone(),
+                commit: app.commit.clone(),
+                what: format!("app {}", app.name),
             },
-            cache_root,
-            sink,
-        )? {
+        ) {
             trees.push(ResolvedTree {
                 label: format!("app {}", app.name),
                 series: app_series,
@@ -516,24 +520,21 @@ fn app_axes(
             )
             .into());
         };
-        let what = format!("{}-packaging", app.name);
         if let Some(checkout) = tree_for_scope(
             None,
             &packaging_series,
-            &VerifySource {
-                source: &dotnet.packaging.source,
-                reference: &dotnet.packaging.reference,
-                commit: &dotnet.packaging.commit,
-                what: &what,
+            VerifySource {
+                source: dotnet.packaging.source.clone(),
+                reference: dotnet.packaging.reference.clone(),
+                commit: dotnet.packaging.commit.clone(),
+                what: format!("app {} packaging", app.name),
             },
-            cache_root,
-            sink,
-        )? {
+        ) {
             trees.push(ResolvedTree {
                 label: format!("app {} packaging", app.name),
                 series: packaging_series,
                 checkout,
-                target: format!("{what} @ {}", dotnet.packaging.reference),
+                target: format!("{}-packaging @ {}", app.name, dotnet.packaging.reference),
             });
         }
     }
@@ -570,7 +571,7 @@ fn narrow(
 /// Print a warning for every entry a series can never select.
 fn report_unreachable(name: &str, series: &PatchSeries) -> Result<()> {
     for (scope, entry) in series.unreachable(name)? {
-        println!(
+        eprintln!(
             "warning: {} entry {} is unreachable — its range {} cannot overlap the {} \
              envelope of series '{}', so no version that series admits can select it; \
              retire the entry and its file",
@@ -588,41 +589,33 @@ fn report_unreachable(name: &str, series: &PatchSeries) -> Result<()> {
 
 /// The upstream a verify tree is fetched from: where, at what, and what to call it.
 ///
-/// A struct because all four are `&str`: a swapped pair would fetch the right repo at
+/// A struct because all four are strings: a swapped pair would fetch the right repo at
 /// the wrong commit, or cache one tree under another's name, and would compile.
-struct VerifySource<'a> {
+#[derive(Debug, PartialEq)]
+struct VerifySource {
     /// The configured upstream, or a `--<tree>-src` override the caller applied.
-    source: &'a str,
+    source: String,
     /// The lock's human-readable ref, for the progress line.
-    reference: &'a str,
+    reference: String,
     /// The exact commit to check out — what the verify actually applies the patches to.
-    commit: &'a str,
-    /// What this tree is, for the cache path and the step's log ("kernel", "ffmpeg", …).
-    what: &'a str,
+    commit: String,
+    /// What this tree is, for the step's log and for an unreachable commit's remedy
+    /// ("kernel", "ffmpeg base", "userspace mpp", …).
+    what: String,
 }
 
-/// Resolve one optional verify tree: an explicit `--<tree>-path` wins; otherwise
-/// `source` (the configured upstream, or a `--<tree>-src` override the caller already
-/// applied) is auto-fetched at the pin, but only when its `series` is non-empty (an
-/// empty scope contributes no tree, so `None`).
+/// Where one optional verify tree is from: an explicit `--<tree>-path` wins; otherwise
+/// `source` at its pin, but only when its `series` is non-empty (an empty scope
+/// contributes no tree, so `None`).
 fn tree_for_scope(
     explicit: Option<PathBuf>,
     series: &[String],
-    src: &VerifySource,
-    cache_root: &Path,
-    sink: &dyn EventSink,
-) -> Result<Option<PathBuf>> {
+    source: VerifySource,
+) -> Option<Checkout> {
     match explicit {
-        Some(p) => Ok(Some(p)),
-        None if series.is_empty() => Ok(None),
-        None => Ok(Some(fetch_verify_tree(
-            src.source,
-            src.reference,
-            src.commit,
-            src.what,
-            cache_root,
-            sink,
-        )?)),
+        Some(p) => Some(Checkout::Given(p)),
+        None if series.is_empty() => None,
+        None => Some(Checkout::Pinned(source)),
     }
 }
 
@@ -725,13 +718,11 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         let mut args = args();
         args.uboot_path = Some(tree.path().to_path_buf());
-        let sink = |_: Event| {};
-        let cache = tempfile::tempdir().unwrap();
-        let trees = uboot_axis(&build, &lock, patches.path(), cache.path(), &args, &sink).unwrap();
+        let trees = uboot_axis(&build, &lock, patches.path(), &args).unwrap();
 
         assert_eq!(trees.len(), 1);
         assert_eq!(trees[0].label, "uboot");
-        assert_eq!(trees[0].checkout, tree.path());
+        assert_eq!(trees[0].checkout, Checkout::Given(tree.path().into()));
         assert_eq!(
             trees[0].series,
             ["rk3576/loader/0001-a.patch", "rk3576/loader/0002-b.patch"]
@@ -759,9 +750,7 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         let mut args = args();
         args.uboot_path = Some(tree.path().to_path_buf());
-        let sink = |_: Event| {};
-        let cache = tempfile::tempdir().unwrap();
-        let err = uboot_axis(&build, &lock, patches.path(), cache.path(), &args, &sink)
+        let err = uboot_axis(&build, &lock, patches.path(), &args)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not target u-boot"), "{err}");
@@ -777,27 +766,16 @@ mod tests {
         let build = resolve_recipe(&root, "rk3576-generic/loader", &Overrides::default()).unwrap();
         let lock = root.lock("rk3576-generic/loader").unwrap();
         let patches = patches_with("rk3576-loader", "uboot = []\n");
-        let cache = tempfile::tempdir().unwrap();
-        let sink = |_: Event| {};
         let mut with_candidate = args();
         with_candidate.kernel = Some("v7.2".to_string());
-        let err = kernel_axis(
-            &build,
-            &lock,
-            patches.path(),
-            cache.path(),
-            &with_candidate,
-            &sink,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = kernel_axis(&build, &lock, patches.path(), &with_candidate)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("nothing to measure"), "{err}");
         // Without the flag the axis simply contributes no trees.
-        assert!(
-            kernel_axis(&build, &lock, patches.path(), cache.path(), &args(), &sink)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(kernel_axis(&build, &lock, patches.path(), &args())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

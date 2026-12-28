@@ -11,19 +11,20 @@ use crate::config::{
     fetch_verify_tree, fragment_paths, resolve_patches_source, verify_trees_cache,
 };
 use crate::fsutil::absolutize;
-use crate::render::{print_event_at, Verbosity};
+use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::Overrides;
 use boot2deb_core::{load_series, resolve_recipe, ConfigRoot};
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::sandbox::{BuildSandbox, RootlessSandbox, SandboxRole};
+use boot2deb_engine::srcfetch::CachedTree;
 use boot2deb_engine::{kconfig, pins, EventSink};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
 /// Run `verify-config <recipe>`.
 ///
-/// Under `--json` the *verdict* is one document on stdout; the config `make` runs
-/// still stream to the terminal as they do for a build, because a wedged
+/// Under `--json` the *verdict* is one document and the only thing on stdout. The config
+/// `make` runs still stream as they do for a build, on stderr, because a wedged
 /// `olddefconfig` is something a CI log has to show.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -91,14 +92,22 @@ pub(crate) fn run(
         &build,
         &crate::sandboxes::keyring(root, &build.distro, None, false)?,
     )?;
-    let sink = move |e: Event| print_event_at(verbosity, &e);
+    let sink = move |e: Event| {
+        if json_out {
+            print_event_beside_json(verbosity, &e)
+        } else {
+            print_event_at(verbosity, &e)
+        }
+    };
 
     // Resolve the kernel tree to configure. An explicit `--kernel-path` is used as-is
     // (assumed at the locked ref with the patch series applied). Otherwise the locked
     // kernel is auto-fetched clean and its kernel series applied for us — the config
-    // gate then runs out-of-tree, and `restore` returns the shared cache tree to a
-    // clean base afterwards so `verify-patches` can reuse it.
-    let (tree, restore): (PathBuf, Option<(PathBuf, String)>) = match args.kernel_path {
+    // gate then runs out-of-tree, and `cached` returns the shared cache tree to a
+    // clean base afterwards so `verify-patches` can reuse it. It also has the tree's
+    // lock, so it is kept until then: the gate reads the patched tree throughout, and
+    // another gate on the same kernel would reset it.
+    let (tree, cached): (PathBuf, Option<(CachedTree, String)>) = match args.kernel_path {
         Some(p) => (p, None),
         None => {
             let lock = root.lock(recipe)?;
@@ -120,8 +129,8 @@ pub(crate) fn run(
                     // checkout has it, so a drifted checkout means the verdict is about
                     // a kernel other than the locked one. Warn rather than refuse: the
                     // point of reading the working tree is co-development.
-                    if let Some(drift) = pins::patches_drift(&patches_root, &pin.commit)? {
-                        println!(
+                    if let Some(drift) = pins::patches_drift(patches_root.path(), &pin.commit)? {
+                        eprintln!(
                             "warning: {drift} — configuring against the working tree's series, \
                              not the pinned one"
                         );
@@ -131,7 +140,7 @@ pub(crate) fn run(
                     // config gate then compiles against the full composed series.
                     let mut loaded = Vec::with_capacity(pin.series.len());
                     for name in &pin.series {
-                        let series = load_series(&patches_root, name)?;
+                        let series = load_series(patches_root.path(), name)?;
                         series.ensure_applies(name, &kernel_pin.reference)?;
                         loaded.push((name.clone(), series));
                     }
@@ -171,16 +180,19 @@ pub(crate) fn run(
                     )?);
                 }
                 let n = boot2deb_engine::srcfetch::apply_kernel_series(
-                    &tree,
+                    tree.path(),
                     &kernel_pin.commit,
-                    &patches_root,
+                    patches_root.path(),
                     &kernel_series,
                     &target,
                 )?;
                 step.log(format!("applied {n} kernel patch(es) for the config gate"));
                 step.finish();
             }
-            (tree.clone(), Some((tree, kernel_pin.commit.clone())))
+            (
+                tree.path().to_path_buf(),
+                Some((tree, kernel_pin.commit.clone())),
+            )
         }
     };
 
@@ -265,8 +277,8 @@ pub(crate) fn run(
     );
     // Restore the shared cache tree to a clean base regardless of the gate's outcome,
     // so a later verify-patches reuse (and this command's own next run) sees the pin.
-    if let Some((tree, base)) = &restore {
-        let _ = boot2deb_engine::srcfetch::restore_tree(tree, base);
+    if let Some((tree, base)) = &cached {
+        let _ = boot2deb_engine::srcfetch::restore_tree(tree.path(), base);
     }
     result
 }
