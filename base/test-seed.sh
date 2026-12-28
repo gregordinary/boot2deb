@@ -104,14 +104,36 @@ if [ -n "$STUB_DHCPCD_REFUSES" ] && grep -q '^# boot2deb seed static ip$' "$STUB
     exit 1
 fi
 S
+# A port reports no carrier while it is down. `ip link set dev X up` is what makes the
+# state its cable gives readable.
+cat > "$stubs/ip" <<'S'
+#!/bin/sh
+echo "ip $*" >> "$STUB_CALLS"
+cp "$STUB_ROOT/sys/class/net/$4/cable" "$STUB_ROOT/sys/class/net/$4/carrier"
+S
+for c in udevadm sleep; do printf '#!/bin/sh\necho "%s $*" >> "$STUB_CALLS"\n' "$c" > "$stubs/$c"; done
 chmod +x "$stubs"/*
 
+# A port of the scratch root: port <name> <cable: 1 or 0> [no-device|radio]
+port() {
+    d="$root/sys/class/net/$1"
+    mkdir -p "$d"
+    echo 1 > "$d/type"
+    echo "$2" > "$d/cable"
+    [ "${3:-}" = no-device ] || mkdir "$d/device"
+    [ "${3:-}" != radio ] || mkdir "$d/phy80211"
+}
+
 # A scratch root for one network stack: netplan (Ubuntu), nm (NetworkManager), or
-# dhcpcd, with an /etc/hosts and the default account's home.
+# dhcpcd, with an /etc/hosts and the default account's home. `ports` lists its network
+# ports as port's arguments, comma-separated; the default is one with a cable.
 fresh() {
     chmod -R u+w "$root" 2>/dev/null || true
     rm -rf "$root"
     mkdir -p "$root/etc" "$root/home/user"
+    mkdir -p "$root/sys/class/net/lo"
+    echo 772 > "$root/sys/class/net/lo/type"
+    for spec in ${ports:-end0,1}; do port $(echo "$spec" | tr ',' ' '); done
     printf '127.0.0.1\tlocalhost\n127.0.1.1\timage-host\n' > "$root/etc/hosts"
     case "$1" in
         netplan)
@@ -120,8 +142,7 @@ fresh() {
         nm)
             mkdir -p "$root/etc/NetworkManager/system-connections" ;;
         dhcpcd)
-            printf 'hostname\n' > "$root/etc/dhcpcd.conf"
-            mkdir -p "$root/sys/class/net/lo" "$root/sys/class/net/end0" ;;
+            printf 'hostname\n' > "$root/etc/dhcpcd.conf" ;;
     esac
 }
 
@@ -163,6 +184,7 @@ check() {
         fails=$((fails + 1))
     fi
 }
+not()        { ! "$@"; }
 has()        { [ -f "$root/$1" ]; }
 absent()     { [ ! -e "$root/$1" ]; }
 line_in()    { grep -qxF -e "$2" "$root/$1"; }
@@ -215,7 +237,27 @@ check "  ...that also held the image's own definition" \
     grep -qx 50-boot2deb.yaml "$work/staged.yaml.list"
 check "  ...and the staged file is the installed one" cmp -s "$work/staged.yaml" "$root/$seeded"
 check "  ...then applies it" called "netplan apply"
-check "  ...and says so" logged "pinned the wired interfaces to 192.168.1.50/24 via netplan"
+check "  ...and says so" logged "pinned end0 to 192.168.1.50/24 via netplan"
+
+check "  ...for the wired port alone" line_in "$seeded" '        name: "end0"'
+# With the real netplan, the port has two definitions, and networkd takes the file
+# whose name sorts first. The stubs stay on PATH for the reloads netplan asks for.
+if netplan="$(command -v netplan)"; then
+    np="$work/np"
+    rm -rf "$np"
+    mkdir -p "$np/etc/netplan"
+    cp distros/ubuntu/overlay/etc/netplan/50-boot2deb.yaml "$root/$seeded" "$np/etc/netplan/"
+    chmod 600 "$np"/etc/netplan/*
+    if STUB_CALLS="$calls" PATH="$stubs:$PATH" "$netplan" generate --root-dir "$np" > "$work/np.out" 2>&1; then
+        first="$(ls "$np"/run/systemd/network/*.network | head -n1)"
+        check "  ...in the first networkd file that matches it" grep -qx 'Address=192.168.1.50/24' "$first"
+        check "  ...which leaves DHCP off" not grep -q '^DHCP=' "$first"
+    else
+        echo "skip  netplan's own rendering (netplan generate does not run here)"
+    fi
+else
+    echo "skip  netplan's own rendering (netplan is absent)"
+fi
 
 run netplan "static_ip=10.0.0.9/024"
 check "accepts a zero-padded prefix, as press does, and writes it plain" \
@@ -229,7 +271,7 @@ run netplan "static_ip=192.168.1.50/24,192.168.1.1" STUB_NETPLAN_REFUSES=yes
 check "a profile netplan generate refuses is never installed" absent "$seeded"
 check "  ...nor applied" not_called "netplan apply"
 check "  ...nor claimed" not_logged "pinned"
-check "  ...and the log says DHCP stays" logged "stay on DHCP"
+check "  ...and the log says DHCP stays" logged "stays on DHCP"
 check "  ...with netplan's own words" logged "netplan: Error in network definition"
 
 run netplan "static_ip=192.168.1.50/24,192.168.1.1" STUB_APPLY_REFUSES=yes
@@ -237,7 +279,7 @@ check "a profile netplan apply fails on is removed again" absent "$seeded"
 check "  ...the image's definitions are applied again" \
     [ "$(grep -c '^netplan apply' "$calls")" -eq 2 ]
 check "  ...the address is not claimed" not_logged "pinned"
-check "  ...and the log says DHCP stays" logged "removed it, the wired interfaces stay on DHCP"
+check "  ...and the log says DHCP stays" logged "removed it, end0 stays on DHCP"
 check "  ...and the image's definition is untouched" has etc/netplan/50-boot2deb.yaml
 
 run dhcpcd "static_ip=192.168.1.50/24,192.168.1.1,1.1.1.1"
@@ -255,6 +297,8 @@ check "  ...exactly" lines_in etc/dhcpcd.conf 1
 
 run nm "static_ip=192.168.1.50/24,192.168.1.1,1.1.1.1"
 check "NetworkManager: pins the wired profile" line_in "$p" "address1=192.168.1.50/24,192.168.1.1"
+check "  ...on the wired port alone" line_in "$p" "interface-name=end0"
+check "  ...activated on this boot" called "connection up uuid"
 check "  ...with DNS" line_in "$p" "dns=1.1.1.1;"
 check "  ...mode 600" mode_600 "$p"
 check "  ...leaving no temporary file" absent etc/NetworkManager/.b2d-seed-wired.nmconnection.tmp
@@ -277,6 +321,78 @@ wifi_psk=hunter22" READONLY=etc/NetworkManager
 else
     echo "skip  unwritable configuration directories (running as root)"
 fi
+
+echo "-- a static address goes to one port, or to none"
+# Every stack follows one rule, so every case runs on all three. refused <stack> and
+# pinned <stack> <port> read what the stack was given.
+pinned() {
+    case "$1" in
+        netplan) has "$seeded" && line_in "$seeded" "        name: \"$2\"" ;;
+        nm)      has "$p" && line_in "$p" "interface-name=$2" ;;
+        dhcpcd)  line_in etc/dhcpcd.conf "interface $2" ;;
+    esac
+}
+refused() {
+    case "$1" in
+        netplan) absent "$seeded" ;;
+        nm)      absent "$p" ;;
+        dhcpcd)  lines_in etc/dhcpcd.conf 1 ;;
+    esac && not_logged "pinned"
+}
+for stack in netplan nm dhcpcd; do
+    ports="eth0,0"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: the only wired port, with no cable in it" pinned "$stack" eth0
+    check "  ...without waiting for a link" not_called "sleep"
+    ports="br0,1,no-device eth0,0 wlan0,1,radio"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: a bridge and a radio are not wired ports" pinned "$stack" eth0
+    ports="eth0,0 eth1,1 eth2,0"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: of several, the one with a cable" pinned "$stack" eth1
+    check "  ...after udev has loaded the ports' drivers" called "udevadm settle"
+    ports="eth0,1 eth1,1 eth2,0"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: refuses to choose between two with a cable" refused "$stack"
+    check "  ...and says how to name one" logged "Set static_ip_interface"
+    ports="eth0,0 eth1,0"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: refuses to choose between two with none" refused "$stack"
+    ports="eth0,1 eth1,0"
+    run "$stack" "static_ip=192.168.1.50/24
+static_ip_interface= eth1 $cr"
+    check "$stack: static_ip_interface decides" pinned "$stack" eth1
+    check "  ...without looking for a cable" not_called "ip link"
+    run "$stack" "static_ip=192.168.1.50/24
+static_ip_interface=eth7"
+    check "$stack: refuses a port the board does not have" refused "$stack"
+    check "  ...and lists the ones it has" logged "it has: eth0 eth1"
+    run "$stack" "static_ip=192.168.1.50/24
+static_ip_interface=eth0 eth1"
+    check "$stack: refuses a name no port can have" refused "$stack"
+    ports="wlan0,1,radio"
+    run "$stack" "static_ip=192.168.1.50/24"
+    check "$stack: refuses a board with no wired port" refused "$stack"
+done
+ports=''
+run netplan "static_ip_interface=end0"
+check "a port with no address to put on it is reported" logged "no static_ip to apply"
+
+echo "-- a line the hook does not know is reported"
+run netplan "hostnme=rk1-07
+wifi_pks=correct horse
+just some words
+static_ip=192.168.1.50/24"
+check "names a misspelled key" logged "line 1 of seed.txt sets 'hostnme'"
+check "  ...and the next one" logged "line 2 of seed.txt sets 'wifi_pks'"
+check "  ...but never its value" not_logged "correct horse"
+check "  ...nor a line that has no key" not_logged "just some words"
+check "  ...which it reports" logged "line 3 of seed.txt is not a key=value line"
+check "  ...and applies the rest" has "$seeded"
+run netplan "# a comment
+
+hostname="
+check "a comment, a blank line and an empty value are not reported" [ ! -s "$work/out" ]
 
 echo "-- one bad key costs only itself"
 run netplan "hostname=rk1-07
@@ -337,6 +453,57 @@ check "  ...an options prefix is named as one" logged "looks like an options pre
 
 run netplan "authorized_key=${ed25519%% operator@workstation}"
 check "accepts a key with no comment" line_in "$k" "${ed25519%% operator@workstation}"
+
+# A key blob: blob <field>..., each field written as printf escapes.
+blob() {
+    for field; do
+        len="$(printf "$field" | wc -c)"
+        printf "$(printf '\\000\\000\\%03o\\%03o' $((len / 256)) $((len % 256)))"
+        printf "$field"
+    done | base64 -w0
+}
+sevens() { i=0; while [ "$i" -lt "$1" ]; do printf '\\007'; i=$((i + 1)); done; }
+k32="$(sevens 32)"
+p256="\\004$(sevens 64)"
+p384="\\004$(sevens 96)"
+p521="\\004$(sevens 132)"
+sk=sk-ssh-ed25519@openssh.com
+ske=sk-ecdsa-sha2-nistp256@openssh.com
+e=ecdsa-sha2-nistp
+whole() {
+    type="$1"; what="$2"; shift 2
+    run netplan "authorized_key=$type $(blob "$type" "$@")"
+    check "accepts $type $what" has "$k"
+}
+cut_short() {
+    type="$1"; what="$2"; shift 2
+    run netplan "authorized_key=$type $(blob "$type" "$@")"
+    check "refuses $type $what" absent "$k"
+    check "  ...as not a whole key" logged "not a whole key of its type"
+}
+whole ssh-ed25519 "with a 32-byte key" "$k32"
+whole ssh-rsa "with an exponent and a modulus" '\001\000\001' "$(sevens 257)"
+whole $sk "with an application" "$k32" ssh:
+whole ${e}256 "with its curve and point" nistp256 "$p256"
+whole ${e}384 "with its curve and point" nistp384 "$p384"
+whole ${e}521 "with its curve and point" nistp521 "$p521"
+whole $ske "with its curve, point and application" nistp256 "$p256" ssh:
+cut_short ssh-ed25519 "with no key"
+cut_short ssh-ed25519 "with a 31-byte key" "$(sevens 31)"
+cut_short ssh-ed25519 "with a third field" "$k32" more
+cut_short ssh-rsa "with no modulus" '\001\000\001'
+cut_short ssh-rsa "with an empty modulus" '\001\000\001' ''
+cut_short $sk "with no application" "$k32"
+cut_short $sk "with an empty application" "$k32" ''
+cut_short ${e}256 "with another curve's name" nistp384 "$p256"
+cut_short ${e}384 "with another curve's point" nistp384 "$p256"
+cut_short ${e}256 "with a compressed point" nistp256 "\\002$(sevens 64)"
+cut_short $ske "with no application" nistp256 "$p256"
+body="${ed25519#ssh-ed25519 }"; body="${body% *}"
+run netplan "authorized_key=ssh-ed25519 ${body%????}"
+check "refuses a key with its last characters missing" absent "$k"
+run netplan "authorized_key=ssh-ed25519 ${body}AAAA"
+check "refuses a key with bytes after it" absent "$k"
 
 echo "-- Wi-Fi is held to the rules press checks"
 run nm "wifi_ssid=lab net

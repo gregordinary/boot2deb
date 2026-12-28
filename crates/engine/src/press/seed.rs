@@ -16,7 +16,8 @@
 //! also makes re-personalizing an already-pressed image the same code path as a fresh
 //! press.
 //!
-//! The text format is `key=value` lines, with `#` comments and unknown keys ignored.
+//! The text format is `key=value` lines, with `#` comments. An unknown key applies
+//! nothing, and the device hook logs it.
 //! [`render`] and [`parse`] are the two directions, and the device hook's shell
 //! parser follows the same grammar. An absent or empty seed means "personalize
 //! nothing", so an unpersonalized image behaves exactly like one pressed with
@@ -59,11 +60,18 @@ pub struct SeedKeys {
     /// `static_ip=` — static IPv4 (`address/prefix[,gateway[,dns...]]`, validated by
     /// `boot2deb_core::staticip`) for the connection the seed sets up. That is the
     /// Wi-Fi profile when [`wifi_ssid`](Self::wifi_ssid) is present, and the wired
-    /// interface otherwise. An image with NetworkManager gets a connection profile, and
-    /// one whose wired network netplan configures gets a netplan file. An image that
-    /// runs dhcpcd gets a `dhcpcd.conf` stanza, and any other a logged skip. Absent means
-    /// DHCP.
+    /// port that [`static_ip_interface`](Self::static_ip_interface) describes otherwise.
+    /// An image with NetworkManager gets a connection profile, and one whose wired
+    /// network netplan configures gets a netplan file. An image that runs dhcpcd gets a
+    /// `dhcpcd.conf` stanza, and any other a logged skip. Absent means DHCP.
     pub static_ip: Option<String>,
+    /// `static_ip_interface=`, the wired port [`static_ip`](Self::static_ip) is for, by
+    /// its interface name, validated by `boot2deb_core::staticip::check_interface`.
+    /// Absent means the board's only wired port, or, of several, the one with a cable
+    /// connected at first boot. When that is not exactly one, the hook logs it and
+    /// leaves every port on DHCP. It has no meaning with
+    /// [`wifi_ssid`](Self::wifi_ssid).
+    pub static_ip_interface: Option<String>,
 }
 
 impl SeedKeys {
@@ -75,6 +83,7 @@ impl SeedKeys {
             && self.wifi_ssid.is_none()
             && self.wifi_psk.is_none()
             && self.static_ip.is_none()
+            && self.static_ip_interface.is_none()
     }
 }
 
@@ -88,6 +97,7 @@ pub fn render(keys: &SeedKeys) -> String {
          # Keys: hostname=<name>   authorized_key=<ssh public key line>\n\
          #       wifi_ssid=<network name>   wifi_psk=<passphrase; omit for an open network>\n\
          #       static_ip=<address/prefix[,gateway[,dns...]]; omit for DHCP>\n\
+         #       static_ip_interface=<port name; needed only with several cables connected>\n\
          # A missing or empty file personalizes nothing.\n",
     );
     if let Some(hostname) = &keys.hostname {
@@ -113,6 +123,11 @@ pub fn render(keys: &SeedKeys) -> String {
     if let Some(ip) = &keys.static_ip {
         out.push_str("static_ip=");
         out.push_str(ip);
+        out.push('\n');
+    }
+    if let Some(interface) = &keys.static_ip_interface {
+        out.push_str("static_ip_interface=");
+        out.push_str(interface);
         out.push('\n');
     }
     out
@@ -152,6 +167,10 @@ pub fn parse(text: &str) -> SeedKeys {
         } else if let Some(v) = line.strip_prefix("static_ip=") {
             if !v.trim().is_empty() {
                 keys.static_ip = Some(v.trim().to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("static_ip_interface=") {
+            if !v.trim().is_empty() {
+                keys.static_ip_interface = Some(v.trim().to_string());
             }
         }
     }
@@ -300,6 +319,7 @@ mod tests {
             wifi_ssid: Some("lab net".into()),
             wifi_psk: Some("hunter22hunter22".into()),
             static_ip: Some("192.168.1.50/24,192.168.1.1,1.1.1.1".into()),
+            static_ip_interface: Some("eth1".into()),
         };
         assert_eq!(parse(&render(&keys)), keys);
 
@@ -315,13 +335,14 @@ mod tests {
     fn the_parser_tolerates_hand_edits() {
         let text = "# my card\r\n\r\nhostname=old\r\nhostname= rk1-05 \r\n\
                     color=blue\nauthorized_key= ssh-ed25519 KEY a@b \nwifi_ssid= attic \r\n\
-                    static_ip= 10.0.0.9/24 \r\n";
+                    static_ip= 10.0.0.9/24 \r\nstatic_ip_interface= eth1 \r\n";
         let keys = parse(text);
         assert_eq!(keys.hostname.as_deref(), Some("rk1-05"));
         assert_eq!(keys.authorized_keys, vec!["ssh-ed25519 KEY a@b"]);
         assert_eq!(keys.wifi_ssid.as_deref(), Some("attic"));
         assert_eq!(keys.wifi_psk, None);
         assert_eq!(keys.static_ip.as_deref(), Some("10.0.0.9/24"));
+        assert_eq!(keys.static_ip_interface.as_deref(), Some("eth1"));
     }
 
     /// The partition image is exactly the partition's size, deterministic in its

@@ -932,10 +932,21 @@ pub(crate) struct SeedKeyArgs {
     pub(crate) wifi_psk_file: Option<PathBuf>,
     /// Static IPv4 (`ADDRESS/PREFIX[,GATEWAY[,DNS...]]`) for the connection the
     /// seed sets up. That is the Wi-Fi profile when `--wifi-ssid` is present, and the
-    /// wired interface otherwise. It goes through NetworkManager, netplan or
+    /// wired port otherwise. It goes through NetworkManager, netplan or
     /// dhcpcd, whichever the image contains. Omit for DHCP.
     #[arg(long = "static-ip", value_name = "ADDR/PREFIX[,GW[,DNS...]]")]
     pub(crate) static_ip: Option<String>,
+    /// The wired port `--static-ip` is for, by its interface name on the board, such as
+    /// `eth0`. A board with one wired port does not need it. Without it, a board with
+    /// several uses the one port that has a cable connected at first boot. If that is not
+    /// exactly one port, the board stays on DHCP.
+    #[arg(
+        long = "static-ip-interface",
+        value_name = "NAME",
+        requires = "static_ip",
+        conflicts_with = "wifi_ssid"
+    )]
+    pub(crate) static_ip_interface: Option<String>,
 }
 
 impl SeedKeyArgs {
@@ -947,6 +958,7 @@ impl SeedKeyArgs {
             && self.wifi_psk.is_none()
             && self.wifi_psk_file.is_none()
             && self.static_ip.is_none()
+            && self.static_ip_interface.is_none()
     }
 }
 

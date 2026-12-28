@@ -1235,12 +1235,17 @@ pub(crate) fn seed_keys(args: &SeedKeyArgs) -> Result<Option<SeedKeys>> {
     if let Some(ip) = &args.static_ip {
         boot2deb_core::staticip::check(ip).map_err(|why| format!("--static-ip: {why}"))?;
     }
+    if let Some(interface) = &args.static_ip_interface {
+        boot2deb_core::staticip::check_interface(interface)
+            .map_err(|why| format!("--static-ip-interface {interface:?}: {why}"))?;
+    }
     Ok(Some(SeedKeys {
         hostname: args.hostname.clone(),
         authorized_keys: args.ssh_keys.clone(),
         wifi_ssid: args.wifi_ssid.clone(),
         wifi_psk: wifi_psk.map(|(_, psk)| psk),
         static_ip: args.static_ip.clone(),
+        static_ip_interface: args.static_ip_interface.clone(),
     }))
 }
 
@@ -1316,7 +1321,7 @@ fn collect_additions(
 }
 
 /// What the seed will say, for logs and the dry run.
-fn describe_keys(keys: &SeedKeys) -> String {
+pub(crate) fn describe_keys(keys: &SeedKeys) -> String {
     if keys.is_empty() {
         return "reset to the empty template".into();
     }
@@ -1338,7 +1343,10 @@ fn describe_keys(keys: &SeedKeys) -> String {
         ));
     }
     if let Some(ip) = &keys.static_ip {
-        parts.push(format!("static ip {ip}"));
+        parts.push(match &keys.static_ip_interface {
+            Some(interface) => format!("static ip {ip} on {interface}"),
+            None => format!("static ip {ip}"),
+        });
     }
     parts.join(", ")
 }

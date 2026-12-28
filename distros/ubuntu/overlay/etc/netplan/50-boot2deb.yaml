@@ -4,8 +4,9 @@
 # alike, so the interface is configured whichever name it has on this boot. IPv6
 # autoconfiguration by router advertisement stays on, as networkd's default.
 # `optional` keeps network-online.target from waiting for an interface with no cable
-# in it. A static_ip from the boot2deb seed is written to 60-boot2deb-seed.yaml, which
-# overrides this definition by its ID.
+# in it. A static_ip from the boot2deb seed is written to 60-boot2deb-seed.yaml, as a
+# definition of its own for the one port it is for. networkd uses that one for the port,
+# because its ID sorts before this one's.
 network:
   version: 2
   renderer: networkd

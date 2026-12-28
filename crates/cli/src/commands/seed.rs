@@ -14,6 +14,7 @@
 //! A file that is given a Wi-Fi passphrase is made readable by its owner only, before the
 //! passphrase is written.
 
+use super::press::describe_keys;
 use crate::args::SeedArgs;
 use crate::render::{print_event_at, Verbosity};
 use boot2deb_engine::event::{Event, Step};
@@ -42,7 +43,7 @@ pub(crate) fn run(
         println!(
             "would rewrite the seed partition of {}: {}",
             image.display(),
-            describe(&keys)
+            describe_keys(&keys)
         );
         println!("dry run: nothing was written");
         return Ok(());
@@ -63,7 +64,7 @@ pub(crate) fn run(
     step.log(format!(
         "rewrote the seed partition of {}: {}",
         image.display(),
-        describe(&keys)
+        describe_keys(&keys)
     ));
     step.finish();
     Ok(())
@@ -77,35 +78,6 @@ fn make_private(image: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::set_permissions(image, std::fs::Permissions::from_mode(mode & !0o077))
-}
-
-/// What the seed now says, for the log line and the dry run.
-fn describe(keys: &seed::SeedKeys) -> String {
-    if keys.is_empty() {
-        "reset to the empty template".into()
-    } else {
-        let mut parts = Vec::new();
-        if let Some(h) = &keys.hostname {
-            parts.push(format!("hostname={h}"));
-        }
-        if !keys.authorized_keys.is_empty() {
-            parts.push(format!("{} ssh key(s)", keys.authorized_keys.len()));
-        }
-        if let Some(ssid) = &keys.wifi_ssid {
-            parts.push(format!(
-                "wifi {ssid:?} ({})",
-                if keys.wifi_psk.is_some() {
-                    "wpa"
-                } else {
-                    "open"
-                }
-            ));
-        }
-        if let Some(ip) = &keys.static_ip {
-            parts.push(format!("static ip {ip}"));
-        }
-        parts.join(", ")
-    }
 }
 
 #[cfg(test)]

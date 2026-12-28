@@ -60,6 +60,7 @@ The board applies them once, on its first boot:
 | `--wifi-ssid` | `wifi_ssid=` | The Wi-Fi network to join |
 | `--wifi-psk-file` | `wifi_psk=` | The Wi-Fi password, from the first line of a file. Leave it out for an open network |
 | `--static-ip` | `static_ip=` | A fixed IPv4 address. See [Setting a fixed address](#setting-a-fixed-address) |
+| `--static-ip-interface` | `static_ip_interface=` | The wired port that gets the fixed address |
 
 For a board on Wi-Fi, put the password in a file that only you can read, and give `press` the
 name of the file:
@@ -96,7 +97,8 @@ You can change them any time before the board's first boot:
   `B2D-SEED` volume, edit it and eject the card. The file explains each key.
 
 The board checks an edited file by the same rules as `press`. It skips a value that isn't valid
-and applies the rest.
+and applies the rest. It also skips a key it doesn't know, such as a misspelled one. To see what
+it skipped, run `journalctl -u boot2deb-firstboot`.
 
 ### Setting a fixed address
 
@@ -107,8 +109,18 @@ servers:
 boot2deb press turing-rk1/forky rk1-03.img --static-ip 192.0.2.23/24,192.0.2.1,192.0.2.1
 ```
 
-With `--wifi-ssid`, the address applies to the Wi-Fi network. Otherwise it applies to the wired
-one. If you leave out the gateway or the DNS servers, the board won't have any.
+If you leave out the gateway or the DNS servers, the board won't have any.
+
+With `--wifi-ssid`, the address applies to the Wi-Fi network. Otherwise it applies to one wired
+port, and any others keep using DHCP:
+
+- If the board has one wired port, it gets the address.
+- If it has several, the one with a cable in it gets the address. Connect exactly one for the
+  first boot.
+- To choose the port yourself, add `--static-ip-interface` with its name, such as `end1`. The
+  port has to be there on the first boot. To see the names, run `ip link` on the board.
+
+If the board can't tell which port you mean, it logs that and every port uses DHCP.
 
 It works on images that use NetworkManager, netplan or `dhcpcd`. If netplan or `dhcpcd` can't
 apply the address, the board goes back to DHCP and logs it, so you can still reach it.
@@ -138,6 +150,10 @@ names keep the original.
 `--deb` is best for a package that you built yourself and that needs nothing extra. If one of
 its dependencies isn't in the image, the board tries to download it on the first boot. That
 only works with a network connection.
+
+The board never removes a package to make yours fit. If yours can't be installed, the log says
+why and gives the command to try again. The `.deb` stays in `/var/lib/boot2deb/firstboot-debs`.
+A service that your package starts or restarts does so once the first-boot setup is finished.
 
 These flags add files and nothing more. If you need a script to run, or packages from Debian,
 put them in a recipe or a feature instead. See

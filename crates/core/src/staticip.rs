@@ -1,4 +1,5 @@
-//! The shape of the `static_ip=` seed key.
+//! The shape of the `static_ip=` seed key, and of the `static_ip_interface=` key that
+//! says which wired port it is for.
 //!
 //! Its own module for the same reason [`wifi`](crate::wifi) is: the value crosses a
 //! trust boundary. It is typed at press time and travels as a line of `seed.txt`. The
@@ -74,9 +75,63 @@ pub fn check(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Check a `static_ip_interface=` value: the name of the wired port the address is for.
+///
+/// The kernel limits an interface name to 15 bytes and refuses `/`, `:`, whitespace, `.`
+/// and `..`. This check also keeps the name to `[A-Za-z0-9._-]`, the characters
+/// udev uses in a port's name, which every rendering takes unquoted. It refuses a leading `-`
+/// and the loopback. Whether the board has the port is only known on the board, where
+/// the first-boot hook looks for it.
+///
+/// # Errors
+///
+/// A terse clause naming the offending property, for the caller to wrap with
+/// the flag or key the value was authored under.
+pub fn check_interface(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("empty");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("has a character outside [A-Za-z0-9._-]");
+    }
+    if name.starts_with('-') || matches!(name, "." | ".." | "lo") {
+        return Err("is not the name of a network port (use one like eth0 or enP4p65s0)");
+    }
+    if name.len() > 15 {
+        return Err("is longer than 15 characters");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_names_are_ones_the_kernel_gives_a_port() {
+        for good in ["eth0", "end0", "enP4p65s0", "enx001122334455", "lan.5", "a"] {
+            assert_eq!(check_interface(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "lo",
+            ".",
+            "..",
+            "-eth0",
+            "eth0 ",
+            "eth0:1",
+            "eth/0",
+            "eth*",
+            "eth0\n",
+            "\u{e9}th0",
+            "sixteen-letters0",
+        ] {
+            assert!(check_interface(bad).is_err(), "accepted {bad:?}");
+        }
+    }
 
     #[test]
     fn static_ips_hold_the_grammar() {

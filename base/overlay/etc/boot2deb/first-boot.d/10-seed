@@ -2,8 +2,8 @@
 # Apply the per-unit seed (PARTLABEL=b2d-seed, or on an MBR disk the FAT volume
 # labelled B2D-SEED): a FAT volume holding seed.txt
 # with `key=value` lines (hostname, authorized_key, wifi_ssid, wifi_psk,
-# static_ip). `boot2deb press`/`boot2deb seed` write it, and an operator can
-# edit it from any laptop before first boot.
+# static_ip, static_ip_interface). `boot2deb press`/`boot2deb seed` write it, and an
+# operator can edit it from any laptop before first boot.
 #
 # Every failure here logs and exits 0: a board that does not come up is worse
 # than a board with the wrong name. A missing partition or an unmountable
@@ -77,11 +77,15 @@ seed_keys=''
 seed_wifi_ssid=''
 seed_wifi_psk=''
 seed_static_ip=''
+seed_interface=''
 if [ -f "$mnt/seed.txt" ]; then
     # `read` with default IFS trims surrounding whitespace, and `trim` the value's
-    # own; an empty value sets nothing. The last value of a single-valued key wins,
-    # and unknown keys are ignored (a newer boot2deb may know more).
+    # own; an empty value sets nothing. The last value of a single-valued key wins.
+    # A line this hook does not know is skipped and logged, by its key alone: a
+    # misspelled `wifi_psk` has a passphrase after it.
+    n=0
     while IFS=' 	' read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
         line=${line%"$cr"}
         case "$line" in
             ''|\#*) ;;
@@ -105,6 +109,17 @@ if [ -f "$mnt/seed.txt" ]; then
             static_ip=*)
                 v=$(trim "${line#static_ip=}")
                 [ -z "$v" ] || seed_static_ip=$v
+                ;;
+            static_ip_interface=*)
+                v=$(trim "${line#static_ip_interface=}")
+                [ -z "$v" ] || seed_interface=$v
+                ;;
+            *=*)
+                v=$(printf '%s' "${line%%=*}" | tr -c '[:print:]' '?')
+                echo "boot2deb seed: line $n of seed.txt sets '$v', which is not a key this image knows; skipping it" >&2
+                ;;
+            *)
+                echo "boot2deb seed: line $n of seed.txt is not a key=value line; skipping it" >&2
                 ;;
         esac
     done < "$mnt/seed.txt"
@@ -254,6 +269,20 @@ check_static_ip() {
     done
 }
 
+# core::staticip::check_interface: an interface name the kernel can give a port, 1-15
+# bytes of [A-Za-z0-9._-], and not the loopback.
+check_interface() {
+    case "$1" in
+        '') why="is empty"; return 1 ;;
+        *[!A-Za-z0-9._-]*) why="has a character outside [A-Za-z0-9._-]"; return 1 ;;
+        -*|.|..|lo) why="is not the name of a network port"; return 1 ;;
+    esac
+    if [ "${#1}" -gt 15 ]; then
+        why="is longer than 15 characters"
+        return 1
+    fi
+}
+
 # core::wifi::check_ssid: at most 32 bytes of UTF-8, with no control character and
 # no whitespace at either end.
 check_ssid() {
@@ -301,9 +330,9 @@ check_psk() {
 }
 
 # core::authkeys::check_authorized_key: a bare `<type> <base64> [comment]` line. The
-# type is one sshd accepts, the blob is padded standard base64 whose own first
-# field names that same type, and the comment has no control character. Private key
-# material and options prefixes are refused.
+# type is one sshd accepts, the blob is padded standard base64 of one whole key of that
+# type, and the comment has no control character. Private key material and options
+# prefixes are refused.
 check_authorized_key() {
     case "$1" in
         *'PRIVATE KEY'*)
@@ -361,33 +390,60 @@ check_authorized_key() {
         why="has a control character in its comment"
         return 1
     fi
-    # The blob's first field: a 32-bit big-endian length, 1-64, then that many bytes
-    # of type name, compared byte for byte with the line's own type.
     if ! command -v base64 >/dev/null 2>&1; then
         why="cannot be checked without base64"
         return 1
     fi
-    set -- $(printf '%s' "$blob" | base64 -d 2>/dev/null | od -An -v -tu1 -N 68)
-    if [ $# -lt 4 ]; then
-        why="has a key blob that is truncated or not an SSH key encoding"
-        return 1
-    fi
-    len=$(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))
-    shift 4
-    if [ "$len" -lt 1 ] || [ "$len" -gt 64 ] || [ $# -lt "$len" ]; then
-        why="has a key blob that is truncated or not an SSH key encoding"
-        return 1
-    fi
-    embedded=''
-    while [ "$len" -gt 0 ]; do
-        embedded="$embedded $1"
-        shift
-        len=$((len - 1))
-    done
-    if [ "$embedded" != " $(echo $(printf '%s' "$key_type" | od -An -v -tu1))" ]; then
-        why="has a key blob that does not match its type name; the value looks truncated or re-wrapped"
-        return 1
-    fi
+    why=$(printf '%s' "$blob" | base64 -d 2>/dev/null | od -An -v -tu1 | key_blob_fault "$key_type") \
+        || why="has a key blob that cannot be checked"
+    [ -z "$why" ]
+}
+
+# Print what is wrong with a key blob of type $1, whose bytes are on standard input in
+# decimal, or nothing. A blob is a list of fields, each a 32-bit big-endian length and
+# that many bytes. The fields must use up the blob exactly, the first is the type's
+# name, and the others are what a key of that type has: a truncated paste fails here
+# and not at the first login.
+key_blob_fault() {
+    awk -v type="$1" '
+        # Field i as text, or empty when a byte of it is not printable ASCII.
+        function text(i,    j, t) {
+            for (j = start[i]; j < start[i] + size[i]; j++) {
+                if (b[j] < 33 || b[j] > 126) return ""
+                t = t sprintf("%c", b[j])
+            }
+            return t
+        }
+        # Fields i and i+1 are a curve name and an uncompressed point on it.
+        function on_curve(i, curve, len) {
+            return text(i) == curve && size[i + 1] == len && b[start[i + 1]] == 4
+        }
+        function whole() {
+            if (type == "ssh-ed25519") return f == 2 && size[2] == 32
+            if (type == "sk-ssh-ed25519@openssh.com") return f == 3 && size[2] == 32 && size[3] > 0
+            if (type == "ssh-rsa") return f == 3 && size[2] > 0 && size[3] > 0
+            if (type == "ecdsa-sha2-nistp256") return f == 3 && on_curve(2, "nistp256", 65)
+            if (type == "ecdsa-sha2-nistp384") return f == 3 && on_curve(2, "nistp384", 97)
+            if (type == "ecdsa-sha2-nistp521") return f == 3 && on_curve(2, "nistp521", 133)
+            if (type == "sk-ecdsa-sha2-nistp256@openssh.com")
+                return f == 4 && on_curve(2, "nistp256", 65) && size[4] > 0
+            return 0
+        }
+        { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+        END {
+            while (at < n) {
+                len = n - at < 4 ? n : ((b[at] * 256 + b[at + 1]) * 256 + b[at + 2]) * 256 + b[at + 3]
+                at += 4
+                if (len > n - at) { broken = 1; break }
+                start[++f] = at
+                size[f] = len
+                at += len
+            }
+            if (f > 0 && text(1) != type)
+                print "has a key blob that does not match its type name; the value looks truncated or re-wrapped"
+            else if (f == 0 || broken || !whole())
+                print "has a key blob that is not a whole key of its type; the value looks truncated"
+        }'
 }
 
 # --- Hostname and keys ----------------------------------------------------------
@@ -477,6 +533,87 @@ if [ -n "$seed_static_ip" ] && ! check_static_ip "$seed_static_ip"; then
     echo "boot2deb seed: static_ip '$(shown "$seed_static_ip")' $why; skipping it" >&2
     seed_static_ip=''
 fi
+if [ -n "$seed_interface" ]; then
+    if [ -z "$seed_static_ip" ]; then
+        echo "boot2deb seed: static_ip_interface set with no static_ip to apply; skipping it" >&2
+    elif [ -n "$seed_wifi_ssid" ]; then
+        echo "boot2deb seed: static_ip_interface names a wired port, and with wifi_ssid the address belongs to the Wi-Fi network; skipping it" >&2
+    elif ! check_interface "$seed_interface"; then
+        echo "boot2deb seed: static_ip_interface '$(shown "$seed_interface")' $why; skipping static_ip" >&2
+        seed_static_ip=''
+    fi
+fi
+
+# --- The wired port of a static address -----------------------------------------
+#
+# A static address belongs to one port, and every network stack below asks here which.
+# It is the one the seed gives, or the board's only wired port. On a board with several
+# it is the one with a cable in it, when that is exactly one. Any other answer is a
+# guess that can put the address on a port nothing is connected to, so it is refused
+# and every port stays on DHCP.
+
+# Succeed when interface $1 is a wired port: an Ethernet interface (type 1) with a
+# device behind it, which a bridge or a tunnel does not have, and no radio.
+is_wired_port() {
+    net="$root/sys/class/net/$1"
+    [ "$(cat "$net/type" 2>/dev/null)" = 1 ] && [ -e "$net/device" ] \
+        && [ ! -e "$net/wireless" ] && [ ! -e "$net/phy80211" ]
+}
+
+# Set `port` to the wired port the static address goes to, or log why there is none
+# and fail.
+choose_port() {
+    port=''
+    # The drivers of the ports are modules that udev is still loading this early in the
+    # boot, and a port that is not there yet would make several look like one.
+    udevadm settle --timeout=10 2>/dev/null || true
+    ports=''
+    for path in "$root"/sys/class/net/*; do
+        if is_wired_port "${path##*/}"; then ports="$ports ${path##*/}"; fi
+    done
+    if [ -n "$seed_interface" ]; then
+        if is_wired_port "$seed_interface"; then
+            port=$seed_interface
+            return 0
+        fi
+        echo "boot2deb seed: static_ip_interface '$seed_interface' is not a wired port of this board (it has:${ports:- none}); skipping static_ip, every port stays on DHCP" >&2
+        return 1
+    fi
+    set -- $ports
+    if [ $# -eq 0 ]; then
+        echo "boot2deb seed: static_ip set but this board has no wired port; skipping" >&2
+        return 1
+    fi
+    if [ $# -eq 1 ]; then
+        port=$1
+        return 0
+    fi
+    # An interface reports a link only while it is up. The wait is for the slowest port
+    # to negotiate, so it ends early only when a second link has already decided it.
+    for p do ip link set dev "$p" up 2>/dev/null || true; done
+    waited=0
+    while :; do
+        linked=''
+        links=0
+        for p do
+            if [ "$(cat "$root/sys/class/net/$p/carrier" 2>/dev/null)" = 1 ]; then
+                linked=$p
+                links=$((links + 1))
+            fi
+        done
+        if [ "$links" -gt 1 ] || [ "$waited" -ge 8 ]; then break; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ "$links" -eq 1 ]; then
+        port=$linked
+        return 0
+    fi
+    echo "boot2deb seed: static_ip set but this board has $# wired ports ($*), and $links have a cable connected; skipping it, every port stays on DHCP. Set static_ip_interface to say which port it is for" >&2
+    return 1
+}
+
+# --- Network profiles -------------------------------------------------------------
 
 # A string value in a NetworkManager keyfile. GKeyFile reads backslash escapes, so
 # a literal backslash is written doubled; the checks above leave no other character
@@ -531,13 +668,14 @@ wifi_profile() {
     echo 'method=auto'
 }
 
-# A wired profile with no interface-name matches any ethernet device; the
-# priority puts it ahead of NM's own auto-generated DHCP profile.
+# The wired profile, for the port choose_port chose. The priority puts it ahead of
+# NM's own auto-generated DHCP profile.
 wired_profile() {
     echo '[connection]'
     echo 'id=b2d-seed-wired'
     printf 'uuid=%s\n' "$uuid"
     echo 'type=ethernet'
+    printf 'interface-name=%s\n' "$port"
     echo 'autoconnect-priority=1'
     echo ''
     echo '[ipv4]'
@@ -566,15 +704,20 @@ install_nm_profile() {
     return 1
 }
 
-# The netplan definition: the image's `wired` ID with the static address in place
-# of DHCP.
+# The netplan definition of the port choose_port chose, with the static address in
+# place of DHCP. The image's own definition, `wired`, matches this port too. networkd
+# applies the first matching file in the order of their names, which contain the IDs,
+# and `boot2deb-seed` sorts before `wired`.
 netplan_profile() {
     echo '# Written by the boot2deb seed from its static_ip.'
     echo 'network:'
     echo '  version: 2'
     echo '  ethernets:'
-    echo '    wired:'
+    echo '    boot2deb-seed:'
+    echo '      match:'
+    printf '        name: "%s"\n' "$port"
     echo '      dhcp4: false'
+    echo '      optional: true'
     echo '      addresses:'
     printf '        - "%s"\n' "$static_addr"
     if [ -n "$static_gw" ]; then
@@ -593,11 +736,8 @@ netplan_profile() {
     fi
 }
 
-# Pin the wired interfaces through netplan. The image's netplan definition `wired`
-# matches every Ethernet name, so it holds across a rename a device hook makes on
-# this boot. The seeded file reuses its ID, which netplan merges over it: the
-# address replaces DHCP on the same interfaces. Rewritten whole, so a re-run is
-# idempotent.
+# Pin the chosen port through netplan. The other ports keep the image's definition and
+# its DHCP. Rewritten whole, so a re-run is idempotent.
 #
 # The file is proven before it is installed: `netplan generate` runs against a
 # staging root holding every definition this system has plus the new one, which is
@@ -626,7 +766,7 @@ seed_netplan() {
     mkdir -p "$stage/etc/netplan"
     if ! netplan_profile > "$stage/etc/netplan/60-boot2deb-seed.yaml" \
         || ! netplan generate --root-dir "$stage" > "$stage/out" 2>&1; then
-        echo "boot2deb seed: netplan refused the static_ip profile; the wired interfaces stay on DHCP" >&2
+        echo "boot2deb seed: netplan refused the static_ip profile; $port stays on DHCP" >&2
         sed 's/^/  netplan: /' "$stage/out" >&2 2>/dev/null
         rm -rf "$stage"
         return 1
@@ -634,17 +774,17 @@ seed_netplan() {
     if ! { cp "$stage/etc/netplan/60-boot2deb-seed.yaml" "$conf.tmp" && mv -f "$conf.tmp" "$conf"; }; then
         rm -f "$conf.tmp"
         rm -rf "$stage"
-        echo "boot2deb seed: could not write $conf; the wired interfaces stay on DHCP" >&2
+        echo "boot2deb seed: could not write $conf; $port stays on DHCP" >&2
         return 1
     fi
     if netplan apply > "$stage/out" 2>&1; then
         rm -rf "$stage"
-        echo "boot2deb seed: pinned the wired interfaces to $static_addr via netplan"
+        echo "boot2deb seed: pinned $port to $static_addr via netplan"
         return 0
     fi
     rm -f "$conf"
     netplan apply > /dev/null 2>&1 || true
-    echo "boot2deb seed: netplan apply failed on the static_ip profile; removed it, the wired interfaces stay on DHCP" >&2
+    echo "boot2deb seed: netplan apply failed on the static_ip profile; removed it, $port stays on DHCP" >&2
     sed 's/^/  netplan: /' "$stage/out" >&2
     rm -rf "$stage"
     return 1
@@ -663,11 +803,10 @@ dhcpcd_stanza() {
     fi
 }
 
-# Pin the first wired interface through dhcpcd. dhcpcd has no include directory,
-# so the stanza is appended to the one config file behind a marker that makes a
-# re-run skip instead of stack duplicates. The interface block scopes the address
-# to the first wired interface by name — the boards that ship this stack have
-# exactly one.
+# Pin the chosen port through dhcpcd. dhcpcd has no include directory, so the stanza
+# is appended to the one config file behind a marker that makes a re-run skip instead
+# of stack duplicates. The interface block scopes the address to that port, and the
+# others stay on DHCP.
 #
 # The stanza goes into a copy that replaces the file in one rename, so a failed
 # write cannot leave dhcpcd half a stanza. dhcpcd has no offline check, so the
@@ -679,35 +818,22 @@ seed_dhcpcd() {
         echo "boot2deb seed: dhcpcd.conf already contains a seeded static ip; skipping"
         return 0
     fi
-    wired=''
-    for path in "$root"/sys/class/net/*; do
-        iface=${path##*/}
-        [ "$iface" = lo ] && continue
-        [ -d "$path/wireless" ] && continue
-        [ -e "$path" ] || continue
-        wired=$iface
-        break
-    done
-    if [ -z "$wired" ]; then
-        echo "boot2deb seed: static_ip set but no wired interface found; skipping" >&2
-        return 1
-    fi
     if ! { cp -p "$conf" "$conf.b2d-orig" && cp -p "$conf" "$conf.b2d-new" \
-        && dhcpcd_stanza "$wired" >> "$conf.b2d-new" && mv -f "$conf.b2d-new" "$conf"; }; then
+        && dhcpcd_stanza "$port" >> "$conf.b2d-new" && mv -f "$conf.b2d-new" "$conf"; }; then
         rm -f "$conf.b2d-new" "$conf.b2d-orig"
-        echo "boot2deb seed: could not write $conf; $wired stays on DHCP" >&2
+        echo "boot2deb seed: could not write $conf; $port stays on DHCP" >&2
         return 1
     fi
     # try-restart touches dhcpcd only when it is already running; one that is not
     # reads the file when it starts.
     if systemctl try-restart dhcpcd 2>/dev/null; then
         rm -f "$conf.b2d-orig"
-        echo "boot2deb seed: pinned $wired to $static_addr via dhcpcd"
+        echo "boot2deb seed: pinned $port to $static_addr via dhcpcd"
         return 0
     fi
     mv -f "$conf.b2d-orig" "$conf"
     systemctl try-restart dhcpcd 2>/dev/null || true
-    echo "boot2deb seed: dhcpcd did not restart with the static_ip stanza; removed it, $wired stays on DHCP" >&2
+    echo "boot2deb seed: dhcpcd did not restart with the static_ip stanza; removed it, $port stays on DHCP" >&2
     return 1
 }
 
@@ -733,25 +859,31 @@ fi
 
 if [ -n "$seed_static_ip" ] && [ -z "$static_ip_done" ]; then
     # static_ip rides the connection the seed sets up: the Wi-Fi profile above
-    # when wifi_ssid was seeded, the wired interface otherwise. A seeded Wi-Fi
+    # when wifi_ssid was seeded, and one wired port otherwise. A seeded Wi-Fi
     # profile that could not be written keeps the address with it — it names a
     # host on that network, not on whatever happens to be plugged in.
     if [ -n "$seed_wifi_ssid" ]; then
         echo "boot2deb seed: static_ip rides the Wi-Fi profile, which was not written; skipping" >&2
+    elif [ ! -d "$nmdir" ] && [ ! -f "$root/etc/netplan/50-boot2deb.yaml" ] \
+        && [ ! -f "$root/etc/dhcpcd.conf" ]; then
+        echo "boot2deb seed: static_ip set but this image has no NetworkManager, netplan or dhcpcd; skipping" >&2
+    elif ! choose_port; then
+        : # choose_port logged why.
     elif [ -d "$nmdir" ]; then
         if install_nm_profile "$nmdir/b2d-seed-wired.nmconnection" wired_profile; then
-            echo "boot2deb seed: pinned the wired interface to $static_addr"
+            # A NetworkManager that is already running can have the port on DHCP by
+            # now, and would keep it there until the next boot.
+            nmcli --wait 0 connection up uuid "$uuid" >/dev/null 2>&1 || true
+            echo "boot2deb seed: pinned $port to $static_addr via NetworkManager"
         else
-            echo "boot2deb seed: could not write the wired profile; the wired interface stays on DHCP" >&2
+            echo "boot2deb seed: could not write the wired profile; $port stays on DHCP" >&2
         fi
     elif [ -f "$root/etc/netplan/50-boot2deb.yaml" ]; then
         # Checked before dhcpcd, because an Ubuntu image contains a dhcpcd.conf that
         # no service there reads.
         seed_netplan || true
-    elif [ -f "$root/etc/dhcpcd.conf" ]; then
-        seed_dhcpcd || true
     else
-        echo "boot2deb seed: static_ip set but this image has no NetworkManager, netplan or dhcpcd; skipping" >&2
+        seed_dhcpcd || true
     fi
 fi
 
