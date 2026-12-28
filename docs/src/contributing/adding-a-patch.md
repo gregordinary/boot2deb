@@ -1,41 +1,36 @@
 # Adding a patch
 
-boot2deb applies an ordered **patch series** to each source tree (kernel, ffmpeg,
-userspace, u-boot) before it compiles. The series is declared by a
-[patch series](../reference/config-model.md#patch-series-belong-to-the-kernel) that
-lives in the separate `patches` repo. Adding a patch means getting it into that series
-and then into a build. This page walks the loop end to end.
+boot2deb patches the kernel, u-boot, FFmpeg and other sources before it compiles them. The
+patches are in a separate repository, `patches`, and each *series* there lists its patches in
+the order they apply. This page takes a new patch from a file or a URL to a finished build.
 
-This page is about getting a *new* patch into a series. Keeping an existing series
-across a kernel version is
-[Moving a board to a newer kernel](../tutorials/newer-kernel.md). That page measures
-what breaks, and encodes the boundary in the series.
+To make an existing series work with a newer kernel, see
+[Moving a board to a newer kernel](../tutorials/newer-kernel.md).
 
-It applies to a kernel that names a series. A kernel with `patch_series = "none"`
-applies no series and never reads the `patches` repo. Giving such a board a patch means
-first authoring a series for its kernel.
+> [!NOTE]
+> If your kernel has `patch_series = "none"`, it doesn't use the `patches` repository. Write a
+> series for it first. See
+> [Patch series belong to the kernel](../reference/config-model.md#patch-series-belong-to-the-kernel).
 
-## The loop
+## The steps
 
 ```text
-patch import  ->  commit in ../patches  ->  boot2deb update  ->  boot2deb build
-                          (verify-patches at any point along the way)
+patch import  ->  verify-patches  ->  commit in ../patches  ->  update  ->  build
 ```
 
-The linchpin is the middle two steps. **`update` re-pins the `patches` repo's current
-commit into the lock, and `build` reads the series at exactly that pinned commit.** So a
-patch sitting on disk does nothing until it is *committed* in the patches repo and the
-lock is *re-pinned* to include that commit. `patch import` prints these follow-ups for
-you, and the rest of this page is the same steps, with their failure modes.
+**A build uses the patches from the commit that's pinned in the lock.** Until you commit the
+new patch and run `update`, the build doesn't include it.
 
-The running example imports a kernel patch into the `rk3588-accel` series and builds the
-`turing-rk1/forky` recipe.
+The examples add a kernel patch to the `rk3588-accel` series and build `turing-rk1/forky`. They
+expect a clone of the `patches` repository beside your `boot2deb` directory:
+
+```sh
+git clone https://github.com/gregordinary/patches.git ../patches
+```
 
 ## 1. Import the patch
 
-`patch import` fetches a patch (a patchwork/mbox URL, a local file, or `-` for stdin)
-and normalizes it to canonical `git am`-ready mbox. It writes it into the series' tree,
-and slots it into the series manifest at the right position:
+Give `patch import` a URL, a file, or `-` to read from standard input:
 
 ```sh
 boot2deb patch import \
@@ -43,17 +38,22 @@ boot2deb patch import \
   --series rk3588-accel --scope kernel
 ```
 
-- `--scope` selects which tree's series to insert into: `kernel`, `ffmpeg`, `userspace`,
-  or `uboot`.
-- The filename prefix is chosen to sort the patch at its list position. Pass
-  `--position` to insert at a specific index (default: append). If the neighbors leave
-  no numeric gap (e.g. `070`/`071`), the import falls back to a lettered sub-prefix
-  (`070a`) automatically.
-- Add `--verify-tree <kernel-checkout>` to dry-run `git am` the resulting series during
-  the import (it rolls back the write on failure). Without it, the patch is written
-  unverified — see [verify](#3-verify).
+It converts the patch to a format that `git am` accepts, saves it in the `patches` repository,
+and adds it to the series. These options control where it goes and whether it's tested:
 
-On success it prints exactly what to do next:
+- **`--scope`** says which source the patch is for, such as `kernel`, `uboot`, `ffmpeg` or
+  `userspace`.
+- **`--dest-dir`** says which directory of the repository to save it in. The default is
+  `media-accel/<scope>`, so use `rocket` for an NPU driver patch, for example.
+- **`--position`** puts it at that place in the list, counting from 1. Without it, the
+  patch goes last.
+- **`--verify-tree <checkout>`** tests the whole series against a checkout. If a patch doesn't
+  apply, the import is undone.
+
+The file name gets a number that matches its place in the list. If there's no free number
+between its neighbors, it gets a letter as well, such as `070a`.
+
+The output ends with what to do next:
 
 ```text
 patch import: wrote media-accel/kernel/045-fix-foo.patch (3812 bytes)
@@ -69,111 +69,87 @@ next steps — no build reads the patch until the series is committed and re-pin
   2. re-pin locks:   boot2deb update turing-rk1/forky
 ```
 
-The re-pin line names each recipe that applies the series you imported into, on either
-axis. A device's `default_uboot_series` counts the same as a kernel's `patch_series`, so
-importing into a u-boot series names the recipes that apply it.
+Step 2 lists every recipe that uses the series, so you might see several.
 
-The checkout path it prints is the one it wrote to: `--patches-path` when you passed one,
-else the config root's sibling `../patches`. That path is anchored to `--root`, not to
-the directory you ran from.
+## 2. Verify it
 
-## 2. Commit in the patches repo
+Check that the whole series still applies:
 
-The new patch file and the series edit both live in the `patches` repo. Commit them
-there:
+```sh
+boot2deb verify-patches turing-rk1/forky
+```
+
+You can run it before you commit, because it reads the patches from disk. It downloads the
+kernel version that the lock pins, which is large the first time. If you have a kernel
+checkout, use that instead:
+
+```sh
+boot2deb verify-patches turing-rk1/forky --kernel-src ../linux
+```
+
+For a u-boot patch, name a recipe that uses the u-boot series:
+
+```sh
+boot2deb verify-patches rk3576-generic/loader
+```
+
+See [Verification](../reference/cli.md#verification) for the other checks.
+
+## 3. Commit it
+
+Commit the patch and the edited series together:
 
 ```sh
 git -C ../patches add -A
 git -C ../patches commit -m "kernel: fix foo"
 ```
 
-This matters because `update` pins the patches repo's **HEAD commit**. An uncommitted
-patch is invisible to that pin — which is exactly why `update` refuses to run against a
-dirty patches checkout (see [failure modes](#failure-modes)).
-
-## 3. Verify
-
-Confirm the series still applies cleanly to the pinned tree:
-
-```sh
-boot2deb verify-patches turing-rk1/forky
-```
-
-With no `--kernel-path`, `verify-patches` **auto-fetches the locked kernel at its pin** —
-no hand-cloned tree needed. The first run on a cold cache clones linux-stable, which is
-large. If you already have a checkout, point `--kernel-src` at it to skip the clone:
-
-```sh
-boot2deb verify-patches turing-rk1/forky --kernel-src ../linux
-```
-
-A `--scope uboot` import verifies the same way, against the recipe that applies the
-u-boot series. The locked u-boot is auto-fetched at its pin, and the run reports the
-`uboot` series at the u-boot tag rather than a kernel one:
-
-```sh
-boot2deb verify-patches rk3576-generic/loader
-```
-
-You can verify before or after committing — the series on disk is what is checked.
-(Passing `--verify-tree` to `patch import` runs the same check inline.) See
-[Verification](../reference/cli.md#verification) for `verify-config` and the full flag
-set.
-
-## 4. Re-pin the lock, then build
-
-`update` re-pins the patches commit (and re-resolves the other refs) into the lock:
+## 4. Update the lock and build
 
 ```sh
 boot2deb update turing-rk1/forky
-```
-
-You do **not** need `--kernel-ref` for a patch-only re-pin: with a lock already present,
-`update` inherits the previous kernel ref and re-pins only what changed. Commit the
-updated `recipes/<device>/<leaf>.lock`, then build:
-
-```sh
 boot2deb build turing-rk1/forky
 ```
 
-The build reads the series at the pinned commit and applies it with `git am --3way`.
+You don't need `--kernel-ref` here, because `update` keeps the kernel version that's already in
+the lock. Commit the updated `recipes/turing-rk1/forky.lock` with your other changes.
 
-## Failure modes
+> [!NOTE]
+> `update` also looks up every other source that follows a branch, so more than the patches can
+> change. To see what did, compare the old and new locks with
+> [`boot2deb diff`](../reference/cli.md#comparing-two-build-points).
 
-### Dirty patches checkout
+## Troubleshooting
 
-`update` refuses a `patches` repo with uncommitted changes
-(`PatchesDirty`): a dirty pin would be wrong in every case, so commit first. This guard
-turns "I imported but forgot to commit" into an instant, offline error instead of a
-confusing build-time one.
+### Uncommitted changes in patches
 
-### Stale or mismatched pin
+`update` won't run while the `patches` checkout has uncommitted changes, because the lock could
+only pin the commit without them. `build` won't either, if the checkout is at the pinned commit
+and has changes. Commit them, then run `update` again.
 
-If the checkout `build` reads is at a different commit than
-the lock pins, you get `PatchesPinMismatch`. Its remedy text distinguishes the cases. If
-your local HEAD is *ahead* of the pin (you committed but did not re-pin), run `update`.
-If the checkout is *behind* the pin (stale), `git checkout` the pinned commit. Re-pinning
-after a commit is the usual fix.
+### A different commit from the lock
 
-### Auto-fetch cannot find the commit
+`build` stops if your `patches` checkout isn't at the commit in the lock. The message says which
+case it is:
 
-A zero-clone build (no local `../patches`) fetches
-the series at the pinned commit from the series' `patches_url`. That only works if the
-commit has been **pushed** — an unpushed local commit resolves fine against a local
-checkout but not on another machine. Push the patches repo before relying on the
-auto-fetch.
+- **Your checkout is ahead.** You committed something and didn't update the lock. Run `update`.
+- **Your checkout is behind.** The lock has a newer commit. Check that commit out in `patches`.
 
-## Co-developing the series
+### A commit that can't be fetched
 
-While iterating on a patch you might not want to commit-and-re-pin on every change. Point
-`build` (and `verify-patches`) at your working checkout instead:
+If there's no `../patches` checkout, `build` downloads the pinned commit from the series'
+repository. That only works if you've pushed the commit. Push it before you share the lock.
+
+## Work on a patch without committing
+
+While you're still changing a patch, you can build straight from your checkout:
 
 ```sh
 boot2deb build turing-rk1/forky --patches-path ../patches
 ```
 
-An explicit `--patches-path` **downgrades a pin mismatch from an error to a loud
-warning**, so you can build from an uncommitted, un-re-pinned series. The trade-off is
-reproducibility: that build is no longer pinned by the lock, so it is a development
-convenience, not a committed result. When the patch is final, commit it, `update`, and
-drop the flag.
+With `--patches-path`, uncommitted changes and a different commit only produce a warning.
+
+> [!CAUTION]
+> The lock doesn't describe a build made this way, so nobody can reproduce it from the lock.
+> Once the patch is finished, commit it, run `update`, and build without the flag.

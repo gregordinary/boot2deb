@@ -1,266 +1,221 @@
 # Turing RK1
 
-The [Turing RK1](https://turingpi.com/product/turing-rk1/) is an RK3588 compute
-module that seats in a Turing Pi 2 cluster board. boot2deb ships it as a small family
-of recipes over one hardware base. That base is kernel `v7.4` (linux-stable), u-boot
-`v2026.10`, and the RGA / VEPU / VDPU (and NPU) drivers included in-kernel via the
-`rk3588-accel` patch series. It is a supported configuration in its own right, and a good
-starting point for any RK3588 board.
+The [Turing RK1](https://turingpi.com/product/turing-rk1/) is a compute module with a
+Rockchip **RK3588**. It plugs into a Turing Pi 2 cluster board. boot2deb builds mainline
+Debian and Ubuntu images for it, with kernel `v7.4` and u-boot `v2026.10`. The kernel has
+drivers for the video hardware, the 2D engine and the NPU.
 
-Every shipped recipe packs Rockchip's prebuilt BL31 from rkbin. The board also lists
-Trusted Firmware-A as a BL31 provider, so `bl31 = "tfa"` in a recipe builds the same
-bootloader around an upstream BL31 instead. The DDR init stays rkbin's either way. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+## Recipes
 
-u-boot applies one SoC fix ahead of the board's own patches: SPL sets SPLL on every
-boot device. SPLL clocks the RK3588's center interconnect, the fabric between the bus
-masters and the DDR controllers, and only SPL can program it. Upstream v2026.10 sets it
-only on a boot from microSD. The RK1 boots from eMMC, so there the fabric would stay at
-the BootROM's rate while Linux reports 702 MHz. With the fix the NPU reads DDR in half
-the time. The fix is upstream from v2027.01.
+Start with `turing-rk1/forky` if you want a plain server. If you want hardware video, choose
+a `media-accel` recipe, or a `jellyfin` one for a media server that's ready to use.
 
-The variants differ along two independent axes, the suite and whether the Rockchip
-media **userspace** is built in:
-
-| Recipe | Suite | Media userspace |
-| --- | --- | --- |
-| `turing-rk1/forky` | forky | none (base) |
-| `turing-rk1/trixie` | trixie | none (base) |
-| `turing-rk1/resolute` | resolute (Ubuntu 26.04) | none (base) |
-| `turing-rk1/media-accel-forky` | forky | ffmpeg-rk + MPP + RGA + Vulkan |
-| `turing-rk1/media-accel-trixie` | trixie | ffmpeg-rk + MPP + RGA + Vulkan |
-| `turing-rk1/jellyfin-forky` | forky | ffmpeg-rk + MPP + RGA, plus Jellyfin |
-| `turing-rk1/jellyfin-trixie` | trixie | ffmpeg-rk + MPP + RGA, plus Jellyfin |
-
-The `jellyfin-*` pair is the media-server build: media-accel plus the Jellyfin
-server, pre-pointed at `ffmpeg-rk`. See
-[Accelerated Jellyfin](../jellyfin.md). `turing-rk1/util` is not an image along
-these axes at all but a u-boot-only recovery tool — see
-[Writing the NVMe from u-boot](#writing-the-nvme-from-u-boot).
-
-Every variant includes the **same accel kernel**. The VEPU / VDPU / RGA and NPU drivers
-are present in all of them, because the patches and kconfig live on the kernel axis. A
-**base** image simply omits the Rockchip media userspace — the hardware blocks are
-there but dark. A **media-accel** image adds the `media-accel-rockchip` feature, which
-builds and installs `ffmpeg-rk`, `librockchip-mpp1`, and `librga2` on top. The split is
-deliberate: because the kernel already has the capability, those debs can equally be
-installed onto a running base image later. `forky` is the RK1's validated suite.
-
-`turing-rk1/resolute` is the base image on Ubuntu 26.04 LTS, with
-`turing-rk1/forky`'s kernel, u-boot and accel drivers. Its userland is a minimal
-Ubuntu server. Netplan brings up the wired port through systemd-networkd, chrony keeps
-the time, `sudo` is sudo-rs, and dracut builds the initrd. It has no snapd and no
-cloud-init. It has no media-accel variant, since the Rockchip userspace debs are built
-against Debian.
-
-### Two RGA drivers exist; this image builds the out-of-tree one
-
-Kernel 7.2 added an in-tree V4L2 driver for the RK3588's RGA3 cores, so from that
-release the SoC has two drivers to choose between. The choice is a kconfig one:
-`ROCKCHIP_MULTI_RGA` for the vendor driver, `VIDEO_ROCKCHIP_RGA` for the in-tree one.
-These images build the vendor driver and leave the in-tree one unset, for reasons that
-are about what reaches FFmpeg rather than about code quality:
-
-- **The ABI.** `librga`, and therefore `scale_rkrga`, `vpp_rkrga` and `overlay_rkrga`,
-  speak the vendor `/dev/rga` interface. The in-tree driver exposes V4L2 video nodes,
-  and FFmpeg ships no V4L2 mem2mem *filter* to drive them.
-- **The cores.** The in-tree driver deliberately exposes one core, to avoid an ABI
-  break when multi-core scheduling is added later. The vendor driver schedules across
-  all three.
-- **10-bit.** The in-tree driver implements scaling and color conversion only, and
-  10-bit YUV is on its own list of what is not done yet. A 10-bit decode on this
-  hardware produces NV15. RGA is the only block that converts it without a trip
-  through system memory — see [10-bit, and why `NV15` is the whole
-  story](#10-bit-and-why-nv15-is-the-whole-story).
-
-The in-tree driver is a supported thing to switch to. Reach for it if you want a kernel
-with no out-of-tree code and can live without the FFmpeg filter path. Unset
-`CONFIG_ROCKCHIP_MULTI_RGA` and set `CONFIG_VIDEO_ROCKCHIP_RGA` in an overlay fragment.
-Then drop `media-accel/kernel/072` from the series, so the device-tree nodes keep their
-mainline compatibles.
-
-The `media-accel-*` pair also includes the **`vulkan`** feature, which is Mesa's Vulkan
-drivers and the loader. That is what makes the Vulkan filters `ffmpeg-rk` is already
-built with actually open. On a box driven from the command line those are the fastest
-scale, tone-map and composite route the hardware has. `scale_vulkan` measures 53.8 dB
-against swscale at 18x the efficiency and 2.8x the speed. It costs about 305 MiB
-installed, two thirds of which is the LLVM that Mesa's software rasterizer pulls in
-rather than the Mali driver itself.
-
-The `jellyfin-*` pair deliberately does **not** include it. Jellyfin's
-`HardwareAccelerationType` is a closed enum with no Vulkan member, so the server can
-never emit a Vulkan filter. The packages would be reachable only from a shell. Add
-it there with a feature selection if you want the command line too.
-
-Two feature selections include Jellyfin together with `vulkan` and `avs-decode` (see
-[Decode](#decode)), and they differ only in the server:
-
-- `turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-rockchip+vulkan+avs-decode`
-  installs the stock server from Jellyfin's repository. It decodes in software and
-  encodes on the VEPU580.
-- `turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode`
-  builds the patched server that also decodes in hardware, as
-  [Accelerated Jellyfin](../jellyfin.md#hardware-decode-as-well) describes.
-
-Their locks pin the same kernel, patches, userspace and FFmpeg. Pass
-`--image-size 3G` with either, since a feature selection takes the device's 2G and
-does not inherit the `jellyfin-*` recipes' own larger volume.
-
-Every image here ships a **redistributable** FFmpeg. See
-[The FFmpeg a build ships is redistributable](../reference/config-model.md#the-ffmpeg-a-build-ships-is-redistributable)
-for the opt-in nonfree flavor and why no hardware path depends on it.
-
-Build the base image as in [Getting started](../getting-started.md):
+| Recipe | Suite | What it adds | Status |
+| --- | --- | --- | --- |
+| `turing-rk1/forky` | forky | nothing | expected |
+| `turing-rk1/trixie` | trixie | nothing | expected |
+| `turing-rk1/resolute` | resolute (Ubuntu 26.04) | nothing | expected |
+| `turing-rk1/media-accel-forky` | forky | hardware video and Vulkan | expected |
+| `turing-rk1/media-accel-trixie` | trixie | hardware video and Vulkan | expected |
+| `turing-rk1/jellyfin-forky` | forky | hardware video and Jellyfin | expected |
+| `turing-rk1/jellyfin-trixie` | trixie | hardware video and Jellyfin | experimental |
+| `turing-rk1/util` | none | a u-boot for recovery, with no operating system | expected |
 
 ```sh
 boot2deb build turing-rk1/forky
 ```
 
-or, for a ready hardware-transcode host, the media-accel variant:
+The image is `build/turing-rk1/forky/artifacts/turing-rk1-forky.img.xz`. It includes the
+bootloader. The rest of this page uses `turing-rk1/forky`, so replace it with the recipe you
+built.
 
-```sh
-boot2deb build turing-rk1/media-accel-forky
-```
+### Recipe contents
 
-Either produces a whole-disk image (GPT, u-boot in the reserved gap ahead of the first
-partition, then the ext4 rootfs), so a single write lays down everything, bootloader
-included. Artifacts are named for the whole build point, so `turing-rk1/forky` writes
-`build/turing-rk1/forky/artifacts/turing-rk1-forky.img.xz` and the media-accel variant
-writes `turing-rk1-media-accel-forky.img.xz`. The flashing and boot notes below use
-`turing-rk1/forky`. They are identical for any variant, since the bootloader and disk
-layout do not change, so substitute your recipe name throughout.
+- **All of them** have the same kernel and drivers. The plain images just don't have
+  programs that use the video hardware. You can install those packages later.
+- **`media-accel`** adds `ffmpeg-rk`, `librockchip-mpp1`, `librga2` and Mesa's
+  [Vulkan](#vulkan) drivers.
+- **`jellyfin`** adds the Jellyfin server, already set up to use `ffmpeg-rk`. It encodes in
+  hardware and decodes on the CPU. [Accelerated Jellyfin](../jellyfin.md) covers it, and
+  shows how to [decode in hardware too](../jellyfin.md#hardware-decode-as-well).
+- **`resolute`** is a minimal Ubuntu server, without snapd or cloud-init. Netplan and
+  systemd-networkd run the network, and chrony keeps the time. `sudo` is sudo-rs, and dracut
+  builds the initramfs. There's no `media-accel` version, because those packages are built
+  for Debian.
 
-## Flash
+The FFmpeg in these images is safe to redistribute. See
+[The FFmpeg a build ships is redistributable](../reference/config-model.md#the-ffmpeg-a-build-ships-is-redistributable)
+for the nonfree option, which no hardware feature needs.
 
-Press the built artifact into a verified, optionally personalized raw image
-first — one master, one file per unit:
+### Jellyfin with everything
+
+Two longer selections combine Jellyfin with Vulkan and the [AVS decoders](#avs2-and-avs3).
+They only differ in the Jellyfin server:
+
+| Selection | Jellyfin server |
+| --- | --- |
+| `turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-rockchip+vulkan+avs-decode` | The standard one. Decodes on the CPU |
+| `turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode` | Patched and built from source. Decodes in hardware |
+
+Add `--image-size 3G` when you build either one, because a selection like this starts from
+the board's default of 2G.
+
+## Flash the eMMC
+
+Press the image first. You can give each module its own hostname and add your SSH key:
 
 ```sh
 boot2deb press turing-rk1/forky rk1-03.img \
     --hostname rk1-03 --ssh-key "$(cat ~/.ssh/id_ed25519.pub)"
 ```
 
-The RK1 is a compute module, not a board you plug a card reader into. The usual
-write path is therefore the Turing Pi's BMC, which writes the module's **eMMC**.
-Both BMC routes take the raw file `press` produces:
+Then write it through the Turing Pi's management controller, the BMC. Set `-n` to the node's
+number, from 1 to 4:
 
 ```sh
-tpi flash -n 2 -l -i rk1-03.img       # the tpi CLI, node 1-4
+tpi flash -n 2 -l -i rk1-03.img
 ```
 
-or the **BMC web UI**'s flash upload. For a removable or NVMe/USB medium you
-write on another machine, use any flasher, `dd` included. The same image boots
-from any medium the board scans, since u-boot discovers its root device at
-runtime:
+> [!CAUTION]
+> This replaces everything on that node's eMMC. Check the node number before you run it.
+
+You can also upload the same file in the BMC's web page. Both need the `.img` that `press`
+made, not the `.img.xz`. Turing Pi's
+[flashing guide](https://docs.turingpi.com/docs/turing-rk1-flashing-os) has the current
+details of both, and [Producing images](../press.md) covers the other options.
+
+The BMC can only write the eMMC. To put the system on an M.2 disk, see
+[Use an NVMe disk](#use-an-nvme-disk).
+
+### USB and other disks
+
+The image also boots from USB and NVMe disks. If you can connect the disk to your computer,
+write it there:
 
 ```sh
-lsblk    # confirm the device; dd overwrites it whole
+lsblk
 sudo dd if=rk1-03.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-See [Producing images](../press.md) for verification, the seed keys, and
-per-site additions. The `tpi` CLI and web UI evolve, so see Turing Pi's
-[flashing docs](https://docs.turingpi.com/docs/turing-rk1-flashing-os) for the
-current specifics.
+> [!CAUTION]
+> `dd` overwrites the whole device. Check the name in `lsblk` before you run it.
 
-### Streaming to the eMMC over USB mass storage
+### Flash without storing the image on the BMC
 
-`tpi flash` stages the whole image on the BMC before it writes. The BMC has
-another mode that does not:
+`tpi flash` copies the whole image to the BMC before it writes. To stream it instead, make
+the node's eMMC show up as a USB disk on the BMC:
 
 ```sh
 tpi advanced msd --node 2
 ```
 
-That reboots the node into USB mass-storage mode, after which its eMMC is an
-ordinary SCSI disk **on the BMC**. There is no custom firmware, no u-boot in the
-loop, and no UART. Allow about ten seconds for it to enumerate, then find it by the
-vendor string the RK1's eMMC reports rather than by guessing a letter:
+The node restarts. After about ten seconds, find the disk by its vendor name:
 
 ```sh
 ssh root@<bmc> 'grep -l Rockchip /sys/block/*/device/vendor'
-# /sys/block/sda/device/vendor   ->  the node's eMMC is /dev/sda
+# /sys/block/sda/device/vendor   -> the node's eMMC is /dev/sda
 ```
 
-With the disk present, the image streams straight through with nothing staged
-on either machine:
+Then stream the image to it. `-C` compresses it on the way:
 
 ```sh
-xzcat rk1-03.img.xz | ssh root@<bmc> 'dd of=/dev/sda bs=4M conv=fsync'
+ssh -C root@<bmc> 'dd of=/dev/sda bs=4M conv=fsync' < rk1-03.img
 ```
 
-`conv=sparse` is worth knowing about here, and worth understanding before you
-use it. It makes `dd` seek over runs of NULs instead of writing them. That is
-a real saving across a USB mass-storage link, because most of a fresh image is
-zeros. The catch is that seeking leaves whatever was there before, so it is a
-faster write and not a clean one.
+> [!CAUTION]
+> Use the disk name that the `grep` command printed. `dd` overwrites the whole device.
 
-On a node whose eMMC has held another system, the stale bytes can include an old
-backup GPT. They can also include a filesystem signature that `blkid` will still find.
-Use it on a disk you do not mind reading as half-overwritten. Leave it off when you
-want the medium to say exactly what the image says.
+You can speed this up with `conv=sparse,fsync`, which skips the empty parts of the image.
+The skipped parts keep their old contents, though. If the eMMC had another system on it, an
+old partition table or filesystem can still be found there. Leave `sparse` out if you want a
+clean disk.
 
-The same mode is the route by which an already-flashed node can be edited in
-place rather than reflashed. Mount the exposed rootfs on the BMC and change
-what you need, which is how a `boot2deb seed` key can be applied after the
-fact. Whether that half works is a property of the BMC firmware rather than of
-this mode. It needs ext4 in the BMC's kernel, and enough userland to be useful.
-One command tells you before you plan around it:
+In the same mode, you can change files on a node without flashing it again, by mounting its
+root filesystem on the BMC. That only works if the BMC's firmware supports ext4. To find
+out, run:
 
 ```sh
 ssh root@<bmc> 'grep -w ext4 /proc/filesystems && command -v mount'
 ```
 
-The write half needs neither, so it stands on its own where the mount half does
-not.
+## First boot
 
-**This exposes the eMMC and nothing else**, exactly as `tpi flash` does. The
-M.2 disk stays invisible to the BMC in this mode as in every other. See
-[Writing the NVMe from u-boot](#writing-the-nvme-from-u-boot) and
-[Installing to the NVMe from the booted node](#installing-to-the-nvme-from-the-booted-node)
-for the two routes that reach it.
+Power the node on. The first boot creates new SSH host keys and grows the root filesystem to
+fill the disk, without a restart.
 
-## u-boot on eMMC, OS on a separate disk
+Log in as `debian`, or as `ubuntu` on `turing-rk1/resolute`. The password is in the build's
+[credentials file](../access.md#the-password), and you have to change it when you log in.
+`sudo` asks for the new one. The hostname is `turing-rk1`, unless you set another when you
+pressed the image.
 
-A common RK1 setup keeps only u-boot on the eMMC and runs the OS from an NVMe or USB
-disk. The builder produces the two pieces for this directly.
-
-**The whole split at once.** Build the `split` layout, which emits two images instead
-of one:
+To check that the hardware came up, run:
 
 ```sh
-boot2deb build turing-rk1/forky --layout split
+sudo boot2deb-selftest
 ```
 
-- `turing-rk1-forky-boot.img` — u-boot only (idbloader + `u-boot.itb` at their
-  offsets, no GPT), for the eMMC.
-- `turing-rk1-forky-rootfs.img` — GPT + rootfs, for the NVMe/USB disk.
+### Serial console
 
-`press` emits the same pair as personalized copies —
-`press turing-rk1/forky --layout split --boot-out emmc.img --rootfs-out
-nvme.img --hostname rk1-03` — with the seed in the rootfs half.
-
-**Just the bootloader.** If you only need the eMMC u-boot image (e.g. to re-flash the
-bootloader across nodes) without building a whole OS, the u-boot stage emits it on its
-own:
+To watch the node start, open its console from your computer:
 
 ```sh
-boot2deb build turing-rk1/forky --stage uboot
+tpi uart --node 2 get
 ```
 
-This writes `turing-rk1-forky-boot.img` (a few MiB, gap-sized) alongside the raw
-`turing-rk1-forky-idbloader.img` and `turing-rk1-forky-u-boot.itb`. Flash the
-`-boot.img` to the eMMC with `tpi`/web UI, and write the rootfs image to the target
-disk.
+Or connect from the BMC itself, at 115200 baud:
 
-Because `tpi`/web UI flash the eMMC only, the rootfs image goes onto the NVMe/USB disk
-by another route. The bootloader itself is the shortest one — see below.
+```sh
+picocom /dev/ttyS2 -b 115200
+```
 
-## Installing to the NVMe from the booted node
+On BMC firmware **2.1.0 and newer**, the number in `ttyS` is the node's number. On **2.0.5
+and older** it isn't: node 1 is `ttyS2`, and node 2 is `ttyS1`. See Turing Pi's
+[UART guide](https://docs.turingpi.com/docs/tpi-uart).
 
-The shortest way onto the M.2 disk uses no serial console and no bootloader
-prompt at all. Flash the **eMMC** with the BMC, using an image that contains its own compressed copy.
-The BMC does that in one step. Then boot it, and let the node write its own NVMe.
+### Boot once from another disk
+
+If a node has a system on both its eMMC and its NVMe disk, u-boot starts the first one in its
+`boot_targets` list. To start the other one just once, open the console and power the node
+on:
+
+```sh
+tpi power on --node 2
+```
+
+Press any key at `Hit any key to stop autoboot:`, then choose the disk:
+
+```
+=> printenv boot_targets
+=> setenv boot_targets mmc0
+=> boot
+```
+
+Use `mmc0` for the eMMC, `nvme0` for the NVMe disk, or `"mmc0 nvme0"` to try both in order.
+The change is gone after the next restart, as long as you don't run `saveenv`.
+
+## Use an NVMe disk
+
+There are three ways to use an M.2 disk with the RK1. The first is the simplest, and often
+the best:
+
+| What you want | What to do |
+| --- | --- |
+| The system on the eMMC, your data on NVMe | [Keep data on the NVMe](#keep-data-on-the-nvme) |
+| The system on NVMe, on a node that boots | [Install from the running node](#install-from-the-running-node) |
+| The system on NVMe, on a node that doesn't boot | [Write the disk from u-boot](#write-the-disk-from-u-boot) |
+
+### Keep data on the NVMe
+
+Flash the whole system to the eMMC, as above, and use the NVMe disk only for data. When you
+flash the node again, the new image finds the data by its label and leaves it alone. The
+RK1's 29 GB eMMC has plenty of room for any of these images.
+
+None of the recipes set this up for you, so add it to your own recipe. See
+[Data volumes](../data-volumes.md).
+
+### Install from the running node
+
+Press an image that has a copy of itself inside, and flash that to the eMMC:
 
 ```sh
 boot2deb press turing-rk1/forky rk1-03.img --embed-image \
@@ -268,67 +223,54 @@ boot2deb press turing-rk1/forky rk1-03.img --embed-image \
 tpi flash -n 2 -l -i rk1-03.img
 ```
 
-`--embed-image` places the recipe's own compressed artifact inside the pressed
-image at `/var/lib/boot2deb/install/`. Power the node on, let first boot finish,
-then from an ssh session:
+Power the node on and let the first boot finish. Then log in and run:
 
 ```sh
 sudo boot2deb-install-to /dev/nvme0n1
 ```
 
-`boot2deb-install-to` ships in every image. It checks the embedded image against the
-record pressed beside it. It refuses anything that is not a whole disk, and the disk the
-system is running from. It refuses a disk with anything mounted on it, and one too small
-for the image. It requires you to type the device's name, then writes the embedded artifact. It
-reads the disk back against the image's digest before it reports the install done.
+> [!CAUTION]
+> This replaces everything on the NVMe disk.
 
-Power off, and the node boots from the NVMe. The rootfs grows to fill it on that first
-boot. Re-running it is safe and still writes, so an interrupted write is repaired by
-repeating it.
+The command checks the image and the disk, and asks you to type the disk's name before it
+writes. It then reads the disk back to make sure the image is intact. If it's interrupted,
+run it again. See [Installing to internal storage](../press.md#installing-to-internal-storage)
+for the full list of checks.
 
-That is one BMC flash and one ssh session. The eMMC keeps a complete, bootable
-copy of the same system. That is a useful thing to have on a node whose OS
-disk you are about to replace.
+Power off, and the node starts from the NVMe disk next time. The eMMC still has a working
+copy of the system, which is useful if the NVMe disk ever needs replacing.
 
-## Writing the NVMe from u-boot
+### Write the disk from u-boot
 
-The BMC writes eMMC and nothing else. The loader it streams into the module speaks
-eMMC, so the M.2 disk is invisible to `tpi flash`, to the web UI, and to gadget
-mode. The RK1's own u-boot has no such limit, since it enumerates the disk over
-`pcie3x4`. The shipped bootloader therefore includes the two commands that let a host
-reach it.
+Use this if the node has no working system. The BMC can't see the NVMe disk, but the RK1's
+own u-boot can. You need the serial console.
 
-This route needs a UART session and interrupting the boot countdown. Reach for it
-when you want the disk written from *outside* the node. That is a bare M.2 with no
-system on it yet, or a node whose OS will not boot. To install onto the NVMe of a node that
-boots, [the previous section](#installing-to-the-nvme-from-the-booted-node)
-does it with no console at all. Build the tool variant for the full set:
+Build the recovery u-boot and flash it to the eMMC:
 
 ```sh
-boot2deb build turing-rk1/util --stage uboot     # writes turing-rk1-util-boot.img
+boot2deb build turing-rk1/util --stage uboot
+tpi flash -n 2 -l -i build/turing-rk1/util/artifacts/turing-rk1-util-boot.img
 ```
 
-Flash that to the eMMC with `tpi`, open the node's UART, and interrupt the
-countdown. Two routes from the prompt:
+Then open the console, power the node on, and press a key to stop the countdown. From here,
+you can write the disk through the BMC or over the network.
 
-**Export the disk to the BMC.** `ums` presents any block device u-boot can see as
-USB mass storage. With the node's USB in device mode, the BMC therefore sees the NVMe
-as a normal disk:
+**Through the BMC.** Put the node's USB in device mode, then show the disk to the BMC:
 
 ```
 => nvme scan
 => ums 0 nvme 0
 ```
 
-then, from your machine, stream the image through the BMC — nothing is staged on
-the node or the BMC:
+Find the disk's name on the BMC, then stream the root filesystem image to it from your
+computer:
 
 ```sh
 xzcat turing-rk1-forky-rootfs.img.xz | ssh root@<bmc> 'dd of=/dev/sdX bs=4M'
 ```
 
-**Or pull the image in over the network** and let u-boot write it. This needs a
-gzip image, since u-boot has no xz decompressor:
+**Over the network.** u-boot can't unpack `.xz` files, so build a gzip image and put it on a
+TFTP server:
 
 ```sh
 boot2deb build turing-rk1/forky --layout split --compress gz
@@ -340,108 +282,53 @@ boot2deb build turing-rk1/forky --layout split --compress gz
 => gzwrite nvme 0 ${loadaddr} ${filesize}
 ```
 
-`gzwrite` decompresses and writes in one pass. Hash the image first with `md5sum`
-if the link is one you do not trust. Several GiB over TFTP has no integrity check of
-its own. Images at or above 4 GiB uncompressed need `gzwrite`'s explicit
-`outsize` argument, and the shipped recipes are well under it.
+TFTP doesn't check for errors, so compare the image's `md5sum` first if you don't trust the
+network. An image of 4 GiB or more also needs `gzwrite`'s `outsize` argument. The recipes on
+this page are all smaller.
 
-Either way the eMMC still needs a bootloader afterwards. `boot2deb build
-turing-rk1/forky --stage uboot` emits the shipping one, which also includes `ums`.
-A node that boots from NVMe therefore keeps a route back to its disks without
-reflashing the tool.
+> [!CAUTION]
+> Both methods replace everything on the NVMe disk.
 
-## Or keep the OS on eMMC and use the NVMe for data
+Afterwards, flash the normal u-boot to the eMMC, as the next section describes. It has `ums`
+too, so you can reach the disks again without the recovery version.
 
-Often the better answer, and it makes the whole errand above unnecessary. Flash the
-**entire** system to the eMMC, which the BMC can do in one step, and let the M.2
-disk hold data only. Reimaging then never touches the data, because the new image
-finds the volume by label and adopts it.
+### Separate images for u-boot and the system
 
-The RK1's 29 GB eMMC has room for any of the shipped images several times over, so
-nothing is given up by keeping the OS there. No shipped recipe assumes this layout,
-because where the data lives is an installation's choice rather than the board's. You
-add it to your own recipe. See [Data volumes](../data-volumes.md).
-
-## Serial console
-
-To watch u-boot and the kernel come up, open the node's UART from the BMC:
+The `split` layout makes one image for the eMMC and another for the NVMe or USB disk:
 
 ```sh
-tpi uart --node <n> get
-# or, on the BMC directly:
-picocom /dev/ttyS<n> -b 115200
+boot2deb build turing-rk1/forky --layout split
 ```
 
-On BMC firmware **2.1.0 and newer** the node number maps 1:1 to the `ttyS` number
-(node 1 → `ttyS1`, node 2 → `ttyS2`, …). On **2.0.5 and older** the mapping was offset
-(node 1 → `ttyS2`, node 2 → `ttyS1`, …), so check your firmware version. The baud rate
-is 115200. See Turing Pi's [UART docs](https://docs.turingpi.com/docs/tpi-uart).
+| File | Contents | Where it goes |
+| --- | --- | --- |
+| `turing-rk1-forky-boot.img` | u-boot only | the eMMC |
+| `turing-rk1-forky-rootfs.img` | the partition table and root filesystem | the NVMe or USB disk |
 
-### Forcing one boot from a chosen medium
-
-A node with a system on both its eMMC and its M.2 disk boots whichever its
-`boot_targets` list reaches first. To boot the other one **once**, override the list
-at the prompt instead of writing it. Checking that a freshly written eMMC copy comes
-up, without disturbing a node that normally runs from NVMe, is the case for it:
+To press both, give each one a name. Settings such as the hostname go into the second:
 
 ```sh
-tpi uart --node 2 get          # watch this while the node powers on
-tpi power on --node 2
+boot2deb press turing-rk1/forky --layout split \
+    --boot-out emmc.img --rootfs-out nvme.img --hostname rk1-03
 ```
 
-Interrupt the countdown at `Hit any key to stop autoboot:` with any key, then:
-
-```
-=> printenv boot_targets        # the shipped order, whatever it is on your build
-=> setenv boot_targets mmc0     # or nvme0, or "mmc0 nvme0" to try both
-=> boot
-```
-
-`setenv` without `saveenv` lives until the next reset, so this cannot strand the
-node: power-cycle it and the shipped order is back, unchanged. That is the whole
-reason to prefer it over editing the environment.
-
-Driving that conversation for you means powering the node and answering the prompt
-in one command. That is device tooling rather than an image builder's job, and
-boot2deb does not do it. It is the same boundary that keeps it from writing devices.
-
-## First boot
-
-Power the node on. On first boot the image does two things:
-
-- **Regenerates its SSH host keys.**
-- **Grows the rootfs** to fill the whole medium, so the 2 GB image expands to the
-  disk's capacity. That happens online, in the same boot, with no reboot involved.
-
-Log in as user **`debian`** (**`ubuntu`** on `turing-rk1/resolute`) with the password
-the build printed. It is expired, so you are required to set a new one immediately. `sudo` asks for that password, and the
-hostname is `turing-rk1`.
-
-That is a booted Debian or Ubuntu system. The kernel's transcode devices come up on
-**every** variant, so check for `/dev/dri` and `/dev/rga`. A **media-accel** image also installs
-the `ffmpeg-rk` userspace, so you can exercise the `rkmpp` / `rkrga` paths directly. On
-a base image the blocks are present but idle until you install the media-accel debs, or
-build a `turing-rk1/media-accel-*` image.
-
-### Running the accelerated FFmpeg
-
-`ffmpeg-rk` installs under `/opt/ffmpeg-rk` and is on `PATH` as **`ffmpeg-rk`** (and
-`ffprobe-rk`). The suffix is deliberate. The build ships the same library sonames as
-Debian's own FFmpeg, so it is kept out of the system's paths and the loader's search
-path. The plain `ffmpeg` name stays with Debian's package.
+If you only need the u-boot image, build just that part:
 
 ```sh
-ffmpeg-rk -hide_banner -filters  | grep rkrga      # scale_rkrga, vpp_rkrga, overlay_rkrga
-ffmpeg-rk -hide_banner -encoders | grep rkmpp      # h264_rkmpp, hevc_rkmpp
+boot2deb build turing-rk1/forky --stage uboot
 ```
 
-Hardware **decode** is reached with `-hwaccel v4l2request`, not with the `*_rkmpp`
-decoders. Those are compiled in but do not open on a mainline kernel, where `rkvdec`
-is a V4L2 stateless driver rather than an MPP service.
+It writes the same `turing-rk1-forky-boot.img`, which is 16 MiB, along with the two files
+inside it: `turing-rk1-forky-idbloader.img` and `turing-rk1-forky-u-boot.itb`.
 
-A transcode that stays in hardware from decode through scale to encode names an RKMPP
-device for the RGA filters to allocate from. A `v4l2request` chain does not supply one
-on its own:
+## Hardware video
+
+The `media-accel` and `jellyfin` images have an FFmpeg that uses the RK3588's video
+hardware. It's called **`ffmpeg-rk`**, with `ffprobe-rk` beside it, and it's installed in
+`/opt/ffmpeg-rk`. The names are different so that Debian's own `ffmpeg` can be installed at
+the same time.
+
+This transcodes a video to 720p without the frames ever leaving the hardware:
 
 ```sh
 ffmpeg-rk -init_hw_device rkmpp=rk -filter_hw_device rk \
@@ -450,296 +337,235 @@ ffmpeg-rk -init_hw_device rkmpp=rk -filter_hw_device rk \
           -c:v hevc_rkmpp out.mp4
 ```
 
-Without `-init_hw_device rkmpp=rk -filter_hw_device rk` the filter fails with `No RKMPP
-hardware context provided`, which reads like a frame-format problem and is not one.
+Each part does one job:
 
-Both of those are stated as caveats on the `media-accel-rockchip` feature, so they print
-at the end of a build of any recipe composing it. See
-[Support matrix](../reference/support-matrix.md#caveats). What each block can actually
-decode and encode is tabulated under [What the hardware decodes and
-encodes](#what-the-hardware-decodes-and-encodes).
+- **`-hwaccel v4l2request`** decodes in hardware. FFmpeg also lists `*_rkmpp` *decoders*,
+  but those never work on a mainline kernel.
+- **`scale_rkrga`** scales on the 2D engine. The other RGA filters are `vpp_rkrga` and
+  `overlay_rkrga`.
+- **`-init_hw_device rkmpp=rk -filter_hw_device rk`** gives those filters a device to use.
+  Without it, they fail with `No RKMPP hardware context provided`.
+- **`hevc_rkmpp`** encodes in hardware. For H.264, use `h264_rkmpp`.
 
-## What the hardware decodes and encodes
+### Decoding
 
-Three hardware blocks behind two decode drivers, plus one encoder. The table is what the
-kernel this image builds actually offers. Whether a given codec has been *validated* on
-this board is a different question, answered by [`boot2deb
-support-matrix`](../reference/support-matrix.md).
-
-### Decode
-
-| Codec | Block / node | 8-bit | 10-bit | Notes |
-|---|---|---|---|---|
-| HEVC | `rkvdec` VDPU381, `/dev/video0` | `NV12` | `NV15` | 4:2:0, with two cores on the one node |
+| Codec | Block and device | 8-bit | 10-bit | Limits |
+| --- | --- | --- | --- | --- |
+| HEVC | `rkvdec` VDPU381, `/dev/video0` | `NV12` | `NV15` | 4:2:0 only |
 | H.264 | `rkvdec` VDPU381, `/dev/video0` | `NV12`, `NV16` | `NV15`, `NV20` | 4:2:0 and 4:2:2 |
-| VP9 | `rkvdec` VDPU381, `/dev/video0` | `NV12` (profile 0) | `NV15` (profile 2) | profiles 1 and 3 are 4:2:2/4:4:4, which the hardware cannot do |
-| AV1 | Hantro VPU981, `/dev/video3` | `NV12` | `NV15`, `P010` | to 8192x4352. Decodes to a 4x4-tiled buffer and post-processes out |
-| VP8 | Hantro VDPU2, `/dev/video1` | `NV12` | — | to 3840x2160 |
-| MPEG-2 | Hantro VDPU2, `/dev/video1` | `NV12` | — | 1080p maximum. Within ±2 of software decode and almost never bit-exact. Bottom-field-first field pictures have one reference-parity defect |
+| VP9 | `rkvdec` VDPU381, `/dev/video0` | `NV12` | `NV15` | profiles 0 and 2. The hardware can't do 1 and 3 |
+| AV1 | Hantro VPU981, `/dev/video3` | `NV12` | `NV15` | up to 8192x4352 |
+| VP8 | Hantro VDPU2, `/dev/video1` | `NV12` | none | up to 3840x2160 |
+| MPEG-2 | Hantro VDPU2, `/dev/video1` | `NV12` | none | up to 1080p. See [Accuracy](#accuracy) |
 
-FFmpeg's `v4l2request` decides where a stream goes. Of the decoders that take the
-stream's codec, it tries the one reporting the widest frame-size range first
-(`media-accel/ffmpeg/0023`). The table is the result, and every H.264 stream goes to
-`rkvdec`. Hantro's VDPU2 node also decodes H.264, 8-bit 4:2:0 only and up to 1920x1088,
-and takes a stream only if `rkvdec` refuses it. It is the slower block, at about 3x
-realtime of 1080p in total against `rkvdec`'s 18x across two cores. Both score
-identically on conformance (JVT-AVC_V1 129/135, the same six failures).
+H.264, HEVC and VP9 decode at 7680x4320 too, bit-exact in both 8-bit and 10-bit. Six 8K
+streams have run at once.
 
-Conformance, measured on this board against the ITU/ISO suites with the software decoder
-as control:
+`rkvdec` has two cores behind one device. Together they decode about 18 streams of 1080p
+H.264 in real time. The Hantro decoder also supports H.264, but it manages about 3, so
+`ffmpeg-rk` only uses it for a stream that `rkvdec` turns down.
 
-- **HEVC** (JCT-VC-HEVC_V1): **146/147**. The one failure is unequal luma/chroma bit
-  depth, which software fails too. A stream that keeps its reference picture sets in the
-  SPS needs the `EXT_SPS_ST_RPS`/`EXT_SPS_LT_RPS` controls filled. `ffmpeg-rk` includes
-  the patch that does (`media-accel/ffmpeg/0016`), and with it the ffmpeg harness
-  reaches its own software maximum (141/147). Without it such streams (HM-encoded
-  material, not x265 output) decode against wrong references.
-- **H.264** (JVT-AVC_V1): **129/135** on either decoder. The failures are flexible
-  macroblock ordering and SP slices, which no decoder here does, and one
-  left/top-crop-offset vector. FRExt (JVT-FR-EXT): **65/69** — 4:2:2 at 8- and 10-bit
-  (`NV16`/`NV20`) decode correctly. The failures are 4:0:0 monochrome and MBAFF 4:2:2.
-- **VP9** (VP9-TEST-VECTORS): **224/305** driver-attributable, the upstream series'
-  exact number. The failure classes are sub-64x64 frames, mid-stream resolution
-  changes, and chroma formats the hardware lacks.
-- **VP8** (VP8-TEST-VECTORS): **59/61**, identical to the software score — zero
-  hardware-attributable failures.
-- **MPEG-2** (MPEG2_VIDEO-MAIN): **20/43**, where a pass means every sample within ±2
-  of the software decoder. The path is almost never bit-exact, progressive streams
-  included. Of the failures traced, nine are IDCT drift the standard permits. Six are
-  one defect, reference field parity on bottom-field-first field pictures, the same
-  under ffmpeg and GStreamer. MPEG-1-syntax streams do not reach the stateless
-  path at all.
+### Encoding
 
-The `*_rkmpp` decoders are compiled into `ffmpeg-rk` but never open, because MPP finds no
-decode client on a mainline kernel. Decode is `-hwaccel v4l2request`, for every codec
-above.
+| Codec | Block | Depth | Encoder name |
+| --- | --- | --- | --- |
+| H.264 | VEPU580 | 8-bit | `h264_rkmpp` |
+| HEVC | VEPU580 | 8-bit | `hevc_rkmpp` |
+| JPEG | VEPU121 | 8-bit | `mjpeg_v4l2m2m` |
 
-**AVS2 and AVS3 decode on the CPU, and only with the `avs-decode` feature.** The
-silicon has no V4L2 route to either codec, so there is nothing to accelerate. What the
-feature adds is `libdavs2` and `libuavs3d`, which Debian does not package and which
-`ffmpeg-rk` is otherwise not configured against. Without it such a stream demuxes and
-then finds no decoder, since the `avs2` and `avs3` demuxers are always present. The
-`avs` and `cavs` entries a `-decoders` listing shows are a 1990s game FMV format and
-AVS1-P2 JiZhun. Only AVS1 decodes without the feature.
+Those are all the encoders this chip has. It can't encode VP8, VP9 or AV1. It can't encode
+10-bit video either, even with Rockchip's own software, so HDR has to be
+[converted to SDR](#hdr-to-sdr) first.
 
-Measured on this board, it is a 1080p capability. A demanding 1080p AVS2 stream decodes
-at 49.2 fps, occupying 2.9 of the eight cores at realtime. At 2160p, AVS2 reaches
-15.6 fps with all eight busy. It wants 10.4 cores' worth, so it does not play. AVS3 is
-much cheaper: 113.3 fps at 1080p for 1.3 cores, about what software HEVC costs.
+### Filters
 
-Both are bit-exact against their encoders' own reconstruction. Neither direction
-encodes. FFmpeg has no AVS2 encoder wrapper at all, and its AVS3 one is for a library
-this image does not contain.
+RGA scales, converts colors and blends, using three cores. It's the only filter hardware
+that can read the decoder's 10-bit frames directly. For example, `overlay_rkrga` can burn
+subtitles into 10-bit video at 63.7 fps in 1080p, and at 19.1 fps in 4K.
+
+For 8-bit video, `scale_vulkan` is faster. See [Vulkan](#vulkan).
+
+There's no hardware deinterlacer in this kernel. Use `bwdif`, which runs on the CPU:
+
+| Source | Filter | CPU per real-time stream |
+| --- | --- | --- |
+| 1080i, 60 frames per second out | `bwdif` | about 1.1 cores |
+| 1080i, 30 frames per second out | `bwdif=mode=send_frame` | 0.66 cores |
+| 576i, 50 frames per second out | `bwdif` | about 0.2 cores |
+
+Don't use `bwdif_vulkan`. It costs the same CPU and runs at about a seventh of the speed.
+
+### 10-bit video
+
+The decoders write 10-bit frames as `NV15`, a packed format that few programs can read. You
+have two ways to use it:
+
+- **RGA** converts it in hardware, which costs the least.
+- **`hwdownload,format=nv15,format=yuv420p10le`** copies the frame to ordinary memory and
+  unpacks it on the CPU. You need both `format` steps, because the first copy can only
+  produce `NV15`.
+
+Vulkan can't read `NV15`. If you upload 10-bit frames to a Vulkan filter, use `yuv420p10le`.
+With `p010le`, you get a black picture and no error.
+
+### HDR to SDR
+
+Scale on RGA first, then tone map with `libplacebo`. This needs [Vulkan](#vulkan), so it
+works on the `media-accel` images:
 
 ```sh
-boot2deb build turing-rk1/forky+media-accel-rockchip+avs-decode
+ffmpeg-rk -init_hw_device rkmpp=rk -filter_hw_device rk \
+          -hwaccel v4l2request -hwaccel_output_format drm_prime -i hdr.mkv \
+          -vf "scale_rkrga=w=1280:h=720,hwdownload,format=nv15,format=yuv420p10le,\
+libplacebo=tonemapping=bt.2390:format=nv12:w=1280:h=720" \
+          -c:v hevc_rkmpp out.mp4
 ```
 
-### Encode
+The order matters. Unpacking runs on the CPU, so it's much cheaper on a frame that's already
+been scaled down. Don't add `hwupload` either. ffmpeg only takes one filter device, and RGA
+needs it. `libplacebo` finds the GPU by itself.
 
-| Codec | Block | Depth | Reached as |
-|---|---|---|---|
-| H.264 | VEPU580 | 8-bit | `-c:v h264_rkmpp` |
-| HEVC | VEPU580 | 8-bit | `-c:v hevc_rkmpp` |
-| JPEG | VEPU121 | 8-bit | `-c:v mjpeg_v4l2m2m` |
+A 1080p HDR10 clip of 900 frames, converted to 720p SDR, measured as follows:
 
-H.264 and HEVC encode is the one part of the stack that does go through MPP, over the
-vendor `/dev/mpp_service` the `060` patch adds.
+| Method | CPU-seconds | Speed |
+| --- | ---: | ---: |
+| The command above | 18.8 | 26.5 fps |
+| The same, but unpacking at 1080p with `hwupload` | 32.8 | 21.9 fps |
+| Software decode, then `libplacebo` | 50.4 | 24.6 fps |
+| Hardware decode and scale, without tone mapping | 1.8 | 335.2 fps |
 
-The JPEG encoder is a separate mainline V4L2 M2M device (`/dev/video2`). Its input set
-differs from the VEPU580's, and offers no `drm_prime`:
+The first and third methods give identical pictures. From 4K to 1080p, a 300-frame clip
+takes 12.5 CPU-seconds at 12.1 fps, against 56.9 at 9.9 fps in software. Neither is fast
+enough to watch live. Almost all the time goes on tone mapping, not decoding.
 
-- `yuv420p`
-- `nv12`
-- `yuyv422`
-- `uyvy422`
-
-Pick the quality with `-quality` (5–100, larger is better) or with `-q:v`, which takes
-the same percentage. Note that is the **opposite** of the software `mjpeg` encoder,
-where `-q:v` is a quantizer and lower means better. `-q:v 5` here asks for 5% quality
-rather than near-lossless. Leaving both off keeps the driver's default of 50, which
-encodes a 1080p frame at 116 KB and 40.6 dB.
+### JPEG
 
 ```sh
 ffmpeg-rk -i input.mkv -frames:v 1 -c:v mjpeg_v4l2m2m -quality 80 -update 1 out.jpg
 ```
 
-Two things to expect. **What it saves is CPU, not speed.** It uses 4.9 CPU-seconds per
-300 1080p frames, against 8.1 for a single-threaded software encode. That is a
-fixed-function cost, steady across content, and most of what is left is the copy of each
-frame into the V4L2 buffer.
+Set the quality from 5 to 100 with `-quality` or `-q:v`, where higher is better. That's the
+**opposite** of ffmpeg's own `mjpeg` encoder. The default is 50, which makes a 1080p frame
+about 116 KB, at 40.6 dB.
 
-Software `mjpeg` threads across all eight cores while this path submits serially. A
-1080p batch therefore finishes about 2.4x *slower* in elapsed time, for roughly half the
-CPU. That is what you want for trickplay or snapshots running beside a transcode, and
-not what you want if throughput is the goal. At matched quality its files also run
-7–30% larger than the software encoder's, which uses optimized Huffman tables where the
-hardware has fixed ones.
+Use it to save CPU, not time. For 300 frames of 1080p, it takes 4.9 CPU-seconds, against 8.1
+for a single software thread. Software can use all eight cores, though, so this
+encoder takes about 2.4x as long to finish a batch. At the same quality, its files are also
+7-30% larger than software's.
 
-**Jellyfin's own trickplay cannot select it**, so that trade is only available to
-something you can hand an encoder name. Jellyfin maps its acceleration type to a
-hardware MJPEG encoder through a fixed four-entry table: `mjpeg_vaapi`, `mjpeg_qsv`,
-`mjpeg_videotoolbox`, `mjpeg_rkmpp`. There is no `v4l2m2m` member, and its `rkmpp` entry
-names an MPP encoder this build does not contain. It therefore falls back to software
-`mjpeg` whatever the hardware settings say. Confirmed on this board with trickplay
-hardware acceleration and hardware encoding both enabled. Reaching it would need a patch
-to Jellyfin rather than configuration.
+It takes `yuv420p`, `nv12`, `yuyv422` or `uyvy422` frames from ordinary memory, not
+`drm_prime`. Widths are rounded up to a multiple of 4, so 854 becomes 856. Jellyfin's
+trickplay can't use this encoder, because Jellyfin only knows a fixed list of names. It uses
+software instead.
 
-It encodes up to 8176x8176, which is 511 macroblocks in each axis. That is the most the
-hardware's nine-bit dimension registers hold, and the reason kernel patch `085` corrects
-an advertised maximum of 8192. That maximum produced a JPEG whose header said 0x0,
-silently, in GStreamer as well as FFmpeg. Widths are rounded up to a multiple of 4 (854
-becomes 856) and the encoder says so.
+The kernel logs `missing multi-core support, ignoring this instance` three times at boot.
+That's normal. The chip has four of these encoders, and the driver only uses one.
 
 > [!CAUTION]
-> Clamp your own input to 8176. V4L2 has the driver substitute a size it can do, so a
-> 8192-wide request is honored at 8176. FFmpeg goes on feeding the wider frame in, exits
-> 0, and writes a JPEG whose header looks right and whose picture is garbage. It does log
-> `encoder coded size is 8176x..., not 8192x...` first, so treat that message as an
-> error when the size it reports is *smaller* than the one you asked for.
+> Keep the width and height at 8176 or less. With a larger frame, ffmpeg finishes without an
+> error, but the picture is garbage. The only sign is a message such as
+> `encoder coded size is 8176x..., not 8192x...`. Treat it as an error if the first size is
+> smaller than you asked for.
 
-The silicon has four of these cores. The driver registers the first and logs `missing
-multi-core support, ignoring this instance` for the other three, so the limit is
-throughput, not capability.
+### AVS2 and AVS3
 
-### Filtering
+These two codecs always decode on the CPU, and only if you add the `avs-decode` feature:
 
-RGA does scale, color conversion and alpha blending across three cores, as
-`scale_rkrga`, `vpp_rkrga` and `overlay_rkrga`. Vulkan filters are available too when the
-`vulkan` feature is selected, and `scale_vulkan` is the faster of the two for 8-bit work.
+```sh
+boot2deb build turing-rk1/forky+media-accel-rockchip+avs-decode
+```
 
-RGA is the only one of the two that handles 10-bit, because Vulkan cannot import `NV15`
-at all. `overlay_rkrga` composites BGRA straight over a 10-bit decoded frame with no
-scale stage in front. Subtitle burn-in over 1080p HDR runs at 63.7 fps, and over 4K at
-19.1 fps. The RGA filters need the RKMPP device named explicitly when the frames come
-from `-hwaccel v4l2request`. Pass `-init_hw_device rkmpp=rk -filter_hw_device rk`, or
-they fail to configure with `No RKMPP hardware context provided`.
+Without it, ffmpeg opens the file and then reports that there's no decoder. The `avs` and
+`cavs` decoders it lists are for other formats.
 
-There is no hardware deinterlacer. RGA does not deinterlace. `bwdif_vulkan`
-produces correct fields, but costs the same CPU as the CPU filter at about a seventh of
-its throughput. That is with the upload/download round-trips included: 15 fps against
-110 fps at 1080i on this box.
+| Stream | Speed | CPU at real time |
+| --- | --- | --- |
+| AVS2, 1080p | 49.2 fps | 2.9 cores |
+| AVS2, 2160p | 15.6 fps | 10.4 cores, so it doesn't play |
+| AVS3, 1080p | 113.3 fps | 1.3 cores |
 
-Deinterlace on the CPU with `bwdif`, and budget for it. A hardware-decoded 1080i to
-1080p60 transcode costs about 1.1 cores per realtime stream, where the same transcode
-without deinterlacing costs 0.15. `bwdif=mode=send_frame` cuts that to 0.66 by emitting
-30p instead of 60p. Standard-definition interlaced content is free — 576i to 576p50 runs
-at 12x realtime, about a fifth of a core.
+Both decode bit-exact. Nothing in the image can encode either one.
 
-### 10-bit, and why `NV15` is the whole story
+### Accuracy
 
-Every 10-bit decode on this SoC produces **`NV15`** — packed 4:2:0, four samples in five
-bytes, no padding. `rkvdec` declares no `P010` at all and cannot be asked for one, because
-the hardware writes packed. So anything that wants a 10-bit frame has to consume `NV15`,
-and exactly two things can:
+These scores are from the standard conformance suites, run on the board and compared with
+software decoding:
 
-- **RGA**, which converts it in hardware on the way out. This is the cheapest route and
-  the only one that keeps the frame in hardware end to end.
-- **`hwdownload`**, which brings it to system memory as a real `NV15` frame, where
-  `format=yuv420p10le` unpacks it in swscale. This is what lets a GPU tone mapper see a
-  hardware-decoded HDR frame:
+| Suite | Score | What fails |
+| --- | --- | --- |
+| HEVC (JCT-VC-HEVC_V1) | 146/147 | One stream with different luma and chroma depths, which software fails too. Through ffmpeg, both hardware and software score 141 |
+| H.264 (JVT-AVC_V1) | 129/135 | Flexible macroblock ordering, SP slices, and one stream with a left and top crop |
+| H.264 (JVT-FR-EXT) | 65/69 | Monochrome, and interlaced (MBAFF) 4:2:2 |
+| VP9 (VP9-TEST-VECTORS) | 224/305 | Frames under 64x64, size changes mid-stream, and unsupported chroma formats. Leaves out 36 streams that software fails too, for a raw score of 188 |
+| VP8 (VP8-TEST-VECTORS) | 59/61 | The same two that software fails |
+| MPEG-2 (MPEG2_VIDEO-MAIN) | 20/43 | See below |
 
-  ```sh
-  ffmpeg-rk -init_hw_device rkmpp=rk -filter_hw_device rk \
-            -hwaccel v4l2request -hwaccel_output_format drm_prime -i hdr.mkv \
-            -vf "scale_rkrga=w=1280:h=720,hwdownload,format=nv15,format=yuv420p10le,\
-  libplacebo=tonemapping=bt.2390:format=nv12:w=1280:h=720" \
-            -c:v hevc_rkmpp out.mp4
-  ```
+MPEG-2 is rarely bit-exact. A pass here means that every sample is within 2 of software's
+value. Most of the failures go slightly over that, which the standard allows. Six are a real
+bug, in interlaced video stored as separate fields with the bottom field first. MPEG-1 video
+always decodes in software.
 
-  Three things about that graph are essential:
+### Vulkan
 
-  **Scale on RGA first.** The unpack is a serial CPU stage, so its cost follows the
-  frame size. Putting `scale_rkrga` in front hands swscale a 720p frame instead of a
-  1080p one, which is most of the difference in the table below. `scale_rkrga` keeps
-  `NV15` on the way out, so nothing is lost by doing it early.
+The `media-accel` images include Mesa's Vulkan driver for the GPU. `scale_vulkan` is the
+fastest scaler on this board. Compared with ffmpeg's CPU scaler, it runs at 2.8x the speed
+and is 18x as efficient, and the results match to 53.8 dB.
 
-  **`format=nv15` right after `hwdownload` is required.** The download only offers the
-  frame's own format, so asking for `yuv420p10le` directly leaves the graph with no
-  viable target. Convert in a second step. `hwmap` does not substitute for the download
-  here, since deriving a Vulkan frames context from the mapped frame fails with
-  `Unsupported pixel format: nv15`.
+It adds about 305 MiB to the image. Two thirds of that is LLVM, which comes with Mesa's
+software renderer.
 
-  **There is no `hwupload`, and that is deliberate.** A filtergraph has one
-  `-filter_hw_device`. `scale_rkrga` needs the RKMPP one, and an explicit `hwupload`
-  into Vulkan would need the Vulkan one. They cannot both be satisfied.
-  `hwupload=derive_device=vulkan` from an RKMPP device is `ENOSYS`, and naming Vulkan
-  instead makes `scale_rkrga` fail with `No RKMPP hardware context provided`.
+The `jellyfin` images leave Vulkan out, because Jellyfin can't use those filters. If you want
+it for the command line, build one of the [longer selections](#jellyfin-with-everything).
 
-  The way out is to drop the filter. Given no Vulkan device, `libplacebo` creates its
-  own and does the upload and download itself, leaving `-filter_hw_device` free for RGA.
+### Hardware without a driver
 
-  Measured on this board, 1080p HDR10 to 720p SDR over 900 frames, `user+sys`:
+The RK3588 has a few more video blocks, but this kernel can't use them:
 
-  | Route | CPU-s | fps |
-  |---|---:|---:|
-  | the chain above | **18.8** | **26.5** |
-  | same, but unpacking at 1080p with an explicit `hwupload` | 32.8 | 21.9 |
-  | software decode + `libplacebo` | 50.4 | 24.6 |
-  | lower bound: hardware decode + RGA scale, no tone mapping | 1.8 | 335.2 |
+- **AVS2, MPEG-4 ASP and H.263 decoding.** Linux has no interface for these codecs yet, so a
+  driver by itself wouldn't be enough. Only Rockchip's own software can use them.
+- **A JPEG decoder.** A mainline driver has been posted but not merged.
+- **A deinterlacer (IEP).** There's no mainline driver. `bwdif` on the CPU does the job.
 
-  So the hardware path costs about a third of the CPU of software decode *and* runs
-  faster. At 4K to 1080p the same chain is 12.5 CPU-s at 12.1 fps against 56.9 at 9.9.
-  That is under a quarter of the CPU, though 4K tone mapping is still short of realtime. The
-  lower-bound row is the point worth remembering: tone mapping, not decode, is where this
-  chain's time goes.
+## The RGA driver
 
-  Output correctness was checked, not assumed: this chain and the software-decode chain
-  produce **bit-identical** frames, so the `NV15` unpack is exact.
+You don't need this section to use the RGA filters. It explains which of two drivers the
+kernel uses for the 2D engine, and how to switch.
 
-**Vulkan cannot import `NV15`.** There is no VkFormat for a packed 10-bit 4:2:0 sample,
-so the swscale unpack above is not avoidable. The upload must be `yuv420p10le`, and
-uploading `p010le` produces a silently black frame rather than an error.
+These images use Rockchip's driver, built from outside the kernel tree. Mainline has had its
+own driver for the RK3588's RGA3 cores since 7.2, but it doesn't suit ffmpeg yet:
 
-Both consumers take every 10-bit decoder's output at any width. The kernel pads the
-decoded stride to 64 bytes on `rkvdec` (HEVC, H.264, VP9) and on the AV1 decoder
-alike, which is what RGA's importer requires.
+| | Rockchip's driver | Mainline's driver |
+| --- | --- | --- |
+| Kernel option | `ROCKCHIP_MULTI_RGA` | `VIDEO_ROCKCHIP_RGA` |
+| Interface | `/dev/rga`, which `librga` and the ffmpeg filters use | V4L2, which no ffmpeg filter uses |
+| Cores | all three | one |
+| 10-bit video | yes | not yet |
 
-The AV1 decoder's format list does also offer `P010`, but nothing can reach it. The
-`v4l2request` hwaccel negotiates `NV15`, and `hwdownload,format=p010le` on an AV1 frame
-is refused. That costs nothing: P010 would use 60% more write bandwidth per frame than
-NV15 for the same samples.
+If you'd rather have a kernel without that driver, and can do without the ffmpeg filters,
+switch to mainline's:
 
-### What the silicon has that this image does not drive
+1. Unset `CONFIG_ROCKCHIP_MULTI_RGA` and set `CONFIG_VIDEO_ROCKCHIP_RGA` in an overlay
+   fragment.
+2. Remove `media-accel/kernel/072` from the patch series, so that the device tree matches
+   mainline's driver.
 
-The tables above are what runs. The RK3588 has more, and knowing which gaps are
-whose saves chasing them:
+## Firmware
 
-- **AVS2 decode** is in the datasheet's decoder line, and **MPEG-4 ASP / H.263
-  decode** is within the VDPU2-class block's reach. Neither has a V4L2 stateless
-  uAPI at all, so no driver alone could add them. Only the vendor stack decodes
-  them in hardware. AVS2 and AVS3 are reachable in software with the `avs-decode`
-  feature, at the cost measured above. MPEG-1 is nominally a subset of the MPEG-2
-  silicon, but MPEG-1-syntax streams never engage the stateless path in any
-  userspace. Software decodes them, cheaply.
-- **A dedicated JPEG decoder block** exists, and the devicetree contains its clock and
-  QoS plumbing. A mainline driver is in flight upstream. It is a stateful V4L2
-  M2M device, so once it is merged ffmpeg reaches it the same way the encoder above is
-  reached. Nothing new is needed beyond a decoder counterpart to that wrapper.
-- **An IEP block** (the vendor kernels' hardware deinterlacer) has power-domain and
-  QoS plumbing in the mainline devicetree and no mainline driver. Deinterlacing
-  here is CPU `bwdif`, which the measurements above prefer over the Vulkan route
-  anyway. That costs real cores for HD, and none for SD.
-- **8K decode** is validated on this board for the `rkvdec` codecs. H.264, HEVC and
-  VP9 decode 7680x4320 bit-exact at 8 *and* 10 bits, and `hevc_rkmpp` encodes 8K
-  that decodes back cleanly. What made 10-bit look like a limit was the RCB SRAM
-  mapping kernel patch `082` fixes. The decoder's line buffers were mapped into
-  the DMA domain at an address the IOVA allocator did not know was taken. A
-  workload whose cumulative demand reached it therefore collided, and fell back to
-  software. Three concurrent *8-bit* 8K streams hit the same address, which showed
-  it was never about bit depth.
+The bootloader uses Rockchip's prebuilt BL31 and DDR init. You can build the BL31 from
+Trusted Firmware-A's source instead, by setting `bl31 = "tfa"` in your own recipe. The DDR
+init is Rockchip's either way. See
+[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
 
-  Six concurrent 8K streams now run with no allocation failure. Patch `084` raises the
-  AV1 decoder's own limit from 4096x2304 to 8192x4352 on the strength of that fix. AV1
-  is bit-exact at 4096x2304, 7680x4320 and 8192x4352 alike.
-- **10-bit encode does not exist on this stack, or any other.** The VEPU580's own
-  vendor userspace maps every 10-bit input format to "unsupported", so the 8-bit
-  encode limit is structural. An HDR transcode tone-maps to SDR, which is what
-  the chain above is for. VC-1 decode is similar: silicon the vendor stack itself
-  declines to drive.
-- **There is no VP8, VP9 or AV1 encoder** in the silicon. H.264, HEVC and JPEG are
-  the complete hardware encode set.
+u-boot has one fix for the RK3588 itself. It sets the clock called SPLL, which drives the
+connection between the memory and the rest of the chip. Without the fix, u-boot `v2026.10`
+only sets it when it boots from microSD. The RK1 boots from eMMC, so that connection would
+run slower than Linux reports. With the fix, the NPU reads memory in about half the time.
+The fix is in u-boot from v2027.01.
 
-Decode coverage on this image is complete for the codecs a media library actually
-holds, at conformance parity with each driver's upstream results. Those codecs are
-H.264, HEVC, VP9, AV1, VP8 and MPEG-2, at 8 and 10 bit.
+## Status
+
+Every recipe here is `expected` except `turing-rk1/jellyfin-trixie`, which is
+`experimental`. The images build, but none has booted on the board with kernel `v7.4` yet.
+The measurements on this page are from earlier kernels. The
+[support matrix](../reference/support-matrix.md) lists the exact versions of each recipe,
+and [its caveats](../reference/support-matrix.md#caveats) list the known limits.

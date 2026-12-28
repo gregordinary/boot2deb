@@ -1,477 +1,430 @@
 # ASUS Chromebook C201
 
-The `asus-c201/forky` recipe builds a bootable Debian **forky** image for the ASUS
-Chromebook C201/C201PA (`google,veyron-speedy`). It is an RK3288 Veyron Chromebook, and
-the first 32-bit Arm board and first ChromeOS-firmware board boot2deb supports.
+The ASUS Chromebook C201 (also sold as the C201PA) is an 11.6" laptop with a Rockchip
+**RK3288**. ChromeOS calls it `google,veyron-speedy`. boot2deb builds Debian images for it,
+whether it has its original firmware or libreboot.
+
+## Recipes
+
+If you're not sure which one to use, build `asus-c201/forky`. It works on either firmware,
+and it's the one that's been tested on a real C201.
 
 | Recipe | Kernel | Status |
 | --- | --- | --- |
-| `asus-c201/forky` | Debian's `armmp`, installed from the archive | validated |
-| `asus-c201/trixie` | the same, on the stable suite | expected |
-| `asus-c201/mainline-forky` | compiled here from mainline 7.4.y | expected |
-| `asus-c201/libre-forky` | the same, from GNU Linux-libre — no blobs | expected |
+| `asus-c201/forky` | Debian's `armmp` package | validated |
+| `asus-c201/trixie` | the same, on Debian's stable suite | expected |
+| `asus-c201/mainline-forky` | [compiled from mainline](#a-compiled-kernel) `v7.4` | expected |
+| `asus-c201/libre-forky` | [GNU Linux-libre](#an-image-without-blobs) `v7.4`, with no nonfree firmware | expected |
+| `asus-c201-libreboot/forky` | Debian's `armmp` package | expected |
+| `asus-c201-libreboot/mainline-forky` | compiled from mainline `v7.4` | expected |
+| `asus-c201-libreboot/libre-forky` | GNU Linux-libre `v7.4`, with no nonfree firmware | expected |
 
-The first two are the board as Debian ships it. The third is the seam for changing the
-kernel — see [A kernel of your own](#a-kernel-of-your-own) below. The fourth is that
-same kernel deblobbed, in an image with no nonfree firmware at all — see
-[Without the blobs](#without-the-blobs-gnu-linux-libre).
+The three `asus-c201-libreboot` recipes only boot on libreboot. See
+[Images for libreboot](#images-for-libreboot) for what you get in return.
 
 ```sh
 boot2deb build asus-c201/forky
 ```
 
-That produces `build/asus-c201/forky/artifacts/asus-c201-forky.img.xz` — a whole-disk image
-containing a signed kernel partition and the ext4 rootfs, so one write lays down
-everything the firmware needs.
+This one is quick to build, because it doesn't compile a kernel or a bootloader. The image
+is `build/asus-c201/forky/artifacts/asus-c201-forky.img.xz`.
 
-## What is unusual about this board
+## Prepare the laptop
 
-Almost nothing is built. The RK3288 and all ten Veyron boards are upstream, Debian's own
-armhf kernel runs them, and boot2deb does not build the bootloader. So `asus-c201/forky`
-compiles neither a kernel nor a bootloader, and its lock pins nothing from git:
+If your C201 runs libreboot, skip this section. Ctrl+U works without any setup.
 
-```toml
-[rootfs]
-suite = "forky"
-manifest = "forky.pkgs.lock"
-```
+On the original firmware, turn on developer mode first.
 
-That is the whole lock. Every package in the image — the kernel included — is pinned by
-name, version, and sha256 in the manifest beside it.
+> [!CAUTION]
+> Turning on developer mode erases everything stored on the laptop.
 
-**The boot payload is the kernel.** ChromeOS firmware (coreboot + depthcharge, in the
-board's SPI flash) does not read a bootloader from a disk offset. It scans every boot
-medium's GPT for a partition of the ChromeOS kernel type. It orders the candidates by
-attribute bits in the partition entry, and loads a vboot-signed FIT out of the winner.
+To turn it on:
 
-The signature is built by `depthchargectl` **inside the rootfs**, deliberately. That is
-the same packaged tool, reading the same `/etc/fstab`, that re-signs and rewrites a
-kernel partition. It does that again when `apt` upgrades the kernel on the running board.
+1. Power off.
+2. Hold **Esc + Refresh** and briefly press **Power**.
+3. Keep Esc+Refresh held until the recovery screen appears.
+4. Press **Ctrl+D**, then **Enter** to confirm.
 
-So the image contains **three** partitions: two ChromeOS kernel slots and the rootfs.
-
-| # | partition | contents |
-|---|---|---|
-| 1 | `KERN-A`, 16 MiB @ 12 MiB | the signed kernel |
-| 2 | `KERN-B`, 16 MiB @ 28 MiB | empty, priority 0 — the upgrade spare |
-| 3 | rootfs, ext4 @ 44 MiB | grown to fill the medium on first boot |
-
-The empty second slot is not waste. It is what makes a kernel upgrade on this board
-atomic and reversible. `apt` writes the slot the board is *not* running from. If the
-new kernel fails to boot, the firmware falls back to the old one by itself. See
-[Upgrading the kernel](../kernel-upgrades.md).
-
-## A kernel of your own
-
-`asus-c201/mainline-forky` is the same board and the same suite, with the kernel compiled
-here from **mainline 7.4.y** instead of installed from the archive. Its kconfig comes from
-the fragments, a Debian-parity baseline plus the RK3288 slice, on top of the in-tree
-`multi_v7_defconfig`. The slice turns off every other SoC family that base builds in,
-which keeps the kernel small enough for the signed payload. The `rk3288-fixes` patch
-series is applied to it. Everything else is
-identical: the same signed-kernel boot payload, the same board profiles, the same
-`combined` layout.
+Allow 15 to 20 minutes for it to finish. Then open a ChromeOS shell (Ctrl+Alt+T, then
+`shell`) and allow it to boot your own image from USB or a card:
 
 ```sh
-boot2deb build asus-c201/mainline-forky
+sudo crossystem dev_boot_usb=1 dev_boot_signed_only=0
 ```
 
-That series currently includes one patch, and it is a good illustration of why the recipe
-exists. RK3288's `crypto/rk_crypto` hashes do not inherit their fallback's `statesize`,
-so any user of the shash export/import path gets a truncated state. The fix is four lines,
-and nothing about it is board-specific. It is simply not in a released kernel yet. A
-compiled recipe is where a fix like that lives until it is.
-
-Being ahead of the archive is the other half of it, and the last three releases are good
-examples on this board specifically. In 7.2, `analogix_dp`, the eDP bridge the panel hangs
-off, fixed a shift mismatch between the pre-emphasis and voltage-swing values it programs
-during link training. In 7.3 it takes the training waits from the panel's own DPCD instead
-of fixed delays. That is on the one path between this machine and a picture. In 7.4 the
-Rockchip I2C driver's polled transfer stops waiting on an interrupt handler, which
-completes the write that switches the RK808 off at `poweroff`.
-
-The in-tree V4L2 RGA driver, which the RK3288 does use, took the rework that brought RGA3
-support into mainline. On the RGA2 side that means five things:
-
-- Colorimetry is announced and synchronised rather than ignored
-- Offsets are computed from the stride instead of the width
-- Strides are aligned to four bytes
-- Odd frame sizes are refused for YUV
-- The scaling factor is range-checked
-
-Debian's armhf kernel reaches all of that too, on Debian's schedule. This recipe reaches
-it when you rebuild.
-
-The trade is what you would expect. This recipe compiles a kernel, so a cold build
-provisions a cross root and takes real time. `asus-c201/forky` is a rootfs bootstrap and
-an image assembly. It also takes on the maintenance Debian was doing for you: a `7.4.y`
-point release is an `update --kernel-ref` and a rebuild, not an `apt upgrade`. Take it
-when you need a kernel change, and stay on `asus-c201/forky` when you do not.
-
-## Without the blobs: GNU Linux-libre
-
-`asus-c201/libre-forky` is `asus-c201/mainline-forky` with one thing changed. The kernel
-comes from the [GNU Linux-libre](https://www.fsfla.org/ikiwiki/selibre/linux-libre/)
-tree instead of `linux-stable`. Same 7.4 release, same `multi_v7_defconfig` base, same
-fragments, same `rk3288-fixes` series. The source is deblobbed, and nothing else
-differs.
-
-The two locks are worth a diff. Apart from the manifest's file name and the rootfs
-timestamp, only the kernel table's four lines differ. Each recipe names its manifest
-after itself, and each lock takes a new timestamp when its pins move.
-
-```sh
-boot2deb build asus-c201/libre-forky              # stock firmware, or libreboot
-boot2deb build asus-c201-libreboot/libre-forky    # libreboot, 32 MiB slots
-```
-
-Choosing that kernel is what makes the whole *image* free, not just the kernel. The
-kernel definition contains `libre = true`, and resolution reads it:
-
-- The SoC layer's `firmware-brcm80211` is dropped from the package set.
-- Its `overlay-nonfree/` tree, the two vendored Broadcom blobs, is not laid in.
-- `/etc/apt/sources.list` offers `main` alone, so the running board is not one
-  `apt install` away from putting the firmware back by accident.
-
-`boot2deb resolve asus-c201/libre-forky` prints a `libre` line when this is in effect.
-
-Moving it to a newer release works like any compiled recipe, with one difference worth
-knowing. The linux-libre project publishes its trees under a tag namespace, and appends
-`-gnu` to the version. The ref is therefore `sources/v7.4-gnu` rather than `v7.4`.
-
-```sh
-boot2deb update asus-c201/libre-forky --kernel-ref sources/v7.4-gnu
-```
-
-### What stops working
-
-One part, and it is the radio. The BCM4354 is the only thing on this board that cannot
-run without firmware. linux-libre removes both loaders that would fetch it. Those are
-`brcmfmac`'s firmware request and `btbcm`'s patchram filename. Both drivers still build and still
-load, and they log that the firmware is not Free and stop.
-
-| Hardware | On linux-libre | Why |
-|---|---|---|
-| Wi-Fi (BCM4354, SDIO) | **does not work** | `brcmfmac` needs `brcmfmac4354-sdio.bin` + the board NVRAM |
-| Bluetooth (BCM4354, uart0) | **does not work** | `btbcm` needs the `BCM4354.hcd` patchram |
-| Wi-Fi via AR9271 USB adapter | works | `ath9k_htc`, whose firmware is Free (Debian `main`) |
-| Display — eDP panel + HDMI | works | `rockchip-drm` / `analogix_dp`, no firmware |
-| GPU (Mali-T764) | works | `panfrost`. Midgard needs no firmware, unlike the CSF parts |
-| Video decode | works | `hantro_vpu` / `rockchip_vdec`, stateless V4L2, no firmware |
-| Audio (max98090) | works | no firmware |
-| eMMC / microSD / USB | works | `dw_mmc`, `dwc2`, EHCI/OHCI, no firmware |
-| Keyboard, trackpad, EC | works | `cros_ec` over SPI, no firmware |
-| Crypto engine | works | in-SoC, `rk3288-fixes` applies unchanged |
-
-Nothing else on the board loads firmware, so nothing else changes. The RK3288 also has
-no loadable CPU microcode, and on a unit running libreboot the boot firmware is already
-free. That is what makes this board a sensible target for the exercise in the first
-place.
-
-### Getting online without the internal radio
-
-Plug in an **AR9271** USB adapter. Its firmware comes from the
-`open-ath9k-htc-firmware` project, is Free, and ships in Debian `main` as
-`firmware-ath9k-htc`. That package is on every C201 image, libre or not. The adapter
-therefore works the moment it is plugged in, and `nmtui` treats it like any other
-interface. This is the same adapter PrawnOS uses on these machines for the same reason.
-
-Bluetooth has no equivalent packaged answer. A USB adapter that needs no firmware at all
-(some CSR-class dongles) works with the `bluez` the image already ships, but most modern
-ones want a blob. Nothing on the image will load one.
-
-## Board profiles
-
-A depthcharge **board profile** describes the *firmware a unit runs*, not the board
-model. The C201 has two, and each is a whole shipped build point:
-
-| build | profile | payload | initramfs | boots on |
-|---|---|---|---|---|
-| `asus-c201/forky` | `speedy` | 16 MiB slots | xz, no display stack | stock firmware **and** libreboot |
-| `asus-c201-libreboot/forky` | `speedy-libreboot` | 32 MiB slots | zstd, display stack included | libreboot only |
-
-The stock-profile build is the one confirmed on hardware, on a libreboot unit. The
-libreboot-profile build has not been booted, and its claim reads `expected`.
-
-**The stock profile is the default deliberately.** A
-stock-profile image boots on either firmware, while the reverse is not true.
-depthcharge-tools sets `hwid-match = None` on the libreboot profile, so a running
-`depthchargectl` on a libreboot unit resolves back to plain `speedy` and applies the
-stock constraints.
-
-The libreboot build exists for the payload headroom. libreboot's depthcharge buffers a
-32 MiB kernel (`CONFIG_KERNEL_SIZE = 0x2000000`) where the stock firmware buffers 16.
-Taking that headroom needs a matching kernel *partition*, not just the profile. The two
-therefore travel together on `devices/asus-c201-libreboot.toml`, which
-`extends = "asus-c201"` and states only the profile and `kpart_size = "32MiB"`.
-Everything else is the C201's and is inherited: the DTB, the kernel set, the keymap.
-
-**What the headroom is used for** is the boot you watch. A signed payload holds the
-kernel and the initramfs in one fixed budget. At 16 MiB that budget dictates both halves
-of a slow, blind boot. The initramfs is compressed with xz, which is the smallest and by
-some way the slowest to decompress. It contains no display driver, so nothing can draw
-until the real root is mounted and udev loads one. The board sits on the firmware's
-blank screen for the whole of it.
-
-At 32 MiB neither constraint is worth keeping. Resolution picks `zstd` for the initramfs
-(visible as the `initramfs` line in `boot2deb resolve`). The device's `[initramfs]` list
-adds the display stack to the family's initramfs modules: `rockchipdrm`,
-`phy-rockchip-dp`, `panel-simple`, `pwm_bl`, `pwm-rockchip`. The panel then lights
-during the initramfs rather than after it. That shortens the blank screen and, more usefully, means an initramfs that *fails*
-says so on the panel instead of hanging silently.
-
-The wider slots move the rootfs from 44 MiB to 76 MiB into the image, which is the whole
-cost. Build it like any other recipe:
-
-```sh
-boot2deb build asus-c201-libreboot/forky
-```
+You only have to do this once.
 
 ## Flash and boot
 
-Press the image, with the install payload embedded if the card's job is to
-put the OS on the internal eMMC. Then write it to a microSD card or USB stick:
+Press the image, check which device your card or USB stick is, then write it:
 
 ```sh
 boot2deb press asus-c201/forky card.img --embed-image --hostname c201-01
+lsblk
 sudo dd if=card.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-`press` verifies the file it wrote, and `--hostname`/`--ssh-key` personalize the
-unit. `--embed-image` includes the compressed artifact for
-[installing to the eMMC](#installing-to-the-emmc) later — see
-[Producing images](../press.md). Confirm the device with `lsblk` first, because `dd`
-overwrites it whole.
+> [!CAUTION]
+> `dd` overwrites the whole device. Check the name in `lsblk` before you run it.
 
-A card for a unit whose eMMC already holds an install of the same recipe needs
-identifiers of its own. Without them, its kernel can root on the eMMC's system instead
-of its own. Press it with `--fresh-identity`, which `--embed-image` already implies:
+`--embed-image` puts a copy of the image inside itself, ready to
+[install to the eMMC](#install-to-the-emmc) later. Leave it out if you'll only run from the
+card. [Producing images](../press.md) covers the other options, such as adding your SSH key
+or Wi-Fi network.
+
+To boot it, power the laptop off completely, plug the card or stick in, and power on. Press
+**Ctrl+U** at the developer-mode screen. That covers both USB and the SD card.
+
+Use the laptop's own keyboard for this. The firmware doesn't read USB keyboards.
+
+### A second copy of the same recipe
+
+If the eMMC already has an install of the same recipe, give the card its own identifiers.
+Otherwise, the card's kernel can use the eMMC's root filesystem instead of its own.
+`--embed-image` does this for you. Without it, add `--fresh-identity`:
 
 ```sh
 boot2deb press asus-c201-libreboot/mainline-forky stick.img --fresh-identity
 ```
 
-The press re-signs the card's kernel for the new root with the developer key the image
-contains. See [Giving a medium its own identifiers](../press.md#giving-a-medium-its-own-identifiers).
+See
+[Giving a medium its own identifiers](../press.md#giving-a-medium-its-own-identifiers).
 
-The unit must be in **developer mode**. Then, from a full power-off, boot the medium
-with **Ctrl+U** at the developer-mode screen. What that takes depends on the firmware:
+### The white screen
 
-- On **libreboot**, Ctrl+U works as-is.
-- On **stock firmware**, external boot must first be enabled once, from a ChromeOS
-  shell: `crossystem dev_boot_usb=1`.
+Expect a white screen for a few seconds after Ctrl+U. It's about 5 seconds from the eMMC and
+about 8 from USB. The image keeps the display driver out of the initramfs to save space, so
+the screen only updates once the root filesystem is mounted.
 
-If a boot fails, the board tells you by rebooting. The signed command line sets a
-30-second panic timeout (`sysctl.kernel.panic=30`). A kernel panic, or an initramfs that
-gives up on root, returns to the firmware splash about 30 seconds later. A board that
-*never* reboots therefore means the kernel never reached the initramfs at all. On a
-machine with no serial console that is the single most useful thing a failed boot can
-say. Before rebooting, an initramfs that gives up writes its dmesg and every stalled
-task's stack to `BOOT2DEB-PANIC.txt` on each ext4 partition it reaches.
+### Boot problems
 
-Expect white screen before the display comes up, and how much depends on the build. The
-`asus-c201` image leaves the DRM stack out of the initramfs to keep the signed payload
-under its 16 MiB limit. The console therefore appears only once the real root is
-mounted. That is about 5 seconds from eMMC and about 8 from USB, the difference being the
-time the initramfs takes to enumerate the stick. The `asus-c201-libreboot` image contains the DRM
-stack, so the panel lights during the initramfs instead.
+The laptop has no serial console, but how it fails tells you something:
 
-## Installing to the eMMC
+- **It restarts by itself.** The kernel panicked, or the initramfs gave up looking for the
+  root filesystem. The restart comes about 30 seconds after the failure.
+- **It never restarts.** The kernel failed or hung before it reached the initramfs.
 
-The board has 16 GB of internal eMMC, and the image is a whole-disk image. Putting
-the OS there is therefore one command from a card pressed with `--embed-image`:
+If it restarts, check the card on another computer. If the initramfs gave up, it leaves
+a report in `BOOT2DEB-PANIC.txt` on each ext4 partition it can write to. The report has the
+kernel log and the stack of every stalled task.
+
+## First boot
+
+The first boot grows the root filesystem to fill the card. Log in as `debian`. The password
+is in the build's [credentials file](../access.md#the-password), or in the one `press`
+wrote beside `card.img`. You have to change it when you log in.
+
+The C201 has no Ethernet port, so join a Wi-Fi network next:
+
+```sh
+sudo nmtui
+```
+
+Pick **Activate a connection**, choose your network, and enter its password. The laptop
+remembers it. If you'd rather use the command line, `nmcli device wifi list` and
+`nmcli device wifi connect <ssid> --ask` do the same.
+
+You might notice a different MAC address each time you scan. NetworkManager randomizes it on
+purpose.
+
+## Install to the eMMC
+
+Boot from a card that you pressed with `--embed-image`, then run:
 
 ```sh
 sudo boot2deb-install-to /dev/mmcblk0
-sudo reboot                 # Ctrl+D boots the eMMC, Ctrl+U the card
+sudo reboot
 ```
 
-The helper finds the embedded artifact and checks it against the record pressed beside
-it. It refuses the disk the system is running from, anything mounted, and a disk too
-small for the image. It asks you to type the target's name before it writes. It reads
-the eMMC back after the write and reports the install done only when it holds the image. A card
-pressed without `--embed-image` can still do it by hand: copy the `.img.xz` over and
-`xzcat` it into `dd` yourself.
+> [!CAUTION]
+> This replaces everything on the eMMC, including ChromeOS.
 
-The eMMC needs no kernel patch, contrary to the usual advice. The Veyron eMMC ships
-with its primary GPT deliberately corrupted. ChromeOS marks it `IGNOREME` and uses the
-secondary, and a stock kernel cannot read a table like that. That only bites if you
-*keep* the factory GPT, and writing a whole-disk image lays down a fresh, valid one.
+The command checks the image and the disk, and asks you to type the disk's name before it
+writes. It then reads the eMMC back to make sure the image is intact. See
+[Installing to internal storage](../press.md#installing-to-internal-storage) for the full
+list of checks.
 
-## Keyboard
+After the reboot, press **Ctrl+D** to boot the eMMC, or **Ctrl+U** to boot the card.
 
-A laptop, so it declares a console keymap — `keymap = "us"`, the layout the C201PA ships.
-The RK1 and the H96 are headless and declare none.
-
-Note that a USB keyboard is *not* an option at the firmware screens on this board.
-`CONFIG_LP_USB_HID` is not set in its libpayload, so depthcharge reads Ctrl+U from the EC
-keyboard and nothing else. (The [Chromebit](asus-chromebit-cs10.md), which has no EC, is
-the one board in the family built the other way.)
-
-There are two ways to get another layout, and neither is a `build` flag. An image's
-keymap comes from the config its lock was resolved against:
-
-- **Change it on the running board**, offline, like any Debian system:
-
-  ```sh
-  sudo dpkg-reconfigure keyboard-configuration && sudo setupcon
-  ```
-
-- **Bake it into an image** by writing a recipe that sets `keymap`. `resolve` shows what
-  a choice resolves to before you commit it, and names the file to write:
-
-  ```sh
-  boot2deb resolve asus-c201/forky --keymap gb
-  ```
-
-  See [Adapting a shipped recipe](../tutorials/adapting-a-recipe.md) and
-  [Locale, timezone, and keyboard](../localization.md).
-
-## Getting online
-
-There is no ethernet port, so Wi-Fi is the only way onto the network. Joining one is
-the first thing to do after logging in:
+If your card doesn't have the image inside it, you can write the eMMC by hand. Copy the
+`.img.xz` to the laptop, then run:
 
 ```sh
-sudo nmtui        # pick "Activate a connection", choose the network, enter the key
+xzcat asus-c201-forky.img.xz | sudo dd of=/dev/mmcblk0 bs=4M conv=fsync
 ```
 
-NetworkManager manages the interfaces (the base layer's `dhcpcd` is excluded here, so the
-two do not fight over the NIC), and it remembers the network, so this is a one-time
-step. `nmcli device wifi list` and `nmcli device wifi connect <ssid> --ask` do the same
-job without the interface.
+If you do it that way, take the card out before you boot the eMMC. Both disks can have the
+same identifiers, as [described above](#a-second-copy-of-the-same-recipe).
 
-Wi-Fi needs two Broadcom blobs Debian does not ship. They are vendored in the SoC
-layer's `overlay-nonfree/` tree and are already in the image. Scanning shows randomized,
-locally-administered MAC addresses. That is NetworkManager, not a fault.
+### Patched kernels for the eMMC
 
-On a `libre-forky` image the internal radio does not come up at all, by construction.
-Use an AR9271 USB adapter instead — see
-[Without the blobs](#without-the-blobs-gnu-linux-libre).
+Other guides say you need a patched kernel to boot from this eMMC. With a boot2deb image,
+you don't. ChromeOS deliberately breaks the eMMC's primary partition table, marks it
+`IGNOREME`, and uses the secondary copy. A standard kernel can't read that. The image
+replaces the whole table with a normal one, so the problem goes away.
 
-## Audio
+## Hardware support
 
-The image comes up with working speakers. That takes a little doing, because the
-max98090 codec starts in a state where two separate things are in the way. Its
-amplifiers are muted, *and* the DAPM mixers that feed them have their DAC input
-switches open. There is therefore no route from the DAC to the speakers to unmute in the
-first place. Clearing only the mutes still leaves the board silent, and that is what
-reaching for the obvious `Speaker` control does.
+This table is for `asus-c201/forky` on a C201 with libreboot:
 
-The device's `first-boot.d/20-audio` hook closes the routing switches, unmutes both
-amplifiers, sets sane volumes, and runs `alsactl store`. `alsa-utils` replays the
-result on every later boot, so this happens once and then it is simply the board's
-mixer state. Adjust it like any other Debian system:
+| Hardware | State |
+| --- | --- |
+| Boot from USB, login, Wi-Fi | works |
+| Speakers and volume | works |
+| Bluetooth | the radio starts and loads its firmware. Not yet tried with a device |
+
+### Audio
+
+The speakers work from the first boot. To change the volume and keep the change:
 
 ```sh
-alsamixer && sudo alsactl store
+alsamixer
+sudo alsactl store
 ```
 
-## Bluetooth
+The max98090 codec starts muted, and its internal routing is switched off too. Unmuting
+**Speaker** on its own therefore isn't enough. A script fixes both on the first boot
+(`first-boot.d/20-audio`), and the system restores those settings on every boot after that.
 
-The Wi-Fi and Bluetooth halves of the BCM4354 arrive on different buses: Wi-Fi over
-SDIO, Bluetooth over `uart0`, which the device tree wires as `brcm,bcm43540-bt`. The
-kernel loads the Bluetooth patchram this device vendors alongside the Wi-Fi NVRAM. The
-image ships `bluez`, so there is a host stack to use it.
+### Bluetooth
 
-`btsdio` is blacklisted. The BCM4354's SDIO side also advertises a Bluetooth function,
-and if `btsdio` claims it, Wi-Fi does not survive suspend and resume.
+BlueZ is installed, and the kernel loads the radio's firmware from the image. For Bluetooth
+**audio**, install one more package when you install a desktop:
 
-Bluetooth **audio** takes one package beyond that, if you install a desktop. Sound reaches
-a headset through PipeWire's Bluetooth plugin, `libspa-0.2-bluetooth`. Both
-`wireplumber` and `pipewire-pulse` merely *Suggest* it, so no desktop metapackage pulls it
-in. Its absence looks like a headset that pairs and connects but offers nothing to play
-to. Install it alongside the desktop. Images are headless and contain no PipeWire, so it is
-not in the image.
+```sh
+sudo apt install libspa-0.2-bluetooth
+```
 
-## Display
+Desktops don't install it for you, because PipeWire only suggests it. Without it, a headset
+pairs and connects, but there's nothing to play sound to.
 
-An eDP panel and a real HDMI port, both driven by mainline `rockchip-drm`.
+The image blocks the `btsdio` driver. If that driver takes the radio's second Bluetooth
+interface, Wi-Fi stops working after the laptop sleeps.
 
-HDMI does **4K30** (3840x2160 at a 297 MHz pixel clock) and cannot do 4K60. That is the
-hardware. The RK3288 caps TMDS at 340 MHz, its HDMI PHY has no scrambling above that,
-and the VOP cannot emit YUV420. There is no reduced-rate path to 4K60 either. Nothing
-in the image configures any of this. The limits are constants in the driver, and the
-kernel Debian ships already supports everything the SoC can do.
+### Display
 
-One quirk is worth knowing if a 4K display comes up showing only part of the picture.
-The RK3288 has two display controllers, and the smaller one (VOPL) tops out at 2560x1600
-while advertising the same maximum as the larger one. Which controller the HDMI encoder
-is connected to is decided at runtime by DRM, not by configuration. `dmesg | grep -i vop` says
-which one it got.
+The laptop's panel and its HDMI port both work with the mainline `rockchip-drm` driver.
+
+HDMI goes up to **4K30** (3840x2160 at a 297 MHz pixel clock). 4K60 isn't possible on this
+chip. The RK3288 limits TMDS to 340 MHz, and its HDMI PHY has no scrambling above that. It
+can't output YUV420 either, which is how some hardware fits 4K60 into a lower rate.
+
+If a 4K display only shows part of the picture, check which display controller it's using:
+
+```sh
+sudo dmesg | grep -i vop
+```
+
+The RK3288 has two. The smaller one, VOPL, stops at 2560x1600 but reports the same maximum
+as the larger one. The kernel chooses between them while it's running, so you can't set it.
+
+### Keyboard layout
+
+The console uses the US layout, which is what the C201PA ships with. To change it on the
+laptop, without a network connection:
+
+```sh
+sudo dpkg-reconfigure keyboard-configuration
+sudo setupcon
+```
+
+To build an image with another layout, set `keymap` in
+[your own recipe](../tutorials/adapting-a-recipe.md). To see what a layout resolves to
+first, run:
+
+```sh
+boot2deb resolve asus-c201/forky --keymap gb
+```
+
+See [Locale, timezone, and keyboard](../localization.md) for more.
+
+## A compiled kernel
+
+Build `asus-c201/mainline-forky` if you want to change the kernel, or don't want to wait for
+Debian to package a newer one:
+
+```sh
+boot2deb build asus-c201/mainline-forky
+```
+
+It's the same image with a kernel that boot2deb compiles from mainline `v7.4`. The kernel
+configuration follows Debian's, without the drivers for other companies' chips. That keeps
+it small enough for the firmware.
+
+The kernel has one patch, from the `rk3288-fixes` series. Without it, the RK3288's hardware
+SHA-1, SHA-256 and MD5 fail their self-tests at every boot, so the kernel doesn't use them.
+
+The catch is that you look after the kernel yourself. A new 7.4 release takes a
+`boot2deb update --kernel-ref` and a rebuild, instead of an `apt upgrade`. The first build
+also takes much longer. If you don't need to change the kernel, stay on `asus-c201/forky`.
+
+## An image without blobs
+
+`asus-c201/libre-forky` has no nonfree firmware at all. It's the same as
+`asus-c201/mainline-forky`, except that the kernel comes from
+[GNU Linux-libre](https://www.fsfla.org/ikiwiki/selibre/linux-libre/):
+
+```sh
+boot2deb build asus-c201/libre-forky              # either firmware
+boot2deb build asus-c201-libreboot/libre-forky    # libreboot only
+```
+
+> [!NOTE]
+> The internal Wi-Fi and Bluetooth don't work on these images. You need a USB adapter to
+> get online.
+
+The libre kernel changes the rest of the image too:
+
+- Debian's `firmware-brcm80211` package is left out, and so are the two Broadcom files that
+  boot2deb adds to the other images.
+- `/etc/apt/sources.list` only lists `main`, so you can't install nonfree firmware by
+  accident.
+
+To check that it's in effect, run `boot2deb resolve asus-c201/libre-forky` and look for the
+`libre` line.
+
+### What works without blobs
+
+The radio is the only part of this laptop that needs the kernel to load firmware. With
+libreboot, the boot firmware is free as well.
+
+| Hardware | On linux-libre | Why |
+| --- | --- | --- |
+| Wi-Fi (BCM4354, SDIO) | **does not work** | `brcmfmac` needs `brcmfmac4354-sdio.bin` and the board's NVRAM file |
+| Bluetooth (BCM4354, uart0) | **does not work** | `btbcm` needs the `BCM4354.hcd` patchram |
+| Wi-Fi through an AR9271 USB adapter | supported | `ath9k_htc`, with free firmware from Debian `main` |
+| Display: eDP panel and HDMI | supported | `rockchip-drm` and `analogix_dp`, no firmware |
+| GPU (Mali-T764) | supported | `panfrost`, no firmware |
+| Video decode | supported | `hantro_vpu` and `rockchip_vdec`, no firmware |
+| Audio (max98090) | supported | no firmware |
+| eMMC, microSD, USB | supported | `dw_mmc`, `dwc2`, EHCI and OHCI, no firmware |
+| Keyboard, trackpad, EC | supported | `cros_ec` over SPI, no firmware |
+| Crypto engine | supported | part of the SoC, with the `rk3288-fixes` patch |
+
+The two radio drivers still load, then log that the firmware isn't free, and stop.
+
+### Wi-Fi without blobs
+
+Plug in a USB adapter that uses the **AR9271** chip. Its firmware is free, and it's already
+in every C201 image as `firmware-ath9k-htc`. The adapter shows up in `nmtui` like any other.
+
+There's no equivalent for Bluetooth. A few USB adapters need no firmware, such as some
+CSR-based ones, and those work with the installed BlueZ. Most newer ones need a blob.
+
+### A newer Linux-libre release
+
+The Linux-libre project names its tags differently, so the version you pass is
+`sources/v7.4-gnu` instead of `v7.4`:
+
+```sh
+boot2deb update asus-c201/libre-forky --kernel-ref sources/v7.4-gnu
+```
+
+## Images for libreboot
+
+If your C201 runs libreboot, the `asus-c201-libreboot` recipes give you a boot you can see.
+The screen comes on in the initramfs instead of after it. If the initramfs fails, you can
+read why on the screen.
+
+```sh
+boot2deb build asus-c201-libreboot/forky
+```
+
+> [!CAUTION]
+> These images don't boot on the original firmware. If you're not sure what your C201 has,
+> use the `asus-c201` recipes, which boot on both.
+
+The difference comes from how large a kernel the firmware can load. The kernel and the
+initramfs have to fit in that space together:
+
+| | `asus-c201` | `asus-c201-libreboot` |
+| --- | --- | --- |
+| Board profile | `speedy` | `speedy-libreboot` |
+| Kernel slot | 16 MiB | 32 MiB |
+| Initramfs | xz, without the display driver | zstd, with the display driver |
+| Root filesystem starts at | 44 MiB | 76 MiB |
+| Boots on | original firmware and libreboot | libreboot only |
+
+xz makes the smallest initramfs but is slow to unpack. With twice the space, the libreboot
+images can use zstd, which is much faster.
+
+The settings are in `devices/asus-c201-libreboot.toml`. It extends the C201's own file, so
+everything else is the same. A board profile describes the firmware a laptop has, not its
+model. That's why one laptop has two.
+
+## Kernel slots and upgrades
+
+You don't need this section to use the laptop. It explains why the image looks different
+from other boards' images.
+
+The C201 has no u-boot or GRUB. Its firmware is coreboot and depthcharge, in a chip on the
+board. The firmware looks through a disk's partition table for ChromeOS kernel partitions,
+then loads a signed kernel from the best one. The image has three partitions:
+
+| # | Partition | Contents |
+| --- | --- | --- |
+| 1 | `KERN-A`, 16 MiB at 12 MiB | the signed kernel |
+| 2 | `KERN-B`, 16 MiB at 28 MiB | empty, with priority 0, for the first kernel upgrade |
+| 3 | Root filesystem, ext4 at 44 MiB | everything else. It grows on the first boot |
+
+The empty slot makes upgrades safe. `apt` writes a new kernel to the slot you're *not*
+running from. If the new kernel doesn't boot, the firmware goes back to the old one by
+itself. See [Upgrading the kernel](../kernel-upgrades.md).
+
+Debian's `depthchargectl` signs the kernel, both during the build and when you upgrade on
+the laptop. The signed kernel includes the root filesystem's PARTUUID. The first boot grows
+that partition but doesn't change its PARTUUID, so the signature stays valid.
+
+### The recipe's lock
+
+`asus-c201/forky` compiles nothing, so its lock has no source versions in it. Apart from
+the comments, the whole file is:
+
+```toml
+[rootfs]
+distro = "debian"
+suite = "forky"
+manifest = "forky.pkgs.lock"
+source_date_epoch = 1784935734
+```
+
+Debian's kernel is just another package here, so a rebuild picks up the version that Debian
+has that day. The build lists the exact packages it used in `asus-c201-forky.pkgs.lock`,
+beside the image. To install the same ones again, use
+[`boot2deb reproduce`](../reference/cli.md#reproduce).
+
+### Radio firmware
+
+The BCM4354 needs two files that Debian doesn't ship. One is the board's NVRAM file, for
+Wi-Fi. The other is the Bluetooth patchram. boot2deb adds both from the RK3288 layer, so
+every Broadcom board in the family gets them. `socs/rk3288/README.md` says where they come
+from, and why the copies in Debian and ChromiumOS are for different hardware.
 
 ## Status
 
-### The Debian-kernel recipe
+The [support matrix](../reference/support-matrix.md) has the current status and exact
+versions of each recipe. These images have been tried on a real C201, which runs libreboot:
 
-A boot2deb-built image boots this board. Confirmed end to end on a libreboot unit,
-from USB via Ctrl+U. forky comes up, runs first boot, and reaches a login prompt. The
-per-image password works and is changed at first login, and `nmtui` joins Wi-Fi.
+| Image | What happened |
+| --- | --- |
+| `asus-c201/forky` | Boots from USB, runs the first boot, takes a login and joins Wi-Fi |
+| `asus-c201/mainline-forky` | Boots at kernel `v7.1.3` with no self-test failures. Also installs to the eMMC |
+| `asus-c201-libreboot/mainline-forky` | Boots from the eMMC at kernel `v7.2.8` |
 
-The `root=` baked into the *signed* kernel names the rootfs PARTUUID the image has.
-That is the build's, or the one `press --fresh-identity` drew for the medium. The device
-keeps it for life. First boot grows the partition but never rewrites its PARTUUID, so the
-signature stays valid with nothing to re-sign.
+The compiled recipes now use `v7.4`, which hasn't been on the laptop yet. That's why they're
+`expected`. None of the linux-libre images has booted yet. They build, and the patch and
+kernel configuration apply cleanly.
 
-KERN-A ships signed and correct. The empty KERN-B spare is first populated by a kernel
-upgrade. That upgrade writes the slot it is not running from, and leaves the proven one
-as the fallback.
+> [!NOTE]
+> Nobody has booted these images on the **original firmware** yet. The `speedy` profile is
+> `depthcharge-tools`' own profile for it, and postmarketOS and Arch Linux ARM use the same
+> one. It should work, but it isn't proven.
 
-### The compiled-kernel recipe
+## The Veyron family
 
-An `asus-c201/mainline-forky` image came up on
-the same unit with no self-test failures, no warnings, and taint 0. A mainline 7.1.y
-kernel and the `rk3288-fixes` patch are therefore both proven on silicon. A later build
-of it also booted from USB and **installed cleanly to internal eMMC**. That exercises the
-whole image path rather than just the boot.
-
-That was `v7.1.3`. The recipe pins `v7.4`, which is why its claim reads `expected`
-rather than `validated`. That kernel has not been on the board.
-
-### What the first minutes look like
-
-Expect a **white screen of a few seconds** after Ctrl+U before the boot messages appear.
-It is measured at about 5 seconds from eMMC and about 8 from USB. That is normal and not
-a fault. This image contains no display driver in the initramfs. The panel therefore holds
-the firmware's last frame until the kernel's DRM stack loads from the mounted root.
-
-Audio is **confirmed on hardware**: the internal speakers and volume control work out
-of the box. Bluetooth ships configured — the kernel log shows the radio initialize and
-load its patchram — but has not yet been exercised against a device.
-
-### Stock firmware
-
-Stock-firmware hardware is untested. The stock `speedy` profile is what the image
-ships by default, and there is good reason to expect it to work. The profile is
-`depthcharge-tools`' own stock definition, the same one postmarketOS and Arch Linux ARM
-use on these boards, and a libreboot unit boots it. But no one has yet booted a
-boot2deb image on a C201 running its factory firmware. Treat it as high-confidence,
-not proven, and note the extra `crossystem dev_boot_usb=1` step above.
-
-### The Broadcom radio blobs
-
-Wi-Fi needs two Broadcom blobs Debian does not ship: a board NVRAM file and a Bluetooth
-patchram. They are vendored in the SoC layer's `overlay-nonfree/` tree, since it is the
-same radio module on every Broadcom board in the family. See `socs/rk3288/README.md` for
-their provenance and why Debian's and ChromiumOS's copies are the wrong module.
-
-### The linux-libre recipes
-
-These have not been on the board. They resolve, their kconfig
-merges clean, and the `rk3288-fixes` series applies to the deblobbed tree unchanged. All
-of that is checked. But no image built from `asus-c201/libre-forky` has booted yet, which
-is why both libre claims read `expected`. The dead radio is by construction and is not
-what that claim is about.
-
-## The family
-
-The depthcharge boot method is not C201-specific, and that is the point of it. Two
-siblings ship already, the [C100P](asus-c100p.md) and the
-[Chromebit CS10](asus-chromebit-cs10.md). Each is a device file and nothing else: no
-overlay, no engine change, no kernel. Their device trees are upstream, and everything that
-makes a Veyron boot lives on the shared layers.
-
-The same method reaches the seven remaining Veyron boards and the RK3399 `gru`
-Chromebooks. Those are *easier* than this one: arm64, a 32 MiB budget, and firmware that
-loads a FIT ramdisk without the DTB patching. Doing the hard 32-bit case first is what
-makes those nearly free.
+The C201 is one of ten RK3288 boards that ChromeOS calls Veyron. All ten are supported in
+mainline Linux. boot2deb has recipes for two others, the
+[Chromebook Flip C100P](asus-c100p.md) and the [Chromebit CS10](asus-chromebit-cs10.md).
+Each of those needed only a device file, because the boot method and the RK3288 layer do the
+rest. A recipe for one of the other seven would work the same way. See
+[Adding a board](../contributing/adding-a-board.md).

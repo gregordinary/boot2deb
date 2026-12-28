@@ -30,7 +30,8 @@ A build is a single point across the axes a user selects:
   `supported_suites = ["*"]`, which is the whole list or none of it. Mixing the wildcard
   with named codenames states two different claims and is rejected.
 - **u-boot** — the bootloader's own axis, off the kernel entirely: a device declares
-  `supported_uboot_series` and a default, and a recipe or `--uboot-series` picks one.
+  `supported_uboot_series` and a default, and a recipe picks one. `resolve` and `doctor`
+  also take `--uboot-series`, to preview a choice.
   Selecting a series applies its `uboot`-scope patches over the compiled u-boot and
   leaves the kernel tree untouched. A bootloader variant therefore costs a series rather
   than a whole kernel definition. See
@@ -450,9 +451,9 @@ supported_uboot_series = ["rk3576-display", "h96-max-m9-util"]
 default_uboot_series    = "rk3576-display"
 ```
 
-A series is a patch series in the same `patches` repo the kernel series lives in. It is
-selected per recipe (`uboot_series = "..."`) or per invocation (`--uboot-series`), and
-validated against the device's supported set exactly as the kernel axis is.
+A series is a patch series in the same `patches` repo the kernel series lives in. A
+recipe selects it with `uboot_series = "..."`, and `resolve` and `doctor` take
+`--uboot-series` to preview one. The choice is validated against the device's supported set exactly as the kernel axis is.
 
 The repo it is fetched from is the boot method's `patches_url`/`patches_ref`. The
 resolved commit is recorded in the lock's `[uboot_patches]` block, a full pin like every
@@ -1451,13 +1452,14 @@ exactly one table:
 
 ```toml
 [rootfs]
+distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
 source_date_epoch = 1784935734
 ```
 
-That is the whole truth about what it depends on. The package manifest beside it pins
-every one of those packages by name, version, and sha256.
+That is the whole truth about what it depends on. The package manifest a build writes
+beside its image records every one of those packages by name, version, and sha256.
 
 `source_date_epoch` is the time the rootfs stamps wherever it records one, in Unix
 seconds. That covers every file's modification time, the initrd's members, and the

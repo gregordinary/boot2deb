@@ -1,206 +1,161 @@
 # Accelerated Jellyfin
 
-`turing-rk1/jellyfin-forky` and `turing-rk1/jellyfin-trixie` build a Turing RK1
-image running the Jellyfin media server, transcoding video on the board's
-hardware encoder.
+boot2deb can build a Turing RK1 image that runs the
+[Jellyfin](https://jellyfin.org) media server and uses the board's video hardware to
+transcode. There are two versions:
+
+| | Video encoding | Video decoding | Jellyfin server |
+| --- | --- | --- | --- |
+| The `jellyfin-forky` and `jellyfin-trixie` recipes | Hardware | CPU | Jellyfin's own package, updated with `apt` |
+| [The `jellyfin-v4l2request` feature](#hardware-decode-as-well) | Hardware | Hardware | Built from source with patches, updated by a new image |
+
+Start with a recipe if you want the simpler setup. Choose the feature if you transcode 4K or
+run several streams at once, because decoding takes most of the CPU time.
+
+## Building the image
 
 ```sh
 boot2deb build turing-rk1/jellyfin-forky
 ```
 
-Flash it the way you would any other RK1 image — see
-[Turing RK1](boards/turing-rk1.md). Jellyfin comes up on port 8096 with the
-transcode settings already filled in. There is nothing to configure to get
-hardware encoding. There is one setting to leave alone, described below.
+Flash it like any other [Turing RK1](boards/turing-rk1.md) image. When the board is up, open
+`http://<board>:8096` to set up Jellyfin. Hardware encoding is already on.
 
-## What is accelerated, and what is not
+> [!NOTE]
+> Leave **Playback > Transcoding > Enable hardware decoding for** empty. The stock server
+> can't use this board's decoders. If you tick a codec, the video is still decoded on the CPU,
+> and nothing tells you so.
 
-**Encoding runs on the VEPU580. Decoding and scaling run on the CPU.**
+You can change anything else on that page.
 
-That is the whole shape of it, and it is not the shape Jellyfin's dashboard
-implies, so it is worth being plain about. Jellyfin offers an "Enable hardware
-decoding for" list alongside the hardware-encoding switch. On this image that list
-is deliberately empty.
-
-The reason is that the two halves of Rockchip's stack are in different states on a
-mainline kernel. The `*_rkmpp` **encoders** talk to `mpp_service` and work. The
-`*_rkmpp` **decoders** expect an MPP decode client, and mainline does not provide
-one — `rkvdec` is a V4L2 stateless driver instead. The decoders are still compiled
-in, so they appear in `ffmpeg -hwaccels`, and Jellyfin's capability probe reads
-exactly that list and concludes hardware decoding is available. It is not.
-
-Turning a codec on in that list makes Jellyfin emit `-hwaccel rkmpp`. That hwaccel
-finds no MPP decoder, and FFmpeg decodes in software without saying so, at the same CPU
-cost as no hwaccel at all. The list adds nothing and hides what is actually running.
-
-So: leave *Playback → Transcoding → Enable hardware decoding for* empty. Everything
-else in that page is yours to tune.
-
-On this board that is also the faster arrangement rather than a concession. RGA
-scaling only saves time on frames already held in an MPP context, which on a
-software-decode path they never are. The round trip to and from the 2D engine costs
-more than swscale saves. Eight Cortex cores decode and scale, and the encoder — the
-part that actually would not keep up in software — is in hardware.
-
-FFmpeg on this image *can* decode in hardware, with `-hwaccel v4l2request`. The
-stock Jellyfin server cannot ask for it, because its acceleration type is a fixed
-list with no `v4l2request` in it. These two recipes install the stock server.
-[Hardware decode as well](#hardware-decode-as-well) builds one that can.
-
-## What the image sets up for you
+## What the image sets up
 
 | Setting | Value | Why |
 | --- | --- | --- |
-| FFmpeg path | `/opt/ffmpeg-rk/bin/ffmpeg` | The only build here that can reach the VEPU580 |
-| Hardware acceleration | `rkmpp` | The only type that reaches `h264_rkmpp` / `hevc_rkmpp` |
-| Hardware encoding | on | |
-| Hardware decoding | *(empty)* | See above — leave it empty |
-| Tone mapping | off | This FFmpeg is built without OpenCL |
+| FFmpeg path | `/opt/ffmpeg-rk/bin/ffmpeg` | It's the only FFmpeg here that can use the video hardware |
+| Hardware acceleration | `rkmpp` | It's the type that uses the RK3588's encoder |
+| Hardware encoding | On | |
+| Hardware decoding | No codecs | See the note above |
+| Tone mapping | Off | This FFmpeg is built without OpenCL |
 
-These are written to `/etc/jellyfin/encoding.xml` before first boot. They are
-**starting values**: Jellyfin rewrites that file on every start. From first boot
-onward the dashboard governs every row but the FFmpeg path, which it only displays
-(see below). To change the defaults for the next image,
-edit `features/jellyfin-rockchip/overlay-pre/etc/jellyfin/encoding.xml` in your
-config tree.
+Encoding to HEVC is off, as it is in any new Jellyfin server. The hardware supports it, so
+turn it on if your players do.
 
-HEVC output is left off, as it is in stock Jellyfin. Whether your clients can play
-HEVC is a fact about your household, not about the board. `hevc_rkmpp` is there and
-works if you turn it on.
+These are starting values, in `/etc/jellyfin/encoding.xml`. After the first boot, change them
+in the dashboard. To change them for your next image, edit
+`features/jellyfin-rockchip/overlay-pre/etc/jellyfin/encoding.xml` in the config tree.
 
-## Jellyfin's bundled FFmpeg is not installed
+### The FFmpeg path
 
-The image installs `jellyfin-server` and `jellyfin-web`, not the `jellyfin`
-metapackage, so `jellyfin-ffmpeg` is never installed. It would be a second complete FFmpeg
-that cannot reach the hardware, and it pulls its own pocket's library versions in
-behind it.
-
-The consequence is worth knowing: there is no fallback encoder, and on this
-application no encoder means no server. Jellyfin validates the FFmpeg path during
-startup and exits if the binary does not run — it does not start with transcoding
-switched off. So if you point it at a path that does not exist, the service dies at
-boot. Check with `journalctl -u jellyfin`. The giveaway is
-`Failed to find valid ffmpeg`. If you want the bundled build available as a safety
-net, add `jellyfin-ffmpeg8` to a copy of the `jellyfin` feature's package list.
-
-**Change the path in `encoding.xml`, not on the command line.** The image ships a
-`jellyfin.service` drop-in that clears the `--ffmpeg=` argument Debian normally
-passes, so Jellyfin reads the path from `<EncoderAppPath>` in
-`/etc/jellyfin/encoding.xml`. The dashboard's **FFmpeg path** field shows that path
-but cannot edit it, because Jellyfin rejects a change to it made through its API.
-Edit the file with the server stopped:
+The dashboard shows the FFmpeg path but can't change it. Edit the file with the server
+stopped:
 
 ```sh
 sudo systemctl stop jellyfin
-sudoedit /etc/jellyfin/encoding.xml
+sudoedit /etc/jellyfin/encoding.xml       # the <EncoderAppPath> line
 sudo systemctl start jellyfin
 ```
 
-A path put back on the command line, by editing `/etc/default/jellyfin-encoder`,
-outranks the file without saying so.
+Don't set the path in `/etc/default/jellyfin-encoder`. A path there overrides this file.
 
-## Keeping it updated
+If the path is wrong, Jellyfin doesn't start. `journalctl -u jellyfin` then says
+`Failed to find valid ffmpeg`. The image doesn't include Jellyfin's own FFmpeg, so there's
+nothing to fall back to. If you'd like to have it as a spare, add `jellyfin-ffmpeg8` to the
+packages in a copy of the `jellyfin` feature.
 
-Jellyfin's own apt repository stays configured on the running system, since the
-image writes its `sources.list.d` entry and keyring. `apt upgrade` therefore picks
-up Jellyfin releases the ordinary way. Debian's mirrors are there too. Nothing about
-this image requires a reflash to take a security update to the server.
+## Adding your media
 
-A build installs whichever release that repository serves at build time. The solved
-manifest published beside the image, `<recipe>.pkgs.lock`, records the version. A
-Jellyfin major release can migrate the database with no path back, so back up
-`/var/lib/jellyfin` and `/etc/jellyfin` before an `apt upgrade` that crosses one.
+The recipes don't assume where your media is. To keep it on a second disk that survives
+reflashing, add a [data volume](data-volumes.md) to your own copy of the recipe. Network
+storage and USB disks work as they do on any Debian system.
 
-The exception is `ffmpeg-rk`. It is built from source, pinned by commit in the
-recipe's lock, and comes from no repository, so `apt upgrade` will never move it.
-It is also the component that parses untrusted media. Moving it means re-pinning and
-rebuilding:
+## Checking that it works
+
+Play something that has to be transcoded, such as a file with burned-in subtitles. Then look
+at the last FFmpeg command that Jellyfin ran:
 
 ```sh
-boot2deb outdated turing-rk1/jellyfin-forky   # what has moved upstream
-boot2deb update   turing-rk1/jellyfin-forky   # re-pin
+sudo grep -h "ffmpeg" /var/log/jellyfin/*.log | tail -1
+```
+
+It should contain `/opt/ffmpeg-rk/bin/ffmpeg`, and `h264_rkmpp` or `hevc_rkmpp`. If it also
+contains `-hwaccel rkmpp`, a codec is ticked in the hardware decoding list.
+
+You'll also see `mpp_platform: client N driver is not ready!` a few times. That's normal. The
+library is looking for hardware drivers that a mainline kernel doesn't have, and it doesn't
+need them to encode.
+
+## Updating
+
+**Jellyfin** updates with `apt upgrade`, from Jellyfin's own repository.
+
+> [!CAUTION]
+> Before you upgrade to a new major version, back up `/var/lib/jellyfin` and `/etc/jellyfin`.
+> A major version can change the database so that you can't go back.
+
+**FFmpeg** doesn't update with `apt`, because boot2deb builds it from source. FFmpeg reads
+files that other people made, so keep it current. Update the recipe, and then
+build and flash a new image:
+
+```sh
+boot2deb outdated turing-rk1/jellyfin-forky   # what's new upstream
+boot2deb update   turing-rk1/jellyfin-forky
 boot2deb build    turing-rk1/jellyfin-forky
 ```
 
+To see which version of Jellyfin an image has, look in the `<recipe>.pkgs.lock` file beside
+it. Each build installs the newest one.
+
 ## Hardware decode as well
 
-The `jellyfin-v4l2request` feature builds the Jellyfin server from source with a
-patch series that lets decode and encode name different stacks. It seeds the pairing:
-decode on the stateless decoders through `-hwaccel v4l2request`, encode on the VEPU580.
+The `jellyfin-v4l2request` feature adds hardware decoding. It builds the Jellyfin server from
+source, with patches that let it use one kind of hardware to decode and another to encode:
 
 ```sh
 boot2deb update turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode --image-size 3G
 ```
 
-It takes the place of `jellyfin-rockchip` in the selection, since both seed
-`encoding.xml`. What changes against the table above:
+It replaces the `jellyfin-rockchip` feature, so don't select both. These settings differ from
+the [table above](#what-the-image-sets-up):
 
 | Setting | Value |
 | --- | --- |
 | Hardware decoding type | `v4l2request` |
 | Hardware encoding type | `rkmpp` |
-| Hardware decoding | H.264, HEVC, VP9, at 8 and 10 bits |
+| Hardware decoding | H.264, HEVC and VP9, in 8 and 10 bits |
 
-H.264, HEVC and VP9 all decode on `rkvdec`, the decoder with the widest frame-size
-range for them, which is the one FFmpeg tries first. A 10-bit frame is unpacked
-from the decoder's packed `NV15` layout on the CPU, which is most of what a 10-bit
-transcode costs. A 4K HEVC Main 10 stream transcodes to 1080p at 1.6x realtime, on a
-quarter of the CPU that software decode takes. Two at once hold just under realtime
-each. The dashboard has no field for the two types. They live in
-`/etc/jellyfin/encoding.xml`, and setting the acceleration type in the dashboard leaves
-them as they are.
+The dashboard doesn't show the first two. They're in `/etc/jellyfin/encoding.xml`, and changing
+the acceleration type in the dashboard doesn't affect them.
 
-**The server is held at its release.** The built `jellyfin-server` has an epoch, and
-depends on the `jellyfin-web` of its own release, so `apt upgrade` moves neither. The
-Jellyfin repository stays configured for everything else it serves. A newer Jellyfin is
-a change to the app's `ref` in `features/jellyfin-v4l2request.toml`, then an `update` and
-a `build`. See `features/jellyfin-v4l2request/README.md` for how the build works.
+10-bit video still needs some CPU time, to unpack each frame that the decoder produces. One 4K
+HEVC 10-bit stream transcodes to 1080p at 1.6 times real time, and uses a quarter of the CPU
+that software decoding would. Two streams at once run just below real time.
 
-## Where the media lives
+`apt upgrade` doesn't update this server or its web client. To move to a newer Jellyfin, change
+the `ref` values in `features/jellyfin-v4l2request.toml`, then run `update` and `build`. The
+feature's `README.md` explains how the server is built.
 
-The recipes declare no data volume, on purpose. An RK1 running Jellyfin might keep
-its library on an M.2 disk, an external drive, or network storage, and the recipe
-cannot know which. To attach one, add the `data-volume` feature and a
-`[[data_volumes]]` block to your own copy of the recipe. See
-[Data volumes](data-volumes.md).
+## Why the recipes only encode in hardware
 
-## Checking it is working
+On a mainline kernel, the RK3588's encoder and decoders have different kinds of drivers.
+Jellyfin's `rkmpp` type can use the encoder, but not the decoders. They need a different FFmpeg
+option, `-hwaccel v4l2request`, and the stock server has no setting for it.
 
-Play something that must be transcoded, such as a file in a codec the client cannot
-take, or one with subtitles burned in. Then look at the FFmpeg command Jellyfin
-logged:
+Jellyfin still offers the codecs, because FFmpeg lists `rkmpp` as a decoder that it was built
+with. When Jellyfin asks for it, FFmpeg finds no driver and quietly decodes on the CPU.
 
-```sh
-sudo grep -h "ffmpeg" /var/log/jellyfin/*.log | tail -1
-```
+The recipes scale video on the CPU too. The board has a chip for scaling, but moving each
+decoded frame to it and back would take longer than scaling on the CPU.
 
-You want to see `/opt/ffmpeg-rk/bin/ffmpeg`, `-c:v hevc_rkmpp` or `h264_rkmpp`, and
-**no** `-hwaccel rkmpp`. If `-hwaccel rkmpp` is there, a codec got re-enabled in the
-hardware-decoding list.
+## What has been tested
 
-Every run also prints `mpp_platform: client N driver is not ready!` for a handful of
-N. That is normal: libmpp probes for vendor client types a mainline kernel does not
-have. The one the encoders need, RKVENC, is present. RKVDEC (9) and JPEG_DEC (13) are
-among the absent ones, which is why the `*_rkmpp` decoders never open.
+- **Encoding.** Both `h264_rkmpp` and `hevc_rkmpp` produced correct video on the board. A
+  separate FFmpeg on another machine decoded every frame.
+- **Decoding.** With `-hwaccel v4l2request`, decoding takes 53 times less CPU at 1080p, and 63
+  to 143 times less at 4K. HEVC output is identical to software decoding, bit for bit.
+- **Both, from Jellyfin.** On 2026-09-02, a patched server played files on the board and used
+  the hardware for every transcode.
 
-## Status
-
-Neither recipe is `validated`, and the gap is Jellyfin rather than the hardware
-underneath it.
-
-The transcode path itself is measured on a boot2deb-built RK1 image. `h264_rkmpp` and
-`hevc_rkmpp` produce correct streams: every frame of a 90-frame clip in both codecs,
-from software frames and through `hwupload` alike. That was verified against a stock
-FFmpeg on another machine, rather than against the build that produced them.
-
-Hardware decode through `-hwaccel v4l2request` cuts decode CPU cost by 53x at 1080p
-and by 63-143x at 4K, and HEVC decode is bit-exact against software.
-
-Driving that path *from Jellyfin* has been measured on the board too. A patched
-server supporting a `v4l2request` acceleration type played files through the API on
-2026-09-02. It emitted exactly the accelerated commands, with no software fallback.
-The two recipes install the stock server, so what ships there is the encoder half.
-The `jellyfin-v4l2request` build ships both. See the
-[support matrix](reference/support-matrix.md) for what each recipe has been taken
-through.
+The recipes have moved to newer versions since, and neither is marked `validated`. The
+[support matrix](reference/support-matrix.md) shows the status of each one.

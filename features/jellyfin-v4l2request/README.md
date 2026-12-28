@@ -1,33 +1,33 @@
-# `jellyfin-v4l2request` feature
+# The `jellyfin-v4l2request` feature
 
-Jellyfin decoding in hardware as well as encoding. It builds the Jellyfin server from
-source with the `patches/jellyfin` series, and seeds the configuration that pairs the
-two halves: decode on the RK3588's stateless decoders through the V4L2 request API,
-encode on the VEPU580 through MPP.
+This feature gives Jellyfin hardware decoding as well as hardware encoding on the RK3588.
+It builds a patched Jellyfin server from source and adds the settings for it.
 
 ```sh
 boot2deb update turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode --image-size 3G
 ```
 
-It takes the place of `jellyfin-rockchip`, and the two cannot be combined. Both seed
-`/etc/jellyfin/encoding.xml`, which the server reads and rewrites as one document, so
-one feature is responsible for it.
+Use it in place of [`jellyfin-rockchip`](../jellyfin-rockchip/README.md). A recipe cannot
+select both, because each adds its own `/etc/jellyfin/encoding.xml`.
 
-## Why the server is patched
+## The server patches
 
-A stock Jellyfin server decides decode and encode with one setting,
-`HardwareAccelerationType`. On an RK3588 with a mainline kernel the two halves are on
-different stacks. Decode is `rkvdec`, a V4L2 stateless driver, and encode is the VEPU580
-through MPP. The `rkmpp` type names the encoder correctly and a decoder that cannot open
-here, so a stock server has to leave hardware decode off.
+A stock Jellyfin server has one setting for both decoding and encoding,
+`HardwareAccelerationType`. On an RK3588 with a mainline kernel, the two use different
+drivers. Decoding uses `rkvdec`, through the V4L2 request API. Encoding uses the VEPU580,
+through Rockchip's MPP library.
 
-The series adds `HardwareDecodingType` and `HardwareEncodingType`, which override the
-one setting per half, and a decode-only `v4l2request` type. With them the server emits
-`-hwaccel v4l2request` in front of `hevc_rkmpp` or `h264_rkmpp`. The patches and their
-measurements are in `patches/jellyfin/README.md`.
+The patches add:
 
-## What the seed says
+- `HardwareDecodingType` and `HardwareEncodingType`, which set each half separately.
+- `v4l2request`, a new type for decoding only.
+
+The server can then run FFmpeg with `-hwaccel v4l2request` and the `hevc_rkmpp` or
+`h264_rkmpp` encoder. The patches are in the `patches` repository, and
+`jellyfin/README.md` there has the measurements.
+
+## Settings
 
 | Setting | Value |
 | --- | --- |
@@ -37,50 +37,41 @@ measurements are in `patches/jellyfin/README.md`.
 | `HardwareEncodingType` | `rkmpp` |
 | `EnableHardwareEncoding` | `true` |
 | `HardwareDecodingCodecs` | `h264`, `hevc`, `vp9` |
-| Tone mapping | off |
+| `EnableTonemapping`, `EnableVppTonemapping` | `false` |
 
-The codec list is what `rkvdec` decodes: H.264, HEVC and VP9, at 8 and 10 bits. FFmpeg
-tries the decoder with the widest frame-size range for a codec first, so all three go
-to `rkvdec` rather than to Hantro's slower VDPU2. A 10-bit frame is unpacked from `NV15`
-on the CPU, and Jellyfin's 10-bit HEVC and VP9 switches apply as for any other type. AV1 is a separate
-`hantro-vpu` decoder with known gaps on some streams, so it is left for an operator to
-add.
+`rkvdec` decodes H.264, HEVC and VP9, at 8 and 10 bits. The CPU converts each 10-bit frame
+from the decoder's `NV15` format. Jellyfin's own switches for 10-bit HEVC and VP9 still
+apply.
 
-The file is an `overlay-pre/` seed for the reason `jellyfin-rockchip`'s is:
-`jellyfin-server`'s postinst hands `/etc/jellyfin` to the service user, and only a file
-laid in before the package installs is inside that sweep. See
-`features/jellyfin-rockchip/README.md`.
+AV1 is not in the list. A different decoder handles it, and some streams do not decode
+correctly. Add `av1` only after you have tested it with your own files.
 
-## How the server is built
+The file is in `overlay-pre/` so that it gets the right owner. See
+[File ownership](../jellyfin-rockchip/README.md#file-ownership).
 
-The feature declares the server as an app (`[[apps]]`), and the build compiles it in the
-`app:jellyfin` node:
+## Building the server
 
-1. Jellyfin's packaging tree (`jellyfin-packaging`) is checked out at the tag that
-   packaged the server's release, and patched with the series' `app_packaging` scope.
-2. The server tree is checked out at its release tag inside it, at `jellyfin-server/`,
-   and patched with the series' `app` scope.
-3. The SDK and every NuGet package the restore needs are fetched, verified against their
-   pins, and laid into an offline feed.
-4. `dpkg-buildpackage -B` builds `jellyfin-server` in the host-architecture cross root,
-   with no network.
+The feature declares the server as an app (`[[apps]]`), and the `app:jellyfin` step builds
+it:
 
-`update` pins everything the build reads: both trees, the series, the SDK tarballs, and
-the NuGet packages, which one networked restore resolves into a sidecar beside the lock.
-The config model page covers the mechanism.
+1. Check out Jellyfin's packaging repository (`jellyfin-packaging`) at the tag for this
+   release, and patch it.
+2. Check out the server inside it, in `jellyfin-server/`, and patch it.
+3. Download the .NET SDK and the NuGet packages, and check them against their pins.
+4. Build the `jellyfin-server` package with `dpkg-buildpackage -B`, with no network.
 
-## Held at its release
+`update` pins everything the build uses. The NuGet packages are listed in a file beside the
+lock. The [config model](../../docs/src/reference/config-model.md) page describes apps.
 
-The built `jellyfin-server` replaces the one Jellyfin's repository serves, and two things
-keep it in place:
+## Upgrades
 
-- **Its version has an epoch** (`1:12.2+g…`). The rootfs solve takes the highest
-  version across its repositories, so it takes this build over any release the
-  repository publishes later. A device's `apt upgrade` does the same.
-- **It depends on the `jellyfin-web` of its own release.** The solve installs the
-  matching web client, and `apt upgrade` holds the web client back rather than break
-  that dependency.
+`apt upgrade` does not replace the patched server with a stock one:
 
-The repository stays configured, so everything else it serves still updates. Moving the
-server to a new Jellyfin release is a config change: the app's `ref` and the packaging
-`ref` in `features/jellyfin-v4l2request.toml`, then `update` and `build`.
+- Its version has an epoch (`1:12.4+g...`), so apt considers it newer than any version in
+  Jellyfin's repository.
+- It depends on the `jellyfin-web` of the same release, so apt keeps that version too.
+
+Other packages from the repository still upgrade.
+
+To move to a new Jellyfin release, change the app's `ref` and the packaging `ref` in
+`features/jellyfin-v4l2request.toml`. Then run `update` and `build`.

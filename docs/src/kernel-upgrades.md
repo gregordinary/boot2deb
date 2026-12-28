@@ -1,215 +1,180 @@
 # Upgrading the kernel
 
-This page is about the kernel on a **board that is already running**. Moving a *recipe*
-to a newer kernel version is
-[Moving a board to a newer kernel](tutorials/newer-kernel.md). That means re-pinning the
-tag, and measuring whether the patch series survives the bump.
+This page is about the kernel on a board that's already running. To move a recipe to a newer
+kernel version, see [Moving a board to a newer kernel](tutorials/newer-kernel.md).
 
-On a ChromeOS-firmware board, upgrading the kernel is `apt upgrade`, and it is **atomic
-and reversible**. Those boards are the [C201](boards/asus-c201.md), the
-[C100P](boards/asus-c100p.md), the [Chromebit](boards/asus-chromebit-cs10.md), and every
-other board using the `depthcharge` boot method.
+How you upgrade depends on where the image's kernel comes from:
 
-If a new kernel does not boot, the firmware puts the
-old one back on its own. You do not have to do anything, and you do not need a USB stick.
-
-That is worth stating plainly, because on these boards it is not obvious. The kernel is
-not a file in `/boot` that a bootloader reads. It is a **vboot-signed blob written raw
-into a partition**, and changing it means re-signing it and rewriting that partition.
-That is exactly the operation you cannot afford to get wrong, because it is the only
-thing standing between the board and a firmware screen.
-
-## How it works
-
-The image ships **two ChromeOS kernel slots**, `KERN-A` and `KERN-B`. The kernel lives in
-one of them, and the other is empty. Both are ordinary GPT partitions, and the firmware picks
-between them using three fields in each partition's GPT attribute bits:
-
-| field | meaning |
+| Kernel | How to upgrade it |
 |---|---|
-| `priority` | boot order among candidates, where `0` means **never boot** |
-| `tries` | attempts remaining, decremented *before* each attempt |
-| `successful` | known-good, which stops the firmware decrementing `tries` |
+| Debian's own (the `debian-armmp` kernel) | `sudo apt update && sudo apt upgrade`, then reboot |
+| Compiled by boot2deb | Build a new `.deb`, copy it to the board, install it with `dpkg -i`, then reboot |
 
-A slot is a boot candidate while `priority > 0` and (`successful` or `tries > 0`).
+What happens if the new kernel doesn't boot depends on the board's boot method:
 
-When a kernel package is installed, Debian's `depthcharge-tools` package runs its
-`/etc/kernel/postinst.d` hook. That covers installation by `apt`, and by `dpkg -i` on a
-`.deb` you built yourself. The hook does three things:
+| Boards | Boot method | If the new kernel doesn't boot |
+|---|---|---|
+| [C201](boards/asus-c201.md), [C100P](boards/asus-c100p.md), [Chromebit CS10](boards/asus-chromebit-cs10.md) | `depthcharge` | The firmware goes back to the old kernel by itself |
+| The Rockchip boards that boot through U-Boot, such as the [Turing RK1](boards/turing-rk1.md) and [H96 MAX M9](boards/h96-max-m9.md) | `rockchip-rkbin` | You choose or restore the old kernel |
+| [Raspberry Pi Zero W](boards/raspberrypi-zero-w.md) | `rpi-firmware` | You restore the old kernel |
 
-1. Rebuild the kernel FIT (kernel + device tree + initramfs) and sign it.
-2. Write it into the slot the board is **not currently booted from**.
-3. Mark that slot highest-priority with `tries = 1, successful = 0`.
+## Upgrading a compiled kernel
 
-On the next boot the firmware uses that single try on the new slot. If the system comes
-up, `depthcharge-tools.service` runs `depthchargectl bless`, which sets `successful` and
-commits the upgrade. If the system *never* comes up, the try is already used and the
-slot stops being a candidate. The firmware falls back to the other slot, which still
-holds the kernel that worked, still marked `successful`.
+No package mirror has a kernel that boot2deb compiled, so `apt upgrade` never offers you a new
+one. Build it yourself:
 
-So a failed kernel upgrade costs you one reboot. Nothing else.
+1. Move the recipe to the new kernel and build its packages, as in
+   [Moving a board to a newer kernel](tutorials/newer-kernel.md).
+2. Copy the `linux-image` `.deb` to the board.
+3. Install it and reboot:
 
-> **The spare slot is the whole mechanism.** An image with only one kernel slot cannot do
-> any of this. The only slot is the one you are running from, so an upgrade has to
-> overwrite the running kernel in place. A kernel that does not come up then leaves the
-> board with nothing to boot and no way in but external media.
+   ```sh
+   sudo dpkg -i linux-image-*.deb
+   sudo reboot
+   ```
 
-## Doing it
+Always upgrade with the `.deb`. It contains the kernel's modules as well as the kernel, and
+Wi-Fi, graphics and sound need them.
 
-Nothing special:
+If you change the kernel but not its version, boot2deb raises the
+[revision](reference/reproducibility.md#the-kernels-revision-and-configuration), for example
+from `7.3.3-1-armv7` to `7.3.3-2-armv7`. The new kernel then installs beside the one that's
+running and doesn't overwrite it.
 
-```sh
-sudo apt update && sudo apt upgrade
-```
+## ChromeOS boards
 
-If the upgrade includes a kernel you will see `depthchargectl` run in the output. Reboot
-when it finishes. That is the entire procedure.
+These boards don't read a kernel from `/boot`. Their firmware loads a signed kernel straight
+from a partition, so an upgrade has to sign the new kernel and write that partition. The
+package's install hook does this for you, with either kind of kernel.
 
-## Checking which slot you are on
+The image has two kernel partitions, `KERN-A` and `KERN-B`. An upgrade writes the one that
+you're not running from, so the old kernel is still there if the new one fails.
+
+### What an upgrade does
+
+When a kernel package is installed, Debian's `depthcharge-tools`:
+
+1. Packs the kernel, device tree and initramfs into one image, and signs it.
+2. Writes it to the slot that the board didn't boot from.
+3. Tells the firmware to try that slot once, on the next boot.
+
+If the system comes up, a service marks the new slot as good, and it becomes the one the board
+boots. If it doesn't, the firmware has used its one try. The next boot goes back to the old
+slot, so a failed upgrade costs you one reboot.
+
+The firmware decides from three values that each slot has:
+
+| Value | Meaning |
+|---|---|
+| `priority` | The order to try slots in. `0` means never boot it |
+| `tries` | How many attempts are left. The firmware lowers it before each attempt |
+| `successful` | The slot is known to work, so its tries no longer run out |
+
+### Checking which slot you're on
 
 ```sh
 sudo depthchargectl list
 ```
 
-That prints every ChromeOS kernel partition on the disk with its size and its `S`/`P`/`T`
-(successful / priority / tries) attributes. A healthy board after a committed upgrade
-looks like two slots, both `S=1`, the running one at the higher priority.
+This lists every ChromeOS kernel partition with its size and its `S`, `P` and `T` values
+(successful, priority and tries). After an upgrade has worked, both slots have `S=1` and the
+one you're running has the higher priority.
 
-The board also tells the running system which slot it booted from: the firmware
-substitutes that partition's PARTUUID into `kern_guid=` on the kernel command line.
+To see the ID of the partition the board booted from:
 
 ```sh
 grep -o 'kern_guid=[^ ]*' /proc/cmdline
 ```
 
-That value is what `depthchargectl` uses to know which slot it must *not* overwrite.
+### Going back to the old kernel
 
-## Rolling back on purpose
-
-If a kernel boots but is bad in some way you only notice later, mark it unbootable and
-reboot. The firmware then falls back to the other slot:
+If a new kernel boots but turns out to have a problem, mark its slot as bad and reboot:
 
 ```sh
-sudo depthchargectl bless --bad      # zero the running slot's attributes
+sudo depthchargectl bless --bad
 sudo reboot
 ```
 
-Then pin or downgrade the kernel package so the next `apt upgrade` does not simply put it
-back.
+The firmware boots the other slot. Then hold or downgrade the kernel package, so that the next
+`apt upgrade` doesn't install the bad one again.
 
-## When the write fails: the payload limit
+### "Couldn't build a small enough image"
 
-The signed blob must fit its kernel slot, 16 MiB on stock firmware (a board page can
-list roomier firmware series). `depthchargectl` builds the new image first and writes
-second, so when nothing it tries fits under the limit, it fails **without touching the
-slot**:
+The signed image has to fit the firmware's limit, which is 16 MiB on stock firmware. If it
+can't, the upgrade fails with:
 
 ```
 Couldn't build a small enough image for this board
 ```
 
-Nothing is broken when this prints. The slot still holds the payload the board booted
-from, and the board keeps booting. The change that triggered the rebuild has not
-reached the slot, and nothing will until the payload fits again.
+The board still boots, because `depthchargectl` checks the size before it writes anything. But
+no kernel or initramfs change takes effect until the image fits again.
 
-The payload is kernel + device tree + initramfs, and the part that grows is the
-initramfs. Under the stock limit the image ships it deliberately small: an explicit
-module list (`MODULES=list`), xz compression, and no copy of udev's hardware database.
-Debian's udev hook would otherwise add that database at 1.7 MB. On the C201 this leaves
-about 3.6 MiB of headroom.
-
-A board with a roomier firmware buffer uses that margin instead. `boot2deb resolve`
-shows which compressor a build gets on its `initramfs` line. A board at `COMPRESS=zstd`
-has slot to spare and is unlikely to meet this failure at all.
-
-**What uses up that headroom is initramfs-tools hooks**, and the one that uses it all at
-once is plymouth. Desktop metapackages (`cinnamon-desktop-environment`,
-`task-gnome-desktop`, and the rest) pull plymouth in through Recommends, and
-`desktop-base` registers a graphical boot theme. Plymouth's hook then copies the splash
-daemon, its renderers, the theme, and the text plugin with its whole font stack into
-every initramfs built afterwards. That is several MB, and the next slot write fails as
-above. That write is a kernel upgrade, or any package that triggers `update-initramfs`.
-
-On a board at the stock limit the cost has no benefit anyway. Its initramfs contains no
-DRM modules, so plymouth cannot draw before the root pivot regardless. It says so itself
-during the rebuild:
-
-```
-W: plymouth: not including drm modules since MODULES=list
-```
-
-That warning is about plymouth's own hook declining to add modules, so it prints on any
-`MODULES=list` board. It only means "plymouth is dead weight" where nothing *else* put a
-DRM module in the initramfs. A board that includes the display stack in its module list
-has one either way.
-
-Remove it:
+The part that grows is the initramfs, and the usual cause is `plymouth`, the boot splash.
+Desktop packages such as `task-gnome-desktop` install it. It then adds several MB to every
+initramfs, and there are only about 3.6 MiB to spare on a C201. Nothing depends on it, so
+remove it:
 
 ```sh
 sudo apt purge 'plymouth*'
 ```
 
-The purge re-triggers the initramfs rebuild and the slot write, so watch the
-`depthchargectl` run in the output succeed. Nothing depends on plymouth, since desktops
-only recommend it. No configuration keeps an installed plymouth out of the initramfs
-(its initramfs-tools fragment overrides any admin setting), so removing the package is
-the supported answer. If the original failure aborted an `apt` run partway, finish it
-first with `sudo dpkg --configure -a`.
+This rebuilds the initramfs and writes the slot again. Check that the `depthchargectl` lines
+in the output finish without an error. If the failure stopped an `apt` run partway, finish
+that with `sudo dpkg --configure -a`.
 
-If the write still fails, something else grew the initramfs. List its contents by size
-and look for what does not belong:
+If it still doesn't fit, look for whatever else is large:
 
 ```sh
 lsinitramfs -l /boot/initrd.img-$(uname -r) | sort -k5 -rn | head -20
 ```
 
-A healthy initramfs for these boards is 7–8 MB compressed (`ls -lh /boot/initrd.img-*`).
+A healthy initramfs on these boards is 7 to 8 MB (`ls -lh /boot/initrd.img-*`).
 
-## Does it differ with a compiled kernel?
+Some boards have firmware with a higher limit, and [their pages](boards/asus-c201.md) say so.
+An image whose `initramfs` line in `boot2deb resolve` says `COMPRESS=zstd` has plenty of room.
 
-**No — the mechanism is identical.** The hook that re-signs and writes a slot is
-triggered by the *kernel package's own maintainer script*, not by `apt`. It therefore
-fires for any `linux-image` `.deb` that gets configured, however it arrived. A
-boot2deb-compiled kernel
-and Debian's stock `linux-image-armmp` take exactly the same path through the same tool,
-and both get the same A/B safety.
+> [!NOTE]
+> You might see `W: plymouth: not including drm modules since MODULES=list` before you remove
+> it. The warning is harmless. It says that plymouth didn't add any display drivers to the
+> initramfs.
 
-What differs is **delivery**, and only that:
+### Don't copy the signed image
 
-| | where the kernel comes from | how you upgrade |
+A signed kernel partition doesn't work on another board, for two reasons:
+
+- It doesn't contain the kernel's modules, which are in `/lib/modules` on the root filesystem.
+- It only finds the root partition of the image it was made for, because the partition's ID is
+  part of what was signed.
+
+Use the `.deb`.
+
+## Boards that boot through U-Boot
+
+The kernel is an ordinary file in `/boot`. When you install a new one, its hook updates the boot
+configuration:
+
+| Loader | What's updated | What its boot menu offers |
 |---|---|---|
-| distro kernel (`debian-armmp`) | the Debian mirror | `apt upgrade` |
-| compiled kernel | boot2deb's `--stage kernel` output | copy the `.deb` to the board, `dpkg -i` |
+| `extlinux` | `/boot/extlinux/extlinux.conf` | The two newest kernels, for 3 seconds |
+| `efi` | `/boot/grub/grub.cfg`, and the device tree on the EFI system partition | Every installed kernel |
 
-A compiled kernel is not on any mirror, so nothing will ever offer it to you — you deliver
-the `.deb` yourself. Once `dpkg` configures it, the slot is written and the reboot is as
-safe as any other.
+These boards don't go back to the old kernel by themselves. If the new one doesn't boot:
 
-A re-pin that changes the kernel under the same version gives it the next
-[revision](reference/reproducibility.md#the-kernels-revision-and-configuration). The
-new `.deb` is then a new release, `7.3.3-2-armv7` after `7.3.3-1-armv7`, and `dpkg`
-installs it beside the running kernel instead of over it.
+1. Connect a serial console, or a screen and keyboard if the bootloader supports them on your
+   board.
+2. Restart the board, and choose the old kernel from the boot menu.
+3. Once it's up, remove the new kernel's package. That updates the menu too.
 
-> **The upgrade unit is the `.deb`, not the signed blob.** It is tempting to think of the
-> signed kernel partition as the thing you ship, and it is not. The signed blob contains
-> the kernel, the device tree, and the initramfs, but *not* the kernel modules. Those
-> live on the root filesystem in `/lib/modules/<version>` and are where Wi-Fi, graphics
-> and sound actually come from. A kernel written without its modules boots into a system
-> with no drivers. The `.deb` contains both, which is why it is what you move around.
->
-> The signed blob is also **specific to the image it was built from**. The rootfs
-> PARTUUID is baked into the *signature*, and every device keeps the PARTUUID its image
-> was stamped with. A blob signed for one image's PARTUUID cannot find root on a disk
-> flashed from a different image.
+If you can't get to the menu, put the disk in another machine and edit the boot configuration
+there.
 
-## The other boards
+## Raspberry Pi
 
-On a `rockchip-rkbin` board — the [Turing RK1](boards/turing-rk1.md), the H96 — none of
-this applies. There the kernel is an ordinary file in `/boot`, and a kernel upgrade
-rewrites the loader's configuration. Under the `extlinux` loader that is the
-`extlinux.conf` u-boot reads. Under the `efi` loader it is GRUB's `grub.cfg`, and the
-kernel's DTB is copied onto the EFI system partition at the same time.
+The Pi's firmware reads the kernel from the FAT volume at `/boot/firmware`. When you install a
+new kernel, its hook copies the kernel, initramfs and device tree there under names that
+include the version. It then points `config.txt` at them. That's the last step, so if the power
+fails during an upgrade, the old kernel still boots.
 
-It is simpler, and it has no rollback. The boot configuration is a file, so a bad kernel
-is fixed by editing it back. Under `efi`, GRUB's menu also offers the previous kernel.
-Either needs a keyboard and a screen, or a serial console.
+If the new kernel doesn't boot, put the SD card in another machine. Edit `config.txt` on the
+FAT volume so that its `kernel=`, `initramfs` and `device_tree=` lines name the old files.

@@ -1,79 +1,72 @@
-# Vendored apt signing keyrings
+# Apt signing keyrings
 
-Each `.gpg` file here is a binary (dearmored) OpenPGP keyring that verifies the
-`Release`/`InRelease` signatures of one apt repository the build consumes:
+Each `.gpg` file here is a keyring that verifies the signatures of one apt repository:
 
-- `debian-archive-keyring.gpg` — the Debian archive, for every recipe whose suite
-  the `debian` distro layer serves (the build roots and the image rootfs bootstrap).
-- `ubuntu-archive-keyring.gpg` — the Ubuntu archive, for every recipe whose suite the
-  `ubuntu` distro layer serves.
-- `raspbian-archive-keyring.gpg` — the Raspbian archive, for every recipe whose suite
-  and architecture the `raspbian` distro layer serves (the image rootfs bootstrap).
-- `jellyfin.gpg` — the Jellyfin upstream repository the `jellyfin` feature adds.
+| Keyring | Repository | Used by |
+|---|---|---|
+| `debian-archive-keyring.gpg` | Debian | Recipes for the `debian` distro layer, and the build roots of Raspbian recipes |
+| `ubuntu-archive-keyring.gpg` | Ubuntu | Recipes for the `ubuntu` distro layer |
+| `raspbian-archive-keyring.gpg` | Raspbian | The images of the `raspbian` distro layer |
+| `jellyfin.gpg` | Jellyfin | The `jellyfin` feature |
 
-Keyrings are vendored because the build host is frequently not Debian — an
-Ubuntu, Pop!_OS, or Fedora host has its own distro's apt keys — and a
-third-party repo's key is on no host at all. Vendoring keeps the bootstrap
-reproducible, offline-friendly, and host-distro-independent. A keyring is a trust
-anchor, so it lives beside the code that verifies against it.
+A build host has the keys of its own distribution only, and those are often not the ones a
+build needs. With the keyrings in this repository, a build gives the same result on any
+host.
 
-A feature that adds an `[[apt_sources]]` stanza names its keyring via
-`signed_by = "<name>.gpg"`, which must exist here: `resolve`, `update`, and
-`build` all preflight that existence, and the rootfs stage verifies the repo
-against the key during the package solve (an unsigned source is never accepted).
+## How a build finds a keyring
 
-**This directory is the whole of the search.** `signed_by` is a bare file name —
-`[A-Za-z0-9._-]`, no separators and no `.`/`..` — so a stanza cannot name a key
-anywhere else, and the resolved file is checked to still be *inside* a keyring
-directory after symlinks are followed, so a link planted here cannot make an
-arbitrary host file the anchor a repository is verified against. An overlay may
-vendor its own keyring in its own `blobs/keyrings/` for a repository it adds. A
-distro layer's archive keyring is the exception, resolved from the shipped tree
-only, and an overlay shipping a copy of one is refused as a swap rather than
-preferred (`--unsafe-overlay-keyring` is the explicit opt-in).
+A distro layer gives the file name of its archive keyring (`keyring`). A feature that adds
+an apt repository gives the file name of that repository's keyring (`signed_by`). boot2deb
+then looks only in this directory:
 
-## Fingerprint manifests
+- The value must be a file name, with letters, digits, `.`, `_` and `-`. It cannot be a
+  path.
+- A link that points outside a keyring directory is rejected.
+- `resolve`, `update` and `build` check that the file exists. A repository with no valid
+  signature is never used.
 
-Each `<name>.gpg` ships a sibling **`<name>.fingerprints`** listing the primary
-keys it is allowed to contain, one `<fingerprint>  <uid>` per line, the fingerprint
-40 hex digits for a version 4 key and 64 for a version 6 one. The
-build and `doctor` fail closed unless the keyring holds exactly that set.
+An overlay can add the keyring of its own repository, in its own `blobs/keyrings/`. It
+cannot replace the archive keyring of a distro layer. A build stops with an error if an
+overlay has a copy of one, unless you pass `--unsafe-overlay-keyring`.
 
-A keyring is a trust anchor — it decides whose `Release` signatures the bootstrap
-accepts — and as a binary blob it is the one vendored file a reviewer cannot read:
-a diff shows `Bin 55918 -> 55934 bytes` and nothing about which keys changed. The
-manifest moves the part that matters into reviewable text, so swapping a key is a
-line in a pull request. It also makes the vendored copy *verifiable rather than
-authoritative*: the fingerprints are published upstream, so anyone can check what
-this repo trusts without trusting this repo.
+## Fingerprint files
 
-Only primary keys are listed. A subkey cannot enter a certificate without a
-binding signature from its primary key — which the bootstrap's signature verifier
-checks, and which cannot be forged without the primary secret — so pinning the
-primaries pins the whole keyring.
+A keyring is a binary file, so a reviewer cannot see from a diff which keys changed. Each
+`<name>.gpg` therefore has a `<name>.fingerprints` file beside it, which lists the keys it
+is allowed to contain. Each line is a fingerprint and then the key's user ID. A
+fingerprint has 40 hex digits for a version 4 key, or 64 for a version 6 key.
 
-Each vetted certificate must also hold a key that verifier can use: an RSA key of
-2048 bits or more, or an Ed25519 key. A certificate holding only DSA, ECDSA or Ed448
-keys, or smaller RSA ones, can never vouch for a release, and the check refuses it.
+The build and `boot2deb doctor` stop with an error unless the keyring has exactly the
+listed keys. Anyone can compare the list with the fingerprints that the repository's owner
+publishes.
 
-`boot2deb doctor <target>` prints every trust anchor a build uses and the vetted
-keys in each. The check lives in `engine::keyring`. A shipped keyring that drifts
-from its manifest, or pins a certificate the verifier cannot use, fails `cargo test`.
+The list has primary keys only. A subkey must be signed by its primary key, and the
+signature check verifies that.
 
-## Adding one
+Each key in the list must be one that the signature check can use: RSA with at least 2048
+bits, or Ed25519. A certificate with only DSA, ECDSA, Ed448 or smaller RSA keys is
+rejected.
 
-1. Fetch the repository's signing key from its documented location (prefer an
-   HTTPS origin the vendor controls).
-2. Dearmor if ASCII-armored: `gpg --dearmor < key.asc > <name>.gpg`.
-3. Record provenance beside it in `<name>.README.md` — the fetch URL, date, and
-   the file's sha256; see the existing notes for the pattern.
-4. Vet the keys against the vendor's published fingerprints, then write them to
-   `<name>.fingerprints`:
+`boot2deb doctor <recipe>` lists every keyring a build uses, with its keys. `cargo test`
+also checks the keyrings here.
+
+## Adding a keyring
+
+1. Download the repository's signing key from the location its owner documents. Prefer an
+   HTTPS address.
+2. If the key is ASCII-armored, convert it: `gpg --dearmor < key.asc > <name>.gpg`.
+3. Record the address, the date and the file's sha256 in `<name>.README.md`. Use the notes
+   here as a model.
+4. List the keys, and compare them with the fingerprints the owner publishes:
 
    ```sh
    gpg --show-keys --with-colons --with-fingerprint <name>.gpg
    ```
 
-Refreshing on a key rotation is a deliberate re-validation event: re-fetch the
-key, re-vet the fingerprints, and update both the manifest and the provenance
-note. Refreshing the keyring alone is a build failure, by design.
+5. Write them to `<name>.fingerprints`.
+
+## Replacing a keyring
+
+When a repository changes its keys, repeat those steps for the new keyring. Update the
+fingerprint file and the note at the same time. A build fails if you change only the
+keyring.

@@ -1,70 +1,73 @@
 # Adapting a shipped recipe
 
-Every shipped recipe is a *point* across the build axes: device, kernel, u-boot series,
-suite, features, layout. Adapting one means naming a different point. Most of what
-people want from an image is reachable without writing a file at all. The rest is a few
-lines of TOML in a directory of your own.
+Every shipped recipe is a *point* on a set of axes, such as the device, kernel, suite,
+features and layout. To change what a recipe builds, you name a different point. You can
+often do that without writing a file, and the rest takes a few lines of TOML in a directory
+of your own.
 
-This tutorial works up the four levels of change, cheapest first. It assumes you have
-already built a shipped recipe once ([Getting started](../getting-started.md)).
+This tutorial goes through four levels of change, starting with the smallest. It assumes
+you've already built a shipped recipe once, as in [Getting started](../getting-started.md).
 
 | What you want to change | How | What it writes |
 | --- | --- | --- |
-| The artifact's geometry or where it is written (`--layout`, `--image-size`, `--out-dir`) | flags on `build` | nothing — the lock is untouched |
-| Which features are in the image | `update <recipe> --feature …`, then build the variant reference | a variant lock beside the recipe |
-| Adding an app or capability of your own | a `features/<name>.toml` of your own — no code | your feature, selectable at once |
-| Suite, kernel, u-boot series, board profile, locale, timezone, keymap | a recipe file of your own | your recipe plus its lock |
-| Who can log in: SSH keys, the sudo policy, the first-boot password (its length, your own hash, its expiry) | a recipe file of your own, or a `base.toml` in your overlay for every image | your recipe plus its lock |
-| A hardware fact of the board | a device file, usually `extends` another | your device plus a recipe |
+| The image's layout or size, or where it's written (`--layout`, `--image-size`, `--out-dir`) | Flags on `build` | Nothing. The lock stays the same |
+| Which features are in the image | `update <recipe> --feature ...`, then build the variant | A variant lock beside the recipe |
+| An app or capability of your own | Your own `features/<name>.toml` | Your feature, which you can select straight away |
+| Suite, kernel, u-boot series, board profile, locale, timezone, keymap | Your own recipe file | Your recipe and its lock |
+| Who can log in: SSH keys, the sudo policy, the first-boot password | Your own recipe file, or a `base.toml` in your overlay for every image | Your recipe and its lock |
+| A hardware fact about the board | A device file, which usually `extends` another | Your device and a recipe |
 
 ## Where your files go
 
-Put anything you author in a directory of your own and pass `--overlay`:
+Put anything you write in a directory of your own, and pass it with `--overlay`:
 
 ```sh
 mkdir -p ~/my-boards/recipes/asus-c201
 boot2deb --overlay ~/my-boards resolve asus-c201/forky
 ```
 
-An overlay holds the same `devices/ socs/ kernels/ features/ recipes/` structure as the
-shipped root, wins over it name-for-name, and takes the locks that `update` writes. There
-is therefore nothing to fork and nothing of yours to rebase when the shipped tree moves.
-See [Overlays](../reference/overlays.md). The rest of this page assumes
-`--overlay ~/my-boards` wherever you author something. Drop it if you are contributing
-the result back in-tree.
+An overlay has the same directories as the shipped tree, such as `devices/`, `features/`
+and `recipes/`. If both contain a file with the same name, the two are merged and your
+values win. `update` writes the locks for your recipes there too. There's no fork to keep up
+to date when the shipped tree changes. See [Overlays](../reference/overlays.md).
 
-## Level 1: change the artifact, not the build
+The rest of this page uses `--overlay ~/my-boards` whenever it writes a file. Leave it out
+if you're adding the files to boot2deb itself.
 
-`build` re-reads the lock for every pinned input, but the image's *shape* is not a pinned
-input, so two axes are overridable at build time:
+## Level 1: change the image, not the build
+
+`build` takes every pinned input from the lock. The image's layout and size aren't pinned,
+so you can change them with flags:
 
 ```sh
-# A bootloader-only image plus a separate rootfs image, for a two-medium install.
+# A bootloader-only image and a separate rootfs image, for installing to two disks.
 boot2deb build turing-rk1/forky --layout split
 
-# A bigger artifact. The rootfs grows to fill its medium on first boot regardless, so
-# this bounds the file you flash, not the installed system.
+# A bigger image file.
 boot2deb build turing-rk1/forky --image-size 4G
 
-# Keep the raw image beside the .xz, and put artifacts somewhere else.
+# Keep the raw image beside the .xz, and write the output somewhere else.
 boot2deb build turing-rk1/forky --keep-raw --out-dir /mnt/scratch
 ```
 
-Artifacts are named for the whole build point, device and recipe together
-(`turing-rk1/forky` → `turing-rk1-forky.img.xz`, `turing-rk1-forky-rootfs.tar`,
-`turing-rk1-forky-idbloader.img`). Several recipes can therefore share one `--out-dir`
-without one build's rootfs or bootloader being folded into another's image.
+`--image-size` only sets the size of the file you flash. The rootfs grows to fill the disk on
+first boot, whatever size you choose.
 
-Nothing here is recorded as a new point: the lock, the pins, and the support claim all
-still describe the recipe you named. `--stage` narrows the run to one stage, which is how
-you iterate on the image assembly without recompiling a kernel — see the
-[CLI reference](../reference/cli.md#build).
+Output files are named after the device and the recipe together. For example,
+`turing-rk1/forky` produces `turing-rk1-forky.img.xz`, `turing-rk1-forky-rootfs.tar` and
+`turing-rk1-forky-idbloader.img`. Several recipes can share one `--out-dir` without mixing up
+their files.
 
-## Level 2: compose features
+None of these flags changes the recipe. The lock, the pins and the support claim still
+describe the recipe you named.
 
-Features are the one axis you can select without authoring anything. `update` pins the
-selection as a *variant* of the recipe, and the variant is then a build reference like any
-other:
+To run a single stage, use `--stage`. For example, `--stage image` puts the image together
+again without compiling a kernel. See the [CLI reference](../reference/cli.md#build).
+
+## Level 2: choose features
+
+You can select features without writing a file. `update` pins your selection as a *variant*
+of the recipe, and you build the variant by name:
 
 ```sh
 boot2deb list-features
@@ -72,27 +75,24 @@ boot2deb update turing-rk1/forky --feature media-accel-rockchip --feature jellyf
 boot2deb build  turing-rk1/forky+media-accel-rockchip+jellyfin
 ```
 
-The variant gets its own lock, its own solved package manifest, and its own work
-directory and image identity. It therefore never overwrites the recipe's artifacts. Three
-things are worth knowing before you rely on it:
+A variant has its own lock, package manifest, work directory and image name, so it never
+overwrites the recipe's files. Before you use one, note that:
 
-- **The selection replaces the recipe's `features` list**, it does not add to it. Name
-  everything you want.
-- **Order matters and is preserved** — kconfig fragments and patch series compose in
-  selection order, so `a+b` and `b+a` are two different builds and two different
-  references.
-- **A variant has no support claim.** The claim belongs to the recipe, and a
-  different feature set is a different build. Variants appear in neither `list-recipes`
-  nor the support matrix.
+- **Your selection replaces the recipe's `features` list.** Name every feature you want,
+  including the ones the recipe already has.
+- **Order matters.** Kernel config fragments and patch series apply in the order you select
+  the features. `a+b` and `b+a` are two different builds with two different names.
+- **A variant has no support claim.** The claim belongs to the recipe, and a different set of
+  features is a different build. Variants don't appear in `list-recipes` or the support
+  matrix.
 
-Reference: [A feature selection is a build
+For the full rules, see [A feature selection is a build
 point](../reference/config-model.md#a-feature-selection-is-a-build-point-not-a-new-recipe).
 
-### Authoring a feature of your own
+### Write your own feature
 
-A feature is entirely configuration. Drop a `features/<name>.toml` into your overlay
-and it is selectable immediately — it appears in `list-features`, and
-`<recipe>+<name>` resolves. There is nothing to register and no code to change.
+A feature is only configuration. Put a `features/<name>.toml` in your overlay, and it shows
+up in `list-features` straight away. You don't have to register it or change any code.
 
 ```toml
 # ~/my-boards/features/navidrome.toml
@@ -107,50 +107,54 @@ components = ["main"]
 signed_by  = "navidrome.gpg"
 ```
 
+This one installs from its own apt repository, so it also needs that repository's signing
+key. Put two files in `blobs/keyrings/` in your overlay: the key as `navidrome.gpg`, and its
+fingerprints as `navidrome.fingerprints`. `resolve` stops if the key is missing, and `doctor`
+and `build` stop if its fingerprints don't match the list. The
+[keyring README](https://github.com/gregordinary/boot2deb/blob/main/blobs/keyrings/README.md)
+shows how to make both.
+
+Then pin the variant and build it:
+
 ```sh
-boot2deb build turing-rk1/forky+navidrome --overlay ~/my-boards
+boot2deb --overlay ~/my-boards update turing-rk1/forky --feature navidrome
+boot2deb --overlay ~/my-boards build  turing-rk1/forky+navidrome
 ```
 
-Config files go alongside in `features/<name>/overlay/`, laid into the rootfs after
-every package so they win over what the packages shipped. Use
-`features/<name>/overlay-pre/` for the rarer case where a package's own maintainer
-scripts have to see the file *while they run* — see [Overlays](../reference/overlays.md).
+Put the feature's config files in `features/<name>/overlay/`. They're copied in after every
+package is installed, so they replace whatever the packages shipped. If a package's install
+script has to see a file while it runs, put that file in `features/<name>/overlay-pre/`
+instead. See [The three rootfs trees](../reference/overlays.md#the-three-rootfs-trees).
 
-Four things a feature can declare beyond its packages:
+A feature can declare more than packages:
 
-- **`[[apt_sources]]`** for an app that is not in the Debian mirror. Its signing key
-  must be vendored as `blobs/keyrings/<signed_by>` in your overlay or the shipped
-  tree. Resolution refuses the build if it is missing, rather than trusting the repo
-  blindly. The source **stays configured on the device**, so `apt upgrade` tracks the
-  vendor's releases.
-- **`requires_soc` / `requires_arch`** to gate a feature on hardware it needs. Empty
-  means any, which is right for a portable application.
-- **`conflicts`** for features that cannot coexist. The check is symmetric, so
-  declaring it on either side is enough.
-- **`caveats`** for what the feature does *not* deliver. These follow the feature into
-  every recipe that composes it, and print at the end of a build. That is what a
-  limitation caused by a capability calls for.
+- **`[[apt_sources]]`** adds a repository for an app that isn't in Debian. It stays
+  configured on the device, so `apt upgrade` picks up the vendor's new releases.
+- **`requires_soc` and `requires_arch`** limit the feature to hardware it works on. Leave them
+  out if it works anywhere.
+- **`conflicts`** lists features that can't be selected with this one. You only need to
+  declare it on one side.
+- **`caveats`** says what the feature doesn't do. The text prints at the end of every build
+  that selects the feature.
 
-The one thing you cannot do from config is teach the *recipe schema* a new block. The
-`[[data_volumes]]` list is paired with the `data-volume` feature by name in the builder,
-and it is the only feature the code knows by name. Everything else about the axis is
-discovered from the directory.
+A feature can't add a new block to the recipe format, because that needs a code change. For
+example, the `[[data_volumes]]` list only works with the `data-volume` feature, and the code
+pairs the two.
 
 ## Level 3: author your own recipe
 
-Any axis that is *not* a feature is pinned by the recipe file, so changing one means a
-recipe of your own. Those axes are the suite, the kernel definition, the u-boot series,
-the depthcharge board profile, the locale, timezone, and keymap. That is deliberately
-cheap: a recipe states its deltas from the device's defaults and nothing else.
+To change any axis other than the features, write a recipe of your own. Examples are the
+suite, the kernel, the locale and the keymap. A recipe states only what's different from the
+device's defaults, so it's usually short.
 
-This is also what `resolve` tells you to do. Preview a choice with the matching flag and
-it prints the recipe to write, with the keys already filled in:
+`resolve` can show you what to write. Try a choice with its flag, and it prints the recipe
+for it:
 
 ```sh
 boot2deb resolve asus-c201/forky --suite trixie --keymap de
 ```
 
-The worked example is the ASUS C201 on `trixie`, localized for Germany.
+This example builds the ASUS C201 on `trixie`, set up for Germany. Save it as
 `~/my-boards/recipes/asus-c201/trixie-de.toml`:
 
 ```toml
@@ -161,10 +165,9 @@ timezone = "Europe/Berlin"
 keymap   = "de"
 ```
 
-Five lines is the whole file. Everything else — the kernel (Debian's own `linux-image-armmp`
-for this board), the boot method, the layout, the image size — comes from
-`devices/asus-c201.toml`. Resolve it to see the point in full, including which values came
-from where:
+That's the whole file. Everything else comes from `devices/asus-c201.toml` and the layers
+under it, including the kernel, which is Debian's own `linux-image-armmp`. To see the full
+result, resolve it:
 
 ```sh
 boot2deb --overlay ~/my-boards resolve asus-c201/trixie-de
@@ -172,70 +175,74 @@ boot2deb --overlay ~/my-boards resolve asus-c201/trixie-de
 
 ```
 device       : asus-c201 — ASUS Chromebook C201 (RK3288, google,veyron-speedy)
+arch / soc   : armv7 / rk3288
+boot method  : depthcharge
 kernel       : debian-armmp (distro-package)
-suite        : trixie
+  package    : linux-image-armmp (version pinned in the package manifest)
+suite        : trixie (debian)
+...
 locale       : de_DE.UTF-8 (generated: de_DE.UTF-8, en_US.UTF-8, en_GB.UTF-8, fr_FR.UTF-8, ...)
 timezone     : Europe/Berlin
+...
 keymap       : de [pc105]
+...
 board profile: speedy
 ...
 ```
 
-`resolve` also runs the coherence preflight: image geometry, fragment existence, feature
-compatibility, apt keyrings. A green resolve therefore means the point is buildable, not
-merely parseable. Then pin it and build:
+`resolve` also checks that the parts fit together: the image size, the fragments, the
+features and the apt keyrings. If it succeeds, pin the recipe and build it:
 
 ```sh
 boot2deb --overlay ~/my-boards update asus-c201/trixie-de
 boot2deb --overlay ~/my-boards build  asus-c201/trixie-de
 ```
 
-`update` writes `trixie-de.lock` next to your recipe, inside your overlay. It needs no
-`--kernel-ref` here because this board installs Debian's kernel. There is no git ref to
-resolve, and the exact package version is pinned by the solved package manifest instead.
-A board that compiles a kernel wants `--kernel-ref <tag>` on its first update, after which
-`update` inherits the previous ref.
+`update` writes `trixie-de.lock` beside your recipe.
 
-**Which locale keys to set where** is its own topic. The layered defaults, and what each
-key does to the running system, are on [Locale, timezone, and
+This board installs Debian's kernel, so there's no kernel source to pin and `update` needs no
+`--kernel-ref`. The build records the exact package versions in a manifest beside the image.
+To pin them for later builds, add `--save-manifest` to `build`.
+
+If your board compiles its kernel, add `--kernel-ref <tag>` to the first `update`. Later ones
+keep the same tag unless you give a new one.
+
+For what each locale setting does, and which layer sets it, see [Locale, timezone, and
 keyboard](../localization.md).
 
-## Level 4: adapt the board itself
+## Level 4: change the board
 
-If what you need to change is a hardware fact, that is the device layer, not the recipe.
-Examples are a different DTB, different DRAM timing, or a peripheral enabled for
-bring-up. A board that is another board with one difference uses `extends`:
+If you need to change a hardware fact, write a device file instead of a recipe. Examples are
+a different device tree or different memory. If your board is a shipped one with a single
+difference, start from that one with `extends`:
 
 ```toml
 # ~/my-boards/devices/my-rk1-variant.toml
 extends     = "turing-rk1"
-description = "Turing RK1 with a different DDR fitting"
+description = "Turing RK1 with different DRAM"
 hostname    = "rk1-variant"
 
 [rkbin]
-tpl = "rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin"
+tpl = "<the rkbin DDR file for your memory>"
 ```
 
-`extends` inherits the parent device's keys *and* its `overlay/` file tree. The parent's
-driver tuning, units, and keymaps therefore reach your image. You override any single
-file by shipping your own copy at the same path. Most arrays replace rather than append
-across the merge, so restate any list you extend. The exceptions are the six that
-describe the board (`caveats`, `expect`, `nonfree_firmware_packages`, `packages`,
-`exclude`, `initramfs.modules`), which accumulate. Details:
+Your device gets the other one's keys and its `overlay/` files, including its driver settings
+and systemd units. To replace one of those files, put your own copy at the same path.
+
+Most lists replace the inherited one, so include the entries you want to keep. Six lists add
+to it instead: `caveats`, `expect`, `nonfree_firmware_packages`, `packages`, `exclude` and
+`initramfs.modules`. See
 [A variant board extends another](../reference/config-model.md#a-variant-board-extends-another).
 
-Reach for a variant device only when the difference needs a device-layer field — a device
-tree, a DTB name, the DRAM blob. A capability whose whole expression is packages, kernel
-config, and a patch series is a feature instead. Features compose a-la-carte where a
-variant device does not.
+Only write a device when the difference is in the hardware. If you only need packages, kernel
+options or patches, write a feature instead, because you can combine a feature with others.
 
-Beyond that is the bring-up track. It covers a board that is genuinely new, a SoC that
-is not here yet, or a device tree that is not upstream. See
-[Adding a board](../contributing/adding-a-board.md), which starts with
-`boot2deb new-device` scaffolding the files for you.
+For a new board, a new SoC, or a device tree that isn't upstream, see
+[Adding a board](../contributing/adding-a-board.md). It starts with `boot2deb new-device`,
+which writes the first version of the files for you.
 
-## When the change is worth a claim
+## Record what you tested
 
-A recipe is the unit that contains a `[support]` claim, and a claim is a statement about
-hardware. If you have booted your adapted image and want to say so, in your own overlay
-or in a contribution, see [Authoring a recipe](authoring-a-recipe.md).
+A recipe can contain a `[support]` claim, which says whether an image built from it has
+booted. If you've booted yours and want to record that, see
+[Authoring a recipe](authoring-a-recipe.md#the-support-claim).

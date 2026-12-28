@@ -1,235 +1,267 @@
 # H96 MAX M9
 
-The H96 MAX M9 (and the M9S, the same board) is an Android TV box built on the
-Rockchip **RK3576**. It has an octa-core CPU (4x Cortex-A72 + 4x Cortex-A53) with a
-Mali-G52 MC3, LPDDR4X memory, eMMC 5.1 storage, Gigabit ethernet and HDMI. boot2deb turns
-it into a mainline Debian box: kernel `v7.4`, u-boot `v2026.10`, no vendor BSP.
+The H96 MAX M9 is an Android TV box with a Rockchip **RK3576**. The M9S is the same board.
+It has eight CPU cores (4x Cortex-A72 + 4x Cortex-A53), a Mali-G52 MC3 GPU, LPDDR4X memory,
+eMMC 5.1 storage, Gigabit Ethernet and HDMI. boot2deb builds a mainline Debian image for it,
+with kernel `v7.4` and u-boot `v2026.10`.
 
-It is a cheap and widely available RK3576 board, which makes it a practical target, and
-an awkward one. There is no SD slot (the pads are depopulated), no reset button, and no
-exposed serial header until you open it. Most of the work of supporting it is therefore
-having a bootloader that can recover the board without a cable. That is what the
-[RK3576 u-boot images](../reference/rk3576-uboot-images.md) exist for.
-
-The two image recipes pack Trusted Firmware-A, built from source, as the BL31. The
-`util` recovery tool packs Rockchip's prebuilt BL31 from rkbin, which is the board's
-default. The DDR init is rkbin's either way. See
-[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
+It's cheap and easy to find, but a little awkward to install on. There's no SD card slot and
+no reset button, and the serial port is inside the case. You flash it over USB from another
+computer.
 
 ## Recipes
 
-| Recipe | Deliverable | Status |
+| Recipe | What it builds | Status |
 | --- | --- | --- |
-| `h96-max-m9/forky` | Whole-disk Debian image (forky) | experimental — the board has booted this configuration on rkbin's BL31, not on TF-A |
-| `h96-max-m9/media-accel` | The same image plus HW video decode and the RGA 2D accelerator | experimental — every path is exercised on the board on rkbin's BL31, not on TF-A |
-| `h96-max-m9/util` | u-boot only — the recovery tool, with this board's ethernet | builds, and its ethernet is validated |
-
-The base image supports the NPU — see [The NPU](#the-npu) below.
-
-Build the shipped image as in [Getting started](../getting-started.md):
+| `h96-max-m9/forky` | Whole-disk Debian forky image | experimental |
+| `h96-max-m9/media-accel` | The same, with [hardware video decode and the RGA 2D engine](#hardware-video) | experimental |
+| `h96-max-m9/util` | A u-boot for flashing and recovery, with Ethernet. No operating system | expected |
 
 ```sh
 boot2deb build h96-max-m9/forky
 ```
 
-That writes `build/h96-max-m9/forky/artifacts/h96-max-m9-forky.img.xz` — GPT, u-boot in the
-raw gap ahead of the first partition, then the ext4 rootfs, so one write lays down
-everything.
+The image is `build/h96-max-m9/forky/artifacts/h96-max-m9-forky.img.xz`. It includes the
+bootloader, so you only have one file to write.
 
-## Flash
+## Flash the eMMC
 
-The box boots from eMMC and has no card slot. Every path therefore goes over USB, through
-the **USB 3.0 Type-A port on the rear panel**. That connector is the SoC's `drd0`
-controller, wired as a USB *device*. A plain USB-A-to-USB-A cable to your laptop is
-what talks to it.
+You need a USB-A to USB-A cable. Plug it into the box's **blue USB 3.0 port**, on the rear
+panel beside HDMI. That's the only port that lets another computer see the box.
 
-Two routes, in order of preference:
-
-**1. From a running u-boot (`ums`), no vendor tooling.** Stream the util image into
-RAM over maskrom (see [The maskrom loader](../reference/maskrom-loader.md)), then at
-the u-boot prompt:
-
-```
-ums 0 mmc 0
-```
-
-The eMMC appears on your laptop as a USB block device. Press the image into a
-verified raw file, then write it with any flasher. Confirm the device with
-`lsblk` first, since the eMMC reports as an ordinary fixed disk:
+First, press the image. If you give it your Wi-Fi network, the box joins it on the first
+boot:
 
 ```sh
-boot2deb press h96-max-m9/forky h96.img --hostname h96-01
-sudo dd if=h96.img of=/dev/sdX bs=4M status=progress conv=fsync
+boot2deb press h96-max-m9/forky h96.img --hostname h96-01 \
+    --wifi-ssid "your network" --wifi-psk '...'
 ```
 
-See [Producing images](../press.md) for verification and the per-unit seed keys
-(`--wifi-ssid` joins this box to your network at first boot).
+[Producing images](../press.md) covers the other options. Then use one of the two methods
+below.
 
-**2. Over rockusb**, with the board in maskrom mode (below): load the build's
-own maskrom loader (`*-maskrom.bin`, from `build --stage uboot`), then write
-the raw pressed image from sector 0:
+> [!CAUTION]
+> Both methods replace everything on the eMMC, including Android.
 
-```sh
-rkdeveloptool db build/h96-max-m9/forky/artifacts/h96-max-m9-forky-maskrom.bin
-rkdeveloptool wl 0 h96.img
-```
+### Flash with u-boot and dd
 
-`rkdeveloptool` takes the raw file `press` produces (not the `.img.xz`). This
-route is also the fallback if you have no u-boot on the board yet. A failed
-`db` almost always means no board in maskrom mode on USB.
+This method doesn't need Rockchip's tools to write the image. The box runs u-boot from RAM
+and shows its eMMC to your computer as a USB disk:
 
-Reading the eMMC back over rockusb does **not** work — the read path truncates at
-32 MiB. Use `ums` (above) or `dd` from a booted system.
+1. Build the recovery u-boot:
 
-### Getting into maskrom
+   ```sh
+   boot2deb build h96-max-m9/util
+   ```
 
-Maskrom is the BootROM's USB download mode, and it is the entry that depends on
-nothing already working on the board. There are two ways in:
+2. Put the box in [maskrom mode](#maskrom-mode).
+3. Load the recovery u-boot into RAM:
 
-- **The fallback, on any firmware:** short the two **eMMC test pads** (clock and ground,
-  on the solder side next to the `EMMC` silkscreen) at power-on. The BootROM cannot
-  clock data out of the flash and falls through to USB device mode. The status LED
-  glowing *dim* rather than bright confirms it.
-- **Once the board runs boot2deb's u-boot:** press the recessed button in the AV jack
-  before connecting power. boot2deb's u-boot includes the download-key patches, so the button
-  drops straight into maskrom.
+   ```sh
+   rkdeveloptool db build/h96-max-m9/util/artifacts/h96-max-m9-util-u-boot-rockchip-maskrom.bin
+   ```
 
-The AV-jack button behaves differently on factory firmware depending on the build. Some
-reach loader mode, and the reference unit's newer firmware boots Android recovery
-instead. That is exactly why the pad short is the documented fallback.
+4. Type this at the u-boot prompt, on a TV with a USB keyboard or over serial:
 
-## Serial console
+   ```
+   ums 0 mmc 0
+   ```
 
-The UART is on an unpopulated 3-pin header inside the case, and it runs at
-**1500000 baud**, not 115200. That is a Rockchip default which will otherwise look like a
-dead port.
+5. Find the new disk on your computer, then write the image to it:
 
-You do not need it. The `display` u-boot the image ships with drives the **HDMI console
-and a USB keyboard** on the drd1 (USB 2.0) port. The u-boot prompt, the boot menu,
-and a rescue-stick boot are therefore all reachable on the television.
+   ```sh
+   lsblk
+   sudo dd if=h96.img of=/dev/sdX bs=4M status=progress conv=fsync
+   ```
+
+> [!CAUTION]
+> The eMMC looks like an ordinary internal disk in `lsblk`. Check the name and size before
+> you run `dd`, because it overwrites the whole device.
+
+[The maskrom loader](../reference/maskrom-loader.md) explains how the third step works.
+
+### Flash with rkdeveloptool
+
+`rkdeveloptool` can also write the image, but this route hasn't been tested on the box. Use
+the first method unless you have a reason not to. The steps are:
+
+1. Follow steps 1 to 3 of the first method, so the box runs the recovery u-boot.
+2. Start the flashing mode at the u-boot prompt:
+
+   ```
+   rockusb 0 mmc 0
+   ```
+
+3. Write the image from your computer:
+
+   ```sh
+   rkdeveloptool wl 0 h96.img
+   ```
+
+Use the `.img` file that `press` made, not the `.img.xz`. If `db` fails, the box usually
+isn't in maskrom mode, or the cable is in the wrong port.
+
+> [!CAUTION]
+> Don't use `rkdeveloptool` to back up the eMMC. Reads can be wrong after the first 32 MiB.
+> Use `ums` from the first method, or `dd` on a running system.
+
+### Maskrom mode
+
+Maskrom is the chip's own USB download mode. It works even if nothing on the eMMC does. How
+you get there depends on what the box runs now:
+
+- **boot2deb's u-boot.** Unplug the power, hold the recessed button inside the AV jack with
+  a toothpick, and plug the power in.
+- **Any other firmware.** Open the case and short the two **eMMC test pads** while you
+  connect power. They're the clock and ground pads on the solder side, next to the `EMMC`
+  label. If the status LED glows *dim* instead of bright, it worked.
+
+With the original firmware, the AV-jack button does different things on different boxes. Some
+go to a loader mode, and others start Android recovery. The test pads work on all of them.
 
 ## First boot
 
-Power on. The image regenerates its SSH host keys and grows the rootfs to fill the
-eMMC, online, in the same boot. Log in as **`debian`** with the password the build
-printed. It is expired, so you set a new one immediately. `sudo` asks for that password,
-and the hostname is `h96-max-m9`.
+Power the box on. The first boot creates new SSH host keys and grows the root filesystem to
+fill the eMMC.
 
-## Hardware status
+Log in as `debian`, over SSH or on a TV with a USB keyboard. The password is in the build's
+[credentials file](../access.md#the-password), and you have to change it when you log in.
+`sudo` asks for the new one. The hostname is `h96-max-m9`, unless you set another when you
+pressed the image.
 
-Validated on the reference unit (8 GB / 128 GB) running a boot2deb image:
+If you didn't set up Wi-Fi earlier, run `sudo nmtui` to join a network.
 
-| Subsystem | State |
+### Consoles
+
+You don't need a serial cable. The image's u-boot shows its prompt on HDMI and takes input
+from a USB keyboard in one of the black ports. You can also boot a rescue stick from there.
+
+If you do want serial, the port is three unpopulated holes next to the AV jack, in the order
+TX, GND, RX. It's 3.3 V and runs at **1500000 baud**, 8N1. If you use 115200, you'll see
+garbage or nothing.
+
+## Hardware support
+
+These results come from one box, with 8 GB of memory and 128 GB of eMMC. Most of them were
+measured on earlier kernels than `v7.4`. See [Status](#status) for what's been checked since.
+
+| Hardware | State |
 | --- | --- |
-| Boot to HDMI login, eMMC | works |
+| Boot from eMMC to an HDMI login | works |
 | Ethernet (GMAC0) | works |
 | eMMC (HS400-ES) | works |
-| HDMI video | works — 1080p60, 1440p60 and 4K30 measured. 4K50 and 4K60 offered, unmeasured (see below) |
-| HDMI hotplug + EDID | works — unplug/replug re-reads EDID, desktop included |
-| GPU (Mali-G52 / panfrost) + Mesa GL | works — GL 3.1 / GLES 3.1, full desktop composites on it |
-| Wi-Fi, 2.4 + 5 GHz | works (AIC8800D80) |
-| Bluetooth | works — `hci0` up, LE + classic scan, A2DP audio |
-| Suspend / resume (s2idle) | works |
-| USB 2.0 host | works |
-| Bundled remote | works, zero-config |
-| IR receiver | works — NEC decoded to input events |
-| HDMI-CEC | works — the box wakes, switches to and standbys a TV. Opt-in, see below |
-| NPU (`rocket`) | device works — jobs compute bit-exact. No userspace for this SoC yet |
+| HDMI video | works at 1080p60, 1440p60 and 4K30. [4K60 is untested](#4k60) |
+| HDMI hotplug and EDID | works, including on a desktop |
+| GPU (Mali-G52, panfrost) | works, with GL 3.1 and GLES 3.1 |
+| Vulkan | [none](#vulkan) |
 | HDMI audio | works |
 | S/PDIF (optical) | works |
-| Analog audio (3.5 mm) | fixed in tree — the DAC is on `sdo2`. End-to-end confirmation on a shipped image still owed |
-| HW video decode, HEVC | works — 1080p and 4K on the VDPU383, bit-exact against software |
-| HW video decode, H.264 | works — a silicon power-up erratum exists, and the shipped kernel works around it. See below |
-| HW video decode, 10-bit | works — Main 10 and High 10 decode to `NV15` and unpack on the CPU, bit-exact. See below |
-| HW video encode | no mainline driver |
-| RGA 2D accelerator | works — both RGA2 cores, over DMA-BUF only. See below |
-| Vulkan | none — Mesa's PanVk does not drive this GPU. See below |
-| SD card | absent — the slot is depopulated |
-| USB 3.0 SuperSpeed | works on the blue port — 5 Gbps sustained over 92 GB with no link error. The black ports cannot, see below |
+| Analog audio (3.5 mm) | works |
+| Wi-Fi, 2.4 and 5 GHz | works on boxes with the AIC8800D80. See [Wi-Fi](#wi-fi) |
+| Bluetooth | works, with LE and classic scanning and A2DP audio |
+| USB 2.0 | works |
+| USB 3.0 | works on the [blue port](#usb-3), at 5 Gbps |
+| Bundled remote | works without setup |
+| IR receiver | works. NEC codes arrive as input events |
+| HDMI-CEC | the box can [control a TV](#hdmi-cec). Turned off until you enable it |
+| Sleep (s2idle) | works |
+| HEVC decode | works at 1080p and 4K, bit-exact against software |
+| H.264 decode | works. The kernel works around a [hardware bug](#the-h264-decoder-bug) |
+| 10-bit decode | [works](#10-bit-video) for HEVC Main 10 and H.264 High 10 |
+| Video encode | none. There's no mainline driver |
+| RGA 2D engine | works on both cores, with [DMA-BUF only](#the-rga-2d-engine) |
+| NPU (`rocket`) | works, but there's [no software for it](#the-npu) yet |
+| SD card | none. The slot isn't fitted |
 
-Things the board needs that are worth knowing about:
+### Wi-Fi
 
-- **Wi-Fi is an out-of-tree module.** The AIC8800D80 has no mainline driver, so
-  boot2deb builds one from a pinned upstream repo as a `.deb` through the
-  [kmods layer](../reference/config-model.md#out-of-tree-modules-are-their-own-layer).
-  The device declares it as `device_kmods = ["aic8800"]` rather than maintaining it as a
-  kernel patch series. An RK3576 board without the chip therefore gets a lean kernel.
-- **Bluetooth audio needs `libspa-0.2-bluetooth` installed alongside a desktop.** The image ships
-  `bluez`, so `hci0` comes up on its own and a headset pairs. Sound only reaches it through
-  PipeWire's Bluetooth plugin, which `wireplumber` and `pipewire-pulse` merely *Suggest*. No
-  desktop metapackage brings it in, and a paired headset with no sink is what its absence looks
-  like. Images are headless and contain no PipeWire, so install it when you install the desktop.
-- **`cpuidle.off=1` is in the kernel command line.** A core suspended into the DT
-  `CPU_SLEEP` state can miss its wakeup on this platform's BL31. It is a board-level
-  workaround, stated in `devices/h96-max-m9.toml` with the condition to drop it.
-- **Only the blue port beside HDMI provides SuperSpeed, and it does.** That port is
-  `drd0`, running SuperSpeed on the usbdp PHY, and it needs nothing beyond the SoC dtsi
-  to do it. Measured at 5 Gbps and holding it: 92 GB of continuous reads in 606 s at
-  145-158 MB/s, with no link error. The port was still at `speed=5000` afterwards.
-  That rate is the drive's flash rather than the link.
+The driver is for the AIC8800D80 radio. Boxes made earlier have a Broadcom AP6275P instead,
+which hasn't been tested with this image.
 
-  **A device connecting at 480 Mb/s here is a mechanical fault, not a configuration one.**
-  With the board seated back from the enclosure's front panel, a plug bottoms out on the
-  case before the connector's five recessed SuperSpeed contacts mate. The four USB 2.0
-  contacts at the leading edge do mate. That enumerates flawlessly at high speed and
-  leaves the SuperSpeed root hub silent. Receiver detection is a DC test for the
-  device's termination, and an unmated pair reads as absent. Check the seating first.
+The AIC8800D80 has no driver in mainline Linux, so boot2deb builds one as a separate module
+and installs it as a `.deb`. The device file asks for it with
+`device_kmods = ["aic8800"]`. See
+[Out-of-tree modules](../reference/config-model.md#out-of-tree-modules-are-their-own-layer).
 
-  The black ports are `drd1`, and they cannot provide SuperSpeed. They sit behind an
-  internal `1a86:8091` 4-port **USB 2.0** hub that also connects the bundled remote's
-  receiver. `drd1`'s own SuperSpeed lane reaches no connector.
-- **4K50 and 4K60 are in the mode list, and unmeasured on this board.** The `dw-hdmi-qp`
-  bridge scrambles above 340 MHz TMDS, so a display that advertises 3840x2160 at 50 or
-  60 Hz (594 MHz) gets those modes. Upstream tested that path on RK3588 boards, which
-  share the bridge and the HDMI PHY driver with this SoC. On this board the highest rate
-  measured is 4K30 (297 MHz). A 4K60 mode that blanks, or a display that drops the link,
-  is the result to report. The kernel has no YUV420 HDMI output, so a display that takes
-  4K60 only as YUV420 gets no 4K60 mode.
-- **The 3.5 mm analog jack needed both a device-tree and a kernel fix.** Its DAC sits on
-  SAI1's `sdo2`, and reaching it takes `rockchip,sai-tx-route = <0 1 0>`. In
-  `SAI_PATH_SEL`, TX field *x* selects which stream drives **SDO port x**, so the third
-  entry is the one that matters. The upstream SAI driver programmed that register only
-  at probe, and the value did not survive to the running device. No in-tree board could
-  notice, because they all describe the identity mapping the register already holds.
-  The `rk3576-fixes` series includes the driver fix, as patch 103.
+### Bluetooth audio
 
-  It was verified at the register level, by driving each SDO port in turn and listening.
-  The device tree alone cannot fix this board.
+Headsets pair without any setup. To play sound to one, install this package along with your
+desktop:
 
-## Hardware video decode and RGA
+```sh
+sudo apt install libspa-0.2-bluetooth
+```
 
-`h96-max-m9/media-accel` adds the `media-accel-v4l2` feature on top of the base image.
-That is `ffmpeg-rk` built with V4L2-request decode, and `librga2` with the out-of-tree
-RGA driver the feature's own patch series and kconfig fragment bring in. The base image
-contains neither. The VDPU383 driver is on the SoC layer either way, but nothing in a
-base image can drive it.
+Desktops don't install it for you, because PipeWire only suggests it. Without it, a headset
+connects but there's nothing to play sound to.
+
+### USB 3
+
+Only the blue port beside HDMI runs at USB 3 speed. It read 92 GB from a drive at 145 to
+158 MB/s without a link error, and the drive was the limit.
+
+If a USB 3 drive connects at 480 Mb/s there, it isn't pushed in far enough. The board sits a
+little behind the case, so a plug can stop before its USB 3 contacts touch. USB 2 still works
+normally, and nothing appears in the log. Push the plug in fully, or move the board closer to
+the front panel.
+
+The black ports can't run at USB 3 speed. They're behind an internal USB 2.0 hub, which the
+remote's receiver also uses.
+
+### 4K60
+
+The kernel offers 4K50 and 4K60 to displays that support them. Nobody has tried either on
+this box. 4K30 is the fastest mode measured. If 4K60 gives you a blank screen, or the
+picture drops out, please report it.
+
+Some displays only accept 4K60 as YUV420. The kernel can't send that, so they won't offer
+4K60 at all.
+
+### Analog audio
+
+The 3.5 mm jack needs both a device tree setting and a kernel fix. It's wired to the third
+output of the SoC's audio block (`sdo2`), which takes
+`rockchip,sai-tx-route = <0 1 0>` in the device tree. The mainline driver only writes that
+setting once, when it loads, and the value is then lost. Patch 103 in the `rk3576-fixes`
+series makes the driver write it again.
+
+### CPU idle
+
+The kernel command line has `cpuidle.off=1`. Without it, a CPU core that goes into deep idle
+can fail to wake up. `devices/h96-max-m9.toml` says when it can be removed.
+
+## Hardware video
+
+`h96-max-m9/media-accel` adds `ffmpeg-rk`, which decodes H.264 and HEVC on the video
+hardware, and `librga2` for the 2D engine. The base image has neither:
 
 ```sh
 boot2deb build h96-max-m9/media-accel
 ```
 
-This is a **decode-and-2D** capability, not a transcode one. There is no mainline
-encoder for the RK3576, so an ffmpeg that decodes in hardware still encodes on the CPU.
+It speeds up decoding, not whole transcodes. There's no mainline encoder for this chip, so
+encoding still runs on the CPU. Players from Debian, such as mpv, Kodi and VLC, can't use
+the hardware either. They come with Debian's own FFmpeg, which is built without this kind of
+decoding.
 
-### Decode: `drm_prime` is not optional
+### Decode with ffmpeg-rk
+
+Use both of these options:
 
 ```sh
 ffmpeg-rk -hwaccel v4l2request -hwaccel_output_format drm_prime -i in.mkv -f null -
 ```
 
-Both flags matter, and the second one is the difference between an accelerator and a
-regression. `-hwaccel v4l2request` alone leaves the frames going back to system memory
-one at a time. At 1080p the download costs more than software decoding the stream would
-have, so the hardware path ends up *slower* than no hardware path. With
-`-hwaccel_output_format drm_prime` the decoded frames stay in DMA-BUF handles, and 4K
-HEVC runs at real time for about 1/130th of the CPU.
+The second one matters as much as the first. It keeps each decoded frame in the hardware's
+own memory. Without it, ffmpeg copies every frame back to ordinary memory, and at 1080p that
+costs more than decoding on the CPU.
 
-So anything that consumes the output has to speak DMA-BUF — a KMS plane, a GL importer,
-or librga. A filter chain that cannot takes the download and the loss with it.
+Whatever reads the frames next therefore has to accept DMA-BUF. A display plane, OpenGL and
+librga all do. Most of ffmpeg's own filters don't, so they bring the copy back.
 
-What the decoder is worth, over 300-frame clips on the shipped image:
+These figures are for 300-frame clips, measured on kernel `v7.2.3`:
 
-| stream | software | VDPU383 |
+| Stream | Software | Hardware |
 | --- | --- | --- |
 | 1080p H.264 | 199 fps, 6.2 cores | 242 fps, 0.23 cores |
 | 4K H.264 | 76 fps, 6.4 cores | 84 fps, 0.19 cores |
@@ -237,277 +269,227 @@ What the decoder is worth, over 300-frame clips on the shipped image:
 | 4K HEVC | 53 fps, 6.4 cores | 136 fps, 0.35 cores |
 | 4K HEVC Main 10 | 34 fps, 6.5 cores | 134 fps, 0.40 cores |
 
-Four concurrent 4K30 HEVC streams hold real time at 1.17x. A fifth falls to 0.95x, so
-four is the maximum for live playback. The gain is in CPU cost far more than in wall
-clock. The decoder frees the cores rather than racing them.
+The main gain is that the CPU is free for other work. On kernel `v7.4`, 4K HEVC decodes at
+119 to 129 fps, depending on the clip.
 
-### H.264 decode: a power-up erratum, worked around in the shipped kernel
+Four 4K30 HEVC streams at once are about the limit. Together they need 120 fps. On `v7.4`
+they reached 117 fps with one clip, and 128 fps with another and the CPU at full speed.
 
-This SoC's decoder has a silicon erratum. Whether hardware H.264 comes up correct is
-decided when the block's power domain powers up. Unwarmed, roughly one power-up in
-three comes up bad (634 of 2000 measured power-ups, with 1080p and 4K
-indistinguishable), and the draw is independent every time. Every H.264 decode made on a
-bad power-up is corrupt from the first frame. That is about 17 dB PSNR, with one row in
-eight of each plane wrong, spread across the picture by motion compensation. It is
-specific to this
-decoder generation, and the same clips on an RK3588 are correct in every session.
+> [!NOTE]
+> `ffmpeg-rk` can crash on an HEVC file whose settings change partway through, such as clips
+> that were joined together. If that happens, add `-threads 1` before `-i`.
 
-The shipped kernel works around it by decoding a canned 2x2 H.264 frame on the block
-at every runtime resume. That happens before any real decode of that power cycle can
-run. Three measurements on this board:
+### The H.264 decoder bug
 
-- 0 of 400 power-ups corrupt, against an interleaved control's 128 of 400
-- A further 0 of 200, alternating 1080p and 4K on the shipped kernel
-- The warm-up holds across system sleep as well as runtime PM
+The decoder in this chip has a hardware bug. About one time in three, it powers up in a bad
+state. Every H.264 video then decodes with visible damage until it powers down again.
+boot2deb's kernel works around it by decoding a tiny built-in frame each time the decoder
+powers up.
 
-If the warm-up ever fails, the driver says so in dmesg (`vdpu383 warm-up job timed out`,
-or `... not ready`), and H.264 decoded on that power cycle is suspect.
-
-HEVC is unaffected either way, and is bit-exact against software on every run. A kernel
-*without* the work-around cannot be relied on for hardware H.264 on this SoC. The
-software decoder is correct and quick enough on eight cores (about 160 fps at 1080p,
-40 at 4K). All of this is stated as a caveat on the SoC. It therefore prints at the end
-of any build for this board, and appears in the
-[support matrix](../reference/support-matrix.md#caveats).
-
-### RGA: pass it DMA-BUF file descriptors
-
-Both RGA2 cores work, and `librga2` is installed for programs that speak its API.
-ffmpeg is not one of them here. `scale_rkrga` and `vpp_rkrga` need MPP, which needs a
-vendor kernel framework mainline does not have. This ffmpeg therefore scales on the CPU,
-and RGA is reached directly.
+With the workaround, none of 400 power-ups were bad. Without it, 128 of 400 were. A further
+200 with the workaround, switching between 1080p and 4K, were also clean. It works after
+sleep too.
 
 > [!CAUTION]
-> Import buffers with `importbuffer_fd`, never `wrapbuffer_virtualaddr`. The
-> virtual-address path builds an IOMMU mapping per call over ordinary process memory, and
-> faults roughly a third of jobs. The job times out after a second, the core is soft
-> reset, and the destination is left untouched. It is also about seven times slower when
-> it does work. The same operations over DMA-BUF run clean on both cores.
+> If you use a different kernel on this box, don't rely on hardware H.264 decode. Software
+> decoding is correct, and faster than real time at both 1080p and 4K.
+
+If the workaround ever fails, the kernel log says `vdpu383 warm-up job timed out`, or
+`... not ready`. Don't trust H.264 output from before the next power-up. HEVC isn't
+affected. The [support matrix](../reference/support-matrix.md#caveats) has the measurements
+in full.
+
+### 10-bit video
+
+HEVC Main 10 decodes in hardware at 1080p and 4K, and H.264 High 10 at 1080p. The results
+are bit-exact against software. The decoder always writes 10-bit frames as `NV15`, a packed
+format that few programs can read.
+
+The cost depends on what you do with the frames:
+
+- **Playing them** can be free. The display hardware reads `NV15` directly, so a player that
+  hands it the decoder's own frames needs no conversion.
+- **Filtering or transcoding them** uses the CPU. `ffmpeg-rk` can unpack `NV15` with
+  `hwdownload,format=nv15,format=yuv420p10le`. Tone mapping needs this step first.
+
+No other hardware on this chip can do the conversion. RGA reads `NV15` but can't write any
+10-bit format. That takes an RGA3 core, and this chip only has RGA2. The VDPP block can't
+read 10-bit pictures at all.
+
+### The RGA 2D engine
+
+The RGA engine scales images and converts their colors. You reach it from your own program,
+through `librga2`. ffmpeg can't use it on this board, because its RGA filters depend on a
+Rockchip driver that mainline doesn't have. ffmpeg therefore scales on the CPU.
 
 > [!CAUTION]
-> Bracket every CPU access to a dma-heap buffer in `DMA_BUF_IOCTL_SYNC`. Use `START`
-> with `WRITE` before filling a source and `END` after. Use `START` with `READ` before
-> checking a result. These buffers are cached.
->
-> Skip the bracket and the engine reads a stale source while the CPU reads a stale
-> destination. That looks exactly like an RGA correctness bug and is not one. The trap
-> catches the destination pre-fill as readily as the source.
+> Import buffers with `importbuffer_fd`, never with `wrapbuffer_virtualaddr`. With virtual
+> addresses, about a third of jobs fail. The job times out after a second, and the output is
+> left untouched. The ones that work are about seven times slower.
 
-One consequence is worth knowing if a client dies without a message. Failing to open
-`/dev/rga` or a DMA-BUF heap makes librga segfault rather than fail gracefully. The
-image ships udev rules that make both accessible. A segfault on a board where they were
-removed is therefore a permissions problem rather than a library bug.
+> [!CAUTION]
+> Wrap every CPU access to a dma-heap buffer in `DMA_BUF_IOCTL_SYNC`, because these buffers
+> are cached. Use `START` with `WRITE` before you fill a source, and `END` after. Use `START`
+> with `READ` before you check a result. Otherwise, RGA and the CPU see old data, and it
+> looks like RGA got the answer wrong.
 
-### 10-bit: `NV15` out of the decoder, unpacked on the CPU
+If a program crashes with a segfault as it starts using RGA, check that it can open
+`/dev/rga` and `/dev/dma_heap/`. librga crashes instead of reporting the error. The image has
+udev rules that allow access, so this only happens if those were removed.
 
-10-bit content decodes in hardware and the VDPU383 writes `NV15` — packed 10-bit 4:2:0,
-with no byte-aligned samples. The decoder cannot be asked for anything else, because
-that is what the hardware writes natively.
+### Vulkan
 
-This ffmpeg reads it. The `rk3576-media` patch series teaches libavutil and libswscale
-the format, and tags it on the V4L2-request frames context. `hwdownload` therefore
-accepts a 10-bit surface, and `format=yuv420p10le` unpacks it. HEVC Main 10 at 1080p and 4K and
-H.264 High 10 at 1080p all decode **bit-exact** against this same build's software
-decoder, frame by frame. A plain `-hwaccel v4l2request` transcode of 10-bit content
-works, and 4K Main 10 decodes at about 134 fps for under half a core.
+There's no Vulkan on this box, so ffmpeg's Vulkan filters and `libplacebo` don't work.
+OpenGL ES isn't affected.
 
-What it costs is that CPU unpack, because no filter in this build reads `NV15` directly.
-Tone mapping a 10-bit source means unpacking first.
+Mesa's driver, PanVk, turns this GPU down unless you set
+`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`. If you do, every ffmpeg Vulkan filter tested gets the
+colors wrong, on Mesa 26.1.6 and 26.2.2. `libplacebo` refuses it anyway, because it needs
+Vulkan 1.2 and PanVk only offers 1.0 here.
 
-RGA does not close the gap. This SoC has RGA2 cores only, which take `NV15` in but write
-no 10-bit format out. `P010` output is an RGA3 capability, and there is no RGA3 here. A
-hardware 10-bit-to-10-bit conversion therefore does not exist on this part, structurally.
-
-The VDPP block this SoC does have is not a way round it either. Its pixel path takes
-`NV12` or `NV21` and nothing else, with a two-bit format field that has no bit-depth
-selector at all. The 10-bit formats it does name feed a histogram engine that produces
-statistics rather than a picture.
-
-The one route with no conversion at all is the display. The controller scans `NV15` out
-unconverted, so a player that hands the decoder's DMA-BUF straight to a KMS plane plays
-10-bit with nothing in between. The CPU unpack above is the cost of *filtering* or
-transcoding, not of playback.
-
-### Vulkan: none on this GPU
-
-The image contains no Vulkan driver. Mesa's PanVk declines the Mali-G52 unless
-`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER` is set. With it set, on Mesa 26.1.6 and 26.2.2, every
-ffmpeg Vulkan filter measured computes the chroma planes wrong. `libplacebo` refuses the
-device outright, since PanVk offers Vulkan 1.0 on this GPU and libplacebo needs 1.2.
-
-The one device Debian's `mesa-vulkan-drivers` would add is `lvp`, the llvmpipe software
-rasterizer. It runs the Vulkan filters on the CPU, and more slowly than the CPU filters
-themselves. Decoding 300 frames of 1080p HEVC in hardware and scaling them to 720p costs
-28.6 CPU-seconds with `scale_vulkan` on `lvp`, against 10.5 with swscale.
-
-So ffmpeg's Vulkan filters and `libplacebo` fail here at device creation. Scaling and
-filtering run on the CPU, and RGA is reached through librga. OpenGL ES is unaffected:
-Panfrost drives GLES 3.1 on this GPU, as the status table says.
+Debian's `mesa-vulkan-drivers` package doesn't help. All it adds is `lvp`, which runs Vulkan
+on the CPU. Scaling 300 frames of 1080p to 720p took 28.6 CPU-seconds that way, against 10.5
+with ffmpeg's normal scaler.
 
 ## HDMI-CEC
 
-CEC is a control channel inside the HDMI cable, and this box drives it both ways. It can
-wake a television, claim its input and put it back into standby, and the television's own
-remote can drive the box.
+CEC lets devices control each other over the HDMI cable. This box can wake your TV, switch
+it to the right input, and put it in standby. All of that is turned off until you enable it:
 
-The kernel side is present in every image for this board, since
-`DRM_DW_HDMI_QP_CEC` and `MEDIA_CEC_RC` are set at the SoC layer. `/dev/cec0` therefore
-exists on a fresh boot, and the adapter comes up as Playback Device 1 at physical address
-`1.0.0.0`.
-
-None of it acts until you ask. Three units ship installed but **disabled**. A box must
-not start sending CEC messages on its own, on a computer monitor or on a television
-whose owner wants quiet:
-
-| Unit | What it sends | When |
+| Service | What it does | When |
 | --- | --- | --- |
-| `cec-tv-on` | `IMAGE_VIEW_ON`, then `ACTIVE_SOURCE` — wakes the TV and switches it to this input | at boot, and on resume from sleep |
-| `cec-tv-standby` | a directed `STANDBY` to the TV | at shutdown and reboot |
-| `cec-passthrough` | nothing. It runs `cec-follower` so the TV remote's keys arrive as input events | continuously |
+| `cec-tv-on` | Wakes the TV and switches it to the box | At boot, and when the box wakes from sleep |
+| `cec-tv-standby` | Puts the TV in standby | At shutdown and reboot |
+| `cec-passthrough` | Passes the TV remote's keys to the box | All the time |
 
-Box drives TV, which is what most people want:
+### Control the TV from the box
+
+Enable the first two services:
 
 ```sh
 sudo systemctl enable --now cec-tv-on.service
 sudo systemctl enable cec-tv-standby.service
 ```
 
-`--now` on the first one wakes the TV immediately, which doubles as the test that it works.
-The second deliberately has no `--now`: its work runs at *stop*, so it fires when the box
-goes down, not when you enable it.
+The first command wakes your TV right away, so you can see whether it works. Don't add
+`--now` to the second one. It does its work when the box shuts down.
 
-**Enabling `cec-tv-on` is also what makes the TV follow the box into sleep.** The
-`h96-cec` hook in `/usr/lib/systemd/system-sleep/` reads that one unit for both
-directions. With it enabled, a POWER press standbys the TV on the way down and wakes it
-on the way back up.
+`cec-tv-on` also makes the TV follow the box to sleep. If you only enable `cec-tv-standby`,
+the TV stays on when the box sleeps, and shows "No Signal".
 
-`cec-tv-standby` covers only shutdown and reboot, so enabling that one on its own leaves
-suspend untouched. The box sleeps, the HDMI signal simply stops, and the television shows
-its own "No Signal" instead of going dark. Without CEC that is the whole story of what a
-suspend looks like on screen. The TV was never in standby, and just lost its source.
+### Control the box from the TV remote
 
-For the other direction, the TV's remote driving the box, enable `cec-passthrough` **and**
-`cec-tv-on`. The dependency is not incidental. A television forwards
-`USER_CONTROL_PRESSED` only to whatever it believes is the active source, so a box that
-never announced itself receives nothing.
+Enable `cec-passthrough` as well as `cec-tv-on`. A TV only sends its remote's keys to the
+device it thinks is active, and `cec-tv-on` is what tells it that:
 
-Once `cec-tv-on` has run the adapter stays configured, so the bus is visible from the box:
+```sh
+sudo systemctl enable --now cec-tv-on.service cec-passthrough.service
+```
+
+> [!NOTE]
+> Control from the box to the TV has been tested with a real TV. This direction hasn't been
+> tested from end to end.
+
+### CEC problems
+
+To see what's connected, run:
 
 ```sh
 cec-ctl -d /dev/cec0 -S
 ```
 
-A television that implements CEC answers as `0.0.0.0: TV` with its vendor ID. Everything
-else on the cable is listed too, which is worth reading before enabling `cec-tv-standby`.
-The standby it sends is directed at the TV rather than broadcast. That is precisely so a
-games console or receiver sharing the bus is not put to sleep along with it.
+A TV with CEC shows up as `0.0.0.0: TV`, with its maker's ID. Two things in the output look
+like faults but aren't:
 
-Two results that look like faults and are not:
+- **A physical address of `1.0.0.0`** doesn't mean the TV supports CEC. The box reads it from
+  the display's EDID, so you always see it. If messages end in
+  `Tx, Not Acknowledged (4), Max Retries`, the display doesn't have CEC. Most computer
+  monitors don't.
+- **Some requests get no answer.** Many TVs leave out `GIVE_OSD_NAME`, `GIVE_CEC_VERSION` or
+  `REPORT_FEATURES`. As long as messages are acknowledged, the box is working.
 
-- **A physical address is not evidence of CEC support.** `Physical Address: 1.0.0.0` is
-  derived from a mandatory EDID field, so it is reported even when nothing at the other end
-  speaks the protocol. The real test is whether messages are acknowledged.
-  `Tx, Not Acknowledged (4), Max Retries` means nothing is driving the CEC line at all.
-  Computer monitors generally do not, including ones from vendors whose televisions do.
-- **Some queries go unanswered.** `GIVE_OSD_NAME` and `GIVE_CEC_VERSION` time out against
-  televisions that omit them, and a CEC 2.0 `REPORT_FEATURES` can come back
-  `unrecognized-op`. Those are the sink's omissions — the transmits themselves are
-  acknowledged, so nothing local is wrong.
-
-The box appears in the TV's device list as `H96 MAX M9`. The wrappers in `/usr/lib/h96/`
-take `OSD_NAME` and `CEC_DEV` from the environment if a different name or a second adapter
-is wanted. CEC caps the name at 14 characters.
+Your TV lists the box as `H96 MAX M9`. To change that, or to use another CEC adapter, set
+`OSD_NAME` or `CEC_DEV` in the service's environment. CEC allows 14 characters in the name.
+The standby message goes only to the TV, so it doesn't turn off a console or receiver on the
+same cable.
 
 ## Sleep and the POWER key
 
-The remote's POWER key suspends the box, and the same key wakes it. That is the shipped
-default rather than systemd's, because the alternative is not recoverable here. The box
-has no power button, and once it is off the remote's receiver is unpowered.
-`HandlePowerKey=poweroff` would therefore leave cycling the supply as the only way back. To
-choose `poweroff` or `ignore` anyway, see `/usr/lib/h96/power-profiles/README` on the
-board.
+The POWER key on the bundled remote puts the box to sleep, and the same key wakes it. The
+TV stays on unless you've enabled [`cec-tv-on`](#hdmi-cec).
 
-Sleep is **suspend-to-idle**, pinned by `50-h96-s2idle.conf`. The SoC also offers `deep`,
-and selects it by default, but nothing resumes from it: the box powers down and needs
-its supply cycled. The image therefore names `freeze` explicitly, rather than letting
-systemd write `mem`. Anything that asks logind to suspend, a desktop's idle timer
-included, takes that path.
+> [!CAUTION]
+> If you shut the box down, you have to unplug it and plug it in again to start it. It has
+> no power button, and the remote's receiver has no power while the box is off.
 
-The television does not follow the box unless you tell it to. Suspending stops the HDMI
-signal and nothing more, which a TV shows as "No Signal" while staying on. Putting it
-into standby alongside the box is one `systemctl enable cec-tv-on.service` away, and
-[HDMI-CEC](#hdmi-cec) covers what that turns on.
+That's why the key doesn't shut the box down, which is what Debian normally does. To change
+it to `poweroff` or `ignore`, see `/usr/lib/h96/power-profiles/README` on the box.
 
-Waking is out of band: the receiver drives gpio0 PD3, the `gpio-keys` POWER input, which
-is a `wakeup-source` in the always-on power domain. **The bundled remote is the only
-wake source the box has out of the box.** Its receiver cannot wake anything over USB. It
-leaves the remote-wakeup bit clear in its configuration descriptor, so the kernel
-creates no `power/wakeup` node for it. There is no RTC on this board either, so there is
-no `rtcwake`.
+The image uses the suspend-to-idle state. The chip also has a deeper one, but the box never
+wakes from it. `50-h96-s2idle.conf` makes sure that systemd and your desktop don't choose it.
 
-A USB keyboard or mouse can wake it if its receiver *does* set that bit.
-`70-h96-usb-wakeup.rules` arms every HID device that has a `power/wakeup` node, which
-skips the bundled receiver and catches a wakeup-capable one. What is armed on a running
-box:
+The remote is the only thing that wakes the box, apart from some USB keyboards and mice. To
+list the devices that can, run:
 
 ```sh
 grep . /sys/bus/usb/devices/*/power/wakeup
 ```
 
+The bundled remote isn't in that list. It wakes the box through a separate power-key wire.
+The box has no real-time clock, so you can't set a wake-up time with `rtcwake`.
+
 ## The NPU
 
-The RK3576 has an RKNN neural accelerator, and mainline drives it — through the
-in-tree `rocket` DRM-accel driver, no vendor RKNPU2 stack. **Every image for this board
-has it**: the shipped `h96-max-m9/forky` binds `rocket` on `27700000.npu` and presents
-**`/dev/accel/accel0`**.
+The chip's neural accelerator works in every image for this box, through mainline's `rocket`
+driver. It shows up as `/dev/accel/accel0`. In tests, its results were bit-exact.
 
-Jobs submitted to it compute correctly. An int8 convolution is bit-exact against a CPU
-model on this silicon, and multi-task row-windowed programs stay bit-exact submitted
-back to back with no gap.
+There's no software that uses it yet. Nothing in Debian does, and programs written for the
+RK3588's NPU don't work, because the two are programmed differently.
+The [rocket-userspace](https://github.com/gregordinary/rocket-userspace) project works on
+the RK3588, and the RK3576 is its next target.
 
-The image supplies the *device*, not a runtime, and **there is no released userspace for
-this SoC yet**. Nothing in Debian opens an accel node at all, and the NPU's register
-program is SoC-specific. The RK3576 map is shifted and re-packed relative to the RK3588,
-so a userspace written for the RK3588 does not run here.
+### NPU settings
 
-[rocket-userspace](https://github.com/gregordinary/rocket-userspace) is the library to
-watch. It is bit-exact on the RK3588 today and names the RK3576 as its next target. Its
-machine parameters (CBUF size, core count, datatype set) have to be confirmed on this
-part before it drives this board. Until then, driving the NPU here means writing your own
-regcmd encoder against `/dev/accel`.
+You only need these details if you're working on the NPU itself:
 
-The NPU clock is set to 594 MHz. `CLK_RKNN_DSU0` feeds both cores and the convolution
-buffer they share, and left alone it free-runs at 786 MHz. That is above the 800 MHz OPP
-step, which asks 800 mV. This board's `vdd_npu_s0` comes up at 750 mV and nothing
-re-rates it.
+- **Cores.** The image enables one of the two cores.
+- **Clock.** It runs at 594 MHz. Left alone, it runs at 786 MHz, which falls under the
+  800 MHz step in Rockchip's table. That step asks for 800 mV, and this board supplies
+  750 mV. The 500 and 600 MHz steps ask for 725 mV, so 594 MHz is within what the board
+  gives. It costs about 23% of the speed.
+- **Device tree.** `rk3576-h96-max-m9-npu.dts` adds the NPU to the board's main file,
+  `rk3576-h96-max-m9.dts`. The image boots the one with the NPU, and the kernel package has
+  both.
+- **Power.** The NPU's supply, `vdd_npu_s0`, belongs to its power domain as `domain-supply`.
+  It's on while the NPU is in use, and off when idle. `rocket` doesn't ask for a supply
+  itself. If you attach it to the NPU core instead, the kernel turns it off as unused about
+  33 seconds into the boot.
+- **Power domains.** Both cores' domains are on the one enabled core, because the memory
+  they share is read through the second domain.
 
-The rate asked for instead sits between the 500 and 600 MHz steps. Both of those ask
-725 mV, so the clock is inside the voltage the board already provides. It costs about
-23% of throughput on a single core, which is what this board ships.
+## Firmware
 
-The NPU has a device tree of its own. `rk3576-h96-max-m9.dts` describes the board without
-it. `rk3576-h96-max-m9-npu.dts` includes that file and enables NPU core 0 and its rail, on
-the nodes the `rk3576-npu` series adds. The image boots the second, and the `linux-image`
-package ships both.
+The two image recipes build their BL31 from Trusted Firmware-A's source, at `v2.16.0`. The
+`util` recipe uses Rockchip's prebuilt BL31, which is the board's default. All three use
+Rockchip's DDR init. See
+[The BL31 is its own axis](../reference/config-model.md#the-bl31-is-its-own-axis).
 
-The NPU rail, `vdd_npu_s0`, follows the NPU's power domain. The NPU `.dts` names the rail
-as that domain's `domain-supply`. The domain turns the rail on before the NPU
-powers up, and off after it goes idle. An image that never opens the accel node holds
-no NPU supply up.
+[RK3576 u-boot images](../reference/rk3576-uboot-images.md) compares the u-boot in the image
+with the one in `util`.
 
-The rail has to be wired this way. `rocket` claims no regulator itself. A rail given
-only to the NPU core node is torn down as unused about 33 s into boot, long after a
-successful probe.
+## Status
 
-Both NPU core domains sit on the one core node, in the SoC `.dtsi`. The convolution
-buffer is read through the second domain whichever core computes. The NPU `.dts` states
-the reasoning for both.
+Both images are `experimental` in the
+[support matrix](../reference/support-matrix.md), and `util` is `expected`.
 
-## Related pages
+An `h96-max-m9/media-accel` image has booted on the box with these exact versions: kernel
+`v7.4`, u-boot `v2026.10` and Trusted Firmware-A `v2.16.0`. These checks have been done:
 
-- [RK3576 u-boot images](../reference/rk3576-uboot-images.md) — the loader / display /
-  util split, what each can do, and why the u-boot variant is its own axis.
-- [The maskrom loader](../reference/maskrom-loader.md) — streaming a u-boot into RAM
-  over the BootROM download protocol.
-- [Support matrix](../reference/support-matrix.md) — every recipe with the exact pins
-  its lock records.
+- `boot2deb-selftest` passes, with 21 checks.
+- All 12 test clips decode bit-exact. They're H.264 and HEVC, 8-bit and 10-bit, at 1080p and
+  4K.
+- The standard HEVC conformance suite scores 141 of 147.
+- RGA works on both cores.
+
+The rest of the hardware table hasn't been repeated on this kernel and firmware. That's why
+the status is still `experimental`.

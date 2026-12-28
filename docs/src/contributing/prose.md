@@ -1,112 +1,115 @@
 # Prose
 
-Five surfaces are held to a style guide, and CI fails on the part of that guide a script
-can check:
+If you change any of these, a script checks your writing, and CI fails if it finds a problem:
 
-- This book.
-- The README.
-- The doc comment on every public item in `core`, `engine`, and the CLI.
-- Every flag description in `crates/cli/src/args.rs`.
-- The `caveats` and `description` values in the config tree, which a reader meets through
-  `list-features` and the support matrix.
+- This book
+- The README
+- The doc comment on a public item in `core`, `engine` or the CLI
+- A flag description in `crates/cli/src/args.rs`
+- A `caveats` or `description` value in the config
 
-The guide is
-[`style/STYLE.md`](https://github.com/gregordinary/boot2deb/blob/main/style/STYLE.md), and
-it is portable. What it cannot know about boot2deb sits beside it in `style/PROFILE.md`.
-That document names the readers, the fixed terms, the house words, and the lowercase
-technical names the gate has to recognize. The terms boot2deb coins are defined in the
-[glossary](../reference/glossary.md).
+The rules are in
+[`style/STYLE.md`](https://github.com/gregordinary/boot2deb/blob/main/style/STYLE.md). What's
+specific to boot2deb is in
+[`style/PROFILE.md`](https://github.com/gregordinary/boot2deb/blob/main/style/PROFILE.md),
+such as who reads each page and which terms are fixed. The [glossary](../reference/glossary.md)
+defines the terms that boot2deb made up.
 
-## Running it
+## Run the checks
 
 ```sh
 python3 style/prose-lint.py --config prose-lint.toml
 python3 style/prose-lint.py --config prose-lint.toml --voice
 ```
 
-Python 3.11 or newer is the only requirement, and each run takes seconds. `prose-lint.toml`
-at the repository root names every surface the gate walks. The first command holds the
-rules a script can count, such as sentence length and the fixed terms. The second holds
-the voice checks.
+You need Python 3.11 or newer and nothing else. The first command checks what a script can
+count, such as sentence length and the fixed terms. The second looks for problems with the
+voice of the text. See [The voice checks](#the-voice-checks).
 
-Three further modes are for working through a file rather than for a build:
+To work on one file, add its path and one of these:
 
-- `--all` prints every finding with its context lines.
-- `--soft` prints the rules the gate reports and never fails. Each needs a reader to judge,
-  which is why none of them is in the build.
-- `--census` measures the corpus: findings per rule, density per surface, and what each
-  optional rule costs.
+| Option | What it prints |
+| --- | --- |
+| `--all` | Every finding from the first command, with the lines around it |
+| `--voice --detail all` | Every finding from the voice checks |
+| `--soft` | Things that never fail a build and need your judgment, such as an em dash |
+
+`--census` covers every file at once, and counts the findings for each rule.
+
+## The tone
+
+The README is the page to copy. It talks to the reader as "you", uses everyday words, and keeps
+the technical terms. Write a new page of this book the same way.
+
+`voice.conversational` in `prose-lint.toml` lists the pages that are written like that. If you
+rewrite a page in this tone, add it to the list. The `register` family then checks it for:
+
+- A page that never says "you"
+- A paragraph with "you" in more than two sentences
+- A step that starts with "You" instead of the verb
+- "Where" used to mean "if"
+- "Alone" used to mean "only"
 
 ## The voice checks
 
-`--voice` finds candidates for the rules a reader applies. A house word where the field
-has a standard term is one, and so is a heading written as a sentence. Each check is a
-family, and `prose-lint.toml` runs every family in one of three modes:
+Each voice check is called a *family*, and looks for one kind of problem. Examples are a
+heading that's a whole sentence, or a word that has a more common equivalent.
+`prose-lint.toml` runs each family in one of three modes:
 
-| Mode | The build fails when | Families |
-|---|---|---|
-| `hard` | The family finds anything | `internal`, `agent`, `first_paragraph` |
-| `ratchet` | A page's count in the family grows | `house_word`, `residue`, `history`, `self_assessment`, `bold_hazard`, `characters`, `erratum`, `glossary` |
-| `report` | Never | Every other family |
+| Mode | When CI fails | Families |
+| --- | --- | --- |
+| `hard` | On any finding | `internal`, `agent`, `first_paragraph` |
+| `ratchet` | If a page has more findings than before | `house_word`, `residue`, `history`, `self_assessment`, `bold_hazard`, `characters`, `erratum`, `glossary` |
+| `report` | Never | All the others, including `register` |
 
-A `report` family is a worklist rather than a verdict. Run it over one file before editing
-that file:
+Before you edit a page, print its findings and use them as a list of things to look at:
 
 ```sh
 python3 style/prose-lint.py --config prose-lint.toml --voice --detail all docs/src/press.md
 ```
 
-`style/REVIEWING.md` is the review that works such a list. A candidate that fires on a
-correct sentence is a defect in the check, so report it and leave the sentence as it is.
+`style/REVIEWING.md` explains how to work through them. A script can be wrong about a sentence.
+If the sentence is right, leave it alone and report the check.
 
-## The ratchets
+## Existing findings
 
-Two files record where a surface stood when a rule reached it. The rule over both is one
-line: a listed surface never gets worse. A surface comes off the list once it reaches
-zero, and the gate then holds it fully.
+Some pages had findings when a check was added. Two files record how many, and those numbers
+can only go down:
 
-`prose-pending.txt` is the ratchet for the countable rules, and it is empty: every surface
-the gate walks is held to them in full. The number beside a surface is a weight rather than
-a count. A length finding weighs how far it runs over its limit, so splitting one long
-sentence into two shorter ones lowers it. That is deliberate, because splitting is the move
-the guide asks for. Never compress a sentence to get it under a limit.
+- `voice-pending.txt` has a count for each page and `ratchet` family. If you fix some, lower
+  the count, and delete the line when it reaches zero.
+- `prose-pending.txt` does the same for the first command. It's empty, so every page has to
+  pass in full.
 
-`voice-pending.txt` is the ratchet for the voice families, with one count per surface and
-family. Lower a count when the prose moves, and delete the line at zero.
+To write either file again from the current text, use `--baseline` or `--voice --baseline`. Only
+do that if the counts have gone down, or after you update the script.
 
-Write each file with `--baseline`, and `--voice --baseline` for the second. Nothing a
-ratchet lists is exempt. It records a starting point rather than a set of pages the rules
-do not reach.
+## Fixing a failure
 
-## When the gate goes red
+Read the sentence before you change it. A failing sentence is often out of date as well, with
+a wrong number or a link to a section that's been renamed. Fix what it says first.
 
-Read the finding before editing. Rewriting a sentence is often when somebody finally reads
-it. A count that no longer matches, or a cross-reference to a renamed section, surfaces
-there. Fix the claim rather than the length.
+If a sentence is too long, split it. Don't squeeze the same words under the limit.
 
-A sentence that trips the gate by quoting a ruled-out word is a different case. Put the
-word in backticks, or mark the block exempt with the reason in the marker. The marker has
-to open its line:
+If the text has to quote a word that the check rejects, put the word in backticks. For a longer
+passage, turn the check off around it and give the reason. The marker has to start its line:
 
     <!-- prose-lint: off -- the reason this block is exempt -->
     ...
     <!-- prose-lint: on -->
 
-Two failures are about the configuration rather than about a page. A profile the gate
-cannot read stops the run, and so does an answer the profile cites that no longer exists.
-Neither is a page to go and edit.
+Two errors are about the setup and not about your page. The script stops if it can't read
+`style/PROFILE.md`. It also stops if that file refers to a Rust item that doesn't exist any
+more, which usually means the item was renamed.
 
-## What is left out, and why
+## Generated pages
 
-Two pages are generated, and a generated page is not the surface. Its sentences were
-authored once somewhere else and are repeated once per row. A finding on the page is
-therefore a fact about how many rows there are. The gate holds each at its source instead,
-where a fix is made once:
+Two pages are generated, so the script checks the text they're made from:
 
-- `reference/support-matrix.md` comes from `boot2deb support-matrix --markdown`, over the
-  `caveats` in the config tree.
-- `reference/cli-flags.md` comes from `boot2deb cli-reference --markdown`, over the doc
+- `reference/support-matrix.md` comes from `boot2deb support-matrix --markdown`, which uses the
+  `caveats` in the config.
+- `reference/cli-flags.md` comes from `boot2deb cli-reference --markdown`, which uses the doc
   comments in `crates/cli/src/args.rs`.
 
-That is also why `args.rs` is the one file whose private doc comments are held. Every one
-of them ships, through `--help` and through that page.
+Edit the source, then generate the page again. `args.rs` is also the only file whose private
+doc comments are checked, because they all appear in `--help` and on that page.

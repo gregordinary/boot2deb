@@ -1,65 +1,65 @@
 # The maskrom loader
 
-Some boards' u-boot builds emit a **maskrom loader**. It is a single file you stream to
-a Rockchip SoC over USB to run that u-boot from RAM, writing nothing to storage.
+A **maskrom loader** is a single file that runs u-boot on a Rockchip board from RAM. A
+host computer sends it over USB, and nothing is written to storage.
 
-It exists for the case where the board's own bootloader cannot help you. A Rockchip SoC
-whose eMMC contains no bootloader, or a broken one, still enters the BootROM's download
-mode. The BootROM will accept a bootloader over USB and jump to it. That is the fallback
-beneath every other recovery path: it does not need the board to boot, and it does not need
-the case open.
+Use it when the board's own bootloader is missing or broken. A Rockchip SoC with no
+working bootloader still enters the BootROM's download mode, which is also called maskrom
+mode. In that mode the BootROM accepts a bootloader over USB and runs it. This works on a
+board that cannot boot at all.
 
-## When you get one
+## Which builds produce it
 
-The artifact appears when the board's u-boot build enables
-`CONFIG_ROCKCHIP_MASKROM_IMAGE`. On a build that produces it, three files are staged
-beside the usual `<point>-idbloader.img` and `<point>-u-boot.itb`. `<point>` is the
-build point with its `/` flattened — `rk3576-generic/util` → `rk3576-generic-util` —
-like every other artifact a build publishes:
-
-| Artifact | What it is |
-|---|---|
-| `<point>-u-boot-rockchip-usb471.bin` | CODE471 — the DDR init blob (TPL), which the BootROM runs first to bring RAM up |
-| `<point>-u-boot-rockchip-usb472.bin` | CODE472 — SPL plus the FIT, which runs once there is RAM to run it in |
-| `<point>-u-boot-rockchip-maskrom.bin` | the two above packed into one RKBOOT container |
-
-The split matters because the two host tools want different things. Tools that speak the
-download protocol directly take the raw pair, in order. `rkdeveloptool db` takes the single
-packed container. Both are staged so you do not have to convert between them.
+A build produces the loader when the board's u-boot configuration enables
+`CONFIG_ROCKCHIP_MASKROM_IMAGE`. The RK3576 u-boot series all enable it. To build only
+the bootloader, run:
 
 ```sh
 boot2deb build <recipe> --stage uboot
 ```
 
+The build then writes three more files beside `<point>-idbloader.img` and
+`<point>-u-boot.itb`. `<point>` is the build point with each `/` replaced by `-`, so
+`rk3576-generic/util` becomes `rk3576-generic-util`.
+
+| Artifact | Contents |
+|---|---|
+| `<point>-u-boot-rockchip-usb471.bin` | CODE471: the DDR init code (TPL). The BootROM runs it first, to bring up RAM. |
+| `<point>-u-boot-rockchip-usb472.bin` | CODE472: SPL and the u-boot FIT. It runs from that RAM. |
+| `<point>-u-boot-rockchip-maskrom.bin` | Both of the above, packed into one RKBOOT container. |
+
+Host tools differ in which files they take. `rkdeveloptool db` takes the packed
+container. A tool that speaks the download protocol directly takes the other two files,
+`usb471` first. No conversion is needed for either kind.
+
 ## Using it
 
-Put the board in maskrom mode. How that is done differs per board, so see that board's
-page. Then confirm the host sees it:
+1. Put the board in maskrom mode. The method differs per board. For the H96 MAX M9, see
+   [its page](../boards/h96-max-m9.md).
+2. Check that the host sees the board. `2207` is Rockchip's USB vendor ID.
 
-```sh
-lsusb | grep 2207          # 2207 is Rockchip's vendor ID
-rkdeveloptool ld           # lists devices and their mode
-```
+   ```sh
+   lsusb | grep 2207
+   rkdeveloptool ld
+   ```
 
-Then stream the loader and let it run:
+3. Send the loader:
 
-```sh
-rkdeveloptool db rk3576-generic-util-u-boot-rockchip-maskrom.bin
-```
+   ```sh
+   rkdeveloptool db rk3576-generic-util-u-boot-rockchip-maskrom.bin
+   ```
 
-The board now runs that u-boot out of RAM. Nothing has been written, so a power cycle
-returns it to exactly the state it was in. That is what makes this safe to try on a
-board you have not diagnosed yet.
+The board now runs that u-boot from RAM. Its storage is unchanged, so a power cycle
+returns the board to its earlier state. The loader is therefore safe to try on a board
+with an unknown fault.
 
-## Why boot2deb packs it itself
+## The container format
 
-Rockchip's own `boot_merger` builds this container, but it ships as a closed binary in the
-vendor `rkbin` repository. boot2deb writes the format directly instead, in pure Rust, so
-producing a loader needs no vendor tooling and the output is deterministic. The same
-inputs give the same bytes, which is what lets the artifact cache treat it like any other
-build output.
+boot2deb writes the RKBOOT container itself, in Rust. It needs no vendor tool, and the
+same inputs always give the same bytes. The artifact cache can therefore store the loader
+like any other build output.
 
-The container holds only the two download sections. A full vendor loader also contains a
-`LOADER` section, the blobs a host writes *to storage*. `db` never downloads it, and it
-is the only part bearing a signed or encrypted header. Omitting it is what keeps the
-writer pure: there is nothing to sign, so there is nothing that needs a vendor key.
+The container has only the two download sections, CODE471 and CODE472. A full vendor
+loader also has a `LOADER` section, with the files a host writes to storage.
+`rkdeveloptool db` never downloads that section, so boot2deb leaves it out. It is also
+the only section with a signed or encrypted header, so the container needs no signing key.

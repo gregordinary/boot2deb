@@ -1,26 +1,21 @@
-# Vendored Ubuntu archive keyring
+# Ubuntu archive keyring
 
-`ubuntu-archive-keyring.gpg` verifies the `Release`/`InRelease` signatures of the
-Ubuntu suites the `ubuntu` distro layer serves: the build roots and the image rootfs
-of an Ubuntu recipe both bootstrap against it. It is vendored for the reason the
-Debian keyring is. A build host has its own distribution's apt keys, so relying
-on a host-installed keyring is not portable.
+`ubuntu-archive-keyring.gpg` verifies the signatures of the Ubuntu archive. Ubuntu images
+and their build roots use it.
 
-- Provenance: extracted from `ubuntu-keyring_2023.11.28.1build1_all.deb`, fetched on
-  2026-11-02 from
-  `http://archive.ubuntu.com/ubuntu/pool/main/u/ubuntu-keyring/`
-  (`dpkg-deb -x`, path `usr/share/keyrings/ubuntu-archive-keyring.gpg`). The package's
-  sha256 is `c377ccf26964f4c206c05c0bc7adb708e031beb919bb9a0ff63af983d064cd66`, as the
-  signed `resolute` `Packages` index records it.
-- sha256: `80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31`
-- Verifies the `resolute`, `resolute-updates`, `resolute-backports` and
-  `resolute-security` `InRelease` files, each signed by the 2018 archive key
-  `F6ECB3762474EDA9D21B7022871920D1991BC93C`. `resolute-security` verifies from both
-  `security.ubuntu.com` and `snapshot.ubuntu.com`.
+| | |
+|---|---|
+| Package | `ubuntu-keyring_2023.11.28.1build1_all.deb` |
+| sha256 of the package | `c377ccf26964f4c206c05c0bc7adb708e031beb919bb9a0ff63af983d064cd66`, as in the signed `resolute` `Packages` index |
+| Downloaded from | `http://archive.ubuntu.com/ubuntu/pool/main/u/ubuntu-keyring/`, on 2026-11-02 |
+| File in the package | `usr/share/keyrings/ubuntu-archive-keyring.gpg` (extracted with `dpkg-deb -x`) |
+| sha256 of the keyring | `80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31` |
 
-The keys it is allowed to contain are vetted in `ubuntu-archive-keyring.fingerprints`
-and enforced on every build; see `README.md` in this directory.
+It verifies the `InRelease` files of `resolute`, `resolute-updates`,
+`resolute-backports` and `resolute-security`. The 2018 archive key signs each of them,
+`F6ECB3762474EDA9D21B7022871920D1991BC93C`. `resolute-security` verifies from both
+`security.ubuntu.com` and `snapshot.ubuntu.com`.
 
-Refreshing: when Ubuntu rotates archive keys, re-fetch the current `ubuntu-keyring`,
-replace this file, and re-vet the new key's fingerprint into the manifest. That is a
-deliberate re-validation event, like a kernel bump.
+`ubuntu-archive-keyring.fingerprints` lists the keys the file is allowed to contain, and
+every build checks it. When Ubuntu changes its keys, follow
+[Replacing a keyring](README.md#replacing-a-keyring).

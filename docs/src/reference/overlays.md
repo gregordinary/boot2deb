@@ -1,133 +1,118 @@
 # Overlays
 
-An **overlay** is an out-of-tree directory of config layers that boot2deb merges on top
-of the shipped tree. It is how you keep *your* devices, recipes, and retunings in your
-own repo — versioned, private, and never a fork of the vendored config. Pass one (or
-several) with the global `--overlay <dir>` flag, on any command:
+An **overlay** is a directory of your own config layers that boot2deb merges over the
+shipped ones. Use it to keep your own boards, recipes and settings in a separate
+repository, without changing the shipped tree. Pass it with the global `--overlay <dir>`
+flag:
 
 ```sh
 boot2deb --overlay ~/my-boards build my-tablet/forky
 ```
 
-Each `--overlay` must name an existing directory. An empty or mistyped path is a
-resolve-time error rather than a silent no-op. An empty one would resolve every asset
-against the current directory, and a typo would shadow nothing at all. Either way the
-build would quietly use a config tree you did not intend, which is exactly what an
-overlay exists to make explicit.
+The flag works with every command, and you can pass it more than once. All commands then
+see the merged tree, so `list-devices` also lists the devices in your overlay.
 
-An overlay has the **same directory layout** as the shipped root. That is any subset of
-`devices/`, `socs/`, `arches/`, `boot-methods/`, `loaders/`, `kernels/`, `features/`, `recipes/`,
-plus `fragments/`, `blobs/`, and per-layer `overlay/` trees. You ship only the files you
-add or change, and everything else resolves from the shipped tree underneath.
+Each `--overlay` must be an existing directory. A missing or empty path is an error.
 
-An overlay is just a second config search root, so everything the CLI does sees the
-merged tree. That covers `resolve` and `doctor`, the `verify-*` and `list-*` commands,
-and `build`.
+## The layout of an overlay
 
-## What an overlay can do
+An overlay has the same layout as the shipped tree. Include only the files you add or
+change. All of these are read from an overlay:
 
-- **Retune one value.** An overlay `devices/turing-rk1.toml` holding only
-  `image_size = "8G"` changes that one field — every other key merges from the shipped
-  file (see [merge semantics](#how-overlays-merge)).
-- **Add to a list.** Add a `supported_kernel`, an extra rootfs package, another
-  `[[apt_sources]]` — by restating the array with your addition (arrays are replaced
-  wholesale, not concatenated).
-- **Add a whole target.** Drop in a new `devices/my-tablet.toml`, `socs/…`, `kernels/…`,
-  `features/…`, or `recipes/…`. It lists and builds alongside the shipped ones, because
-  `list-devices`, `list-recipes`, and friends union the overlay's targets in.
+| Path | Contents |
+|---|---|
+| `arches/`, `socs/`, `boot-methods/`, `loaders/`, `devices/` | The hardware layers |
+| `distros/`, `base.toml` | The distribution layers and the base package set |
+| `kernels/`, `kmods/` | Kernel definitions and out-of-tree modules |
+| `features/`, `recipes/` | Features and recipes |
+| `fragments/`, `blobs/`, `debs/` | Kernel config fragments, keyrings and vendored packages |
+| `overlay/`, `overlay-pre/` and `overlay-nonfree/` inside a layer's directory | [Files copied into the image](#the-three-rootfs-trees) |
+
+With an overlay you can:
+
+- **Change one value.** A `devices/turing-rk1.toml` with only `image_size = "8G"` changes
+  that field. Every other field comes from the shipped file.
+- **Add to a list.** Repeat the whole list with your entry added, because a list replaces
+  the shipped one.
+- **Add a new board, kernel, feature or recipe.** Add its file, and it builds in the same
+  way as a shipped one.
 
 ## How overlays merge
 
-The search path is the shipped root first, then each `--overlay` in the order given.
-**Later wins**, and any overlay wins over the shipped root. When the same layer file
-(e.g. `devices/turing-rk1.toml`) exists in more than one root, the copies are
-**deep-merged**:
+boot2deb reads the shipped tree first, then each overlay in the order you pass them. A
+later one wins. When the same layer file is in more than one place, the copies are merged:
 
-- **Tables** merge key-by-key, recursing into nested tables — so setting one field
-  leaves its siblings intact.
-- **Scalars and arrays** are replaced **wholesale** — an overlay array *sets* the value,
-  it does not append. To add one entry to a shipped list, restate the list with your
-  entry included.
+- **Tables** merge key by key, at every level. Setting one field leaves the others as they
+  are.
+- **Single values and lists** are replaced. A list in an overlay is the whole new list.
 
-A layer file present only in an overlay simply adds a new target (nothing to merge).
-Fragments, blobs, and per-feature/-layer rootfs trees (`overlay/`, `overlay-pre/` and
-`overlay-nonfree/`) resolve along the same path. A same-named asset in an overlay shadows
-the shipped one, while rootfs trees present in both roots stack (shipped first, overlay
-last).
+Other files do not merge. A fragment or a keyring in an overlay replaces the shipped file
+of the same name. The files in rootfs trees are the exception. Both trees are copied, the
+shipped one first, so your file wins when both have the same path.
 
 ## The three rootfs trees
 
-A layer can contain up to three trees, which differ in *when* they are laid in and
-*whether* they are:
+A layer can have up to three trees of files for the image. They differ in when they are
+copied, and in whether they are:
 
-| Tree | Laid in | Contained in |
+| Tree | Copied | Layers |
 |---|---|---|
-| `overlay-pre/` | before any package installs, so a maintainer script sees the config while it runs | any layer |
-| `overlay/` | after every package, so it wins over whatever a package shipped | any layer |
-| `overlay-nonfree/` | with `overlay/`, and **only** when the build is not [libre](config-model.md#a-deblobbed-kernel-decides-the-whole-image) | a SoC or device layer |
+| `overlay-pre/` | Before any package is installed, so a package's install scripts can read the files | Any layer |
+| `overlay/` | After every package, so its files replace the packages' own | Any layer |
+| `overlay-nonfree/` | With `overlay/`, but not in a [libre](config-model.md#a-deblobbed-kernel-decides-the-whole-image) build | A SoC or device layer |
 
-`overlay-nonfree/` is where a hardware layer vendors nonfree firmware Debian does not
-package — on the RK3288 that is the two Broadcom blobs in `socs/rk3288/overlay-nonfree/`.
-It stacks directly after its own layer's `overlay/`, so a board's own file still wins
-over what it extends. It is a separate tree rather than a subtraction from `overlay/`,
-so that every blob a layer ships sits in one directory you can audit. A libre build
-skipping it therefore cannot miss one by spelling a path wrong.
+Put non-free firmware that Debian does not package in `overlay-nonfree/`. The RK3288 layer
+has two Broadcom files in its tree. This keeps a layer's non-free files in one directory,
+where they are easy to review.
 
-## File modes in a rootfs `overlay/` tree
+Each layer's `overlay-nonfree/` is copied straight after its own `overlay/`. A device's
+files are copied after its SoC's, so the device's files win.
 
-A per-layer `overlay/`, `overlay-pre/` or `overlay-nonfree/` tree is copied into the
-image. Its modes are normalized to **git's own file model** on the way in.
-Directories become `0755`, and a file becomes `0755` if its executable bit is set and
-`0644` otherwise. Symlinks are untouched.
+## File modes and links
 
-A symlink in a tree is a path on the target system, so the build never resolves one on
-the build host. The files the build generates itself (`/etc/fstab`, `/etc/hostname` and
-the rest) replace a file or symlink a layer placed at the same path, without following
-it. A symlink or a file where a generated file needs a directory fails the build. The
-error names both paths, and the generated file is never sent somewhere else.
+boot2deb sets the mode of every file it copies from these trees:
 
-That is the identity function on everything a git tree can express, since git records
-exactly `100644` and `100755`, and no directory mode at all. It discards the one thing a
-git tree cannot express: your umask at checkout time. Set the executable bit on a hook
-and it stays executable in the image. Everything else about the mode is not yours to
-choose here.
+| Item | Mode in the image |
+|---|---|
+| Directory | `0755` |
+| File with the executable bit set | `0755` |
+| Any other file | `0644` |
+| File under `/etc/netplan` | `0600`, because netplan warns about a file that others can read |
 
-One directory is narrowed further. Every file under `/etc/netplan` becomes `0600`,
-because netplan warns on every run about a configuration file anyone else can read.
+Git records only the executable bit, so other modes would depend on the umask of whoever
+checked the files out. Set the executable bit on a script to keep it executable.
 
-If a file needs any other mode outside those two, an overlay tree is the wrong place for
-it. A git checkout cannot preserve that mode to begin with. A `0440` sudoers drop-in and
-a `0700` home are the usual cases. Ship it from a first-boot hook, which runs as root on
-the board.
+For any other mode, such as `0440` for a sudoers file, set it from a first-boot hook. The
+hook runs as root on the board.
 
-## Locks in an overlay
+A symbolic link is copied as it is, and its target is a path on the board. The build never
+follows one on the build host.
 
-`update` writes a recipe's lock, and `build --save-manifest` writes its solved manifest,
-into the **root that contains the recipe**. `build --save-outputs` writes its outputs record
-there too. An overlay recipe's lock and manifest therefore go into that overlay, beside
-the recipe, not in the shipped tree. An out-of-tree recipe
-stays fully self-contained: recipe, lock, and manifest are all versioned together in
-your repo.
+The build writes some files itself, such as `/etc/fstab` and `/etc/hostname`. They replace
+any file or link of yours at the same path. The build fails if a directory it needs for
+one of them is a file or a link in your tree.
 
-## The keyring is a fixed trust anchor
+## Lock files in an overlay
 
-One asset an overlay cannot silently replace is the Debian archive keyring
-(`blobs/keyrings/debian-archive-keyring.gpg`). It is the trust root for the rootfs
-bootstrap, so an overlay that ships its own copy is **refused** with a fail-closed
-error. An overlay must not be able to swap the bootstrap's trust anchor. If you
-genuinely intend to use the overlay's keyring, opt in explicitly with
-`build --unsafe-overlay-keyring`. Every other asset follows the normal
-highest-precedence-wins rule, and only this trust anchor is pinned to the shipped root.
+boot2deb writes a recipe's lock beside the recipe. The lock of an overlay recipe is
+therefore in the overlay. The same is true of the package manifest from
+`build --save-manifest` and the outputs record from `build --save-outputs`. Commit them
+with the recipe.
 
-## Overlay or in-tree edit?
+## Archive keyrings
 
-Two paths, chosen by intent:
+An overlay cannot replace a distribution's archive keyring, such as
+`blobs/keyrings/debian-archive-keyring.gpg`. The build uses that keyring to verify every
+package it downloads, so a different one would change whom the build trusts. A build stops
+with an error if an overlay has its own copy.
 
-- **Overlay** — you are bringing up your own board, or tuning a build for yourself. Keep
-  it out-of-tree with `--overlay`. There is nothing to upstream and nothing to fork.
-- **In-tree edit** — you are contributing a board back to boot2deb. Edit the vendored
-  tree directly and open a pull request.
+To use the overlay's copy on purpose, pass `build --unsafe-overlay-keyring`.
 
-[Adding a board](../contributing/adding-a-board.md) walks through the layers to write,
-and applies to both paths. The only difference is whether the files go into your overlay
-or in the vendored tree.
+An overlay can add the keyring of a repository that its own feature uses. It goes in the
+overlay's `blobs/keyrings/`.
+
+## Overlay or shipped tree
+
+Use an overlay for your own board, or for settings that only you need. Edit the shipped
+tree to contribute a board to boot2deb. [Adding a board](../contributing/adding-a-board.md)
+describes the files to write, and they are the same for both.

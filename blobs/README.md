@@ -1,13 +1,19 @@
-# blobs
+# Vendored binary files
 
-Trust anchors the build verifies against: the apt signing keyrings under
-[`keyrings/`](keyrings/README.md), each with a fingerprint manifest that makes it
-reviewable.
+This directory contains the apt signing keyrings that a build uses to verify package
+archives. They are in [`keyrings/`](keyrings/README.md). Each keyring has a text list of
+the keys it is allowed to contain, so a reviewer can check it.
 
-The Rockchip bootloader blobs (BL31 and DDR TPL) are not here. Each SoC layer names
-its files and the repository they come from (`[rkbin]` and `[rkbin.upstream]`), the
-recipe lock pins a commit of that repository and each file's sha256, and the u-boot
-stage fetches exactly those files at that commit into `cache/rkbin/<commit>/`, refusing
-any whose hash differs. `boot2deb build --blobs-dir <dir>` reads them from a local
-directory instead, held to the same hashes, for an offline build. See
-`THIRD-PARTY-NOTICES.md` at the repository root for their source and license.
+The Rockchip bootloader files, BL31 and the DDR init code, are not stored here. A build
+downloads them:
+
+- The SoC layer gives each file's name (`[rkbin]`) and the repository it comes from
+  (`[rkbin.upstream]`).
+- The recipe's lock records a commit of that repository and the sha256 of each file.
+- The u-boot stage downloads those files into `cache/blobs/<commit>/`. It stops if a
+  file's hash is different.
+
+To build offline, pass `boot2deb build --blobs-dir <dir>` with your own copies of the
+files. They are checked against the same hashes.
+
+`THIRD-PARTY-NOTICES.md` in the repository root gives their source and license.

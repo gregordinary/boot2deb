@@ -1,259 +1,202 @@
 # ASUS Chromebit CS10
 
-The `asus-chromebit-cs10/forky` recipe builds a bootable Debian **forky** image for the
-ASUS Chromebit CS10 (`google,veyron-mickey`). It is an RK3288 Veyron, like the
-[C201](asus-c201.md) and the [C100P](asus-c100p.md), but in an HDMI stick rather than a
-laptop. `asus-chromebit-cs10/trixie` is the same board on the stable suite.
+The ASUS Chromebit CS10 is a computer in an HDMI stick, with a Rockchip **RK3288**. ChromeOS
+calls it `google,veyron-mickey`. It has the same processor and radio as the
+[C201](asus-c201.md) laptop, but no screen, keyboard or card slot.
+
+> [!NOTE]
+> Nobody has booted this image on a Chromebit yet. See [Status](#status) for the two
+> problems other people have reported with this board.
+
+## Recipes
+
+| Recipe | What it builds | Status |
+| --- | --- | --- |
+| `asus-chromebit-cs10/forky` | Whole-disk Debian forky image, with Debian's own kernel | expected |
+| `asus-chromebit-cs10/trixie` | The same, on Debian's stable suite | expected |
 
 ```sh
 boot2deb build asus-chromebit-cs10/forky
 ```
 
-That produces `build/asus-chromebit-cs10/forky/artifacts/asus-chromebit-cs10-forky.img.xz` — a
-whole-disk image containing two ChromeOS kernel slots and the ext4 rootfs, so one write lays
-down everything the firmware needs. The kernel is in the first slot. The second ships
-empty, and is what lets a later kernel upgrade roll itself back if the new kernel does not
-boot. See [Upgrading the kernel](../kernel-upgrades.md).
+The image is
+`build/asus-chromebit-cs10/forky/artifacts/asus-chromebit-cs10-forky.img.xz`. Nothing is
+compiled, so it's a quick build.
 
-## What is unusual about this board
+## What you need
 
-Its device tree tells you the whole story in one line. `rk3288-veyron-mickey.dts`
-includes `rk3288-veyron.dtsi` **directly** and never picks up
-`rk3288-veyron-chromebook.dtsi`. That is the file giving every other board in the family
-its SD slot, ChromeOS EC, keyboard, trackpad, eDP panel and max98090 codec. The
-Chromebit has none of those, and that single omission is what the board *is*:
+- **A USB stick**, because the Chromebit has no card slot.
+- **A USB keyboard.** A wired one works, and so does a 2.4 GHz one with its own receiver. A
+  Bluetooth keyboard doesn't, because the firmware has no Bluetooth.
+- **A USB hub with its own power supply.** The Chromebit has one USB 2.0 port, and you need
+  the stick and the keyboard at the same time.
+- **A paperclip**, to press the recovery button.
 
-| | Chromebit | the Veyron laptops |
-|---|---|---|
-| removable storage | **none** — no SD slot | microSD |
-| internal storage | 16 GB eMMC (`mmcblk0`) | 16 GB eMMC |
-| keyboard | **none** — USB only | EC keyboard on `spi0` |
-| USB ports | **one** | two, plus the card slot |
-| display | HDMI only | eDP panel + HDMI |
-| audio | HDMI only (`ROCKCHIP-HDMI`) | max98090 (`ROCKCHIP-MAX98090-HDMI`) |
-| battery / lid | none — mains only | both |
+> [!CAUTION]
+> Don't use a hub that takes its power from the Chromebit. ASUS warns against drawing more
+> than 500 mA from this port, and a keyboard with a USB stick can go over that.
 
-Everything *else* is the family's and is inherited unchanged: the Broadcom radio, the
-initramfs, the network stack, the boot method. So for all that it is the odd one out,
-this board costs one file. Its device file states a boot method, a board profile, a DTB
-and a handful of defaults, and ships no overlay at all.
+## Prepare the Chromebit
 
-## Board profiles
+Turn on developer mode first. The Chromebit has no power button and starts as soon as you
+connect power, so the steps are different from a laptop's.
 
-One: `mickey`, which `depthcharge-tools` supports as a first-class board. There is no
-libreboot port for the Chromebit, since the family's only libreboot profile is the
-C201's. **This board always runs stock ChromeOS firmware**, so the `crossystem` step
-below is not optional the way it is on a libreboot C201.
+> [!CAUTION]
+> Turning on developer mode erases everything stored on the Chromebit.
 
-## You will need a USB hub
+To turn it on:
 
-The Chromebit has **one USB 2.0 port**, and installing needs two things in it at once. A
-keyboard presses Ctrl+U, and the stick is what you are booting. So a hub is not a
-convenience here, it is a prerequisite.
+1. Connect HDMI, then the powered hub, then the keyboard. Leave the power unplugged.
+2. Hold the **recovery button** down with the paperclip. It's in a pinhole on the underside,
+   at the other end from the HDMI connector.
+3. Keep holding it, and plug the power in. Release it when the screen changes.
+4. Press **Ctrl+D** at the recovery screen. Nothing on the screen tells you to.
+5. Press the recovery button again to confirm, then **Ctrl+D** to reboot.
 
-It does work, and not by luck. The Chromebit is the **one board in the Veyron family
-whose firmware is built with USB HID**. It is the one board with no keyboard to read
-instead. That is `CONFIG_DRIVER_INPUT_USB=y` in depthcharge, and
-`CONFIG_LP_USB_HID=y` plus `CONFIG_LP_USB_HUB=y` in its libpayload. A keyboard behind a
-hub is precisely the topology this firmware was compiled for. (The inverse is also true
-and worth knowing: `CONFIG_LP_USB_HID` is **not** set on the C201 or the C100P, so on
-*those* boards a USB keyboard does nothing at the firmware screens.)
-
-Use a **self-powered** hub, with its own wall supply. ASUS's own documentation warns
-against hanging anything over 500 mA off this port directly. A keyboard plus a flash
-drive on a bus-powered hub is a real brown-out risk.
-
-## Flash and boot
-
-Press the image and write it to a USB stick. A stick-shaped computer has no
-Ethernet, so this is the board where the Wi-Fi seed keys earn their keep. The
-unit joins your network on its first boot:
-
-```sh
-boot2deb press asus-chromebit-cs10/forky stick.img \
-    --hostname cs10-01 --wifi-ssid "your network" --wifi-psk '...'
-sudo dd if=stick.img of=/dev/sdX bs=4M status=progress conv=fsync
-```
-
-`press` verifies the file it wrote — see [Producing images](../press.md).
-Confirm the device with `lsblk` first, because `dd` overwrites it whole.
-
-**Entering developer mode.** The Chromebit has no power button, since it boots the instant
-DC is applied. The usual "hold keys and tap power" does not exist here. The sequence is:
-
-1. Connect HDMI, then the powered hub, then a **wired USB keyboard** into the hub. Leave
-   the barrel jack unplugged.
-2. Press and hold the **recovery button** with a paperclip. It is a pinhole on the
-   underside, opposite the HDMI connector. Still holding it, **plug in the DC barrel
-   jack**, and release when the screen changes.
-3. The recovery screen appears. Press **Ctrl+D** on the USB keyboard. There is no
-   on-screen prompt for it.
-4. Confirm by **pressing the recovery button again** with the paperclip, then **Ctrl+D**
-   to reboot. On a device with no keyboard the firmware treats that button as Enter.
-5. It wipes and transitions to developer mode. Allow 10 to 15 minutes.
-
-**Enabling external boot.** From a ChromeOS shell (Ctrl+Alt+T, then `shell`), once:
+Allow 10 to 15 minutes for it to finish. Then open a ChromeOS shell (Ctrl+Alt+T, then
+`shell`) and allow it to boot your own image:
 
 ```sh
 sudo crossystem dev_boot_usb=1 dev_boot_signed_only=0
 ```
 
-Then reboot and press **Ctrl+U** at the "OS verification is OFF" screen. A 2.4 GHz
-keyboard with its own USB receiver works as well as a wired one. A Bluetooth keyboard
-does not, because the firmware has no Bluetooth stack.
+You only have to do this once.
 
-If a boot fails, the board tells you by rebooting. The signed command line sets a
-30-second panic timeout (`sysctl.kernel.panic=30`). A kernel panic, or an initramfs that
-gives up on root, returns to the firmware splash about 30 seconds later. A board that
-*never* reboots means the kernel never reached the initramfs at all. On a machine with
-no serial console that is the single most useful thing a failed boot can say. Before
-rebooting, an initramfs that gives up writes its dmesg and every stalled task's stack to
-`BOOT2DEB-PANIC.txt` on each ext4 partition it reaches.
+## Flash and boot
 
-Expect several seconds of blank HDMI on a healthy boot before the console appears. The
-standard image leaves the DRM stack out of the initramfs to keep the signed payload under
-its 16 MiB limit. The display therefore comes up only once the real root is mounted.
-
-## Installing to the eMMC
-
-Running from a USB 2.0 stick works but is slow, and it means the hub stays plugged in
-forever. The board has 16 GB of eMMC. Once the OS is on it, the Chromebit boots with
-no keyboard, no stick and no hub. Press Ctrl+D at the developer screen, or just wait
-out the 30-second timeout.
-
-The image is a whole-disk image, so installing it is one command. Boot the USB stick, join
-Wi-Fi, get the same `.img.xz` onto the running system (`scp` it from the build host, or
-keep a copy on the stick — first boot grows the rootfs, so there is room), and write it to
-the internal eMMC:
+Press the image with your Wi-Fi network in it, so that the Chromebit gets online on its
+first boot. Check which device your stick is, then write it:
 
 ```sh
-lsblk                       # the eMMC is mmcblk0 — it is the one with mmcblk0boot0 beside it
+boot2deb press asus-chromebit-cs10/forky stick.img --embed-image \
+    --hostname cs10-01 --wifi-ssid "your network" --wifi-psk '...'
+lsblk
+sudo dd if=stick.img of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+> [!CAUTION]
+> `dd` overwrites the whole device. Check the name in `lsblk` before you run it.
+
+`--embed-image` puts a copy of the image inside itself, so that you can install to the eMMC
+later. [Producing images](../press.md) covers the other options, such as adding your SSH
+key.
+
+Plug the stick into the hub, reboot, and press **Ctrl+U** at the "OS verification is OFF"
+screen. Expect several seconds of blank screen before anything appears. If the Chromebit
+restarts by itself, or stays blank, see the C201's
+[Boot problems](asus-c201.md#boot-problems).
+
+## First boot
+
+The first boot grows the root filesystem to fill the stick. Log in as `debian`. The password
+is in the build's [credentials file](../access.md#the-password), or in the one `press`
+wrote beside `stick.img`. You have to change it when you log in.
+
+If you didn't set up Wi-Fi when you pressed the image, do it now. The Chromebit has no
+Ethernet port:
+
+```sh
+sudo nmtui
+```
+
+## Install to the eMMC
+
+The Chromebit has 16 GB of eMMC. Once Debian is on it, the Chromebit boots without the
+stick, the hub or the keyboard. Boot from a stick that you pressed with `--embed-image`, then run:
+
+```sh
+sudo boot2deb-install-to /dev/mmcblk0
+sudo reboot
+```
+
+> [!CAUTION]
+> This replaces everything on the eMMC, including ChromeOS.
+
+`/dev/mmcblk0` is the eMMC. You can tell because `mmcblk0boot0` is beside it in `lsblk`. The
+command asks you to type the disk's name before it writes, and refuses the disk you're
+running from.
+
+After the reboot, press **Ctrl+D** to boot the eMMC, or wait 30 seconds and it boots by
+itself. The root filesystem grows again, this time to fill the eMMC.
+
+If your stick doesn't have the image inside it, copy the `.img.xz` to the Chromebit and
+write it by hand:
+
+```sh
 xzcat asus-chromebit-cs10-forky.img.xz | sudo dd of=/dev/mmcblk0 bs=4M status=progress conv=fsync
-sudo reboot                 # then Ctrl+D to boot the eMMC, or wait out the timeout
 ```
 
-First boot on the eMMC then does what it did on the stick: it grows the rootfs to fill the
-device. That is all it changes — identity is stamped at build time and nothing on the
-device rewrites it.
+If you do it that way, unplug the stick before you reboot. Both disks then have the same
+identifiers, so with the stick still in, the eMMC's kernel could use the stick's root
+filesystem.
 
-Both installs therefore have the same rootfs PARTUUID. That matters less here than it
-would elsewhere, because nothing on this boot path is automatic. Ctrl+D and Ctrl+U each
-name a medium explicitly, and the firmware verifies and loads *that* medium's own signed
-kernel. You get the kernel you asked for.
+You don't need a patched kernel for this, although other guides say so. The C201's page
+[explains why](asus-c201.md#patched-kernels-for-the-emmc).
 
-The one thing the keypress does not cover is the `root=` lookup that kernel then performs,
-which resolves the PARTUUID by scanning attached disks. With the stick still plugged in it
-can resolve to the other medium's rootfs. It is the same build either way, so it boots
-normally, but you could be writing to the disk you thought you had left behind. Pull the
-stick once the eMMC is written and the question does not arise.
+## Hardware support
 
-**Why this needs no kernel patch, contrary to the usual advice.** The Veyron eMMC ships
-with its primary GPT deliberately corrupted. ChromeOS marks it `IGNOREME` and uses the
-secondary, and a stock Linux kernel cannot read a partition table like that. Every guide
-therefore tells you an eMMC install needs a patched kernel.
+| | Chromebit | The Veyron laptops |
+| --- | --- | --- |
+| Removable storage | none | microSD |
+| Internal storage | 16 GB eMMC (`mmcblk0`) | 16 GB eMMC |
+| Keyboard | USB only | built in |
+| USB ports | 1 | 2 |
+| Display | HDMI only | built-in panel and HDMI |
+| Audio | HDMI only (`VEYRON-HDMI`) | max98090 codec (`VEYRON-I2S`) |
+| Battery and lid | none | both |
 
-That is true only if you *keep* the factory GPT. Writing a whole-disk image does not keep
-it. It lays down a fresh, valid GPT over the top, and a stock kernel reads that one like
-any other. (postmarketOS does exactly this on the C201's eMMC and boots from it.)
+- **Display.** HDMI goes up to 4K30. 4K60 isn't possible on the RK3288, as the C201's page
+  [explains](asus-c201.md#display). The Chromebit only has one display controller in use, so
+  it can't show the partial 4K picture described there.
+- **Audio.** Sound comes out of HDMI, and there's nothing to unmute. The first-boot audio
+  script for the laptops looks for their codec, doesn't find it, and stops.
+- **Bluetooth.** BlueZ is installed and the radio's firmware is in the image. Bluetooth
+  audio needs the `libspa-0.2-bluetooth` package, as on the
+  [C201](asus-c201.md#bluetooth).
 
-## Keyboard
+### Keyboard layout
 
-A board with no keyboard still declares a console keymap, and it is not a contradiction.
-The question `keymap` answers is "does a console layout configure anything here?", not
-"does the board have keys". The Chromebit drives an HDMI console that a USB keyboard is
-the only way to type at. A layout therefore means exactly what it means on a laptop, and
-just describes a keyboard you bring. The default is `us`.
-
-There are two ways to get another layout, and neither is a `build` flag. An image's
-keymap comes from the config its lock was resolved against:
-
-- **Change it on the running board**, offline, like any Debian system:
-
-  ```sh
-  sudo dpkg-reconfigure keyboard-configuration && sudo setupcon
-  ```
-
-- **Bake it into an image** by writing a recipe that sets `keymap`. `resolve` shows what
-  a choice resolves to before you commit it, and names the file to write:
-
-  ```sh
-  boot2deb resolve asus-chromebit-cs10/forky --keymap gb
-  ```
-
-  See [Adapting a shipped recipe](../tutorials/adapting-a-recipe.md) and
-  [Locale, timezone, and keyboard](../localization.md).
-
-This has no bearing on the firmware screens. Depthcharge reads Ctrl+U with its own USB
-HID driver and its own fixed layout, long before Linux exists.
-
-See [Locale, timezone, and keyboard](../localization.md).
-
-## Getting online
-
-There is no ethernet port, so Wi-Fi is the only way onto the network:
+The console uses the US layout. It applies to whatever keyboard you plug in. To change it on
+the Chromebit:
 
 ```sh
-sudo nmtui        # pick "Activate a connection", choose the network, enter the key
+sudo dpkg-reconfigure keyboard-configuration
+sudo setupcon
 ```
 
-The radio is the family's Broadcom BCM4354, and needs two blobs Debian does not ship.
-They are vendored on the SoC layer and are already in the image.
+To build an image with another layout, set `keymap` in
+[your own recipe](../tutorials/adapting-a-recipe.md). To see what a layout resolves to
+first, run:
 
-Bluetooth works the same way as on the laptops. The BCM4354's Bluetooth half is on
-`uart0`, the kernel loads the vendored patchram, and `bluez` is installed to use it.
+```sh
+boot2deb resolve asus-chromebit-cs10/forky --keymap gb
+```
 
-Bluetooth **audio** takes `libspa-0.2-bluetooth` on top. PipeWire's Bluetooth plugin is
-only a *Suggests* of `wireplumber` and `pipewire-pulse`. A desktop install therefore does
-not bring it in, and a headset pairs with no sink to play to.
-
-## Audio and display
-
-Both come out of the HDMI connector and nothing else does.
-
-**Audio is HDMI only.** The Chromebit's sound node wires straight to the HDMI codec with
-no `audio-codec` phandle, so the machine driver builds a different card entirely. ALSA
-shows `ROCKCHIP-HDMI`, not the `ROCKCHIP-MAX98090-HDMI` the laptops get. There is no
-max98090, no headset codec, and nothing to unmute. The family's `20-audio` first-boot
-hook probes for the codec's mixer controls, does not find them, and exits without
-touching anything. That is the correct outcome, not a failure.
-
-**Display is HDMI only, and simpler than on the laptops.** The Chromebit lights one
-display controller (`vopb`), and there is no eDP, no panel and no backlight. It is
-therefore free of the trap the C201 has, where two controllers advertise the same maximum
-and DRM picks between them at runtime.
-
-HDMI does **4K30** and cannot do 4K60. That is the silicon. The RK3288 caps TMDS at
-340 MHz, its PHY has no scrambling above that, and the VOP cannot emit YUV420. There is
-no reduced-rate path either. Nothing in the image configures any of this.
+This doesn't change the firmware's screens, which always use their own layout. See
+[Locale, timezone, and keyboard](../localization.md) for more.
 
 ## Status
 
-**Not yet booted on hardware.** The image builds, and every part it has is
-shared with a board that does boot. It has the same boot method, signed-payload flow,
-initramfs, radio and Debian kernel as the C201. That board is confirmed booting to a
-login prompt. What is untested is this board's own firmware, and its DTB.
+The images build, but nobody has booted one on a Chromebit yet. Both recipes are `expected`
+in the [support matrix](../reference/support-matrix.md). The kernel, boot method, initramfs
+and packages are the same as in the C201's image, which does boot. What's untested is the
+Chromebit's own firmware and its device tree.
 
-Two things to know before you try it, because they are the reported failure modes:
+Other people have reported two problems with this board, using other images:
 
-- **USB boot.** It has been reported to fail on the Chromebit. A 2015 review could not boot
-  a stick at all, and there is an unanswered forum thread where Ctrl+U flashes black on a
-  postmarketOS image. Both are most consistent with malformed boot media rather than a
-  firmware limit. That is a kernel partition not in ChromeOS format, or one whose GPT
-  attribute bits are unset. boot2deb's payload is built by `depthchargectl` against the
-  board's own profile, and its attribute bits are asserted at build time. Expect it to
-  work, but this is the board's open question.
-- **eMMC install.** No one has confirmed one on a Chromebit. The one public attempt fails
-  with "Primary GPT header is being ignored". That is the factory GPT being preserved,
-  which writing a whole-disk image does not do. The reasoning in *Installing to the
-  eMMC* above is sound, and the same flow works on the C201. It has not been run on
-  this board.
+- **Booting from USB.** A 2015 review couldn't boot a stick at all. In a forum thread,
+  Ctrl+U flashed black with a postmarketOS image. Both look more like a badly made stick
+  than a limit of the firmware. boot2deb checks the partition format and its boot flags
+  during the build, so expect it to work.
+- **Installing to the eMMC.** The one public attempt failed with "Primary GPT header is
+  being ignored". That happens when the original partition table is kept, and a boot2deb
+  image replaces it. The same steps work on the C201.
 
-Audio, Bluetooth and HDMI ship configured and are unverified here.
+If you have a Chromebit, please report how the image boots.
 
-## The family
+### The firmware
 
-The Chromebit is the awkward member of the family and it still costs exactly one file. It
-ships no overlay and needed no change to the engine. Everything that makes a Veyron boot
-lives on the SoC and boot-method layers. A board that is a stick rather than a laptop
-inherits all of it unchanged. The same holds for the [C100P](asus-c100p.md), and for the
-seven Veyron boards not yet written.
+The Chromebit always runs its original firmware, with the `mickey` board profile. There's no
+libreboot for it. It's the only Veyron board whose firmware reads USB keyboards, and it
+supports them through a hub. On the laptops, a USB keyboard does nothing at the firmware's
+screens.

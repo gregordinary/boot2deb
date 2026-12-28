@@ -1,21 +1,19 @@
-# Vendored Debian archive keyring
+# Debian archive keyring
 
-`debian-archive-keyring.gpg` verifies the `Release`/`InRelease` signatures of the
-Debian suites that the build roots and the image rootfs bootstrap from. It is
-vendored because the build host is frequently **not** Debian: an Ubuntu, Pop!_OS, or Fedora host has its own distro's apt keys, not Debian's,
-so relying on a host-installed keyring is not portable. Vendoring keeps
-the bootstrap reproducible, offline, and host-distro-independent.
+`debian-archive-keyring.gpg` verifies the signatures of the Debian archive. Debian images
+and their build roots use it, and so do the build roots of Raspbian recipes.
 
-- Provenance: extracted from `debian-archive-keyring_2025.1_all.deb`, fetched from
-  `http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/`
-  (`dpkg-deb -x`, path `usr/share/keyrings/debian-archive-keyring.gpg`).
-- sha256: `506b815cbb32d9b6066b4a2aa524071e071761e7e7f68c3ac74f3061ba852017`
-- Covers bullseye/bookworm/trixie primary keys; verifies the current `forky`
-  `InRelease` (signed by the trixie/bookworm automatic signing subkeys).
+| | |
+|---|---|
+| Package | `debian-archive-keyring_2025.1_all.deb` |
+| Downloaded from | `http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/` |
+| File in the package | `usr/share/keyrings/debian-archive-keyring.gpg` (extracted with `dpkg-deb -x`) |
+| sha256 of the keyring | `506b815cbb32d9b6066b4a2aa524071e071761e7e7f68c3ac74f3061ba852017` |
+| Keys | The bullseye, bookworm and trixie primary keys |
 
-The keys it is allowed to contain are vetted in `debian-archive-keyring.fingerprints`
-and enforced on every build; see `README.md` in this directory.
+It verifies the `InRelease` file of `forky`, which the bookworm and trixie automatic
+signing keys sign.
 
-Refreshing: when Debian rotates archive keys (a new release, rare), re-fetch the
-current `debian-archive-keyring`, replace this file, and re-vet the new key's
-fingerprint into the manifest — a deliberate re-validation event, like a kernel bump.
+`debian-archive-keyring.fingerprints` lists the keys the file is allowed to contain, and
+every build checks it. When Debian changes its keys, follow
+[Replacing a keyring](README.md#replacing-a-keyring).
