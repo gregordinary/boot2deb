@@ -9,7 +9,7 @@
 //! This module is the value layer the config-parity check compares with.
 //!
 //! Normalization follows Kconfig semantics: a symbol absent from a `.config` is
-//! disabled, so *absent* and `# CONFIG_X is not set` are the same value
+//! disabled, so *absent*, `# CONFIG_X is not set` and `CONFIG_X=n` are the same value
 //! ([`Value::NotSet`]). The auto-generated banner (`# Linux/arm64 <ver> …`) and
 //! section-header comments encode the kernel version+arch, not configuration, so
 //! they are ignored.
@@ -20,8 +20,8 @@ use std::fmt;
 /// The value of a Kconfig symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    /// Disabled: written `# CONFIG_X is not set`, or absent entirely — the same
-    /// thing in Kconfig, so the two forms compare equal.
+    /// Disabled: written `# CONFIG_X is not set` or `CONFIG_X=n`, or absent entirely —
+    /// the same thing in Kconfig, so the three forms compare equal.
     NotSet,
     /// Set to a value — `y`, `m`, a number, or a quoted string — stored verbatim as
     /// the text after the `=`, quotes included. Parity is a byte-for-byte comparison
@@ -54,8 +54,9 @@ impl KernelConfig {
     /// Parse the text of a `.config` or a config fragment.
     ///
     /// Lines are matched in Kconfig's own two forms: `CONFIG_X=<value>` and
-    /// `# CONFIG_X is not set`. Everything else — the banner, section comments,
-    /// blank lines — is ignored. A later assignment of the same symbol wins,
+    /// `# CONFIG_X is not set`. A value of `n` is [`Value::NotSet`], as Kconfig reads it:
+    /// a fragment can write it, and the generated `.config` never does. Everything
+    /// else — the banner, section comments, blank lines — is ignored. A later assignment of the same symbol wins,
     /// mirroring `.config` last-wins semantics.
     pub fn parse(text: &str) -> Self {
         let mut entries = BTreeMap::new();
@@ -85,7 +86,11 @@ impl KernelConfig {
                 let sym = sym.trim();
                 if let Some(stripped) = sym.strip_prefix("CONFIG_") {
                     if !stripped.is_empty() && !stripped.contains(char::is_whitespace) {
-                        entries.insert(sym.to_string(), Value::Set(val.trim().to_string()));
+                        let value = match val.trim() {
+                            "n" => Value::NotSet,
+                            set => Value::Set(set.to_string()),
+                        };
+                        entries.insert(sym.to_string(), value);
                     }
                 }
             }
@@ -276,6 +281,19 @@ mod tests {
         let a = KernelConfig::parse("CONFIG_ARM64=y\n# CONFIG_FOO is not set\n");
         let b = KernelConfig::parse("CONFIG_ARM64=y\n");
         assert!(diff(&a, &b).is_empty());
+    }
+
+    /// A fragment turns a symbol off with `=n` as well, and the generated `.config` then
+    /// says `# ... is not set`. A quoted `"n"` is a string.
+    #[test]
+    fn an_n_value_is_not_set() {
+        let fragment = KernelConfig::parse("CONFIG_FOO=n\nCONFIG_NAME=\"n\"\n");
+        assert_eq!(fragment.get("CONFIG_FOO"), Value::NotSet);
+        assert_eq!(fragment.get("CONFIG_NAME"), Value::Set("\"n\"".into()));
+        // Recorded, so the clean-merge gate checks it and a later fragment overrides it.
+        assert_eq!(fragment.len(), 2);
+        let generated = KernelConfig::parse("# CONFIG_FOO is not set\nCONFIG_NAME=\"n\"\n");
+        assert!(diff(&fragment, &generated).is_empty());
     }
 
     #[test]

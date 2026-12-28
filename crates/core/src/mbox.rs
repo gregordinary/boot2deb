@@ -8,7 +8,8 @@
 //! A `git format-patch` or patchwork mbox is already canonical, so it is passed
 //! through untouched, and only a missing `From ` mbox separator is prepended.
 //! The freeform shapes are synthesized into the same form, a synthesized commit
-//! message wrapping a bare diff.
+//! message wrapping a bare diff. The diff itself is copied byte for byte in every shape.
+//! A carriage return in it is part of the file it patches.
 
 use crate::error::ConfigError;
 use std::collections::BTreeMap;
@@ -153,9 +154,10 @@ fn is_git_show_header(line: &str) -> bool {
 /// `Subject:` header — the reliable mark of an email/mbox even without a `From `
 /// separator line.
 fn has_subject_header(text: &str) -> bool {
-    text.lines()
-        .take_while(|l| !l.trim().is_empty())
-        .any(|l| l.len() >= 8 && l[..8].eq_ignore_ascii_case("Subject:"))
+    text.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
+        l.get(..8)
+            .is_some_and(|name| name.eq_ignore_ascii_case("Subject:"))
+    })
 }
 
 /// Pass a canonical mbox through, prepending a synthetic `From ` separator if the
@@ -171,7 +173,7 @@ fn normalize_mbox(text: &str, meta: &ImportMeta) -> Result<Normalized, ConfigErr
     let headers = parse_email_headers(rest);
     let subject = headers
         .get("subject")
-        .map(|s| clean_subject(s))
+        .map(|s| clean_subject(&decode_encoded_words(s)))
         .ok_or(ConfigError::PatchMissingSubject)?;
     ensure_has_diff(rest)?;
 
@@ -213,23 +215,12 @@ fn normalize_git_show(text: &str, meta: &ImportMeta) -> Result<Normalized, Confi
     }
 
     // The indented message runs until the diff starts; dedent by up to 4 spaces.
-    let mut message_lines = Vec::new();
-    let mut diff = String::new();
-    let mut rest = String::new();
-    for line in lines.by_ref() {
-        if is_diff_start(line) {
-            diff.push_str(line);
-            diff.push('\n');
-            rest = lines.collect::<Vec<_>>().join("\n");
-            break;
-        }
-        message_lines.push(dedent(line, 4));
-    }
-    if !rest.is_empty() {
-        diff.push_str(&rest);
-        diff.push('\n');
-    }
-    if diff.trim().is_empty() {
+    let message_lines: Vec<String> = lines
+        .take_while(|line| !is_diff_start(line))
+        .map(|line| dedent(line, 4))
+        .collect();
+    let diff = diff_from(text);
+    if diff.is_empty() {
         return Err(ConfigError::PatchNoDiff);
     }
 
@@ -255,7 +246,7 @@ fn normalize_git_show(text: &str, meta: &ImportMeta) -> Result<Normalized, Confi
             &subject,
             &body,
             meta.origin.as_deref(),
-            &diff,
+            diff,
         ),
         subject,
         kind: PatchKind::GitShow,
@@ -266,16 +257,14 @@ fn normalize_git_show(text: &str, meta: &ImportMeta) -> Result<Normalized, Confi
 /// comes from `meta.subject`, else is derived from the first changed file.
 fn normalize_bare_diff(text: &str, meta: &ImportMeta) -> Result<Normalized, ConfigError> {
     // The diff is the whole payload from its first marker onward.
-    let start = text
-        .lines()
-        .position(is_diff_start)
-        .ok_or(ConfigError::PatchNoDiff)?;
-    let diff = text.lines().skip(start).collect::<Vec<_>>().join("\n");
-    let diff = ensure_trailing_newline(diff);
+    let diff = diff_from(text);
+    if diff.is_empty() {
+        return Err(ConfigError::PatchNoDiff);
+    }
 
     let subject = match &meta.subject {
         Some(s) => s.trim().to_string(),
-        None => derive_subject(&diff).ok_or(ConfigError::PatchMissingSubject)?,
+        None => derive_subject(diff).ok_or(ConfigError::PatchMissingSubject)?,
     };
     let author = meta
         .author
@@ -290,7 +279,7 @@ fn normalize_bare_diff(text: &str, meta: &ImportMeta) -> Result<Normalized, Conf
             &subject,
             "",
             meta.origin.as_deref(),
-            &diff,
+            diff,
         ),
         subject,
         kind: PatchKind::BareDiff,
@@ -386,8 +375,119 @@ fn header_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.strip_prefix(name).map(str::trim)
 }
 
-/// True when a line begins a unified diff (`diff --git`, `diff -`, `--- `, or an
-/// `Index:`/`===` git-style file separator).
+/// `text` from its first line that starts a diff onward, byte for byte. Empty when no
+/// line does.
+fn diff_from(text: &str) -> &str {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        if is_diff_start(line) {
+            return &text[start..];
+        }
+        start += line.len();
+    }
+    ""
+}
+
+/// Decode the RFC 2047 encoded words (`=?UTF-8?q?J=C3=B6rg?=`) in a header value, the
+/// form a mail program gives a header that is not plain ASCII.
+///
+/// Reads the Q and B encodings of UTF-8, US-ASCII and ISO-8859-1. Whitespace between two
+/// encoded words separates them and is not part of the text, so a word split over two
+/// lines joins up again. Their bytes are decoded together, since some mail programs
+/// split a character between them. A word that is not readable stays as written.
+fn decode_encoded_words(value: &str) -> String {
+    let mut out = String::new();
+    // The adjacent words not yet decoded: their charset, bytes, and authored text.
+    let mut run: Option<(String, Vec<u8>, String)> = None;
+    let flush = |run: &mut Option<(String, Vec<u8>, String)>, out: &mut String| {
+        if let Some((charset, bytes, raw)) = run.take() {
+            out.push_str(&charset_text(&charset, bytes).unwrap_or(raw));
+        }
+    };
+    let mut rest = value;
+    while let Some(start) = rest.find("=?") {
+        let (before, word) = rest.split_at(start);
+        let Some((charset, bytes, len)) = encoded_word(word) else {
+            flush(&mut run, &mut out);
+            out.push_str(before);
+            out.push_str("=?");
+            rest = &word[2..];
+            continue;
+        };
+        let raw = &word[..len];
+        match &mut run {
+            Some((c, b, r)) if before.trim().is_empty() && c.eq_ignore_ascii_case(charset) => {
+                b.extend(bytes);
+                r.push_str(before);
+                r.push_str(raw);
+            }
+            _ => {
+                let adjacent = run.is_some() && before.trim().is_empty();
+                flush(&mut run, &mut out);
+                if !adjacent {
+                    out.push_str(before);
+                }
+                run = Some((charset.to_string(), bytes, raw.to_string()));
+            }
+        }
+        rest = &word[len..];
+    }
+    flush(&mut run, &mut out);
+    out.push_str(rest);
+    out
+}
+
+/// The encoded word `text` starts with: its charset, its decoded bytes, and its length in
+/// `text`. `None` when `text` does not start with a well-formed one.
+fn encoded_word(text: &str) -> Option<(&str, Vec<u8>, usize)> {
+    let inner = text.strip_prefix("=?")?;
+    let (charset, inner) = inner.split_once('?')?;
+    let (encoding, inner) = inner.split_once('?')?;
+    let (payload, after) = inner.split_once("?=")?;
+    if payload.contains(char::is_whitespace) {
+        return None;
+    }
+    let bytes = match encoding {
+        "Q" | "q" => q_decode(payload)?,
+        "B" | "b" => crate::base64::decode(payload)?,
+        _ => return None,
+    };
+    // A language tag can follow the charset (`utf-8*en`, RFC 2231).
+    let charset = charset.split('*').next().unwrap_or(charset);
+    Some((charset, bytes, text.len() - after.len()))
+}
+
+/// Decode RFC 2047's Q encoding: `_` is a space, `=XX` a byte in hex, and every other
+/// character itself.
+fn q_decode(payload: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut bytes = payload.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'_' => b' ',
+            b'=' => {
+                let hex = |b: u8| char::from(b).to_digit(16);
+                let (high, low) = (hex(bytes.next()?)?, hex(bytes.next()?)?);
+                (high * 16 + low) as u8
+            }
+            _ => b,
+        });
+    }
+    Some(out)
+}
+
+/// `bytes` as text in `charset`, or `None` for a charset this does not read or bytes that
+/// are not text in it.
+fn charset_text(charset: &str, bytes: Vec<u8>) -> Option<String> {
+    match charset.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "us-ascii" => String::from_utf8(bytes).ok(),
+        "iso-8859-1" => Some(bytes.into_iter().map(char::from).collect()),
+        _ => None,
+    }
+}
+
+/// True when a line begins a unified diff: `diff --git`, `diff -` (a plain `diff -u`
+/// header), `--- `, or an `Index: ` file separator.
 fn is_diff_start(line: &str) -> bool {
     line.starts_with("diff --git ")
         || line.starts_with("diff -")
@@ -458,16 +558,9 @@ fn splice_origin_trailer(mbox: &str, origin: &str) -> String {
     if let Some(pos) = mbox.find("\n---\n") {
         let (head, tail) = mbox.split_at(pos + 1);
         format!("{head}{trailer}{tail}")
-    } else if let Some(pos) = mbox.lines().position(is_diff_start) {
-        let mut out = String::new();
-        for (i, line) in mbox.lines().enumerate() {
-            if i == pos {
-                out.push_str(&trailer);
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
+    } else if ensure_has_diff(mbox).is_ok() {
+        let (head, diff) = mbox.split_at(mbox.len() - diff_from(mbox).len());
+        format!("{head}{trailer}{diff}")
     } else {
         format!("{}{trailer}", ensure_trailing_newline(mbox.to_string()))
     }
@@ -613,6 +706,75 @@ mod tests {
         let (head, tail) = n.mbox.split_once("\n---\n").unwrap();
         assert!(head.contains("Origin: https://patchwork.kernel.org/patch/42"));
         assert!(tail.contains("diff --git"));
+    }
+
+    /// A diff of a file with CRLF line endings, whose context and changed lines each end
+    /// in a carriage return.
+    const CRLF_DIFF: &str = "diff --git a/dos.txt b/dos.txt\n\
+                             --- a/dos.txt\n\
+                             +++ b/dos.txt\n\
+                             @@ -1,2 +1,2 @@\n\
+                             \x20ctx\r\n\
+                             -old\r\n\
+                             +new\r\n";
+
+    /// A carriage return belongs to the patched file, and `git am` needs it to match.
+    #[test]
+    fn carriage_returns_in_the_diff_are_kept_in_every_shape() {
+        let origin = ImportMeta {
+            origin: Some("https://example.org/1".into()),
+            ..Default::default()
+        };
+        let show = format!("commit c9acdc466e9a\nAuthor: A <a@a>\n\n    subj\n\n{CRLF_DIFF}");
+        let mail = format!("From: A <a@a>\nSubject: [PATCH] x\n\nbody\n---\n{CRLF_DIFF}");
+        // No `---` cut, so the trailer goes in front of the diff.
+        let uncut = format!("From: A <a@a>\nSubject: [PATCH] x\n\nbody\n{CRLF_DIFF}");
+        for input in [CRLF_DIFF, &show, &mail, &uncut] {
+            for meta in [&ImportMeta::default(), &origin] {
+                let n = normalize(input, meta).unwrap();
+                assert!(n.mbox.ends_with(CRLF_DIFF), "{:?}", n.mbox);
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_text_is_classified_without_a_panic() {
+        // Byte 8 falls inside the second byte of the `ö`.
+        let input = format!("From: J\u{f6}rg M <a@b.c>\n\n{DIFF}");
+        assert_eq!(classify(&input), PatchKind::BareDiff);
+        assert_eq!(
+            normalize(&input, &ImportMeta::default()).unwrap().subject,
+            "update foo.c"
+        );
+        let mail = format!("From: J\u{f6}rg M <a@b.c>\nSubject: [PATCH] x\n\n{DIFF}");
+        assert_eq!(classify(&mail), PatchKind::Mbox);
+    }
+
+    #[test]
+    fn an_encoded_subject_gives_a_readable_title() {
+        for (subject, title) in [
+            ("[PATCH] =?UTF-8?q?drm:=20J=C3=B6rg?=", "drm: J\u{f6}rg"),
+            ("=?utf-8?B?W1BBVENIXSBkcm06IErDtnJn?=", "drm: J\u{f6}rg"),
+            // Folded over two lines, with one character split between the words.
+            (
+                "=?UTF-8?q?[PATCH]=20a_J=C3?=\n =?UTF-8?q?=B6rg?= fix",
+                "a J\u{f6}rg fix",
+            ),
+            ("[PATCH] =?ISO-8859-1?Q?J=F6rg?= x", "J\u{f6}rg x"),
+            // Two charsets side by side: the space between them is no part of the text.
+            ("=?ISO-8859-1?Q?J=F6?= =?UTF-8?q?rg?=", "J\u{f6}rg"),
+            // Unreadable words stay as written, and `=?` alone is plain text.
+            ("[PATCH] =?KOI8-R?B?8g==?= x", "=?KOI8-R?B?8g==?= x"),
+            ("[PATCH] =?UTF-8?q?=ZZ?= x", "=?UTF-8?q?=ZZ?= x"),
+            ("[PATCH] a =? b", "a =? b"),
+        ] {
+            let input = format!("From: A <a@a>\nSubject: {subject}\n\nmsg\n---\n{DIFF}");
+            let n = normalize(&input, &ImportMeta::default()).unwrap();
+            assert_eq!(n.subject, title, "{subject}");
+            // The header itself is passed through as it came.
+            assert!(n.mbox.contains(&format!("Subject: {subject}\n")));
+        }
+        assert_eq!(slugify("drm: J\u{f6}rg fix"), "drm-j-rg-fix");
     }
 
     #[test]
