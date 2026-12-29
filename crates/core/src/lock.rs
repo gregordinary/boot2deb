@@ -2329,7 +2329,7 @@ mod tests {
                 _ => {}
             }
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+        let root = crate::testsupport::repo_dir().join("recipes");
         let mut checked = 0;
         for device in std::fs::read_dir(root).unwrap() {
             let device = device.unwrap().path();

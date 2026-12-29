@@ -211,8 +211,11 @@ is_blank() {
             found="$(sample "$disk" bs=512 skip=$((size / 512 - 2048)) count=2048)"
         fi
         case "$found" in
+            zeros|ones) ;;
             unreadable) why="it does not read back at $at MiB"; return 1 ;;
             data) why="it has data at $at MiB, with no signature that says what it is"; return 1 ;;
+            # No verdict at all: a tool that sample runs is missing or has failed.
+            *) why="what it has at $at MiB could not be established"; return 1 ;;
         esac
         if [ "$found" != "${first:=$found}" ]; then
             why="it is $first at its start and $found at $at MiB"

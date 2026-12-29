@@ -156,7 +156,11 @@ for case in mk_extlinux:DTB_NAME mk_extlinux:KERNEL_CMDLINE esp_dtb:DTB_PATH \
     for drop in all "${case#*:}"; do
         for when in postinst postrm; do
             run "${case%:*}" DROP="$drop" DPKG_MAINTSCRIPT_NAME=$when
-            check "$when: ${case%:*} without board.conf's $drop is an error" failed
+            if [ "$when:$drop" = postrm:all ]; then
+                check "$when: ${case%:*} without a board.conf does not block dpkg" ok
+            else
+                check "$when: ${case%:*} without board.conf's $drop is an error" failed
+            fi
             check "  ...and changes nothing" untouched
         done
     done

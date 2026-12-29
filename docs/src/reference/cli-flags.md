@@ -516,7 +516,7 @@ Remove a recipe's build scratch (clones, build layers, rootfs cache) under its w
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | no | Recipe whose build scratch to remove (e.g. turing-rk1/forky). Optional when every selector given is root-scoped (`--artifacts`, `--sources`, `--kconfig`, `--all-caches`), since those name a shared store rather than one recipe's work dir |
+| `recipe` | no | Recipe whose build scratch to remove (e.g. turing-rk1/forky). Optional when every selector given is root-scoped (`--artifacts`, `--sources`, `--kconfig`, `--sandbox`, `--packages`, `--all-caches`), since those name a shared store rather than one recipe's work dir |
 
 | flag | value | what it does |
 | --- | --- | --- |

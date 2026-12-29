@@ -272,7 +272,8 @@ mod tests {
         std::fs::write(
             &cred,
             boot2deb_core::credential::FirstBootCredential::new("p.img", "debian", "Kp7", true)
-                .to_toml(),
+                .to_toml()
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(

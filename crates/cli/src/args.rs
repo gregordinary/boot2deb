@@ -7,10 +7,12 @@ use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{
     Bl31Provider, BootMethod, Keymap, Layout, Loader, Overrides, ResolvedBuild, SudoPolicy,
 };
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::size::ImageSize;
 use boot2deb_core::BuildPoint;
 use boot2deb_engine::image::ImageCompression;
+use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use std::path::PathBuf;
@@ -391,9 +393,9 @@ pub(crate) enum Command {
     /// forces a clean rebuild. Waits for any command that is using the work dir.
     Clean {
         /// Recipe whose build scratch to remove (e.g. turing-rk1/forky). Optional
-        /// when every selector given is root-scoped (`--artifacts`,
-        /// `--sources`, `--kconfig`, `--all-caches`), since those name a shared
-        /// store rather than one recipe's work dir.
+        /// when every selector given is root-scoped (`--artifacts`, `--sources`,
+        /// `--kconfig`, `--sandbox`, `--packages`, `--all-caches`), since those name a
+        /// shared store rather than one recipe's work dir.
         recipe: Option<String>,
         #[command(flatten)]
         args: CleanArgs,
@@ -634,12 +636,12 @@ impl SourceArgs {
             (
                 "--kernel-src",
                 self.kernel.kernel_src.is_some(),
-                build.compiles_kernel(),
+                build.compiles(&PinKind::Kernel),
             ),
             (
                 "--uboot-src",
                 self.uboot_src.is_some(),
-                build.rkbin_boot().is_some(),
+                build.compiles(&PinKind::Uboot),
             ),
             (
                 "--userspace-src",
@@ -649,7 +651,7 @@ impl SourceArgs {
             (
                 "--ffmpeg-base-src",
                 self.ffmpeg_base_src.is_some(),
-                build.image.as_ref().is_some_and(|i| i.ffmpeg.is_some()),
+                build.compiles(&PinKind::FfmpegBase),
             ),
         ]
     }
@@ -910,7 +912,8 @@ pub(crate) struct WhyRebuildArgs {
 /// A stage that `build --stage` also has takes the same name here, because it is the
 /// same work. A `--stage kernel` that failed is diagnosed with `shell --stage
 /// kernel`. `packaging` is here and not there: it is a root rather than a build node,
-/// shared by every stage that archives a `.deb`. The build stages with no root of their
+/// shared by every stage that archives a `.deb`. `tfa` is here and not there either: the
+/// u-boot stage builds Trusted Firmware-A, in a tree of its own. The build stages with no root of their
 /// own (`dtb` compiles in the kernel's, `rootfs` and `image` assemble trees) have no
 /// entry.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1398,7 +1401,8 @@ pub(crate) struct ConfigArgs {
     /// Optional. Omit it and the locked kernel is auto-fetched at its pinned ref,
     /// with the kernel patch series applied for you. The gate then works on a fresh
     /// clone.
-    #[arg(long)]
+    // Absolute from here on: kbuild runs in it, inside a root that shows it at that path.
+    #[arg(long, value_parser = PathBufValueParser::new().map(crate::fsutil::absolutize))]
     pub(crate) kernel_path: Option<PathBuf>,
     /// Reference `.config` to check byte-identical `CONFIG_*` parity against. Omit
     /// for a clean-merge check only.
@@ -1643,6 +1647,20 @@ fn parse_jobs(s: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_config_takes_a_relative_kernel_path() {
+        let path = |given: &str| {
+            let line = ["boot2deb", "verify-config", "r", "--kernel-path", given];
+            match Cli::try_parse_from(line).unwrap().command {
+                Command::VerifyConfig { args, .. } => args.kernel_path.unwrap(),
+                _ => panic!("another command"),
+            }
+        };
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(path("../linux"), here.parent().unwrap().join("linux"));
+        assert_eq!(path("/src/a/../linux"), PathBuf::from("/src/linux"));
+    }
 
     #[test]
     fn parse_jobs_rejects_zero() {

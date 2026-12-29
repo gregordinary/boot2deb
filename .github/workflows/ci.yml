@@ -84,7 +84,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ env.RUSTC_KEY }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ env.RUSTC_KEY }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
       # The lints and the docs run ahead of the tests, and the tests run whether or not they
       # passed, so one run reports both.
       #
@@ -180,7 +180,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: msrv-${{ runner.os }}-${{ env.MSRV }}-${{ hashFiles('Cargo.lock') }}
+          key: msrv-${{ runner.os }}-${{ env.MSRV }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
       - name: Build at the declared MSRV
         run: cargo "+$MSRV" check --locked --workspace --all-targets
 

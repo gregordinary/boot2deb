@@ -670,7 +670,7 @@ mod tests {
     /// something, so none of them starts out with the revocation warning.
     #[test]
     fn no_shipped_keyring_vouches_for_a_certificate_that_grants_nothing() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../blobs/keyrings");
+        let dir = boot2deb_core::testsupport::repo_dir().join("blobs/keyrings");
         let mut read = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -745,11 +745,7 @@ mod tests {
     /// artifact instead of a comment.
     #[test]
     fn shipped_keyrings_match_their_manifests() {
-        let keyrings = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("blobs/keyrings");
+        let keyrings = boot2deb_core::testsupport::repo_dir().join("blobs/keyrings");
         let mut checked = 0usize;
         for entry in std::fs::read_dir(&keyrings).expect("blobs/keyrings is shipped") {
             let path = entry.unwrap().path();

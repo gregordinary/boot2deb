@@ -434,7 +434,7 @@ mod tests {
     /// re-running the script.
     #[test]
     fn the_compiled_stamp_agrees_with_the_run_time_read() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = crate::testsupport::repo_root_path();
         if commit().is_none() || !is_source_checkout(&root) {
             // Compiled outside a checkout: there is no stamp to compare.
             return;

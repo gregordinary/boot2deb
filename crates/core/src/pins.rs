@@ -8,7 +8,8 @@
 //! manifest records the same rows.
 //!
 //! [`PinKind::label`] is the one spelling of an axis. Every command that prints one, and
-//! every document that records one, uses it, so a line of one can be found in another.
+//! every document that records one, uses it, so a line of one can be found in another. An
+//! SBOM is read by other programs, and has the [`component`](PinKind::component) names.
 //!
 //! Pure.
 
@@ -105,6 +106,29 @@ impl PinKind {
             "ffmpeg-base" => PinKind::FfmpegBase,
             "ffmpeg-rockchip" => PinKind::FfmpegRockchip,
             name => PinKind::Userspace(name.into()),
+        }
+    }
+
+    /// What the source is called outside this builder, which is its component name in an
+    /// SBOM and the name in its purl.
+    ///
+    /// A scanner knows the kernel as `linux`. The builder's own word for the axis would
+    /// match nothing there.
+    pub fn component(&self) -> String {
+        match self {
+            PinKind::Kernel => "linux".into(),
+            PinKind::Tfa => "trusted-firmware-a".into(),
+            PinKind::FfmpegBase => "ffmpeg".into(),
+            PinKind::Kmod(name) | PinKind::App(name) => name.clone(),
+            PinKind::AppPackaging(name) => format!("{name}-packaging"),
+            PinKind::AppSdk(_) => "dotnet-sdk".into(),
+            PinKind::AppNuget(name) => format!("{name}-nuget"),
+            PinKind::Patches
+            | PinKind::Uboot
+            | PinKind::Rkbin
+            | PinKind::GpuFirmware
+            | PinKind::Userspace(_)
+            | PinKind::FfmpegRockchip => self.label(),
         }
     }
 
@@ -521,6 +545,31 @@ mod tests {
         for kind in kinds {
             assert_eq!(PinKind::parse(&kind.label()), kind);
         }
+    }
+
+    /// An SBOM's names are the upstream projects', and hold no axis of this builder's.
+    #[test]
+    fn a_component_has_its_upstream_name() {
+        let names: Vec<String> = every_kind().iter().map(PinKind::component).collect();
+        assert_eq!(
+            names,
+            [
+                "linux",
+                "patches",
+                "u-boot",
+                "trusted-firmware-a",
+                "rkbin",
+                "gpu-firmware",
+                "x-1",
+                "ffmpeg",
+                "ffmpeg-rockchip",
+                "x-1",
+                "x-1",
+                "x-1-packaging",
+                "dotnet-sdk",
+                "x-1-nuget",
+            ]
+        );
     }
 
     /// The label pads like any other string, which a table column relies on.

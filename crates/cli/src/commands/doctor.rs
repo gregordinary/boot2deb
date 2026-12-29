@@ -287,12 +287,13 @@ fn report(
         return Ok(blocking);
     }
     println!();
+    let width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
     for c in checks {
         match &c.status {
-            CheckStatus::Present(detail) => println!("  ok      {:<28} {}", c.name, detail),
+            CheckStatus::Present(detail) => println!("  ok      {:<width$} {}", c.name, detail),
             CheckStatus::Missing(remedy) => {
                 let tag = if c.required { "MISSING " } else { "absent  " };
-                println!("  {tag}{:<28} {} — {}", c.name, c.purpose, remedy);
+                println!("  {tag}{:<width$} {} — {}", c.name, c.purpose, remedy);
             }
         }
     }

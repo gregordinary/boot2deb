@@ -121,9 +121,16 @@ impl BuildRecord {
     }
 
     /// The record as the TOML document `build` writes.
-    pub fn to_toml(&self) -> String {
-        let body = toml::to_string(self).expect("a build record always serializes");
-        format!("# Written by `boot2deb build`: how the newest build of this point ended.\n{body}")
+    ///
+    /// # Errors
+    ///
+    /// As [`render_toml`](crate::error::render_toml).
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        crate::error::render_toml(
+            "build record",
+            self,
+            "# Written by `boot2deb build`: how the newest build of this point ended.\n",
+        )
     }
 
     /// Parse a record. `origin` is the file to report in an error.
@@ -172,14 +179,14 @@ mod tests {
     #[test]
     fn the_document_round_trips_and_omits_what_a_running_build_lacks() {
         let running = record("all");
-        let text = running.to_toml();
+        let text = running.to_toml().unwrap();
         assert!(text.contains("outcome = \"running\""), "{text}");
         assert!(!text.contains("finished"), "{text}");
         assert_eq!(BuildRecord::from_toml_str(&text, "t").unwrap(), running);
 
         let failed = running.ended("2026-10-08T12:05:00Z".into(), Some("boom".into()));
         assert_eq!(
-            BuildRecord::from_toml_str(&failed.to_toml(), "t").unwrap(),
+            BuildRecord::from_toml_str(&failed.to_toml().unwrap(), "t").unwrap(),
             failed
         );
         assert!(BuildRecord::from_toml_str("outcome = \"maybe\"\n", "t").is_err());

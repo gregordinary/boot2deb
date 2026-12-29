@@ -1208,13 +1208,7 @@ mod tests {
             "ids.tmpl",
             "{{image.rootfs_partuuid}} {{image.seed_partuuid}} {{image.disk_guid}}",
         );
-        let root = boot2deb_core::ConfigRoot::new(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        );
+        let root = boot2deb_core::testsupport::repo_root();
         let pi = boot2deb_core::resolve_recipe(
             &root,
             "raspberrypi-zero-w/forky",

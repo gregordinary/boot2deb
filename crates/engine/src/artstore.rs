@@ -78,6 +78,25 @@ struct StoreManifest {
     artifacts: Vec<StoredArtifact>,
 }
 
+impl StoreManifest {
+    /// Whether every file in the entry directory `dir` has its recorded size.
+    fn has_every_size(&self, dir: &Path) -> bool {
+        self.artifacts.iter().all(|a| {
+            std::fs::metadata(dir.join(&a.file))
+                .is_ok_and(|meta| meta.is_file() && meta.len() == a.size)
+        })
+    }
+
+    /// Whether every file in the entry directory `dir` has its recorded sha256. The sizes
+    /// come first, so a truncated entry is refused with nothing read.
+    fn verifies(&self, dir: &Path) -> bool {
+        self.has_every_size(dir)
+            && self.artifacts.iter().all(|a| {
+                sha256_file(&dir.join(&a.file)).is_ok_and(|(_, sha256)| sha256 == a.sha256)
+            })
+    }
+}
+
 /// The address of one store entry: the producing node and the output signature it is
 /// keyed by. Two keys name the same entry exactly when both fields match. A liveness
 /// sweep relies on that to compare the keys a build would ask for against the keys
@@ -109,12 +128,9 @@ pub struct ArtifactStore {
 }
 
 impl ArtifactStore {
-    /// Open the store rooted at `root`, creating it if needed. Opportunistically
-    /// sweeps stale `.partial` temps left by a hard-killed `put` — including
-    /// the per-node subdir temps — before serving this build.
+    /// Open the store rooted at `root`, creating it if needed.
     pub fn open(root: &Path) -> Result<ArtifactStore, EngineError> {
         std::fs::create_dir_all(root).map_err(|s| EngineError::io(root, s))?;
-        crate::gc::sweep_stale_temps(root);
         Ok(ArtifactStore {
             root: root.to_path_buf(),
         })
@@ -150,23 +166,8 @@ impl ArtifactStore {
     /// act on what `restore` returns and never on this.
     pub fn has(&self, node: &str, signature: &str) -> bool {
         let dir = self.entry_dir(node, signature);
-        self.manifest(node, signature).is_some_and(|man| {
-            man.artifacts.iter().all(|a| {
-                std::fs::metadata(dir.join(&a.file))
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == a.size)
-            })
-        })
-    }
-
-    /// Whether every file of `(node, signature)` still has its recorded sha256.
-    fn verifies(&self, node: &str, signature: &str) -> bool {
-        let dir = self.entry_dir(node, signature);
-        self.has(node, signature)
-            && self.manifest(node, signature).is_some_and(|man| {
-                man.artifacts.iter().all(|a| {
-                    sha256_file(&dir.join(&a.file)).is_ok_and(|(_, sha256)| sha256 == a.sha256)
-                })
-            })
+        self.manifest(node, signature)
+            .is_some_and(|man| man.has_every_size(&dir))
     }
 
     /// Restore a stored `(node, signature)` output into the directory `dest`, returning the
@@ -259,13 +260,12 @@ impl ArtifactStore {
         signature: &str,
         artifacts: &[(&str, &Path)],
     ) -> Result<(), EngineError> {
-        let same_roles = self.manifest(node, signature).is_some_and(|man| {
-            man.artifacts
-                .iter()
-                .map(|a| a.role.as_str())
-                .eq(artifacts.iter().map(|(role, _)| *role))
+        let kept = self.manifest(node, signature).is_some_and(|man| {
+            let stored = man.artifacts.iter().map(|a| a.role.as_str());
+            stored.eq(artifacts.iter().map(|(role, _)| *role))
+                && man.verifies(&self.entry_dir(node, signature))
         });
-        if same_roles && self.verifies(node, signature) {
+        if kept {
             return Ok(());
         }
         self.replace(node, signature, artifacts)
@@ -285,11 +285,20 @@ impl ArtifactStore {
     ) -> Result<(), EngineError> {
         let node_dir = self.node_dir(node);
         std::fs::create_dir_all(&node_dir).map_err(|s| EngineError::io(&node_dir, s))?;
-        let staged = Staged::beside(&self.entry_dir(node, signature));
+        // The writer clears what a killed one left, so a run that only reads walks nothing.
+        crate::gc::sweep_stale_temps(&self.root);
+        let entry = self.entry_dir(node, signature);
+        let staged = Staged::beside(&entry);
         assemble(staged.path(), node, signature, artifacts)?;
         match staged.publish_dir() {
             // Lost the race to a concurrent put of the same key. Theirs is equivalent.
-            Err(_) if self.verifies(node, signature) => Ok(()),
+            Err(_)
+                if self
+                    .manifest(node, signature)
+                    .is_some_and(|man| man.verifies(&entry)) =>
+            {
+                Ok(())
+            }
             published => published,
         }
     }
@@ -341,8 +350,8 @@ fn deliver(src: &Path, staged: &Staged) -> Result<Option<(u64, String)>, EngineE
 /// Every entry directory the store rooted at `root` contains, sorted by path, with the
 /// key each one's manifest records.
 ///
-/// A read of the store and nothing else. It neither creates the store nor runs the
-/// stale-temp sweep that [`ArtifactStore::open`] does, so a `--dry-run` that lists it
+/// A read of the store and nothing else. It neither creates the store nor clears
+/// abandoned temporaries, so a `--dry-run` that lists it
 /// changes nothing.
 ///
 /// The node name is read back from the manifest rather than from the directory. The

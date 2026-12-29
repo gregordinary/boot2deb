@@ -72,7 +72,9 @@ use crate::build::{self, ffmpeg, kernel, kmod, tfa, uboot, userspace};
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step};
 use crate::lockfile::LockFile;
-use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox, SandboxRun};
+use crate::sandbox::{
+    BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox, PackagingSession, SandboxRun,
+};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::ResolvedBuild;
 use ferroday_cage::relay::{install_panic_restore, Relay, RelayError, Signals};
@@ -305,30 +307,30 @@ pub fn open(
         })?),
     };
 
-    // One session per stage: its layer and its pool are at fixed paths, and staging a
-    // layer first removes the one that is there. A session in the packaging root has
-    // neither.
-    let _session = match sandbox {
-        None => None,
-        Some(_) => Some(LockFile::exclusive(
-            &session_lock_path(opts.work_dir, opts.stage),
-            || {
-                step.log(format!(
-                    "waiting for another {} session in this work directory to end",
-                    opts.stage.as_str()
-                ));
-            },
-        )?),
-    };
+    // One session per stage: its layer and its pool are at fixed paths, and a session
+    // first removes what the one before it left there.
+    let _session = LockFile::exclusive(&session_lock_path(opts.work_dir, opts.stage), || {
+        step.log(format!(
+            "waiting for another {} session in this work directory to end",
+            opts.stage.as_str()
+        ));
+    })?;
 
     // Held for the whole session: dropping a build root discards the overlay upper the
     // session is running in, which would pull the filesystem out from under it.
     let held: Option<CompileRoot>;
+    let packaging: Option<PackagingSession>;
     let profile = match sandbox {
         None => {
             held = None;
             step.log(format!("root: {}", roots.packaging.describe()));
-            roots.packaging.profile(&step)?
+            let session = roots.packaging.session(
+                &opts.work_dir.join("shell").join(opts.stage.layer_stage()),
+                &step,
+            )?;
+            let profile = session.profile();
+            packaging = Some(session);
+            profile
         }
         Some(sandbox) => {
             step.log(format!("root: {}", sandbox.describe()));
@@ -359,6 +361,7 @@ pub fn open(
             )?;
             let profile = root.root.profile();
             held = Some(root);
+            packaging = None;
             profile
         }
     };
@@ -387,6 +390,7 @@ pub fn open(
     // Explicit, and after the session rather than at the end of the function: the upper
     // is reclaimed when the session ends, not when the process does.
     drop(held);
+    drop(packaging);
     Ok(end)
 }
 
@@ -524,7 +528,7 @@ fn layer_packages(
             let suite = build::image_suite(lock, ffmpeg::NODE)?;
             ffmpeg::layer_packages(&ffmpeg_selection(build, opts)?, suite)
         }
-        // Never layered — the packaging root's contents are fixed at bootstrap.
+        // Nothing is added: the packaging root's contents are fixed at bootstrap.
         ShellStage::Packaging => Vec::new(),
     })
 }

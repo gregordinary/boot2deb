@@ -344,6 +344,8 @@ mod tests {
             .to_string();
         assert!(err.contains("lists no package"), "{err}");
 
+        // The entry without it removed the package.
+        let ffmpeg = package(out, "ffmpeg-rk_9.1-1_arm64.deb", b"f");
         publish(out, Stage::Ffmpeg, "l", vec![ffmpeg.clone()]);
         assert!(published_packages(out, "p", "b/f", "l", &[Stage::Ffmpeg]).is_ok());
         std::fs::write(out.join(&ffmpeg.file), b"F").unwrap();

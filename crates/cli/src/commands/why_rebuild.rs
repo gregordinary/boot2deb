@@ -12,7 +12,7 @@
 
 use crate::args::WhyRebuildArgs;
 use crate::config::{PinnedBuild, Staleness};
-use crate::render::{print_columns, print_json};
+use crate::render::{advise, print_columns, print_json};
 use crate::sandboxes;
 use crate::workdir::WorkDir;
 use boot2deb_core::assets::BuildAssets;
@@ -215,7 +215,7 @@ pub(crate) fn run(
         rows.push(row(&node.node, verb, &reason, tier2));
     }
     print_columns(&rows);
-    println!("{}", scope_note(&nodes, cache_disabled));
+    advise(scope_note(&nodes, cache_disabled));
     Ok(())
 }
 
@@ -294,7 +294,7 @@ fn node_json(node: &NodePlan) -> serde_json::Value {
 /// Pure, so it is unit-testable.
 fn scope_note(nodes: &[NodePlan], cache_disabled: bool) -> String {
     let mut s = String::from(
-        "note: the per-node verdict is the *source tree*: whether the clone and patch \
+        "the per-node verdict is the *source tree*: whether the clone and patch \
          run again.\n      The compile itself is governed by the artifact cache",
     );
     if cache_disabled {

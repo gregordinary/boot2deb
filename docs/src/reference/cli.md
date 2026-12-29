@@ -365,15 +365,15 @@ stderr, or as a `log` event with `--json`.
 | Command | What it waits for |
 | --- | --- |
 | `build`, `reproduce`, and `update` on a recipe with an [application](config-model.md#applications) | Every other command in this table except `shell` |
-| `press`, `verify-image`, `sbom` | `build`, `reproduce` and `clean` |
+| `press`, `verify-image`, `sbom`, `size` | `build`, `reproduce` and `clean` |
 | `try` | `build`, `reproduce`, `clean` and another `try` |
-| `shell` | `clean`, and another `shell` with the same `--stage` if the build root has added packages |
+| `shell` | `clean`, and another `shell` with the same `--stage` |
 | `clean` | Every other command in this table |
 
 `build` also waits for an open `shell` when it has to replace the build root that the `shell` is
 in. That happens when the archive has newer packages for the root.
 
-Commands on different recipes do not wait for each other here. `why-rebuild`, `size` and `diff`
+Commands on different recipes do not wait for each other here. `why-rebuild` and `diff`
 never wait. A lock ends with its command, even one that was killed, so there is nothing to
 clean up.
 

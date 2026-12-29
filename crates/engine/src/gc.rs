@@ -10,7 +10,7 @@
 //! entry and never a temp. It does accumulate as disk clutter, because the durable
 //! stores under `<root>/cache` outlive the work dirs that read them.
 //!
-//! [`sweep_stale_temps`] removes those leftovers best-effort when a store opens. A temp is
+//! [`sweep_stale_temps`] removes those leftovers best-effort. A temp is
 //! deleted only when it is both name-matched and older than `STALE_AGE`, so an in-flight
 //! temp from a concurrent build is never disturbed.
 //!

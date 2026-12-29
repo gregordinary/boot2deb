@@ -34,7 +34,7 @@ pub(crate) fn load(out_dir: &Path, stem: &str) -> Result<Inventory> {
 /// one.
 pub(crate) fn save(out_dir: &Path, stem: &str, inventory: &Inventory) -> Result<()> {
     let path = out_dir.join(boot2deb_core::inventory::inventory_name(stem));
-    boot2deb_engine::publish::write(&path, inventory.to_toml().as_bytes())?;
+    boot2deb_engine::publish::write(&path, inventory.to_toml()?.as_bytes())?;
     Ok(())
 }
 
@@ -49,11 +49,53 @@ pub(crate) fn begin(out_dir: &Path, stem: &str, stage: Stage) -> Result<()> {
     Ok(())
 }
 
-/// Record `entry`, replacing its stage's previous one, and write the inventory back.
+/// Record `entry`, replacing its stage's previous one, and write the inventory back. Then
+/// delete the packages the stage published before.
+///
+/// A package that another point's inventory in `out_dir` lists stays.
 pub(crate) fn publish(out_dir: &Path, stem: &str, entry: StageEntry) -> Result<()> {
     let mut inventory = load(out_dir, stem)?;
+    let stage = entry.stage;
     inventory.put(entry);
-    save(out_dir, stem, &inventory)
+    let old = inventory.take_superseded(stage);
+    save(out_dir, stem, &inventory)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let others = other_inventories(out_dir, stem)?;
+    for file in old {
+        // A name with a directory in it is not one this command wrote.
+        let bare = boot2deb_core::names::bare_file_name(&file).is_ok();
+        if bare && !others.iter().any(|o| o.artifact_names().any(|n| n == file)) {
+            let path = out_dir.join(&file);
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("cannot remove {} ({e})", path.display()).into())
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The inventories in `out_dir` other than `stem`'s. Points share a directory where
+/// `--out-dir` or `--work-dir` gives them the same one.
+fn other_inventories(out_dir: &Path, stem: &str) -> Result<Vec<Inventory>> {
+    let suffix = boot2deb_core::inventory::inventory_name("");
+    let entries = std::fs::read_dir(out_dir)
+        .map_err(|e| format!("cannot read {} ({e})", out_dir.display()))?;
+    let mut others = Vec::new();
+    for entry in entries {
+        let name = entry
+            .map_err(|e| format!("cannot read {} ({e})", out_dir.display()))?
+            .file_name();
+        let other = name.to_str().and_then(|n| n.strip_suffix(&suffix));
+        if let Some(other) = other.filter(|other| *other != stem) {
+            others.push(load(out_dir, other)?);
+        }
+    }
+    Ok(others)
 }
 
 /// The files this run has hashed, each as it was then.
@@ -312,6 +354,46 @@ mod tests {
             .entry(Stage::Rootfs)
             .is_none());
         assert_eq!(load(tmp.path(), "absent").unwrap(), Inventory::default());
+    }
+
+    /// A stage that publishes a new version of a package removes the old one, also when a
+    /// run failed between them. It leaves what another point in the directory lists, what
+    /// another stage published, and a disk image.
+    #[test]
+    fn a_new_package_replaces_the_one_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let row = |name: &str, role: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, name).unwrap();
+            hashed(&path, role).unwrap()
+        };
+        let of = |stage, rows| StageEntry::published(stage, "l", "2026-11-21T00:00:00Z", rows);
+        let deb = |name: &str| row(name, role::PACKAGE);
+        let here = |name: &str| dir.join(name).exists();
+
+        let kernel = vec![deb("linux_1.deb"), deb("shared_1.deb")];
+        publish(dir, "other", of(Stage::Kernel, vec![deb("shared_1.deb")])).unwrap();
+        publish(dir, "p", of(Stage::Kernel, kernel)).unwrap();
+        publish(dir, "p", of(Stage::Kmod, vec![deb("kmod_1.deb")])).unwrap();
+        publish(dir, "p", of(Stage::Image, vec![row("p.img", "image")])).unwrap();
+
+        // The run that fails leaves what was there.
+        begin(dir, "p", Stage::Kernel).unwrap();
+        begin(dir, "p", Stage::Kmod).unwrap();
+        assert!(here("linux_1.deb"));
+
+        begin(dir, "p", Stage::Kernel).unwrap();
+        publish(dir, "p", of(Stage::Kernel, vec![deb("linux_2.deb")])).unwrap();
+        assert!(!here("linux_1.deb") && here("linux_2.deb"));
+        assert!(here("shared_1.deb"), "another point lists it");
+        assert!(here("kmod_1.deb"), "the kmod stage has not published again");
+
+        publish(dir, "p", of(Stage::Kmod, vec![deb("kmod_1.deb")])).unwrap();
+        assert!(here("kmod_1.deb"), "the newest entry lists it");
+        publish(dir, "p", of(Stage::Image, vec![])).unwrap();
+        assert!(here("p.img"), "only packages are removed");
+        assert!(load(dir, "p").unwrap().superseded.is_empty());
     }
 
     /// A consumer gets a file only when it is the recorded bytes: a changed one, a

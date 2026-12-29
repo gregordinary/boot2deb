@@ -369,19 +369,13 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
 mod tests {
     use super::*;
     use boot2deb_core::model::{Loader, ResolvedBuild};
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
+    use boot2deb_core::{resolve_recipe, Overrides};
     use ferrosys::{Source, TreeBuilder};
     use std::io::Read;
     use std::path::Path;
 
     fn resolved(recipe: &str, loader: Option<Loader>) -> ResolvedBuild {
-        let root = ConfigRoot::new(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        );
+        let root = boot2deb_core::testsupport::repo_root();
         resolve_recipe(
             &root,
             recipe,

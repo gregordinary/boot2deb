@@ -21,6 +21,7 @@ use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{
     ExtraDebTarget, Overrides, PasswordSource, ResolvedBuild, UserspaceTree,
 };
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::event::{Event, EventSink, Step};
 use boot2deb_engine::extradebs::{self, DebStore};
@@ -240,7 +241,7 @@ impl RecordFile {
     /// Write `record` in place of the file, atomically, so a reader never sees half of
     /// one.
     fn write(&self, record: &BuildRecord) -> Result<()> {
-        boot2deb_engine::publish::write(&self.path, record.to_toml().as_bytes())?;
+        boot2deb_engine::publish::write(&self.path, record.to_toml()?.as_bytes())?;
         Ok(())
     }
 }
@@ -357,7 +358,7 @@ fn check_args(
         (
             "--tfa-src",
             args.tfa_src.is_some(),
-            boot.is_some_and(|b| b.bl31.tfa().is_some()),
+            resolved.compiles(&PinKind::Tfa),
         ),
         ("--kmod-src", !args.kmod_srcs.is_empty(), !kmods.is_empty()),
     ]);

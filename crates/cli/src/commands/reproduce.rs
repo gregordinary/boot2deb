@@ -645,7 +645,7 @@ mod tests {
         else {
             panic!("a reproduce command");
         };
-        let root = ConfigRoot::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let root = crate::testsupport::repo_root();
         let err = run(&root, &recipe, from, false, args, false, Verbosity::Quiet)
             .unwrap_err()
             .to_string();

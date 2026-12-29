@@ -11,7 +11,7 @@
 
 use crate::build_report::{print_build, Described};
 use crate::config::{preflight_config, resolve};
-use crate::render::print_json;
+use crate::render::{advise, print_json};
 use boot2deb_core::assets::BuildAssets;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::ConfigRoot;
@@ -39,7 +39,7 @@ pub(crate) fn run(
         // After the printout, like the preflight below: the resolved values are what
         // the advice is about, so they should already be on screen.
         if let Some(advice) = advice {
-            println!("\n{advice}");
+            advise(advice);
         }
     }
     preflight_config(root, &build)?;
@@ -150,7 +150,7 @@ fn unbuildable_note(target: &str, ov: &Overrides) -> Option<String> {
     // note that lumped it in with the recipe keys would name the wrong file.
     if let Some(bm) = ov.boot_method {
         return Some(format!(
-            "note: --boot-method is a resolve-only override — how a board boots is a \
+            "--boot-method is a resolve-only override — how a board boots is a \
              property of the hardware, so it is not a recipe axis. To build this point, \
              give it a device: devices/<name>.toml with\n    \
              extends     = \"{device}\"\n    boot_method = \"{}\"\n\
@@ -187,7 +187,7 @@ fn unbuildable_note(target: &str, ov: &Overrides) -> Option<String> {
         ("are", "those axes")
     };
     Some(format!(
-        "note: {} {verb} resolve-only — `build` reads {subject} from the config its \
+        "{} {verb} resolve-only — `build` reads {subject} from the config its \
          lock was resolved against, not from a flag. To build this point, write it \
          down: recipes/{device}/<leaf>.toml with\n    \
          {DEVICE_KEY:<width$} = {device:?}\n{body}\n\

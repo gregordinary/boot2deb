@@ -705,7 +705,13 @@ impl Sweep {
                 (None, None) => remove(&target, &mut self.held),
             }
             .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
-            println!("  removed {}", target.display());
+            // The cache can have files in it that are another program's, or a new run's.
+            let left = if target.exists() {
+                ", except the files in it that this command does not own"
+            } else {
+                ""
+            };
+            println!("  removed {}{left}", target.display());
             removed_any = true;
         }
         self.checkouts.finish()?;

@@ -91,6 +91,19 @@ pub enum ConfigError {
         found: &'static str,
     },
 
+    /// A `distro-package` kernel definition `extends` another. It has nothing to inherit:
+    /// the package's name is all of it.
+    #[error(
+        "kernel '{kernel}': a distro-package kernel cannot use extends, because its package \
+         name is its whole definition ({path})"
+    )]
+    DistroKernelExtends {
+        /// The kernel id.
+        kernel: String,
+        /// Its definition file.
+        path: String,
+    },
+
     /// A device layer's value for one of the accumulating array keys (listed at
     /// [`DeviceLayer::extends`](crate::model::DeviceLayer::extends)) is present but is
     /// not an array.

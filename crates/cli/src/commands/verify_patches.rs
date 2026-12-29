@@ -31,7 +31,7 @@ use crate::render::{
 };
 use boot2deb_core::model::{Overrides, ResolvedBuild, UserspaceTree};
 use boot2deb_core::pins::PinKind;
-use boot2deb_core::series::Scope;
+use boot2deb_core::series::{outside_range, Scope};
 use boot2deb_core::{BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::git::PinnedTree;
@@ -670,9 +670,7 @@ fn outside_envelope(candidate: bool, reference: &str, series: &str, declared: &s
              that it already covers this kernel"
         ))
     } else {
-        Envelope::Refuse(format!(
-            "kernel {reference} is outside series '{series}' (declared {declared})"
-        ))
+        Envelope::Refuse(outside_range(series, Scope::Kernel, reference, declared).to_string())
     }
 }
 

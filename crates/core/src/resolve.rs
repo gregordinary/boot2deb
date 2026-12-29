@@ -12,6 +12,7 @@ use crate::expect::{ExpectScope, ExpectationGroup};
 use crate::loader::ConfigRoot;
 use crate::model::*;
 use crate::names;
+use crate::pins::PinKind;
 use crate::size::Size;
 use packages::PackageLayer;
 
@@ -851,11 +852,15 @@ impl NamedSeries<'_> {
 /// Each tree's name is a [`stage_name`](names::stage_name), and no two are the same. A name
 /// is a directory under the work directory that the stage deletes and recreates, a cache
 /// node and a lock key, so a path in one would let the stage delete a directory it does not
-/// own.
+/// own. It is also the tree's [pin label](crate::pins::PinKind::label), so it is no other
+/// pin's.
 fn validate_media_sources(soc: &SocLayer) -> Result<(), ConfigError> {
     for (i, tree) in soc.userspace.iter().enumerate() {
         check_value("userspace name", &tree.name, |name| {
             names::stage_name(name)?;
+            if PinKind::parse(name) != PinKind::Userspace(name.to_string()) {
+                return Err("is the name of another part of the build");
+            }
             if soc.userspace[..i].iter().any(|t| t.name == name) {
                 return Err("is declared twice");
             }

@@ -236,7 +236,12 @@ const RUST: &[Rule] = &[
     },
     Rule {
         job: "print a JSON document or an advisory line",
-        construct: &["eprintln!(\"warning", "eprintln!(\"note", "{ \"pass\" }"],
+        construct: &[
+            "eprintln!(\"warning",
+            "\"note: ",
+            "\\nnote: ",
+            "{ \"pass\" }",
+        ],
         homes: &["crates/cli/src/render.rs"],
         call: "`render::{print_json, warn, advise, verdict}`",
         in_tests: false,
@@ -285,6 +290,21 @@ const RUST: &[Rule] = &[
             "crates/engine/src/sources.rs",
         ],
         call: "`test_support` in the engine's lib.rs",
+        in_tests: true,
+    },
+    Rule {
+        job: "find the shipped config tree in a test",
+        construct: &["\"CARGO_MANIFEST_DIR\""],
+        homes: &[
+            "crates/core/src/testsupport.rs",
+            // Cargo sets it for a build script, where it is read at run time.
+            "crates/cli/build.rs",
+            // A test about the working directory cargo starts it in.
+            "crates/engine/src/kconfig.rs",
+            // Not the tree but `target/`, which a test run shares between its crates.
+            "crates/engine/src/sandbox.rs",
+        ],
+        call: "`boot2deb_core::testsupport::{repo_dir, repo_root}`",
         in_tests: true,
     },
     Rule {
@@ -350,8 +370,7 @@ const BANNED_CRATES: &[(&str, &str)] = &[
 
 /// The repository root.
 fn root() -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    dir.ancestors().nth(2).expect("two levels up").to_path_buf()
+    boot2deb_core::testsupport::repo_dir()
 }
 
 /// Every regular file under `dir`, relative to `root`.

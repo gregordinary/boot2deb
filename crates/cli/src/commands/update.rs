@@ -32,7 +32,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Refuse a ref flag for a source `build` does not have, before anything is resolved.
 fn refuse_absent_refs(recipe: &str, args: &UpdateArgs, build: &ResolvedBuild) -> Result<()> {
-    let boot = build.rkbin_boot();
     let ffmpeg = build.image.as_ref().and_then(|i| i.ffmpeg.as_ref());
     let trees: Vec<&str> = build
         .image
@@ -46,13 +45,17 @@ fn refuse_absent_refs(recipe: &str, args: &UpdateArgs, build: &ResolvedBuild) ->
             (
                 "--kernel-ref",
                 args.kernel_ref.is_some(),
-                build.compiles_kernel(),
+                build.compiles(&PinKind::Kernel),
             ),
-            ("--uboot-ref", args.uboot_ref.is_some(), boot.is_some()),
+            (
+                "--uboot-ref",
+                args.uboot_ref.is_some(),
+                build.compiles(&PinKind::Uboot),
+            ),
             (
                 "--tfa-ref",
                 args.tfa_ref.is_some(),
-                boot.is_some_and(|b| b.bl31.tfa().is_some()),
+                build.compiles(&PinKind::Tfa),
             ),
             (
                 "--userspace-ref",
@@ -62,7 +65,7 @@ fn refuse_absent_refs(recipe: &str, args: &UpdateArgs, build: &ResolvedBuild) ->
             (
                 "--ffmpeg-base-ref",
                 args.ffmpeg_base_ref.is_some(),
-                ffmpeg.is_some(),
+                build.compiles(&PinKind::FfmpegBase),
             ),
             (
                 "--ffmpeg-rockchip-ref",

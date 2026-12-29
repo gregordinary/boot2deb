@@ -1601,11 +1601,7 @@ mod tests {
         // The shipped keyring: the provisioner parses a repository's keyring when it
         // builds one and refuses a keyring holding no key it can verify with, so the
         // name is only reached past a real one.
-        let keyring = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("blobs/keyrings/jellyfin.gpg");
+        let keyring = boot2deb_core::testsupport::repo_dir().join("blobs/keyrings/jellyfin.gpg");
         let source = AptSource {
             name: "jellyfin".into(),
             uri: "https://repo.jellyfin.org/debian".into(),

@@ -2250,8 +2250,18 @@ fn a_source_git_could_not_fetch_is_refused_wherever_a_layer_names_it() {
 
 /// A userspace tree's name is a directory the stage deletes and recreates.
 #[test]
-fn a_userspace_name_that_is_a_path_or_a_repeat_is_refused() {
-    for bad in ["../../../evil", "/etc", "..", "", "a/b", "MPP", "librga"] {
+fn a_userspace_name_that_is_a_path_or_a_name_in_use_is_refused() {
+    for bad in [
+        "../../../evil",
+        "/etc",
+        "..",
+        "",
+        "a/b",
+        "MPP",
+        "librga",
+        "kernel",
+        "tf-a",
+    ] {
         let dir = Tree::default().write();
         edit(
             &dir,

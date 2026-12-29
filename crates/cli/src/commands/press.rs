@@ -474,6 +474,7 @@ impl<'a> Press<'a> {
                         password.expires,
                     )
                     .to_toml()
+                    .unwrap()
                     .as_bytes(),
                     credentials_group,
                 )

@@ -251,10 +251,10 @@ impl Sbom {
             }
             components.push(Component {
                 id: format!("Source-{i}"),
-                name: pin.kind.label(),
+                name: pin.kind.component(),
                 version: Some(pin.reference.clone()),
                 kind: ComponentKind::Source,
-                purl: Some(generic_purl(&pin.kind.label(), version)),
+                purl: Some(generic_purl(&pin.kind.component(), version)),
                 sha256: None,
                 sha512: None,
                 download: vcs_locator(pin),
@@ -733,17 +733,17 @@ pub(crate) mod tests {
         assert_eq!(
             of(ComponentKind::Source),
             [
-                "kernel",
+                "linux",
                 "patches",
                 "u-boot",
                 "mpp",
                 "librga",
                 "libmali",
-                "ffmpeg-base",
+                "ffmpeg",
                 "ffmpeg-rockchip",
-                "app:jellyfin",
-                "app:jellyfin:packaging",
-                "app:jellyfin:sdk",
+                "jellyfin",
+                "jellyfin-packaging",
+                "dotnet-sdk",
             ]
         );
         assert_eq!(of(ComponentKind::Blob), ["atf", "tpl"]);
@@ -975,7 +975,7 @@ pub(crate) mod tests {
             let found = sbom.components.iter().find(|c| c.name == name);
             found.unwrap_or_else(|| panic!("{name}")).clone()
         };
-        let module = of("kmod:rga3");
+        let module = of("rga3");
         assert_eq!(module.kind, ComponentKind::Source);
         assert_eq!(
             module.download.as_deref(),
@@ -991,7 +991,7 @@ pub(crate) mod tests {
         // Every git tree and every blob has a download location. An SDK is a tarball,
         // which no record gives a URL.
         for c in &sbom.components {
-            let expected = c.name != "app:jellyfin:sdk" && c.kind != ComponentKind::ExtraDeb;
+            let expected = c.name != "dotnet-sdk" && c.kind != ComponentKind::ExtraDeb;
             if expected {
                 assert!(
                     c.download.as_ref().is_some_and(|d| d.starts_with("git+")),
@@ -1036,7 +1036,7 @@ pub(crate) mod tests {
             "pkg:deb/debian/libstdc%2B%2B6@1%3A14.2.0-19?arch=arm64&upstream=gcc-14"
         );
         // A source's version is its commit, which is what a consumer can act on.
-        assert_eq!(purl("kernel"), "pkg:generic/kernel@kc");
+        assert_eq!(purl("linux"), "pkg:generic/linux@kc");
     }
 
     #[test]

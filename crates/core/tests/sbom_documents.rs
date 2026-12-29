@@ -52,8 +52,8 @@ fn both_formats_render_from_the_shipped_configuration() {
     // nearly 300, so the documents are exercised against the versions and digests
     // Debian actually serves rather than against two invented rows.
     let pin = lock.rootfs.as_ref().expect("an image build pins a rootfs");
-    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/turing-rk1-media-accel-forky.pkgs.lock");
+    let manifest_path = boot2deb_core::testsupport::repo_dir()
+        .join("crates/core/tests/fixtures/turing-rk1-media-accel-forky.pkgs.lock");
     let text = std::fs::read_to_string(&manifest_path).expect("the fixture manifest exists");
     let packages = manifest::parse(&text, &manifest_path.display().to_string()).expect("it parses");
     assert!(

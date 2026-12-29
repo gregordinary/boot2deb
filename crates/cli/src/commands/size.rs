@@ -11,7 +11,7 @@
 
 use crate::args::{DirArgs, FeatureArgs};
 use crate::published::{locate, Located, PLAN};
-use crate::render::print_json;
+use crate::render::{advise, print_json};
 use boot2deb_core::weight::{format_kib, Grouping, WeightReport};
 use boot2deb_core::ConfigRoot;
 use clap::ValueEnum;
@@ -137,18 +137,18 @@ fn print_report(report: &WeightReport, top: Option<usize>, path: &Path) {
         );
     }
     if report.unsized_packages > 0 {
-        println!(
-            "note: {} package(s) state no Installed-Size and contribute nothing to the total. \
+        advise(format!(
+            "{} package(s) state no Installed-Size and contribute nothing to the total. \
              Debian Policy permits the omission; a plan written before boot2deb recorded the \
              field states none at all, in which case rebuild the image to populate it.",
             report.unsized_packages
-        );
+        ));
     }
-    println!(
-        "note: these are the archives' own Installed-Size estimates, in the kibibytes Debian \
+    advise(
+        "these are the archives' own Installed-Size estimates, in the kibibytes Debian \
          Policy defines them in — what each package's builder measured over a staged tree, not \
          a measurement of this image. They exclude filesystem overhead and everything the image \
          gains after dpkg (the initramfs, the /boot artifacts an install hook produces), so the \
-         total is smaller than the image and is for comparing rows against each other."
+         total is smaller than the image and is for comparing rows against each other.",
     );
 }

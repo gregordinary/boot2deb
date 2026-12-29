@@ -8,6 +8,7 @@
 //! targets are added.
 
 use crate::error::ConfigError;
+use crate::pins::PinKind;
 use crate::shorthand::{shorthand_deserialize, Shorthand};
 use crate::size::{ImageSize, Size};
 use serde::{Deserialize, Serialize};
@@ -4529,6 +4530,36 @@ impl ResolvedBuild {
         )
     }
 
+    /// Whether this build compiles the source `kind`. A flag that sets such a source has
+    /// no meaning for a build that does not.
+    ///
+    /// An optional userspace tree counts, whether or not the build was asked for it. The
+    /// inputs that nothing compiles never do: the patches, the prebuilt blobs, and what
+    /// an application restores.
+    pub fn compiles(&self, kind: &PinKind) -> bool {
+        let image = self.image.as_ref();
+        match kind {
+            PinKind::Kernel => self.compiles_kernel(),
+            PinKind::Uboot => self.rkbin_boot().is_some(),
+            PinKind::Tfa => self.rkbin_boot().is_some_and(|b| b.bl31.tfa().is_some()),
+            PinKind::FfmpegBase => image.is_some_and(|i| i.ffmpeg.is_some()),
+            PinKind::Userspace(name) => {
+                image.is_some_and(|i| i.userspace.iter().any(|t| t.name == *name))
+            }
+            PinKind::Kmod(name) => {
+                image.is_some_and(|i| i.device_kmods.iter().any(|k| k.name == *name))
+            }
+            PinKind::App(name) => image.is_some_and(|i| i.apps.iter().any(|a| a.name == *name)),
+            PinKind::Patches
+            | PinKind::Rkbin
+            | PinKind::GpuFirmware
+            | PinKind::FfmpegRockchip
+            | PinKind::AppPackaging(_)
+            | PinKind::AppSdk(_)
+            | PinKind::AppNuget(_) => false,
+        }
+    }
+
     /// Whether this build compiles **anything** from source. That is a kernel, a
     /// bootloader, the media-accel userspace stack, or an application a feature declares.
     /// The out-of-tree modules ride with the kernel. A
@@ -4572,6 +4603,31 @@ impl ResolvedBuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source flag is refused where the build has no such source.
+    #[test]
+    fn a_build_compiles_the_sources_its_board_and_kernel_have() {
+        let root = crate::testsupport::repo_root();
+        let of =
+            |recipe: &str| crate::resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+        let tree = |name: &str| PinKind::Userspace(name.into());
+        let full = of("turing-rk1/media-accel-forky");
+        for kind in [
+            PinKind::Kernel,
+            PinKind::Uboot,
+            PinKind::FfmpegBase,
+            tree("mpp"),
+        ] {
+            assert!(full.compiles(&kind), "{kind}");
+        }
+        for kind in [PinKind::Tfa, PinKind::Patches, tree("no-such-tree")] {
+            assert!(!full.compiles(&kind), "{kind}");
+        }
+        assert!(of("h96-max-m9/forky").compiles(&PinKind::Tfa));
+        let loader = of("turing-rk1/util");
+        assert!(loader.compiles(&PinKind::Uboot));
+        assert!(!loader.compiles(&PinKind::Kernel));
+    }
 
     #[test]
     fn a_ddr_init_reads_and_writes_as_its_axis_name() {

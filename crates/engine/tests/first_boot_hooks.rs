@@ -30,17 +30,9 @@
 //! Each harness touches nothing outside its own temporary directory and runs from the
 //! boot2deb root, which is where they look for the hook they test.
 
-use std::path::{Path, PathBuf};
+use boot2deb_core::testsupport::repo_dir;
+use std::path::Path;
 use std::process::Command;
-
-/// The boot2deb root: this crate's manifest directory is `crates/engine`.
-fn boot2deb_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("crates/engine sits two levels below the boot2deb root")
-        .to_path_buf()
-}
 
 /// Run the harness at `rel` (relative to the boot2deb root) with `/bin/sh` and fail
 /// with its whole output unless it exits 0. A host with no `/bin/sh` cannot run a
@@ -53,7 +45,7 @@ fn run_harness(rel: &str) {
     }
     let out = Command::new(sh)
         .arg(rel)
-        .current_dir(boot2deb_root())
+        .current_dir(repo_dir())
         .output()
         .expect("spawn /bin/sh");
     assert!(
@@ -133,7 +125,7 @@ fn install_to_reports_done_only_for_a_verified_disk() {
 /// The seed hook's own copy of the press-time checks, as sh source: the section
 /// from its `# --- The press-time checks` heading to the next `# --- ` heading.
 fn seed_hook_checks() -> String {
-    let path = boot2deb_root().join("base/overlay/etc/boot2deb/first-boot.d/10-seed");
+    let path = repo_dir().join("base/overlay/etc/boot2deb/first-boot.d/10-seed");
     let hook = std::fs::read_to_string(&path).expect("read the seed hook");
     let start = hook
         .find("# --- The press-time checks")

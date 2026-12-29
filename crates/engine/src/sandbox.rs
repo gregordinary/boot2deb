@@ -759,16 +759,57 @@ impl PackagingSandbox {
     /// The root is provisioned first if this run has not used it yet, so a build that
     /// packages nothing never provisions one.
     pub fn run(&self, spec: &SandboxRun, step: &Step) -> Result<(), EngineError> {
-        run_in(self.profile(step)?, spec, step)
+        run_in(baseline(&self.base.ensure(step)?.path()), spec, step)
     }
 
-    /// The rooted profile a packaging command launches under: the shared [`baseline`]
-    /// over this root, with no overlay because this root is never layered. Provisions the
-    /// root as [`run`](Self::run) does.
+    /// This root for an interactive session, which can write anywhere in it. The writes
+    /// land in `scratch` and go when the value is dropped, because every build shares the
+    /// root itself.
     ///
-    /// Exposed for the same reason [`BuildRoot::profile`] is — see there.
-    pub(crate) fn profile(&self, step: &Step) -> Result<ferroday_cage::CageBuilder, EngineError> {
-        Ok(baseline(&self.base.ensure(step)?.path()))
+    /// `scratch` belongs to the caller, one session at a time. A session needs the
+    /// unprivileged overlay that a packaging run does without.
+    pub(crate) fn session(
+        &self,
+        scratch: &Path,
+        step: &Step,
+    ) -> Result<PackagingSession, EngineError> {
+        // A killed session leaves its files, which are no part of the next one's root.
+        discard_upper(scratch)?;
+        private_dir(scratch)?;
+        let base = self.base.ensure(step)?;
+        Ok(PackagingSession {
+            base: base.path(),
+            scratch: scratch.to_path_buf(),
+            _in_use: base.lock(),
+        })
+    }
+}
+
+/// A packaging root one interactive session has to itself, from
+/// [`PackagingSandbox::session`].
+///
+/// Dropping it removes what the session wrote.
+pub(crate) struct PackagingSession {
+    /// The shared packaging root, the overlay's read-only lower.
+    base: PathBuf,
+    /// The directory with the overlay's upper and its work area.
+    scratch: PathBuf,
+    /// The shared lock on the base, kept for as long as the overlay reads it.
+    _in_use: Arc<LockFile>,
+}
+
+impl PackagingSession {
+    /// The rooted profile the session launches under: the shared [`baseline_overlay`]
+    /// over the packaging root and the session's own upper.
+    pub(crate) fn profile(&self) -> ferroday_cage::CageBuilder {
+        baseline_overlay(&self.base, &self.scratch.join("upper"))
+    }
+}
+
+impl Drop for PackagingSession {
+    fn drop(&mut self) {
+        // The next session discards what this one could not.
+        let _ = discard_upper(&self.scratch);
     }
 }
 
@@ -1644,6 +1685,52 @@ mod tests {
     use super::*;
     use ferroday_cage::RawMount;
     use std::collections::BTreeSet;
+
+    /// What a session writes in the packaging root is gone after it, and the root every
+    /// build archives with is as it was.
+    #[test]
+    fn a_session_in_the_packaging_root_leaves_the_shared_root_alone() {
+        let sink = |_: crate::event::Event| {};
+        let step = Step::start(&sink, "test");
+        let Some(root) = packaging_root_for_tests(&step) else {
+            return;
+        };
+        let tmp = tempfile::tempdir_in(root.base.ensure(&step).unwrap().path().parent().unwrap())
+            .unwrap();
+        let blocker = ferroday_cage::host::overlay_blocker(tmp.path());
+        if crate::hosttool::require_ok("an unprivileged overlay", blocker.map_or(Ok(()), Err))
+            .is_none()
+        {
+            return;
+        }
+        let scratch = tmp.path().join("session");
+        let session = root.session(&scratch, &step).unwrap();
+        let script = "echo changed > /usr/bin/dpkg-deb && echo new > /usr/session-was-here";
+        run_in(
+            session.profile(),
+            &SandboxRun {
+                work: Path::new("/"),
+                binds: &[],
+                env: &[],
+                argv: &["sh".into(), "-c".into(), script.into()],
+                context: "write in a session",
+                probe: None,
+            },
+            &step,
+        )
+        .unwrap();
+        let shared = root.base.ensure(&step).unwrap().path();
+        assert!(scratch.join("upper/usr/session-was-here").exists());
+        assert!(!shared.join("usr/session-was-here").exists());
+        assert!(
+            std::fs::metadata(shared.join("usr/bin/dpkg-deb"))
+                .unwrap()
+                .len()
+                > 100
+        );
+        drop(session);
+        assert!(!scratch.exists());
+    }
 
     /// A layered build root's environment, managed mounts and launch posture are a plain
     /// rootfs's, exactly — the two rooting modes differ in the root and in nothing else.

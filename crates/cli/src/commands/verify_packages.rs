@@ -19,7 +19,7 @@
 
 use crate::args::VerifyPackagesArgs;
 use crate::config::{apt_repos, preflight_config, PinnedBuild, Staleness};
-use crate::render::{print_json, verdict};
+use crate::render::{advise, print_json, verdict};
 use crate::sandboxes;
 use boot2deb_core::model::{Overrides, ResolvedBuild, ResolvedImage};
 use boot2deb_core::resolve::UnreachableSuite;
@@ -324,13 +324,13 @@ impl Findings<'_> {
                 image.suite,
             );
             if !image.extra_debs.is_empty() {
-                println!(
-                    "note: this recipe also pulls {} pre-built .deb(s) from outside the mirror. \
+                advise(format!(
+                    "this recipe also pulls {} pre-built .deb(s) from outside the mirror. \
                      A name one of those supplies reaches the rootfs through the build's local \
                      pool and is listed above as missing, because the archives genuinely do not \
                      contain it.",
                     image.extra_debs.len()
-                );
+                ));
             }
         }
     }

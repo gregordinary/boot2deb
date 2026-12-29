@@ -56,6 +56,7 @@ fn a_command_on_a_recipe_waits_for_the_one_that_is_writing_it() {
         &["press", RECIPE, image.to_str().unwrap()],
         &["verify-image", RECIPE],
         &["sbom", RECIPE],
+        &["size", RECIPE],
         &["try", RECIPE],
         &["clean", RECIPE],
     ] {

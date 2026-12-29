@@ -35,10 +35,7 @@ mod tests {
     /// The shipped runner, straight from the base overlay in this checkout —
     /// the tests drive the exact bytes an image will contain.
     fn runner() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
+        boot2deb_core::testsupport::repo_dir()
             .join("base/overlay")
             .join(super::RUNNER_IMAGE_PATH.trim_start_matches('/'))
     }
@@ -555,10 +552,7 @@ mod tests {
             super::WRAPPER_IMAGE_PATH,
             "/usr/lib/boot2deb/partuuid-check",
         ] {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
+            let path = boot2deb_core::testsupport::repo_dir()
                 .join("base/overlay")
                 .join(rel.trim_start_matches('/'));
             let mode = path

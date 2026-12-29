@@ -79,9 +79,12 @@ impl FirstBootCredential {
     }
 
     /// The document as written: the banner, then the TOML body.
-    pub fn to_toml(&self) -> String {
-        let body = toml::to_string(self).expect("a credential always serializes");
-        format!("{BANNER}{body}")
+    ///
+    /// # Errors
+    ///
+    /// As [`render_toml`](crate::error::render_toml).
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        crate::error::render_toml("credential", self, BANNER)
     }
 
     /// Parse a credential document. `origin` is the file to report in an error.
@@ -105,7 +108,7 @@ mod tests {
         assert!(FirstBootCredential::new("b.img", "debian", "Kp7rTx", false)
             .note
             .starts_with("does not expire"));
-        let text = c.to_toml();
+        let text = c.to_toml().unwrap();
         assert!(text.starts_with("# boot2deb first-boot credential. SECRET"));
         assert_eq!(
             FirstBootCredential::from_toml_str(&text, "c.toml").unwrap(),

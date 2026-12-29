@@ -11,6 +11,7 @@
 use crate::args::NewDeviceArgs;
 use crate::fsutil::write_scaffold_file;
 use crate::prompt::{ask_choice, ask_features, ask_value};
+use crate::render::advise;
 use boot2deb_core::model::{BootMethod, KernelDef, Layout, Overrides, Soc};
 use boot2deb_core::scaffold::DeviceScaffold;
 use boot2deb_core::size::ImageSize;
@@ -62,16 +63,20 @@ pub(crate) fn run(
     };
     match resolve_device(root, name, &Overrides::default()) {
         Ok(_) => println!("\nresolves cleanly against {wrote_into}."),
-        Err(e) => println!(
-            "\nnote: resolve reported: {e}\n  (fix the flagged values, then re-run `boot2deb resolve {name}`)"
-        ),
+        Err(e) => advise(format!(
+            "resolve reported: {e}\n  (fix the flagged values, then re-run `boot2deb resolve {name}`)"
+        )),
     }
 
     let notes = scaffold.research_notes();
     if !notes.is_empty() {
         println!("\nvalues to research before building (each is a best-effort guess):");
+        let width = notes.iter().map(|n| n.field.len()).max().unwrap_or(0);
         for n in &notes {
-            println!("  {:<16} = {:?}\n      {}", n.field, n.value, n.guidance);
+            println!(
+                "  {:<width$} = {:?}\n      {}",
+                n.field, n.value, n.guidance
+            );
         }
     }
 

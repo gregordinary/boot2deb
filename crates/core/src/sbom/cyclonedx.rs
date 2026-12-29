@@ -256,7 +256,7 @@ mod tests {
         // A blob is bytes with a digest and no package identity, which is what
         // `file` means here — calling it a library would imply a purl exists.
         assert_eq!(kind("atf"), "file");
-        assert_eq!(kind("kernel"), "library");
+        assert_eq!(kind("linux"), "library");
     }
 
     #[test]
@@ -273,10 +273,10 @@ mod tests {
                 .external_references
                 .clone()
         };
-        let kernel = refs("kernel");
+        let kernel = refs("linux");
         assert_eq!((kernel[0].kind, &*kernel[0].url), ("vcs", "git+ks@kc"));
         // An SDK is not a git tree and no record has its URL, so none is stated.
-        assert!(refs("app:jellyfin:sdk").is_empty());
+        assert!(refs("dotnet-sdk").is_empty());
         let deb = refs("foo");
         assert_eq!(deb[0].kind, "distribution");
         assert_eq!(deb[0].url, "https://vendor.example/foo_1.2_arm64.deb");

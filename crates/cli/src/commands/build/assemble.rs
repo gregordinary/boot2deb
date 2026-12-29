@@ -323,7 +323,7 @@ impl Run<'_> {
                 );
                 boot2deb_engine::secret::write_private(
                     &document,
-                    credential.to_toml().as_bytes(),
+                    credential.to_toml()?.as_bytes(),
                     self.credentials_group,
                 )?;
                 Some(document.as_path())

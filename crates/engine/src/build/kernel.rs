@@ -602,6 +602,21 @@ impl<'a> Stage<'a> {
         )
     }
 
+    /// The command line of a `make` in the tree. Each has the `LOCALVERSION`, since kbuild
+    /// writes the release again for targets as small as one device tree, and a module is
+    /// later built for the release it finds.
+    fn make_args(&self, args: &[String]) -> Vec<String> {
+        let mut argv = build::make_argv(&self.tree, self.env.jobs());
+        argv.push(format!("LOCALVERSION={}", self.localversion()));
+        argv.extend_from_slice(args);
+        argv
+    }
+
+    /// What this kernel's release and packages have after the version.
+    fn localversion(&self) -> String {
+        localversion(self.build, self.pin.revision)
+    }
+
     /// Run `make` in the tree with `args`, under the environment every make of this kernel
     /// shares, and `extra`.
     ///
@@ -615,8 +630,7 @@ impl<'a> Stage<'a> {
         context: &str,
         step: &Step,
     ) -> Result<(), EngineError> {
-        let mut argv = build::make_argv(&self.tree, self.env.jobs());
-        argv.extend_from_slice(args);
+        let argv = self.make_args(args);
         let epoch = crate::git::commit_epoch(&self.tree, &self.pin.commit)?;
         let mut vars = kbuild_env(self.build, Some(epoch), self.pin.revision, &[&self.tree]);
         vars.extend(extra);
@@ -687,14 +701,7 @@ impl<'a> Stage<'a> {
         copy(config, &self.tree.join(".config"))?;
         self.make(
             cr,
-            &[
-                "olddefconfig".into(),
-                "modules_prepare".into(),
-                format!(
-                    "LOCALVERSION={}",
-                    localversion(self.build, self.pin.revision)
-                ),
-            ],
+            &["olddefconfig".into(), "modules_prepare".into()],
             Vec::new(),
             "make modules_prepare",
             step,
@@ -716,10 +723,12 @@ impl<'a> Stage<'a> {
         self.tree.join("Module.symvers")
     }
 
-    /// Whether the tree on disk is one a module of this kernel can be built against.
+    /// Whether the tree on disk is one a module of this kernel can be built against. The
+    /// release is read as well as the record, because the module is packaged under it.
     fn serves_modules(&self) -> bool {
         matches!(self.state(), Some(TreeState::Modules | TreeState::Built))
             && self.symvers().exists()
+            && release(&self.tree).is_ok_and(|r| r.ends_with(&self.localversion()))
     }
 
     /// How far the tree on disk is made for this kernel, or `None` when its source is
@@ -848,10 +857,6 @@ impl<'a> Stage<'a> {
         let args = [
             "bindeb-pkg".to_string(),
             format!("KBUILD_IMAGE={}", self.build.kbuild_image),
-            format!(
-                "LOCALVERSION={}",
-                localversion(self.build, self.pin.revision)
-            ),
             // `dpkg-checkbuilddeps` checks something this build checks elsewhere, and
             // better. Its oracle is a *dpkg database*, and the database it reads is the
             // cross root's — while what the root contains is decided by [`BUILD_DEPS`],
@@ -1803,6 +1808,9 @@ mod tests {
         std::fs::create_dir_all(&one.tree).unwrap();
         crate::signature::write_manifest(&one.tree, &one.keys.tree).unwrap();
         std::fs::write(one.symvers(), "").unwrap();
+        let release = one.tree.join("include/config/kernel.release");
+        std::fs::create_dir_all(release.parent().unwrap()).unwrap();
+        std::fs::write(&release, format!("7.4.0{}\n", one.localversion())).unwrap();
         assert_eq!(one.state(), None);
 
         for (state, serves) in [
@@ -1814,6 +1822,12 @@ mod tests {
             assert_eq!(one.state(), Some(state));
             assert_eq!(one.serves_modules(), serves, "{state:?}");
         }
+
+        // A `make` that left another release would have the module packaged for it.
+        std::fs::write(&release, "7.4.0+\n").unwrap();
+        assert!(!one.serves_modules());
+        std::fs::write(&release, format!("7.4.0{}\n", one.localversion())).unwrap();
+        assert!(one.serves_modules());
 
         // The source is the same for a new revision; the release is not.
         let two = stage(&next);
@@ -1830,6 +1844,24 @@ mod tests {
         remove_record(&state_path(&work)).unwrap();
         remove_record(&state_path(&work)).unwrap();
         assert_eq!(one.state(), None);
+    }
+
+    /// Every `make` states the release suffix, and before a `--` that ends the options.
+    #[test]
+    fn every_make_of_a_kernel_has_its_release_suffix() {
+        let build = rk1_build();
+        let (fragments, dts) = kernel_files(&build);
+        let (lock, env) = (rk1_lock(), cross_build_env());
+        let opts = options(Path::new("/work"), &fragments, &dts);
+        let stage = Stage::new(&build, &lock, &opts, &env, "dtb").unwrap();
+        let argv = stage.make_args(&["--".into(), "rockchip/board.dtb".into()]);
+        let suffix = format!("LOCALVERSION={}", stage.localversion());
+        let at = |arg: &str| argv.iter().position(|a| a == arg);
+        assert!(at(&suffix).unwrap() < at("--").unwrap(), "{argv:?}");
+        assert_eq!(
+            argv.iter().filter(|a| a.contains("LOCALVERSION")).count(),
+            1
+        );
     }
 
     /// The board's device trees are an overlay on the patched source. An edit replaces

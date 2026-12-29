@@ -68,12 +68,8 @@ impl PublishedImage {
     pub(crate) fn load(root: &ConfigRoot, point: BuildPoint, dirs: &DirArgs) -> Result<Self> {
         let work_dir = WorkDir::of(root, &point.reference(), dirs.work.work_dir.clone());
         let out_dir = work_dir.out_dir(dirs.out_dir.clone());
-        // An explicit artifact directory is the operator's own, and the work directory's
-        // lock says nothing about it.
-        let reading = match &dirs.out_dir {
-            Some(_) => None,
-            None => lock_for_reading(&work_dir)?,
-        };
+        // A build with this work directory writes to an explicit artifact directory too.
+        let reading = lock_for_reading(&work_dir)?;
         // Read once no build is writing there, since `build --save-snapshot` changes the
         // lock and the inventory together.
         let mut pinned = PinnedBuild::load(root, point, &Overrides::default(), Staleness::Enforce)?;

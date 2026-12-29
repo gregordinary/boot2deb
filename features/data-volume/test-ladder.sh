@@ -182,7 +182,7 @@ case_() {
             STUB_MOUNTED='' STUB_CHILDREN='' STUB_HOLDERS='' STUB_SIZE=512110190592 \
             STUB_LABEL_DEV='' STUB_BLKID_L_RC=2 STUB_SIGS='' STUB_WIPEFS_RC=0 \
             STUB_UNREADABLE='' STUB_ABSENT='' STUB_SYSFS_PART='' STUB_TABLE="$table" \
-            STUB_MORE_PARTS='' STUB_FILL=000 STUB_DATA='' STUB_POWER_CUT=''
+            STUB_MORE_PARTS='' STUB_FILL=000 STUB_DATA='' STUB_POWER_CUT='' STUB_AWK_FAIL=''
         for kv; do export "$kv"; done
         build_sys
         rm -rf "$work/path"
@@ -239,6 +239,16 @@ case_ "refuses when wipefs cannot probe the disk" clean "$vol_nvme" "wipefs cann
     STUB_WIPEFS_RC=1
 case_ "refuses a disk that does not read back" clean "$vol_nvme" "does not read back" \
     STUB_UNREADABLE=yes
+# An awk that fails only for the script that judges a sample, which is the one with
+# `unreadable` in it.
+cat > "$stubs/awk" <<S
+#!/bin/sh
+case "\$STUB_AWK_FAIL:\$*" in yes:*unreadable*) exit 1 ;; esac
+exec "$bin/awk" "\$@"
+S
+chmod +x "$stubs/awk"
+case_ "refuses when awk cannot judge a sample" clean "$vol_nvme" "could not be established" \
+    STUB_AWK_FAIL=yes
 case_ "refuses when lsblk cannot list the disks" clean "$vol_nvme" "cannot list the nvme disks" \
     STUB_LSBLK_FAIL=-dno
 case_ "refuses when lsblk cannot identify the disk" clean "$vol_nvme" "cannot establish what" \

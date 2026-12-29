@@ -488,10 +488,11 @@ impl ConfigRoot {
     ///
     /// A definition that [`extends`](CompiledKernelDef::extends) another is merged over it
     /// first, so the flavor can come from the parent. Every key the child states replaces
-    /// the parent's, arrays included.
+    /// the parent's, arrays included. Only a compiled kernel can extend another.
     pub fn kernel(&self, id: &str) -> Result<KernelDef, ConfigError> {
         let chain =
             self.extends_chain("kernel", "kernels", id, |id| validate_name("kernel", id))?;
+        let extends = chain[0].value.get("extends").is_some();
         let (value, path) = merge_chain(chain);
         let flavor: KernelFlavor = value
             .get("flavor")
@@ -505,6 +506,12 @@ impl ConfigRoot {
         Ok(match flavor {
             KernelFlavor::Mainline | KernelFlavor::Vendor => {
                 KernelDef::Compiled(deserialize_at(value, &path)?)
+            }
+            KernelFlavor::DistroPackage if extends => {
+                return Err(ConfigError::DistroKernelExtends {
+                    kernel: id.to_string(),
+                    path: path.display().to_string(),
+                })
             }
             KernelFlavor::DistroPackage => KernelDef::Distro(deserialize_at(value, &path)?),
         })
@@ -1438,7 +1445,7 @@ mod tests {
     /// A build records the digest of the lock it read, so both have to come from one read.
     #[test]
     fn a_lock_comes_with_the_text_it_was_parsed_from() {
-        let root = ConfigRoot::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let root = crate::testsupport::repo_root();
         let (lock, text) = root
             .lock_with_text(&BuildPoint::parse("turing-rk1/forky").unwrap())
             .unwrap();
@@ -1791,6 +1798,21 @@ mod tests {
     }
 
     #[test]
+    fn a_distro_package_kernel_extends_nothing() {
+        let p = tempfile::tempdir().unwrap();
+        let kernels = p.path().join("kernels");
+        std::fs::create_dir_all(&kernels).unwrap();
+        let base = "flavor = \"distro-package\"\npackage = \"linux-image-a\"\n";
+        std::fs::write(kernels.join("base.toml"), base).unwrap();
+        let child = "extends = \"base\"\npackage = \"linux-image-b\"\n";
+        std::fs::write(kernels.join("child.toml"), child).unwrap();
+        let root = ConfigRoot::new(p.path().to_path_buf());
+        let said = root.kernel("child").unwrap_err().to_string();
+        assert!(said.contains("cannot use extends"), "{said}");
+        assert!(said.contains("child.toml"), "{said}");
+    }
+
+    #[test]
     fn a_bad_extends_value_or_missing_parent_is_a_named_error() {
         // Not a device name: caught while walking, so the message gives the file that
         // contains the value rather than a field on a merged value.
@@ -2005,7 +2027,7 @@ mod tests {
     /// file ship in an image that is still recorded as clean.
     #[test]
     fn build_input_paths_list_every_layer_directory_of_the_shipped_tree() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = crate::testsupport::repo_dir();
         for entry in std::fs::read_dir(&root).unwrap() {
             let entry = entry.unwrap();
             if !entry.file_type().unwrap().is_dir() {

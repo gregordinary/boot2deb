@@ -2069,11 +2069,7 @@ mod tests {
     fn shipped_first_boot_hooks_are_executable() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .to_path_buf();
+        let root = boot2deb_core::testsupport::repo_dir();
         let mut checked: Vec<std::path::PathBuf> = Vec::new();
         // Every layer kind that can contain an overlay tree, which is every kind the
         // rootfs stage merges: base, then distro, soc, boot method, loader, device,

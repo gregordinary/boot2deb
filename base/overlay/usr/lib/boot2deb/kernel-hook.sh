@@ -3,10 +3,9 @@
 #
 # Every hook follows one policy. A hook that cannot establish what it needs fails, with
 # a message, before it changes what the board boots. dpkg then reports the kernel
-# package as not configured. There is one exception. A
-# kernel package's postrm can run after the last kernel, or linux-version itself, is
-# gone. A failure there would leave the package half removed, so the hook says what it
-# left alone and succeeds.
+# package as not configured. There is one exception. A kernel package's postrm can run
+# after the last kernel, linux-version or the boot parameters are gone. A failure there
+# would leave the package half removed, so the hook says what it left alone and succeeds.
 #
 # The hook's own name, for its messages. run-parts runs a hook by its path.
 self="${0##*/}"
@@ -17,9 +16,9 @@ hook_fail() {
 	exit 1
 }
 
-# Stop the hook where the kernels cannot be listed. That is a success in a kernel
-# package's postrm, and a failure anywhere else.
-hook_no_kernel() {
+# Stop the hook where something it works from is not installed. That is a success in a
+# kernel package's postrm, and a failure anywhere else.
+hook_missing() {
 	if [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
 		echo "W: ${self}: $1; leaving the boot files as they are"
 		exit 0
@@ -37,7 +36,7 @@ require_version() {
 # argument is a parameter the hook cannot work without.
 load_board_conf() {
 	[ -r /etc/boot2deb/board.conf ] \
-		|| hook_fail "/etc/boot2deb/board.conf is missing, so the board's boot parameters are unknown"
+		|| hook_missing "/etc/boot2deb/board.conf is missing, so the board's boot parameters are unknown"
 	. /etc/boot2deb/board.conf
 	for parameter; do
 		eval "[ -n \"\${${parameter}:-}\" ]" \
@@ -49,9 +48,9 @@ load_board_conf() {
 # first of them. Each command is tested by itself, because a pipeline reports only its
 # last one.
 find_kernels() {
-	command -v linux-version >/dev/null || hook_no_kernel 'linux-version is not installed'
+	command -v linux-version >/dev/null || hook_missing 'linux-version is not installed'
 	kernels="$(linux-version list)" || hook_fail 'linux-version cannot list the installed kernels'
-	[ -n "${kernels}" ] || hook_no_kernel 'no kernel is installed'
+	[ -n "${kernels}" ] || hook_missing 'no kernel is installed'
 	kernels="$(printf '%s\n' "${kernels}" | linux-version sort --reverse)" \
 		|| hook_fail 'linux-version cannot sort the installed kernels'
 	newest="$(printf '%s\n' "${kernels}" | head -n1)"

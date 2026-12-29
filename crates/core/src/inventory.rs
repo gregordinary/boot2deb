@@ -6,6 +6,7 @@
 //! - A run that switches `--compress` or `--layout` leaves the previous run's other
 //!   containers behind.
 //! - A re-pin leaves the rootfs tar and the bootloader payloads of the lock before it.
+//! - A stage that fails leaves the packages of the run before it.
 //! - A rootfs run whose solve the pinned manifest rejects has still written its tar.
 //!
 //! Every one of those files has the name a current one would have. A file's name cannot
@@ -26,6 +27,10 @@
 //! an artifact is in the lock, so a re-pin is a new generation. A change to the config
 //! tree that no pin records, an overlay edit for instance, is outside that binding. Such a
 //! change is rebuilt on the operator's word, as it always is.
+//!
+//! A package's name has its version in it, so a new one never replaces an old one. The
+//! inventory therefore also lists the packages a stage published before its newest entry
+//! ([`Superseded`]), and the stage removes them once it has published again.
 //!
 //! The document is `<stem>.artifacts.toml`, beside the artifacts it lists
 //! ([`inventory_name`]).
@@ -121,6 +126,19 @@ pub struct Inventory {
     /// The entries, at most one per [`Stage`], sorted by stage.
     #[serde(default, rename = "stage")]
     pub stages: Vec<StageEntry>,
+    /// The packages of entries that are gone, which are still in the artifact directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<Superseded>,
+}
+
+/// A package a stage published before, that its newest entry does not list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Superseded {
+    /// The stage that published it, and that removes it.
+    pub stage: Stage,
+    /// Its file name in the artifact directory.
+    pub file: String,
 }
 
 /// What one stage last published, once every check it makes had passed.
@@ -308,9 +326,27 @@ impl Inventory {
     }
 
     /// Drop `stage`'s entry: the stage has started, and until it finishes nothing it
-    /// published before is current.
+    /// published before is current. Its packages become [superseded](Superseded).
     pub fn remove(&mut self, stage: Stage) {
-        self.stages.retain(|e| e.stage != stage);
+        for entry in self.stages.extract_if(.., |e| e.stage == stage) {
+            for package in entry.files(role::PACKAGE) {
+                let file = package.file.clone();
+                let old = Superseded { stage, file };
+                if !self.superseded.contains(&old) {
+                    self.superseded.push(old);
+                }
+            }
+        }
+    }
+
+    /// The packages `stage` published before and no entry lists now, taken off the list
+    /// for the caller to delete. Call it once the stage has [published](Self::put) again:
+    /// until then they are the only packages the stage has.
+    pub fn take_superseded(&mut self, stage: Stage) -> Vec<String> {
+        let old = self.superseded.extract_if(.., |old| old.stage == stage);
+        let mut files: Vec<String> = old.map(|old| old.file).collect();
+        files.retain(|file| !self.artifact_names().any(|name| name == file));
+        files
     }
 
     /// Record `entry`, replacing its stage's previous one, and keep the entries in stage
@@ -340,12 +376,17 @@ impl Inventory {
     }
 
     /// The inventory as the TOML document `build` writes.
-    pub fn to_toml(&self) -> String {
-        let body = toml::to_string(self).expect("an inventory always serializes");
-        format!(
+    ///
+    /// # Errors
+    ///
+    /// As [`render_toml`](crate::error::render_toml).
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        crate::error::render_toml(
+            "inventory",
+            self,
             "# Written by `boot2deb build`: what each stage of this point last published,\n\
              # under which lock, once its checks passed. A file not listed here is not an\n\
-             # artifact of this point.\n{body}"
+             # artifact of this point.\n",
         )
     }
 
@@ -412,7 +453,7 @@ mod tests {
             vec![file(role::ROOTFS_TAR, "p-rootfs.tar", false)],
         ));
         assert_eq!(inv.stages[0].stage, Stage::Rootfs);
-        let text = inv.to_toml();
+        let text = inv.to_toml().unwrap();
         assert!(text.contains("[[stage.artifact.disk]]") || text.contains("[stage.artifact.disk]"));
         assert!(text.contains("[stage.first_boot_password]"), "{text}");
         let back = Inventory::from_toml_str(&text, "p.artifacts.toml").unwrap();
@@ -527,11 +568,11 @@ mod tests {
         }
         let order: Vec<Stage> = inv.stages.iter().map(|e| e.stage).collect();
         assert_eq!(order, all);
-        let back = Inventory::from_toml_str(&inv.to_toml(), "p.artifacts.toml").unwrap();
+        let back = Inventory::from_toml_str(&inv.to_toml().unwrap(), "p.artifacts.toml").unwrap();
         for stage in all {
             let e = back.entry(stage).unwrap();
             let named = format!("stage = \"{}\"", stage.as_str());
-            assert!(inv.to_toml().contains(&named), "{named}");
+            assert!(inv.to_toml().unwrap().contains(&named), "{named}");
             assert_eq!(e.files(role::PACKAGE).count(), 1);
         }
     }

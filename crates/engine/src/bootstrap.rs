@@ -190,7 +190,7 @@ pub(crate) fn test_archive(suite: &str) -> (Archive, Vec<String>) {
 /// The shipped config tree's distribution for `suite` on an arm64 board, resolved.
 #[cfg(test)]
 pub(crate) fn test_distro(suite: &str) -> ResolvedDistro {
-    let root = boot2deb_core::ConfigRoot::new(test_root());
+    let root = boot2deb_core::testsupport::repo_root();
     let (name, layer) = root
         .distro_for_suite(suite, boot2deb_core::Arch::Arm64)
         .expect("a shipped suite");
@@ -202,7 +202,7 @@ pub(crate) fn test_distro(suite: &str) -> ResolvedDistro {
 /// one's needs.
 #[cfg(test)]
 pub(crate) fn test_snapshot_archive(suite: &str, timestamp: &str, mode: SnapshotMode) -> Archive {
-    let root = boot2deb_core::ConfigRoot::new(test_root());
+    let root = boot2deb_core::testsupport::repo_root();
     let (name, layer) = root
         .distro_for_suite(suite, boot2deb_core::Arch::Arm64)
         .expect("a shipped suite");
@@ -217,7 +217,7 @@ pub(crate) fn test_snapshot_archive(suite: &str, timestamp: &str, mode: Snapshot
 /// keyring it is configured with and refuses one holding no usable key.
 #[cfg(test)]
 pub(crate) fn test_keyring() -> std::path::PathBuf {
-    test_root()
+    boot2deb_core::testsupport::repo_dir()
         .join(boot2deb_core::assets::KEYRING_DIR)
         .join("debian-archive-keyring.gpg")
 }
@@ -243,16 +243,6 @@ pub(crate) fn assert_fetches_https(debian: &mut ferroday_cage::provision::debian
         Err(e) => crate::error::cage_message(&e),
     };
     assert!(said.contains("over https"), "{said}");
-}
-
-/// The shipped config root, two levels above this crate.
-#[cfg(test)]
-fn test_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the workspace root")
-        .to_path_buf()
 }
 
 #[cfg(test)]

@@ -239,7 +239,7 @@ mod tests {
     fn the_build_record_vouches_only_for_a_whole_build_that_succeeded() {
         let tmp = tempfile::tempdir().unwrap();
         let write = |record: BuildRecord| {
-            std::fs::write(tmp.path().join("p.build.toml"), record.to_toml()).unwrap()
+            std::fs::write(tmp.path().join("p.build.toml"), record.to_toml().unwrap()).unwrap()
         };
         // No record: nothing says which build wrote the directory.
         let none = build_record(tmp.path(), "p");

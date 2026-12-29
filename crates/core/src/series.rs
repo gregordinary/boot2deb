@@ -340,18 +340,7 @@ impl PatchSeries {
         if self.applies_to_scope(series, scope, version, RangeMatch::Release)? {
             return Ok(());
         }
-        let (what, key) = match scope {
-            Scope::Uboot => ("u-boot", "applies_to_uboot"),
-            Scope::App | Scope::AppPackaging => ("app version", "applies_to_app"),
-            Scope::Kernel | Scope::Ffmpeg | Scope::Userspace => ("kernel", "applies_to_kernel"),
-        };
-        Err(ConfigError::OutsideSeriesRange {
-            series: series.to_string(),
-            what,
-            version: version.to_string(),
-            key,
-            applies_to: range.to_string(),
-        })
+        Err(outside_range(series, scope, version, range))
     }
 
     /// The ordered entry list for one [`Scope`], unfiltered — the tree
@@ -618,6 +607,23 @@ impl SeriesSet {
             }
         }
         Ok(out)
+    }
+}
+
+/// The refusal of `series`, whose envelope `declared` for `scope` does not admit
+/// `version`.
+pub fn outside_range(series: &str, scope: Scope, version: &str, declared: &str) -> ConfigError {
+    let (what, key) = match scope {
+        Scope::Uboot => ("u-boot", "applies_to_uboot"),
+        Scope::App | Scope::AppPackaging => ("app version", "applies_to_app"),
+        Scope::Kernel | Scope::Ffmpeg | Scope::Userspace => ("kernel", "applies_to_kernel"),
+    };
+    ConfigError::OutsideSeriesRange {
+        series: series.to_string(),
+        what,
+        version: version.to_string(),
+        key,
+        applies_to: declared.to_string(),
     }
 }
 
