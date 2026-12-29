@@ -392,15 +392,17 @@ eMMC or SPI on its own. A build's file names replace the `/` in its name with `-
 
 ### Caches
 
-A build saves time with two caches:
+A build saves time with four caches:
 
 | Cache | What it saves | When it is used |
 | --- | --- | --- |
 | Artifact cache, `<root>/cache/artifacts` | Compiled packages | Every input is the same: sources, patches, config and build environment |
+| [Build roots](reproducibility.md#build-roots), `<root>/cache/sandbox` | Installed compilers | The archive still has the same versions of their packages |
+| Package cache, `<root>/cache/provisioner-debs` | Downloaded `.deb` files | The archive still offers the same file |
 | Root filesystem cache, in the work directory | The installed packages | The package versions and account settings are the same |
 
-Every recipe shares the artifact cache, and `clean <recipe>` leaves it in place. The build
-checks the sha256 of each file that it takes from this cache. If a file is damaged or missing,
+Every recipe shares the first three, and `clean <recipe>` leaves them in place. The build
+checks the sha256 of each file that it takes from the artifact cache. If a file is damaged or missing,
 the build compiles the package again and replaces the stored copy.
 
 The root filesystem cache never contains the first-boot password.
@@ -1010,12 +1012,6 @@ A selector removes only part of it:
 | Selector | What it removes |
 | --- | --- |
 | `--cache` | The root filesystem cache |
-| `--build-roots` | The build roots that the stages compile in |
-| `--sandbox` | Those build roots, and the one that builds packages |
-
-Use `--build-roots` if a build fails with **`the <stage> build root does not satisfy its own
-dependencies`**. A build root is created once and then kept, so its packages can fall behind the
-archive. The next build creates a new one.
 
 `clean` waits for any other command that is using the work directory, including an open `shell`.
 
@@ -1040,17 +1036,19 @@ boot2deb clean --verify-trees --artifacts --kconfig --dry-run
 | --- | --- |
 | `--verify-trees` | Downloaded sources, patches and firmware that no lock uses |
 | `--artifacts` | Compiled packages that no lock uses |
+| `--sandbox` | [Build roots](reproducibility.md#build-roots) that no lock uses |
+| `--packages` | The `.deb` files that were downloaded to make roots and images |
 | `--kconfig` | The work files of `verify-config` |
 | `--all-caches` | The whole `cache/` directory |
 
-The first two are for routine use, such as after moving to a new kernel. After `--all-caches`,
+The first three are for routine use, such as after moving to a new kernel. After `--all-caches`,
 the next build downloads and compiles everything again.
 
 `clean` reads every lock to find out what is in use. If it cannot read one, it stops and removes
 nothing.
 
-Sources and patches that another command is using stay. `--all-caches` removes nothing while a
-command is using them.
+Sources, patches, build roots and packages that another command is using stay. `--all-caches`
+removes nothing while a command is using them.
 
 > [!CAUTION]
 > Pass the same `--overlay` flags that you build with. Without them, `clean` does not see the

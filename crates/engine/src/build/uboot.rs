@@ -1234,7 +1234,7 @@ fn dd_command(payload: &str, offset: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::{SandboxRun, SandboxSpec};
+    use crate::sandbox::SandboxRun;
     use crate::test_support::{
         build_of, cross_build_env, null_step, resolve_with, rk1_build, rk1_lock, UnusedSandbox,
         RK1_MEDIA_ACCEL,
@@ -1267,18 +1267,14 @@ mod tests {
     /// A packaging root for the tests that never archive anything — every stage
     /// fixture needs one, and only the end-to-end test provisions a real one.
     ///
-    /// Pointed at a path that does not exist, deliberately: a test that reached
-    /// `ensure_ready` through this would fail rather than quietly bootstrap a tree.
+    /// Pointed at a path that does not exist, deliberately: a test that ran a command in
+    /// it would fail rather than quietly bootstrap a tree.
     fn unused_packaging() -> PackagingSandbox {
-        let (archive, components) = crate::bootstrap::test_archive("forky");
-        PackagingSandbox::new(SandboxSpec {
-            rootfs: PathBuf::from("/nonexistent/packaging-root"),
-            arch: "amd64".into(),
-            archive,
-            components,
-            keyring: crate::bootstrap::test_keyring(),
-            cache_dir: None,
-        })
+        PackagingSandbox::new(crate::sandbox::spec_for_tests(
+            Path::new("/nonexistent"),
+            "amd64",
+            "forky",
+        ))
     }
 
     /// The RK1's committed lock with one readable value in each pin the package text

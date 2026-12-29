@@ -16,7 +16,7 @@ use boot2deb_core::model::Overrides;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, SeriesSet};
 use boot2deb_engine::event::{Event, Step};
-use boot2deb_engine::sandbox::{RootlessSandbox, SandboxRole};
+use boot2deb_engine::sandbox::RootlessSandbox;
 use boot2deb_engine::srcfetch::CachedTree;
 use boot2deb_engine::{kconfig, pins, EventSink};
 use serde_json::json;
@@ -200,28 +200,13 @@ pub(crate) fn run(
     // Two gates of one recipe write the same generated configs.
     let _work = crate::workdir::lock_scratch(&work_dir, false)?;
 
-    // The root kbuild runs in, provisioned exactly as a build would provision it —
-    // same role, same host arch, same archive — so the gate runs
-    // `cc-option` probes with the compiler the build will use. Bootstrapped here rather
+    // The root kbuild runs in is the one a build compiles in — same role, same host arch,
+    // same archive, and so the same base root — so the gate runs `cc-option` probes with
+    // the compiler the build will use. Bootstrapped here rather
     // than lazily because every path below this point runs `make`.
-    let cross_role = SandboxRole::Cross {
-        target: build.arch.debian_arch(),
-    };
     let cross_sandbox = RootlessSandbox::new(
-        cross_role,
-        boot2deb_engine::sandbox::SandboxSpec {
-            rootfs: boot2deb_engine::sandbox::build_sandbox_dir(
-                &work_dir,
-                cross_role,
-                host_deb_arch,
-                &archive,
-            ),
-            arch: host_deb_arch.to_string(),
-            archive: archive.clone(),
-            components: build.host_distro.components.clone(),
-            keyring,
-            cache_dir: Some(work_dir.join("cache").join("provisioner-debs")),
-        },
+        crate::sandboxes::cross_role(&build),
+        crate::sandboxes::sandbox_spec(root, host_deb_arch, &archive, &build.host_distro, &keyring),
         boot2deb_engine::sandbox::build_root_uppers(&work_dir),
     );
     let gate_step = Step::start(&sink, "config-root");

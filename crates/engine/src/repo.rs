@@ -17,7 +17,7 @@
 
 use crate::error::{cage_message, EngineError};
 use crate::event::Step;
-use ferroday_cage::provision::debian::Pool;
+use ferroday_cage::provision::debian::{Pool, Repository};
 use std::path::{Path, PathBuf};
 
 /// A `dists/`-structured trusted local apt repository — the shape the
@@ -67,9 +67,35 @@ const POOL_ORIGIN: &str = "boot2deb";
 /// thing by construction rather than by two constants staying in step.
 pub(crate) const POOL_LABEL: &str = "boot2deb-local";
 
+/// The one component a pool publishes under and a [`trusted_pool`] is read from.
+const POOL_COMPONENT: &str = "main";
+
 /// The emitted `Release`'s `Description`: one line, purely informational — nothing
 /// resolves or pins on it — for a reader who asks what this repository is.
 const POOL_DESCRIPTION: &str = "Packages boot2deb built for this image";
+
+/// The provisioner's view of a [`LocalDistsRepo`]: the repository at `url`
+/// ([`LocalDistsRepo::file_url`]) for `suite`, registered under `name`.
+///
+/// It is trusted without a signature, which is apt's own `file://` `[trusted=yes]` case.
+/// The provisioner refuses `trust_unsigned` over `http://`, never for a local path.
+///
+/// # Errors
+///
+/// [`EngineError::Bootstrap`] when the provisioner refuses the repository, as it does for
+/// a `url` that is not a mirror base.
+pub(crate) fn trusted_pool(suite: &str, url: &str, name: &str) -> Result<Repository, EngineError> {
+    Repository::builder(suite)
+        .mirror(url)
+        .components([POOL_COMPONENT])
+        .trust_unsigned(true)
+        .name(name)
+        .build()
+        .map_err(|source| EngineError::Bootstrap {
+            context: format!("configure the {name} .deb pool at {url}"),
+            message: cage_message(&source),
+        })
+}
 
 impl LocalDistsRepo {
     /// Assemble a `dists/`-structured trusted repo at `dir` from `debs` for
@@ -123,7 +149,7 @@ impl LocalDistsRepo {
         ));
         let mut pool = Pool::at(dir)
             .suite(suite)
-            .component("main")
+            .component(POOL_COMPONENT)
             .architecture(arch)
             .origin(POOL_ORIGIN)
             .label(POOL_LABEL)

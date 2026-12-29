@@ -77,7 +77,12 @@ pub(crate) fn run(
             query.len(),
         );
     }
-    let report = boot2deb_engine::archive::available(ib, &archive, &keyring, &apt_repos, &query)?;
+    // Both questions in one call: whether every name is there, and then whether what they
+    // depend on can be installed. The second is not asked when a name is missing.
+    let boot2deb_engine::archive::PackageSetReport {
+        availability: report,
+        closure,
+    } = boot2deb_engine::archive::check(ib, &archive, &keyring, &apt_repos, &query)?;
 
     // A conditional package entry naming a suite this tree never builds. Reported here
     // because this is the command about whether a recipe's package set is right, and it
@@ -87,18 +92,6 @@ pub(crate) fn run(
     // not change the exit code.
     let unreachable = boot2deb_core::resolve::unreachable_suites(root).unwrap_or_default();
 
-    // The second question, asked only when the first passed. A name the archives do not
-    // contain at all refuses its own dependency group too, so running the closure over a
-    // set with a known-missing name would report the same fact twice and bury whatever
-    // else it found. When every name is there, this is the only thing left that can make
-    // the set unbuildable.
-    let closure = if report.is_complete() {
-        Some(boot2deb_engine::archive::closure(
-            ib, &archive, &keyring, &apt_repos, &query,
-        )?)
-    } else {
-        None
-    };
     // Every name this build puts in its own local pool rather than taking from an
     // archive. The resolve above cannot see any of it — the pool does not exist until a
     // build runs — so a refusal naming one of these is the check's blind spot rather

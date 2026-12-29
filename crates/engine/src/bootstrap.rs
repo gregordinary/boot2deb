@@ -11,6 +11,7 @@
 //! therefore ships the fixes published since its release, and the compiler that built
 //! its kernel comes from the same archive state.
 
+use crate::archfetch::ArchiveFetch;
 use crate::error::{cage_message, EngineError};
 use boot2deb_core::distro::{Pocket, ResolvedDistro};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
@@ -136,6 +137,11 @@ impl Archive {
     /// check on every one of them. A pocket's
     /// [`snapshot_fallback`](PocketMirrors::snapshot_fallback) joins as the
     /// provisioner's snapshot backstop, which relaxes the check for the backstop alone.
+    ///
+    /// The transport is [`ArchiveFetch`], for every repository the builder has or gets.
+    /// The library's own client refuses `https://`, which the snapshot archives and some
+    /// feature repositories use. It is set here because every provisioner passes through
+    /// here, so no root can be one that only fetches over plain HTTP.
     pub(crate) fn configure(
         &self,
         builder: DebianBuilder,
@@ -144,6 +150,7 @@ impl Archive {
     ) -> Result<DebianBuilder, EngineError> {
         let release = self.release();
         let mut builder = builder
+            .fetcher(ArchiveFetch::new())
             .mirror(&release.mirror)
             .components(components.iter().cloned())
             .keyring(keyring)
@@ -211,6 +218,29 @@ pub(crate) fn test_snapshot_archive(suite: &str, timestamp: &str, mode: Snapshot
 #[cfg(test)]
 pub(crate) fn test_keyring() -> std::path::PathBuf {
     test_root().join("blobs/keyrings/debian-archive-keyring.gpg")
+}
+
+/// [`test_archive`] with every pocket on an `https://` mirror that refuses the connection,
+/// for [`assert_fetches_https`].
+#[cfg(test)]
+pub(crate) fn https_archive(suite: &str) -> (Archive, Vec<String>) {
+    let (mut archive, components) = test_archive(suite);
+    for pocket in &mut archive.pockets {
+        pocket.mirror = "https://127.0.0.1:1/debian".into();
+    }
+    (archive, components)
+}
+
+/// Assert that `debian`, over [`https_archive`], gets as far as a refused connection. The
+/// library's own client fails sooner, because it does not speak the scheme. Each place
+/// that builds a provisioner has a test that calls this.
+#[cfg(test)]
+pub(crate) fn assert_fetches_https(debian: &mut ferroday_cage::provision::debian::Debian) {
+    let said = match debian.resolve() {
+        Ok(_) => panic!("nothing listens at the mirror"),
+        Err(e) => cage_message(&e),
+    };
+    assert!(said.contains("over https"), "{said}");
 }
 
 /// The shipped config root, two levels above this crate.

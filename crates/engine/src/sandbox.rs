@@ -71,10 +71,18 @@
 //! nothing for a declaration to get wrong.
 //!
 //! That is also where the host requirement for an unprivileged overlay comes from. It
-//! explains why that is a requirement of *compiling* rather than of every build. A build that
-//! compiles nothing stands up no build root and needs only user namespaces. That covers
-//! a board that installs Debian's kernel, and a rebuild whose artifacts all restore
-//! from the cache.
+//! explains why that is a requirement of *compiling* rather than of every build. A build
+//! that compiles nothing stands up no build root and needs only user namespaces. That
+//! covers a board that installs Debian's kernel, and a rebuild whose artifacts all
+//! restore from the cache.
+//!
+//! # The bases are shared
+//!
+//! A base is stored once and used by every recipe on this machine, by any number of runs
+//! at once. The archive moves, and a run that finds it has moved sets up another base
+//! beside the one that stands. [`BaseRoot`] and the module it is in state how the bases
+//! are named and which lock covers what. The layers over a base belong to one build and
+//! are in its work directory ([`build_root_uppers`]).
 //!
 //! # Every root is unprivileged
 //!
@@ -91,9 +99,8 @@
 //!
 //! Only the target-arch sandbox is ever in the first case. That is what makes
 //! `qemu-user` a requirement of building *target-arch packages*, rather than of
-//! cross-building at all. Each bootstrapped tree is cached and reused across builds, as
-//! the base-rootfs cache, rather than being a per-build throwaway. (The *OS* rootfs that
-//! becomes the image is a further tree, bootstrapped by [`crate::rootfs`].)
+//! cross-building at all. (The *OS* rootfs that becomes the image is a further tree,
+//! bootstrapped by [`crate::rootfs`].)
 //!
 //! Mapping the caller to root inside is what retires `fakeroot`, from every root and so
 //! from boot2deb entirely. It is uid 0 that a Debian packaging tool wants, and the cage
@@ -110,7 +117,13 @@
 //! malicious build script is that every compiled source is pinned to an exact commit by
 //! the lock. It is not the namespace around the compiler.
 
-use crate::bootstrap::Archive;
+mod base;
+
+pub use base::{
+    base_root_name, base_roots, packaging_root_name, unused_base_roots, BaseRoot, Claim, MovedBase,
+    PackageCache, SandboxSpec,
+};
+
 use crate::build;
 use crate::error::{cage_message, EngineError};
 use crate::event::{Step, Stream};
@@ -119,18 +132,18 @@ use boot2deb_core::provenance::{
     SandboxLandlockFs, SandboxLandlockNet, SandboxMount, SandboxPosture, SandboxProvenance,
     SandboxRlimit, SandboxRunAs, SandboxStreams, SandboxSyscallRefusal,
 };
-use ferroday_cage::provision::debian::{Debian, DebianBuilder, DebianEvent, Plan, Repository};
+use ferroday_cage::provision::debian::{DebianEvent, Plan};
 use ferroday_cage::provision::{self, BuildLayer, Stream as DebianStream};
 use ferroday_cage::{
-    Cage, IdentityMap, Network, Observer, ResolvedHardening, ResolvedIdentity, ResolvedMount,
-    ResolvedRoot, ResolvedStdio, ResolvedStreams, Stdio,
+    Cage, Network, Observer, ResolvedHardening, ResolvedIdentity, ResolvedMount, ResolvedRoot,
+    ResolvedStdio, ResolvedStreams, Stdio,
 };
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use base::SandboxBase;
 
 /// Base packages installed in a [`SandboxRole::Target`] sandbox at bootstrap — the
 /// minimum to run `dpkg-buildpackage`. Stage-specific build-deps are layered over this
@@ -224,20 +237,11 @@ pub enum SandboxRole {
 }
 
 impl SandboxRole {
-    /// Token for this role in a base tree's leaf name. See [`base_tree_name`].
+    /// Token for this role in its base root's key ([`base_root_name`]).
     fn token(self) -> &'static str {
         match self {
             SandboxRole::Target => "build",
             SandboxRole::Cross { .. } => "cross",
-        }
-    }
-
-    /// Recipe version of this role's base, versioned independently so a reason to retire
-    /// one role's trees does not retire the other's.
-    fn stage_version(self) -> u32 {
-        match self {
-            SandboxRole::Target => BASE_STAGE_VERSION,
-            SandboxRole::Cross { .. } => CROSS_STAGE_VERSION,
         }
     }
 
@@ -400,7 +404,7 @@ pub struct BuildRoot {
     /// them, so it describes the set the build actually ran against.
     plan: Plan,
     /// The shared lock on the base, kept for as long as the overlay reads it. Declared
-    /// after `layer`, so the increment is gone before the base can be replaced.
+    /// after `layer`, so the increment is gone before the base can be removed.
     _in_use: Arc<LockFile>,
 }
 
@@ -463,18 +467,13 @@ impl BuildRoot {
 /// A stage drives it through these operations and is otherwise agnostic to
 /// the backend, so another rootfs provider can satisfy the same contract.
 ///
-/// The base is immutable by construction. Nothing on this trait writes into it after
-/// [`ensure_ready`](Self::ensure_ready) publishes it. The only way a stage acquires
+/// The base is immutable by construction. Nothing on this trait writes into it once it
+/// is published. The only way a stage acquires
 /// a package is [`build_root`](Self::build_root), which layers it into an overlay the
 /// stage then drops.
 pub trait BuildSandbox {
     /// Short label for logs (e.g. `native`, `rootless arm64`).
     fn describe(&self) -> String;
-
-    /// Ensure the environment exists with the base build tooling present.
-    /// Idempotent — the cross backend bootstraps and caches an arm64 rootfs on the
-    /// first call and reuses it thereafter.
-    fn ensure_ready(&self, step: &Step) -> Result<(), EngineError>;
 
     /// The manifest of the packages the base contains: one
     /// `name version arch sha256` line per package, sha256-pinned from the plan the
@@ -482,10 +481,10 @@ pub trait BuildSandbox {
     ///
     /// The base is the toolchain that compiles the build's target `.deb`s, and no
     /// source pin covers it. This is therefore the record of what produced them, and it
-    /// is what the image's provenance reports. `None` until **this run's**
-    /// [`ensure_ready`](Self::ensure_ready) has published a base, which a build with no
-    /// package stage never does. A tree an earlier command left in the work dir is not
-    /// a root this build compiled in, and does not report itself as one.
+    /// is what the image's provenance reports. `None` until **this run** has used the
+    /// base, which a build with no package stage never does. A tree an earlier command
+    /// provisioned is not a root this build compiled in, and does not report itself as
+    /// one.
     fn base_manifest(&self) -> Option<PathBuf>;
 
     /// A disposable build root: the immutable base plus `spec`'s packages, resolved
@@ -493,554 +492,9 @@ pub trait BuildSandbox {
     ///
     /// The increment lives in the overlay's upper layer and is discarded when the
     /// returned [`BuildRoot`] drops. The base is therefore never mutated, and a stage's
-    /// build-deps cannot leak into the next stage or into the next build. Requires
-    /// [`ensure_ready`](Self::ensure_ready) to have published the base.
+    /// build-deps cannot leak into the next stage or into the next build. The base is
+    /// provisioned first if this run has not used it yet.
     fn build_root(&self, spec: &BuildRootSpec, step: &Step) -> Result<BuildRoot, EngineError>;
-}
-
-/// A provisioned Debian userland and everything needed to provision it: the shared
-/// half of [`RootlessSandbox`] and [`PackagingSandbox`].
-///
-/// The two roots differ in what they are *for*: one is layered and compiles, the other
-/// is fixed and archives. They differ in nothing about how a suite, an architecture and
-/// a mirror list become a tree on disk.
-///
-/// That half lives here so the two cannot drift in which archive they resolve from,
-/// which keyring they trust, or how a base states its own contents. A role-specific
-/// type supplies the package set and the manifest header, and this supplies the rest.
-struct SandboxBase {
-    /// Rootfs directory — bootstrapped once, reused across builds (the seed of the
-    /// base-rootfs cache).
-    rootfs: PathBuf,
-    /// Architecture to bootstrap (e.g. `arm64`). The *target's* for a build sandbox,
-    /// the *host's* for a packaging root.
-    arch: String,
-    /// The archive the rootfs is bootstrapped from — the same one the rootfs node
-    /// fetches the *image's* userland from ([`Archive::resolve`]).
-    ///
-    /// Shared, not defaulted, because the tools that produce the build's `.deb`s live
-    /// in these rootfs trees. Consider a `--snapshot pin` that fixed the image's
-    /// userland to a point in time while a sandbox kept bootstrapping from the live
-    /// mirror. It would pin the *output* packages and leave the *compiler and archiver*
-    /// that produced them free to move, which is not what "pinned" reads as.
-    archive: Archive,
-    /// The archive components the base resolves against: the distribution's full set,
-    /// whatever the image narrows its own to.
-    components: Vec<String>,
-    /// The archive keyring verifying every pocket's `Release` signature. Vendored, so
-    /// the bootstrap does not depend on which distribution the build host runs.
-    keyring: PathBuf,
-    /// Content-addressed directory downloaded `.deb`s are cached in, reused across
-    /// bootstraps. `None` downloads to a temporary directory the provisioner discards.
-    ///
-    /// Shared with the rootfs node's cache rather than kept separate. Both provision
-    /// the same suite and architecture, so their package sets overlap heavily. Each
-    /// entry is content-addressed, verified against its digest before reuse, and
-    /// published by rename, so a cache two provisioners write is the same file they
-    /// both name.
-    cache_dir: Option<PathBuf>,
-    /// Whether **this run** has stood the base up, set by [`ensure`](Self::ensure).
-    ///
-    /// A published tree outlives the run that made it, so the tree's presence says
-    /// only that some run once needed one. What the build's provenance has to record
-    /// is the roots *this* build compiled in, and a root nothing entered contributed
-    /// nothing to the artifacts. Hence [`published_manifest`](Self::published_manifest)
-    /// reads this as well as the file: a leftover tree in the work dir must not add a
-    /// root to the record.
-    used: AtomicBool,
-    /// The shared lock this run has on the base, from the first
-    /// [`ensure`](Self::ensure) until the sandbox and every [`BuildRoot`] over it are
-    /// dropped. Another run cannot replace the tree while a command reads it. The
-    /// package manifest beside the tree also stays the one this run compiled against.
-    in_use: Mutex<Option<Arc<LockFile>>>,
-    /// What to do about a base the archive has moved past while another run uses it.
-    when_busy: BusyBase,
-}
-
-/// What a run does when the archive has moved past a base that another run is using.
-///
-/// The base has to be replaced to be current, and it cannot be replaced while a build
-/// root is mounted over it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum BusyBase {
-    /// Wait for the other run to finish, then replace the base. A build does this,
-    /// because what it compiles must come from the archive as it resolves now.
-    #[default]
-    Wait,
-    /// Use the base as it stands, and say so. `boot2deb shell` does this, because a
-    /// session opened during a build must not wait for that build to end.
-    UseExisting,
-}
-
-/// How the base at a path stands against what the archive resolves to.
-enum Standing {
-    /// A published base with its manifest, containing what the archive gives.
-    Current,
-    /// No base, or a tree without the manifest that states its contents.
-    Missing,
-    /// A published base containing packages the archive resolves differently now.
-    Moved(Vec<boot2deb_core::manifest::Moved>),
-}
-
-/// Bring a base to a state this run can use, and return the shared lock that keeps it
-/// there.
-///
-/// Every reader has `use_lock` shared, and `replace` runs only while this run has it
-/// alone. The lock cannot be raised in place without two runs waiting for each other, so
-/// it is dropped and taken again, and `judge` runs again after each acquisition. What
-/// this run saw before a wait is then never what it acts on.
-///
-/// `judge` gets whether any recorded base is acceptable. That is so once this run has
-/// had the lock alone. The base standing then was resolved at most moments ago, by this
-/// run or by the next one in line, and judging it once more could make two runs replace
-/// each other's base in turn. It is so as well when `when_busy` says to use a busy base.
-///
-/// `mine` is the shared lock this run already has, from an earlier stage. If a
-/// [`BuildRoot`] of this run also has it, the base stays as it is. Waiting would be
-/// waiting for this run itself.
-fn settle_base(
-    use_lock: &Path,
-    mine: Option<Arc<LockFile>>,
-    when_busy: BusyBase,
-    say: &dyn Fn(String),
-    judge: &mut dyn FnMut(bool) -> Result<Standing, EngineError>,
-    replace: &mut dyn FnMut(Standing) -> Result<(), EngineError>,
-) -> Result<Arc<LockFile>, EngineError> {
-    let mut mine = mine;
-    let mut accept_moved = false;
-    loop {
-        let shared = match mine.take() {
-            Some(lock) => lock,
-            None => Arc::new(LockFile::shared(use_lock, || {
-                say("waiting for another run to finish setting up this build root".into())
-            })?),
-        };
-        let standing = judge(accept_moved)?;
-        if matches!(standing, Standing::Current) {
-            return Ok(shared);
-        }
-        let moved = matches!(standing, Standing::Moved(_));
-        if moved && Arc::strong_count(&shared) > 1 {
-            accept_moved = true;
-            mine = Some(shared);
-            continue;
-        }
-        drop(shared);
-        let alone = if moved && when_busy == BusyBase::UseExisting {
-            LockFile::try_exclusive(use_lock)?
-        } else {
-            Some(LockFile::exclusive(use_lock, || {
-                say(
-                    "waiting for another run to finish with this build root, which has to \
-                     be set up again"
-                        .into(),
-                )
-            })?)
-        };
-        match alone {
-            Some(_alone) => match judge(false)? {
-                Standing::Current => {}
-                standing => replace(standing)?,
-            },
-            None => say(
-                "the archive has moved past this build root, and another run is using it: \
-                 using it as it is"
-                    .into(),
-            ),
-        }
-        accept_moved = true;
-    }
-}
-
-/// What a sandbox is provisioned from. It says where its tree lives, which
-/// architecture it is, which archive and keyring it resolves against, and where its
-/// downloads are cached.
-///
-/// A struct rather than six positional arguments, because four of them are
-/// `String`/`Option<PathBuf>`-shaped. A transposed `suite`/`arch` pair would bootstrap a
-/// tree for a suite named `arm64`, and would compile. One value also states that the
-/// three sandbox kinds are provisioned from *the same* set of values. Only their
-/// role and their package set differ.
-pub struct SandboxSpec {
-    /// The tree's own directory, keyed by everything below it. The caller derives it
-    /// with [`build_sandbox_dir`] or [`packaging_root_dir`], which is what makes two
-    /// differently-configured sandboxes different directories.
-    pub rootfs: PathBuf,
-    /// Architecture to bootstrap: the *target's* for a build sandbox, the *host's* for
-    /// a cross or packaging root.
-    pub arch: String,
-    /// The build's own archive, every pocket of its suite. Under `--snapshot pin` the
-    /// compiler and archiver have to come from the same point-in-time archive the
-    /// packages they produce do. This is therefore the build's archive rather than a
-    /// fixed default.
-    pub archive: Archive,
-    /// The archive components to resolve against: the distribution's full set
-    /// ([`ResolvedDistro::components`](boot2deb_core::distro::ResolvedDistro::components)).
-    pub components: Vec<String>,
-    /// The archive keyring verifying every pocket's `Release` signature.
-    pub keyring: PathBuf,
-    /// Content-addressed directory downloaded `.deb`s are cached in. `None` discards
-    /// them with the bootstrap.
-    pub cache_dir: Option<PathBuf>,
-}
-
-impl SandboxBase {
-    /// A base rooted at `rootfs` for `arch`, resolved from `archive` and verified with
-    /// `keyring`, each taken as given.
-    fn new(spec: SandboxSpec) -> Self {
-        SandboxBase {
-            rootfs: spec.rootfs,
-            arch: spec.arch,
-            archive: spec.archive,
-            components: spec.components,
-            keyring: spec.keyring,
-            cache_dir: spec.cache_dir,
-            used: AtomicBool::new(false),
-            in_use: Mutex::new(None),
-            when_busy: BusyBase::Wait,
-        }
-    }
-
-    /// The lock file every user of this base shares: beside the tree, named for it.
-    ///
-    /// Not the provisioner's own `<tree>.lock`. That one covers a bootstrap or a removal
-    /// and goes with the tree. This one covers the time a command spends inside it.
-    fn use_lock_path(&self) -> PathBuf {
-        let mut name = self.rootfs.file_name().unwrap_or_default().to_os_string();
-        name.push(".use");
-        self.rootfs.with_file_name(name)
-    }
-
-    /// The shared lock this run has on the base, for a [`BuildRoot`] to keep.
-    ///
-    /// # Errors
-    ///
-    /// [`EngineError::Bootstrap`] when [`ensure`](Self::ensure) has not run, since there
-    /// is then no base to layer over.
-    fn in_use(&self) -> Result<Arc<LockFile>, EngineError> {
-        self.in_use
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| EngineError::Bootstrap {
-                context: format!("layer a build root over {}", self.rootfs.display()),
-                message: "the base has not been set up in this run".into(),
-            })
-    }
-
-    /// Where the base's package manifest lives: beside the rootfs tree, named for it.
-    ///
-    /// A sibling rather than a file inside the tree, because the tree is a Debian
-    /// userland a command sees as `/` — a boot2deb file in it would be visible to every
-    /// step that runs there — and because the manifest has to be readable without
-    /// entering it. It shares the tree's cache key ([`build_sandbox_dir`],
-    /// [`packaging_root_dir`]), so a base and its record move together.
-    fn manifest_path(&self) -> PathBuf {
-        let mut name = self.rootfs.file_name().unwrap_or_default().to_os_string();
-        name.push(".pkgs");
-        self.rootfs.with_file_name(name)
-    }
-
-    /// The manifest path if **this run** stood a published base up, else `None` — the
-    /// accessor behind both roots' `base_manifest`.
-    ///
-    /// Both conditions are required. The file says a base was published; the
-    /// [`used`](Self::used) flag says this run entered it. A work dir holding a tree
-    /// some earlier command left behind satisfies the first and not the second, and
-    /// reporting it would put a root in the image's provenance that produced none of
-    /// the build's `.deb`s.
-    fn published_manifest(&self) -> Option<PathBuf> {
-        if !self.used.load(Ordering::Relaxed) {
-            return None;
-        }
-        let path = self.manifest_path();
-        path.is_file().then_some(path)
-    }
-
-    /// The provisioner configuration the base bootstrap and every build root over it
-    /// resolve against: the archive's pockets, components, keyring, stale-release
-    /// posture, download cache, and identity map.
-    ///
-    /// One definition because a base and a layer over it must agree on all of it. They
-    /// resolve from the same archive against the same trust anchor, and
-    /// [`Debian::stage_layer`] additionally *requires* the map to match the one the
-    /// base was configured under — a layer configured differently is not an increment
-    /// over this base, it is a second bootstrap that happens to share a directory.
-    /// Two sites configuring this by hand would drift silently, since the divergence
-    /// shows up as a resolution result rather than as an error.
-    ///
-    /// The caller adds what is its own: [`ensure`](Self::ensure) the base package set,
-    /// [`build_root`](BuildSandbox::build_root) the component's packages and any
-    /// feed-forward pool.
-    fn debian_builder(&self) -> Result<DebianBuilder, EngineError> {
-        let builder = Debian::builder(self.archive.suite())
-            .architecture(&self.arch)
-            // Declared, not defaulted. It is the library's default, but `stage_layer`
-            // rejects a layer whose map differs from its base's, so stating it here is
-            // what makes the two agree by construction rather than by both happening to
-            // take the same default. `dpkg` needs the caller mapped to root inside.
-            .identity_map(IdentityMap::Single);
-        let mut builder = self
-            .archive
-            .configure(builder, &self.components, &self.keyring)?;
-        // Cached downloads survive the bootstrap, so re-provisioning a discarded base
-        // — or staging a layer whose packages an earlier build already fetched —
-        // refetches only what the cache does not already hold.
-        if let Some(cache) = &self.cache_dir {
-            builder = builder.cache_dir(cache);
-        }
-        Ok(builder)
-    }
-
-    /// Bootstrap this base with `packages` if it is not already published, and record
-    /// what it contains in a manifest headed `header`. Idempotent across builds.
-    ///
-    /// The package set is the caller's because it is the one thing that makes a base a
-    /// *build sandbox* or a *packaging root*; everything else about provisioning one is
-    /// the same, and is here.
-    ///
-    /// On return this run has the base's shared lock. A base is replaced only by a run
-    /// that has the lock alone, so it stays as it is until this run is done with it.
-    fn ensure<S: AsRef<str>>(
-        &self,
-        packages: &[S],
-        header: &str,
-        step: &Step,
-    ) -> Result<(), EngineError> {
-        step.log(format!(
-            "ensuring {} {} rootfs at {} (in-process Debian provisioner)",
-            self.arch,
-            self.archive.suite(),
-            self.rootfs.display()
-        ));
-        // The tree contains setuid programs owned by the calling user, so no other user
-        // of the host has a way into the directory it is in.
-        if let Some(parent) = self.rootfs.parent() {
-            private_dir(parent)?;
-        }
-        // The provisioner resolves the whole install closure — the base system (apt
-        // included) plus `packages` and their dependencies — with its own resolver,
-        // verifies the archive signature against the keyring, lays out and configures
-        // the packages in an unprivileged cage, and writes an apt-usable rootfs (the
-        // keyring, a `signed-by` sources line for every component, and an apt
-        // sandbox-user posture matching the single-identity map). No apt ever runs inside
-        // the tree — a build root's increment is resolved from outside it, against the
-        // base's dpkg status — but the sources make the published base a usable Debian
-        // userland rather than one that only works for this build.
-        let configure = |what: &str, builder: DebianBuilder| {
-            builder.build().map_err(|source| EngineError::Bootstrap {
-                context: format!(
-                    "configure the {} {} {what}",
-                    self.arch,
-                    self.archive.suite()
-                ),
-                message: cage_message(&source),
-            })
-        };
-        let mut requested = configure(
-            "bootstrap",
-            self.debian_builder()?
-                .include(packages.iter().map(AsRef::as_ref)),
-        )?;
-        // The archive's answer, resolved at most once per call. Each judgment compares it
-        // with the manifest on disk at that moment, and a base that has moved is replaced
-        // by installing it verbatim. The report, the installed set and the manifest are
-        // then one claim: a bootstrap left to resolve for itself could pick up an archive
-        // that published in between. It also drops the second resolve's release and index
-        // fetches, which are the bulk of what a resolve costs.
-        //
-        // The trust trade the library warns of — a plan, not the archive, as the anchor —
-        // is not taken here: the plan was archive-verified moments ago in this process
-        // and has not left memory. Every `.deb` is still verified against the digest it
-        // records.
-        let resolution: RefCell<Option<Plan>> = RefCell::new(None);
-        let manifest = self.manifest_path();
-        let mut mine = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        let held =
-            settle_base(
-                &self.use_lock_path(),
-                mine.take(),
-                self.when_busy,
-                &|line| step.log(line),
-                &mut |accept_moved| {
-                    self.judge(&manifest, accept_moved, || {
-                        let mut resolved = resolution.borrow_mut();
-                        if resolved.is_none() {
-                            *resolved = Some(requested.resolve().map_err(|source| {
-                                EngineError::Bootstrap {
-                                    context: format!(
-                                        "resolve the {} {} base to check it against the archive",
-                                        self.arch,
-                                        self.archive.suite()
-                                    ),
-                                    message: cage_message(&source),
-                                }
-                            })?);
-                        }
-                        crate::manifest::packages(resolved.as_ref().expect("resolved above"))
-                    })
-                },
-                &mut |standing| {
-                    self.discard(&standing, &manifest, step)?;
-                    // A fresh builder where a plan is installed, because a plan lists every
-                    // package, so the `include` selectors that would shape a resolution
-                    // contradict it and are refused at `build()`. This is the two-mode shape
-                    // [`crate::rootfs`] uses.
-                    let mut debian = match resolution.borrow().clone() {
-                        Some(plan) => configure(
-                            "re-bootstrap from the checked resolution",
-                            self.debian_builder()?.plan(plan),
-                        )?,
-                        None => configure(
-                            "bootstrap",
-                            self.debian_builder()?
-                                .include(packages.iter().map(AsRef::as_ref)),
-                        )?,
-                    };
-                    self.bootstrap(&mut debian, header, &manifest, step)
-                },
-            )?;
-        *mine = Some(held);
-        step.log(format!(
-            "using the {} rootfs at {}",
-            self.arch,
-            self.rootfs.display()
-        ));
-        // Marked only on success, and marked here rather than at the stage that asked:
-        // this is the point past which a command in this build has a tree to run in.
-        self.used.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Install `debian`'s set at the base's path, where nothing stands, and write the
-    /// manifest of what it installed. The caller has the base's lock alone.
-    fn bootstrap(
-        &self,
-        debian: &mut Debian,
-        header: &str,
-        manifest: &Path,
-        step: &Step,
-    ) -> Result<(), EngineError> {
-        // `Resolved` contains the closure the bootstrap itself resolved and is about to
-        // install, and it is the only report of it — a resolution taken separately
-        // would be a claim about a set that was never installed.
-        let mut installed: Option<Plan> = None;
-        let mut sink = |event: DebianEvent<'_>| {
-            if let DebianEvent::Resolved { plan, .. } = &event {
-                installed = Some((*plan).clone());
-            }
-            forward_bootstrap_event(step, event);
-        };
-        let failed = |message: String| EngineError::Bootstrap {
-            context: format!(
-                "bootstrap the {} {} rootfs",
-                self.arch,
-                self.archive.suite()
-            ),
-            message,
-        };
-        provision::ensure(&self.rootfs, &mut debian.observe(&mut sink))
-            .map_err(|source| failed(cage_message(&source)))?;
-        let plan = installed.ok_or_else(|| failed("the bootstrap reported no plan".into()))?;
-        let count = crate::manifest::write(header, &plan, manifest)?;
-        step.log(format!(
-            "{} rootfs ready: recorded its {count} packages, sha256-pinned from the plan, \
-             in {}",
-            self.arch,
-            manifest.display()
-        ));
-        Ok(())
-    }
-
-    /// How the base stands against `resolved`, the package set the archive gives now.
-    ///
-    /// **Why the tree's name cannot answer this.** A base is keyed by
-    /// [`build_sandbox_dir`] on the inputs that *request* it — mirrors, package set,
-    /// recipe version — and those are the same before and after an archive moves. Two
-    /// bootstraps months apart therefore land on one directory containing different
-    /// libraries, and a reuse cannot tell them apart by inspection. Keying on what the
-    /// bootstrap resolved is not available at the point the path is chosen: the
-    /// resolution is the bootstrap's own output. So the check is made where the answer
-    /// exists — against a resolve, on reuse.
-    ///
-    /// The predicate is the *solved set*, not the archive's `Release` date. A suite's
-    /// `Release` is republished several times a day and almost never touches the
-    /// handful of packages a base contains, so expiring on it would re-bootstrap for
-    /// nothing; the manifest states exactly which packages the tree contains, and
-    /// [`diverged`](crate::manifest::diverged) asks about exactly those. Under
-    /// `--snapshot pin` the archive does not move at all, so a base never reads as
-    /// [`Moved`](Standing::Moved).
-    ///
-    /// The cost is one resolve — indices, no downloads — and it is paid only where a
-    /// base already stands, which is only where a stage missed the artifact store and
-    /// asked for a root at all. `resolved` is called for nothing else: not for a missing
-    /// base, and not where `accept_moved` says any recorded base will do. This is the
-    /// same trade [`rootcache`](crate::rootcache) takes for the image rootfs, where a
-    /// solve is seconds against a bootstrap's minutes.
-    ///
-    /// A base that has moved is not an error. The base's manifest is a record, not a
-    /// contract — only the *image* rootfs manifest is pinned in a lock and verified
-    /// ([`verify_reproduced`](crate::manifest::verify_reproduced)) — so the right
-    /// answer to a moved archive is to re-provision and say what moved, not to stop.
-    fn judge(
-        &self,
-        manifest: &Path,
-        accept_moved: bool,
-        resolved: impl FnOnce() -> Result<Vec<boot2deb_core::manifest::Package>, EngineError>,
-    ) -> Result<Standing, EngineError> {
-        if !self.rootfs.is_dir() || !manifest.is_file() {
-            return Ok(Standing::Missing);
-        }
-        if accept_moved {
-            return Ok(Standing::Current);
-        }
-        let moved = crate::manifest::diverged(manifest, &resolved()?)?;
-        Ok(if moved.is_empty() {
-            Standing::Current
-        } else {
-            Standing::Moved(moved)
-        })
-    }
-
-    /// Remove what `standing` found at the base's path, and say why, so that the
-    /// bootstrap that follows has an empty destination.
-    ///
-    /// The manifest goes with the tree it describes. A record beside no rootfs would be
-    /// read as the next tree's.
-    fn discard(
-        &self,
-        standing: &Standing,
-        manifest: &Path,
-        step: &Step,
-    ) -> Result<(), EngineError> {
-        if let Standing::Moved(moved) = standing {
-            // Every package that moved, not the first: an archive step usually moves a
-            // library and everything built against it at once, and the shape of the whole
-            // list is what identifies it as an archive step rather than one odd package.
-            step.log(format!(
-                "the archive has moved past the {} rootfs at {}: {} package(s) resolve \
-                 differently now, so it is being re-provisioned:",
-                self.arch,
-                self.rootfs.display(),
-                moved.len()
-            ));
-            for m in moved {
-                step.log(format!("  {}", m.describe()));
-            }
-            reclaim_tree(&self.rootfs, PublicationLock::Take)?;
-        } else if discard_unrecordable_base(&self.rootfs, manifest)? {
-            step.log(format!(
-                "discarding the {} rootfs at {}: no package manifest beside it, so it \
-                 cannot state what it holds",
-                self.arch,
-                self.rootfs.display()
-            ));
-        }
-        match std::fs::remove_file(manifest) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(EngineError::io(manifest, e)),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// Rootless build sandbox: a Debian userland for the build's suite, bootstrapped and
@@ -1082,37 +536,34 @@ pub struct RootlessSandbox {
 }
 
 impl RootlessSandbox {
-    /// A build sandbox in `role`, rooted at `rootfs`, bootstrapping `arch` from the
-    /// spec's archive and verifying it with the spec's keyring.
+    /// A build sandbox in `role`, provisioned from `spec`.
     ///
-    /// `arch` is the architecture the root itself is provisioned at, and it must be the
-    /// one `role` implies. That is the target's for [`SandboxRole::Target`], and the
-    /// host's for [`SandboxRole::Cross`]. `rootfs` has to be [`build_sandbox_dir`] of
-    /// the same role, arch and archive, for the tree and its contents to agree.
+    /// The spec's architecture is the one the root itself is provisioned at, and it must
+    /// be the one `role` implies. That is the target's for [`SandboxRole::Target`], and
+    /// the host's for [`SandboxRole::Cross`].
     ///
-    /// The archive is the build's own ([`Archive::resolve`]) rather than a fixed
-    /// default, because the toolchain that compiles this build's `.deb`s lives in this
-    /// rootfs. Consider a `--snapshot pin` that fixed the image's userland to a point in
-    /// time while this sandbox kept bootstrapping from the live mirror. It would pin the
-    /// *output* packages and leave the *compiler* that produced them free to move, which
-    /// is not what "pinned" reads as.
+    /// The archive is the build's own ([`Archive::resolve`](crate::Archive::resolve))
+    /// rather than a fixed default, because the toolchain that compiles this build's
+    /// `.deb`s lives in this rootfs. Consider a `--snapshot pin` that fixed the image's
+    /// userland to a point in time while this sandbox kept bootstrapping from the live
+    /// mirror. It would pin the *output* packages and leave the *compiler* that produced
+    /// them free to move, which is not what "pinned" reads as.
     ///
-    /// `cache_dir` is where downloaded `.deb`s are cached, and `None` discards them
-    /// with the bootstrap. `uppers_dir` is where each stage's overlay upper is created,
-    /// and must be [`build_root_uppers`] of the build's work dir. That is the directory
+    /// `uppers_dir` is where each stage's overlay upper is created, and must be
+    /// [`build_root_uppers`] of the build's work dir. That is the directory
     /// [`overlay_check`](crate::checks::overlay_check) probes.
     pub fn new(role: SandboxRole, spec: SandboxSpec, uppers_dir: PathBuf) -> Self {
         RootlessSandbox {
             role,
-            base: SandboxBase::new(spec),
+            base: SandboxBase::for_role(role, spec),
             uppers_dir,
         }
     }
 
-    /// Set what this sandbox does when its base has to be replaced and another run is
-    /// using it. [`BusyBase::Wait`] unless set.
-    pub fn when_busy(mut self, when_busy: BusyBase) -> Self {
-        self.base.when_busy = when_busy;
+    /// Set what this sandbox does when the archive has moved past the base another run is
+    /// using. [`MovedBase::SetUp`] unless set.
+    pub fn when_moved(mut self, when_moved: MovedBase) -> Self {
+        self.base.when_moved = when_moved;
         self
     }
 }
@@ -1120,23 +571,15 @@ impl RootlessSandbox {
 impl BuildSandbox for RootlessSandbox {
     fn describe(&self) -> String {
         match self.role {
-            SandboxRole::Target => format!("rootless {}", self.base.arch),
+            SandboxRole::Target => format!("rootless {}", self.base.arch()),
             // Both arches, because which is which is the whole point of a cross root and
             // a log line naming one would read as the other.
-            SandboxRole::Cross { target } => format!("cross {} -> {target}", self.base.arch),
+            SandboxRole::Cross { target } => format!("cross {} -> {target}", self.base.arch()),
         }
     }
 
     fn base_manifest(&self) -> Option<PathBuf> {
-        self.base.published_manifest()
-    }
-
-    fn ensure_ready(&self, step: &Step) -> Result<(), EngineError> {
-        self.base.ensure(
-            &self.role.base_packages(&self.base.arch),
-            self.role.manifest_header(),
-            step,
-        )
+        self.base.manifest()
     }
 
     fn build_root(&self, spec: &BuildRootSpec, step: &Step) -> Result<BuildRoot, EngineError> {
@@ -1153,39 +596,28 @@ impl BuildSandbox for RootlessSandbox {
         private_dir(&self.uppers_dir)?;
         std::fs::create_dir_all(&stage_dir)
             .map_err(|source| EngineError::io(&stage_dir, source))?;
-        let in_use = self.base.in_use()?;
+        let base = self.base.ensure(step)?;
         step.log(format!(
             "staging the {} build root: {} package(s) over the {} base",
             spec.stage,
             spec.packages.len(),
-            self.base.arch
+            self.base.arch()
         ));
 
+        let cache = self.base.open_packages()?;
         let mut builder = self
             .base
-            .debian_builder()?
+            .debian_builder(&cache)?
             .include(spec.packages.iter().copied());
         // The build's own `.deb`s, when an earlier stage fed them forward. A real
         // repository rather than a push into the tree, so the resolver pulls each
         // package *and its transitive dependencies* in one resolution.
         if let Some(pool) = spec.pool {
-            let repo = Repository::builder(self.base.archive.suite())
-                .mirror(pool)
-                // The component the pool publishes under; stated rather than left to the
-                // builder's default so the two sides of the `dists/` layout are written
-                // and read from the same word.
-                .components(["main"])
-                // A local pool of this build's own freshly-produced `.deb`s: apt's own
-                // `file://` `[trusted=yes]` case. The provisioner refuses
-                // `trust_unsigned` over `http://`, never a local path.
-                .trust_unsigned(true)
-                .name(spec.stage)
-                .build()
-                .map_err(|source| EngineError::Bootstrap {
-                    context: format!("configure the {} build pool at {pool}", spec.stage),
-                    message: cage_message(&source),
-                })?;
-            builder = builder.repository(repo);
+            builder = builder.repository(crate::repo::trusted_pool(
+                self.base.suite(),
+                pool,
+                spec.stage,
+            )?);
         }
         let mut debian = builder.build().map_err(|source| EngineError::Bootstrap {
             context: format!("configure the {} build root", spec.stage),
@@ -1207,7 +639,7 @@ impl BuildSandbox for RootlessSandbox {
         // lacks, and the ids the resolver assumes match the files on disk.
         let layer = debian
             .observe(&mut sink)
-            .stage_layer(&self.base.rootfs, &upper)
+            .stage_layer(base.path(), &upper)
             .map_err(|source| EngineError::Bootstrap {
                 context: format!("stage the {} build root at {}", spec.stage, upper.display()),
                 message: cage_message(&source),
@@ -1231,10 +663,10 @@ impl BuildSandbox for RootlessSandbox {
             plan.packages.len()
         ));
         Ok(BuildRoot {
-            base: self.base.rootfs.clone(),
+            base: base.path(),
             layer,
             plan,
-            _in_use: in_use,
+            _in_use: base.lock(),
         })
     }
 }
@@ -1274,12 +706,8 @@ pub struct PackagingSandbox {
 }
 
 impl PackagingSandbox {
-    /// A packaging root at `rootfs` for `arch`, resolved from the spec's archive and
-    /// verified with the spec's keyring.
-    ///
-    /// `arch` is the **host's** architecture, so the root runs natively. `rootfs` must
-    /// be [`packaging_root_dir`] of the build's work dir, whose key covers everything
-    /// below.
+    /// A packaging root provisioned from `spec`, whose architecture is the **host's**, so
+    /// the root runs natively.
     ///
     /// The archive serves the build's
     /// [`packaging_suite`](boot2deb_core::model::ResolvedBuild::packaging_suite), which
@@ -1290,45 +718,32 @@ impl PackagingSandbox {
     /// It is the build's own archive, for the reason [`RootlessSandbox::new`] takes
     /// one. Under `--snapshot pin` the tool that archives the `.deb`s has to come from
     /// the same point-in-time archive their contents do.
-    /// `cache_dir` is where downloaded `.deb`s are cached, and `None` discards them
-    /// with the bootstrap.
     pub fn new(spec: SandboxSpec) -> Self {
         PackagingSandbox {
-            base: SandboxBase::new(spec),
+            base: SandboxBase::for_packaging(spec),
         }
     }
 
-    /// Set what this root does when it has to be replaced and another run is using it.
-    /// [`BusyBase::Wait`] unless set.
-    pub fn when_busy(mut self, when_busy: BusyBase) -> Self {
-        self.base.when_busy = when_busy;
+    /// Set what this root does when the archive has moved past the one another run is
+    /// using. [`MovedBase::SetUp`] unless set.
+    pub fn when_moved(mut self, when_moved: MovedBase) -> Self {
+        self.base.when_moved = when_moved;
         self
     }
 
     /// Short label for logs, e.g. `packaging amd64 forky`.
     pub fn describe(&self) -> String {
-        format!("packaging {} {}", self.base.arch, self.base.archive.suite())
-    }
-
-    /// Ensure the root exists with `dpkg` and `xz-utils` present. Idempotent — the
-    /// first call bootstraps and caches the tree, later calls reuse it.
-    ///
-    /// Called by the stages that package rather than once up front, so a build that
-    /// packages nothing never provisions one.
-    pub fn ensure_ready(&self, step: &Step) -> Result<(), EngineError> {
-        self.base
-            .ensure(PACKAGING_DEPS, PACKAGING_MANIFEST_HEADER, step)
+        format!("packaging {} {}", self.base.arch(), self.base.suite())
     }
 
     /// The manifest of the packages this root contains: one `name version arch sha256`
     /// line per package, sha256-pinned from the plan the bootstrap resolved.
     ///
     /// The record of what archived the build's `.deb`s, and the counterpart of
-    /// [`BuildSandbox::base_manifest`] for the compile side. `None` until
-    /// [`ensure_ready`](Self::ensure_ready) has published a root, which a build that
-    /// packages nothing never does.
+    /// [`BuildSandbox::base_manifest`] for the compile side. `None` until this run has
+    /// used the root, which a build that packages nothing never does.
     pub fn base_manifest(&self) -> Option<PathBuf> {
-        self.base.published_manifest()
+        self.base.manifest()
     }
 
     /// Run one command in this root per `spec`, streaming its output to `step` and
@@ -1340,17 +755,19 @@ impl PackagingSandbox {
     /// their host path, which is how the staged tree is read and the finished `.deb`
     /// written back.
     ///
-    /// Requires [`ensure_ready`](Self::ensure_ready) to have published the root.
+    /// The root is provisioned first if this run has not used it yet, so a build that
+    /// packages nothing never provisions one.
     pub fn run(&self, spec: &SandboxRun, step: &Step) -> Result<(), EngineError> {
-        run_in(self.profile(), spec, step)
+        run_in(self.profile(step)?, spec, step)
     }
 
     /// The rooted profile a packaging command launches under: the shared [`baseline`]
-    /// over this root, with no overlay because this root is never layered.
+    /// over this root, with no overlay because this root is never layered. Provisions the
+    /// root as [`run`](Self::run) does.
     ///
     /// Exposed for the same reason [`BuildRoot::profile`] is — see there.
-    pub(crate) fn profile(&self) -> ferroday_cage::CageBuilder {
-        baseline(&self.base.rootfs)
+    pub(crate) fn profile(&self, step: &Step) -> Result<ferroday_cage::CageBuilder, EngineError> {
+        Ok(baseline(&self.base.ensure(step)?.path()))
     }
 }
 
@@ -1532,33 +949,6 @@ fn discard_upper(stage_dir: &Path) -> Result<(), EngineError> {
     reclaim_tree(stage_dir, PublicationLock::Keep)
 }
 
-/// Remove a base tree standing without the manifest that records what it contains,
-/// reporting whether one was removed.
-///
-/// A base and its manifest are published together: only the bootstrap that installs
-/// the packages reports the plan they were resolved from, so a tree left without one
-/// can never state its own contents. Discarding it costs a re-bootstrap; keeping it
-/// would compile the image's target `.deb`s in a toolchain the provenance cannot
-/// describe, which is the thing the record exists to prevent.
-///
-/// Through [`reclaim_tree`], the single route by which a build's scratch is removable,
-/// rather than a plain recursive delete. Every file in the tree is the caller's — the
-/// sandbox bootstraps under the single-identity map — so the escalation it can perform
-/// is not what is needed here. What is needed is [`PublicationLock::Take`]: the base is
-/// a rootfs the provisioner published, so its lock goes with it, where a plain delete
-/// would strand that lock beside no rootfs.
-///
-/// Split out of [`BuildSandbox::ensure_ready`] so the condition is exercised without a
-/// bootstrap: the call that follows it in `ensure_ready` re-creates the tree, which
-/// makes the removal unobservable from outside.
-fn discard_unrecordable_base(rootfs: &Path, manifest: &Path) -> Result<bool, EngineError> {
-    if !rootfs.is_dir() || manifest.is_file() {
-        return Ok(false);
-    }
-    reclaim_tree(rootfs, PublicationLock::Take)?;
-    Ok(true)
-}
-
 /// Fail if the staged root does not satisfy its own declared dependencies.
 ///
 /// `dpkg` rewrites the whole status database when it installs into the overlay, so the
@@ -1690,204 +1080,20 @@ fn profile() -> ferroday_cage::CageBuilder {
     builder
 }
 
-/// Recipe version of a [`SandboxRole::Target`] base — this module's own logic, folded
-/// into the base key so a tree published under a different version is never reused.
-///
-/// Bump it when a change means a tree an earlier version published is no longer a base
-/// this one may compile in, for a reason the rest of the key does not already capture.
-/// The base is immutable and its manifest states exactly what the bootstrap resolved,
-/// so what this guards is compiling in an environment whose own record contradicts it.
-const BASE_STAGE_VERSION: u32 = 2;
-
-/// Recipe version of a [`SandboxRole::Cross`] base, versioned independently of
-/// [`BASE_STAGE_VERSION`] for the reason [`PACKAGING_STAGE_VERSION`] is: a reason to
-/// retire one kind of tree is rarely a reason to retire another.
-const CROSS_STAGE_VERSION: u32 = 1;
-
-/// Recipe version of the packaging root, versioned independently of
-/// [`BASE_STAGE_VERSION`] so a reason to retire one tree does not retire the other.
-/// The two are provisioned from the same archive but hold different package sets for
-/// different jobs.
-const PACKAGING_STAGE_VERSION: u32 = 1;
-
-/// Role token in a base tree's leaf name: the **packaging root**'s. The build sandboxes'
-/// come from [`SandboxRole::token`].
-///
-/// The digest already separates the roots — it covers each one's package set, and no two
-/// agree — so the token is for the reader: a work dir can hold three trees, and which is
-/// which should be legible without hashing anything.
-const PACKAGING_ROLE: &str = "package";
-
-/// Where a build sandbox's rootfs lives, for a build whose scratch tree is `work_dir`.
-///
-/// `arch` is the architecture the root itself is provisioned at, which the role decides:
-/// the *target's* for [`SandboxRole::Target`], the *host's* for [`SandboxRole::Cross`].
-///
-/// Keyed by role + arch + suite, plus a digest of three more things. Those are **the
-/// archive it was bootstrapped from, the package set it was bootstrapped with, and a
-/// base recipe version**. One host can therefore serve several targets from one work
-/// dir. A tree is only ever reused for a base it actually is.
-///
-/// The digest is what makes the path honest rather than merely unique.
-/// [`BuildSandbox::ensure_ready`] fast-paths on an existing directory. The one thing
-/// it re-checks there is the package *versions* the tree's manifest records against the
-/// archive, never the ingredients below. So each ingredient stops a specific wrong
-/// answer:
-///
-/// - **The archive.** Each pocket and its mirrors. Turning on `--snapshot pin` would
-///   otherwise reuse the sandbox a previous live-mirror build left behind, while the
-///   output signature
-///   ([`BuildEnv::sandbox_id`](crate::build::BuildEnv::sandbox_id)) asserted the
-///   snapshot's toolchain. The tree and the claim would disagree, with the claim being
-///   the one that keys the artifact cache.
-/// - **The base package set.** Adding a package to it would otherwise leave every tree
-///   in place without it. The stages would then fail on a tool the declaration says is
-///   present. This is also what keeps the three roots for one arch and suite apart, and
-///   two cross roots for different targets apart. Each is a different package set, and
-///   a tree holding one is not another.
-/// - **The recipe version.** A tree can also stop being a valid base for a reason its
-///   inputs do not name, which is what the recipe version is for.
-///
-/// A distinct base therefore gets a distinct tree, and the cost of any of these changing
-/// is one extra bootstrap rather than a wrong answer.
-pub fn build_sandbox_dir(
-    work_dir: &Path,
-    role: SandboxRole,
-    arch: &str,
-    archive: &Archive,
-) -> PathBuf {
-    work_dir.join("sandbox").join(base_tree_name(
-        role.token(),
-        arch,
-        archive.suite(),
-        &archive.identity(),
-        &role.base_packages(arch),
-        role.stage_version(),
-    ))
-}
-
-/// Where the packaging root's rootfs lives, for a build whose scratch tree is `work_dir`.
-///
-/// Keyed exactly as [`build_sandbox_dir`] is, and for the same reasons. These are the
-/// same kind of provisioned tree keyed by the same ingredients, differing in the package
-/// set and the recipe version they name. `arch` here is the **host's**, since packaging
-/// runs natively.
-///
-/// It sits beside the build sandboxes rather than under a directory of its own. `clean
-/// --sandbox` therefore reclaims every provisioned tree a build made in one sweep.
-pub fn packaging_root_dir(work_dir: &Path, arch: &str, archive: &Archive) -> PathBuf {
-    work_dir.join("sandbox").join(base_tree_name(
-        PACKAGING_ROLE,
-        arch,
-        archive.suite(),
-        &archive.identity(),
-        PACKAGING_DEPS,
-        PACKAGING_STAGE_VERSION,
-    ))
-}
-
-/// The leaf name of a base tree from its ingredients: `<role>-<arch>-<suite>-<digest>`.
-///
-/// Pure and parameterized over the recipe, so what the digest covers is testable without
-/// editing the constants it normally reads.
-fn base_tree_name<S: AsRef<str>>(
-    role: &str,
-    arch: &str,
-    suite: &str,
-    archive: &[String],
-    base_deps: &[S],
-    version: u32,
-) -> String {
-    // Short digest, not the ingredients: an archive's identity is long and contains characters no
-    // directory name should contain. 12 hex characters is 48 bits — far past collision
-    // range for the handful of bases one work dir ever sees. The `\0` separators keep two
-    // different recipes from spelling one digest input. The role is in the *name* and not
-    // in the digest on purpose: it is a label for the reader, and the package set it
-    // labels is already covered — so two roles that somehow declared the same set would
-    // share a tree, which is the correct answer rather than a collision.
-    let deps: Vec<&str> = base_deps.iter().map(AsRef::as_ref).collect();
-    let recipe = format!("{version}\0{}\0{}", archive.join("\n"), deps.join("\n"));
-    let digest = crate::blobs::sha256_hex(recipe.as_bytes());
-    format!(
-        "{role}-{arch}-{suite}-{}",
-        boot2deb_core::hex::short(&digest)
-    )
-}
-
 /// Where a build root's overlay upper layer is created, for a build whose scratch tree
 /// is `work_dir`.
 ///
-/// Beside the sandbox base it overlays, and deliberately **not** under `TMPDIR`. An
-/// unprivileged overlay records its whiteouts and opaque markers in `user.*` extended
-/// attributes, which a tmpfs older than Linux 6.6 cannot hold. An upper placed in a
-/// tmpfs `TMPDIR` therefore fails on a host whose work dir would have supported it.
+/// In the build's own directory, since the increment belongs to one build, and
+/// deliberately **not** under `TMPDIR`. An unprivileged overlay records its whiteouts and
+/// opaque markers in `user.*` extended attributes, which a tmpfs older than Linux 6.6
+/// cannot hold. An upper placed in a tmpfs `TMPDIR` therefore fails on a host whose work
+/// dir would have supported it.
 ///
 /// Which filesystem this directory is on is a host requirement, and
 /// [`overlay_check`](crate::checks::overlay_check) probes this directory rather than
 /// `/tmp` for exactly that reason.
 pub fn build_root_uppers(work_dir: &Path) -> PathBuf {
     work_dir.join("sandbox").join("layers")
-}
-
-/// Does `name` belong to the packaging root — its tree, or one of the files beside it?
-///
-/// The grammar is [`base_tree_name`]'s, where the role token is followed by `-`.
-/// Requiring the separator is what keeps a name that merely starts with the same
-/// letters from being read as the packaging root and silently spared by
-/// [`build_root_trees`].
-fn is_packaging_root(name: &str) -> bool {
-    name.strip_prefix(PACKAGING_ROLE)
-        .is_some_and(|rest| rest.starts_with('-'))
-}
-
-/// Everything under `work_dir`'s sandbox directory **except the packaging root**. That
-/// is the provisioned build roots, the files that record what each was bootstrapped
-/// with, and the overlay uppers staged over them.
-///
-/// This is the set that has to go for the build roots to be provisioned again against
-/// the archive as it stands now. A base's cache key covers the mirrors, the package set
-/// and the recipe version, not the versions those resolved to. Nothing therefore
-/// invalidates a tree when the archive moves underneath it, and an aged base is
-/// indistinguishable from a current one by inspection.
-///
-/// The cut follows the split the types already make. A build root is layered
-/// ([`RootlessSandbox`]), and the layer resolves against the archive as it stands when
-/// the build runs. A base older than that leaves a declared dependency unmet, which
-/// is raised as [`crate::EngineError::LayerIncoherent`] the moment the layer is staged.
-///
-/// The packaging root is [never layered](PackagingSandbox) and installs nothing after
-/// its bootstrap. It has no skew to hit, and dropping it would cost a bootstrap that
-/// nothing asked for.
-///
-/// Selection is by leaf name rather than by resolving a recipe. The trees that have to
-/// go include the ones whose digest no longer matches any base this config would
-/// provision. An aged tree is exactly the one a resolve would not name. The `.lock`
-/// and `.pkgs` siblings share the tree's own leaf name and so come along with it.
-///
-/// A name this cannot read as text is left out. Every tree here is named
-/// `<role>-<arch>-<suite>-<digest>` and so is ASCII, which makes an unreadable name
-/// something else entirely. The caller deletes what this returns, so the safe answer to
-/// "what is that" is to leave it standing.
-///
-/// Every path returned exists. They are sorted, since `read_dir` yields whatever order
-/// the filesystem has and a preview lists the same paths the same way twice. A
-/// work dir with no sandbox directory yields none.
-pub fn build_root_trees(work_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(work_dir.join("sandbox")) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| !is_packaging_root(name))
-        })
-        .map(|entry| entry.path())
-        .collect();
-    found.sort();
-    found
 }
 
 /// The sandbox profile as provenance data. It covers the posture the sandbox launches
@@ -2394,13 +1600,27 @@ impl Observer for StepObserver<'_> {
     }
 }
 
+/// A spec for a root at `arch` from the shipped tree's live archive for `suite`, whose
+/// shared directories are under `dir`.
+#[cfg(test)]
+pub(crate) fn spec_for_tests(dir: &Path, arch: &str, suite: &str) -> SandboxSpec {
+    let (archive, components) = crate::bootstrap::test_archive(suite);
+    SandboxSpec {
+        bases: dir.join("bases"),
+        packages: dir.join("packages"),
+        arch: arch.into(),
+        archive,
+        components,
+        keyring: crate::bootstrap::test_keyring(),
+    }
+}
+
 /// A real, provisioned packaging root for the end-to-end tests that archive a `.deb`
 /// through one.
 ///
-/// Shared rather than per-test because provisioning is the expensive part: the tree
-/// lives at a stable path under `target/`, so a second run reuses it, and the mutex
-/// keeps two parallel tests from bootstrapping into the same directory at once. It is
-/// the *build's* configuration — the shipped suite, the default mirror, the same
+/// Its shared directories are at a stable path under `target/`, so a second run of the
+/// tests reuses the root, and parallel tests meet at its lock as two builds do. It is the
+/// *build's* configuration — the shipped suite, the default mirror, the same
 /// [`PACKAGING_DEPS`] — so what the tests exercise is the root a build would get.
 ///
 /// `None` where the host cannot provision one (no network, no unprivileged
@@ -2409,189 +1629,23 @@ impl Observer for StepObserver<'_> {
 /// `BOOT2DEB_REQUIRE_HOST_TOOLS` panics rather than passing quietly.
 #[cfg(test)]
 pub(crate) fn packaging_root_for_tests(step: &Step) -> Option<PackagingSandbox> {
-    use std::sync::Mutex;
-    static PROVISIONING: Mutex<()> = Mutex::new(());
-
     // Under `target/` rather than a `tempdir`, so the ~30 s bootstrap is paid once per
     // machine instead of once per run. `CARGO_TARGET_TMPDIR` would be the idiomatic
     // spelling but is set only for integration tests, and these are unit tests.
-    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-roots");
+    let shared = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-roots");
+    let arch = boot2deb_core::HostInfo::detect().debian_arch()?;
     // The suite the shipped boards package under, so the tests exercise the real
     // configuration rather than a stand-in.
-    let (archive, components) = crate::bootstrap::test_archive("forky");
-    let arch = boot2deb_core::HostInfo::detect().debian_arch()?;
-    let root = PackagingSandbox::new(SandboxSpec {
-        rootfs: packaging_root_dir(&work, arch, &archive),
-        arch: arch.to_string(),
-        archive,
-        components,
-        keyring: crate::bootstrap::test_keyring(),
-        cache_dir: Some(work.join("cache")),
-    });
-    // A poisoned lock means another test panicked mid-bootstrap; the tree it left is
-    // still either published or absent, and `ensure_ready` handles both.
-    let _guard = PROVISIONING.lock().unwrap_or_else(|e| e.into_inner());
-    crate::hosttool::require_ok("provisioning a packaging root", root.ensure_ready(step))?;
+    let root = PackagingSandbox::new(spec_for_tests(&shared, arch, "forky"));
+    crate::hosttool::require_ok("provisioning a packaging root", root.base.ensure(step))?;
     Some(root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::lock::SnapshotMode;
     use ferroday_cage::RawMount;
     use std::collections::BTreeSet;
-
-    /// A spec for a root at `rootfs`, provisioned at `arch` from the shipped tree's live
-    /// archive for `suite`. Nothing a test here builds from it bootstraps.
-    fn spec(rootfs: PathBuf, arch: &str, suite: &str) -> SandboxSpec {
-        let (archive, components) = crate::bootstrap::test_archive(suite);
-        SandboxSpec {
-            rootfs,
-            arch: arch.into(),
-            archive,
-            components,
-            keyring: crate::bootstrap::test_keyring(),
-            cache_dir: None,
-        }
-    }
-
-    /// **The live proof that a base the archive moved past is not reused.**
-    ///
-    /// Everything the gate does happens for real here: a real bootstrap publishes a
-    /// real base, a real resolve runs against the real archive, and the comparison,
-    /// the reclaim and the re-provision are the production code path
-    /// ([`SandboxBase::ensure`]) with nothing stubbed.
-    ///
-    /// What is simulated is only the *cause*. Waiting for Debian to move a package
-    /// would make the test unrunnable on demand, so the divergence is created by
-    /// rewriting the manifest the published tree contains. That substitution is exact:
-    /// the manifest is the **only** record of what a tree contains, so a tree whose
-    /// manifest disagrees with the archive is indistinguishable — to this code and to
-    /// an operator — from one the archive genuinely moved past. That indistinguishability
-    /// is the defect being fixed.
-    ///
-    /// Both directions are asserted, and the second is the one that decides the design.
-    /// A gate that fired whenever anything about the archive changed — expiring on the
-    /// suite's `Release` date, say — would pass the first assertion and fail this one,
-    /// re-bootstrapping on every run for nothing.
-    ///
-    /// The packaging root is the vehicle because it is the cheapest real base: host-arch
-    /// (no `qemu-user`) and two packages. It runs the identical [`SandboxBase::ensure`]
-    /// as the multi-hundred-package compile roots.
-    #[test]
-    #[ignore = "bootstraps a real Debian root: needs network and a few minutes"]
-    fn a_base_the_archive_moved_past_is_re_provisioned_and_a_current_one_is_not() {
-        use std::cell::RefCell;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let arch = boot2deb_core::host::HostInfo::detect()
-            .debian_arch()
-            .expect("a host this test can provision a native root for");
-        let (archive, components) = crate::bootstrap::test_archive("forky");
-        let rootfs = packaging_root_dir(tmp.path(), arch, &archive);
-
-        let logs = RefCell::new(Vec::new());
-        let sink = |e: crate::event::Event| {
-            if let crate::event::Event::Log { line, .. } = e {
-                logs.borrow_mut().push(line);
-            }
-        };
-        let sandbox = || {
-            PackagingSandbox::new(SandboxSpec {
-                rootfs: rootfs.clone(),
-                arch: arch.to_string(),
-                archive: archive.clone(),
-                components: components.clone(),
-                keyring: crate::bootstrap::test_keyring(),
-                cache_dir: Some(tmp.path().join("debs")),
-            })
-        };
-
-        // 1. Publish a base, and keep what the bootstrap actually resolved. The manifest
-        //    is asked of the instance that stood the base up, since a root reports only
-        //    a base its own run entered.
-        let step = Step::start(&sink, "publish");
-        let publisher = sandbox();
-        publisher
-            .ensure_ready(&step)
-            .expect("bootstrap a packaging root");
-        let manifest = publisher
-            .base_manifest()
-            .expect("a published base records itself");
-        let truth = std::fs::read_to_string(&manifest).unwrap();
-        assert!(
-            truth.contains("dpkg "),
-            "the base contains dpkg:
-{truth}"
-        );
-
-        // 2. Reuse it untouched. The archive has not moved, so nothing may be discarded —
-        //    the tree must survive, and no divergence may be reported.
-        logs.borrow_mut().clear();
-        let marker = rootfs.join("var/lib/dpkg/status");
-        let before = std::fs::metadata(&marker).unwrap().modified().unwrap();
-        sandbox().ensure_ready(&step).expect("reuse a current base");
-        assert_eq!(
-            std::fs::metadata(&marker).unwrap().modified().unwrap(),
-            before,
-            "a base the archive still agrees with was re-provisioned; the gate is \
-             firing on something other than the solved set"
-        );
-        assert!(
-            !logs
-                .borrow()
-                .iter()
-                .any(|l| l.contains("the archive has moved past")),
-            "a current base reported divergence: {:?}",
-            logs.borrow()
-        );
-
-        // 3. Make the published tree claim a package set the archive would not give —
-        //    the 2026-08-07-vs-2026-08-22 case, where one directory name contained two
-        //    different libc6 and nothing could tell them apart.
-        let staled = truth
-            .lines()
-            .map(|l| match l.split_once(' ') {
-                Some(("dpkg", rest)) => {
-                    let mut f = rest.splitn(3, ' ');
-                    format!(
-                        "dpkg 0.0.0-stale {} {}",
-                        f.nth(1).unwrap(),
-                        f.next().unwrap()
-                    )
-                }
-                _ => l.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&manifest, format!("{staled}\n")).unwrap();
-
-        // 4. Reuse it again. The gate must discard the tree, say which package moved,
-        //    and re-provision — leaving the manifest back at what the archive resolves.
-        //    The run that published it ends first, since a base in use is not replaced.
-        drop(publisher);
-        logs.borrow_mut().clear();
-        sandbox()
-            .ensure_ready(&step)
-            .expect("re-provision a stale base");
-        step.finish();
-
-        let said = logs.borrow().join("\n");
-        assert!(
-            said.contains("the archive has moved past"),
-            "the stale base was reused without a word:\n{said}"
-        );
-        assert!(
-            said.contains("dpkg:") && said.contains("0.0.0-stale"),
-            "the report did not name the package that moved:\n{said}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&manifest).unwrap(),
-            truth,
-            "the re-provisioned base did not come back at what the archive resolves"
-        );
-    }
 
     /// A layered build root's environment, managed mounts and launch posture are a plain
     /// rootfs's, exactly — the two rooting modes differ in the root and in nothing else.
@@ -2836,73 +1890,12 @@ mod tests {
         );
     }
 
-    /// A tree is reused only for a base it actually is: the package set and the recipe
-    /// version reach the path alongside the mirrors.
-    ///
-    /// `ensure_ready` fast-paths on an existing directory and never inspects its
-    /// contents, so anything that changes what a base *contains* has to change where it
-    /// lives. Adding to `BASE_DEPS` otherwise leaves every existing tree standing
-    /// without the new package, and a version bump otherwise cannot retire a tree at all
-    /// — which is what v2 needs, since a v1 tree was mutated in place by the stage that
-    /// used it and contains an unrecorded superset of its own manifest.
-    #[test]
-    fn the_base_recipe_reaches_the_tree_name() {
-        let mirrors = crate::bootstrap::test_archive("forky").0.identity();
-        let deps: Vec<&str> = BASE_DEPS.to_vec();
-        let name = |d: &[&str], v: u32| {
-            base_tree_name(
-                SandboxRole::Target.token(),
-                "arm64",
-                "forky",
-                &mirrors,
-                d,
-                v,
-            )
-        };
-
-        let base = name(&deps, BASE_STAGE_VERSION);
-        assert_eq!(
-            base,
-            name(&deps, BASE_STAGE_VERSION),
-            "stable for one recipe"
-        );
-
-        // A package added to the base set is a different base.
-        let mut grown = deps.clone();
-        grown.push("cmake");
-        assert_ne!(base, name(&grown, BASE_STAGE_VERSION));
-        // So is one removed, and order is not a set: the digest covers the list as
-        // written, which is the conservative answer for a path that gates a rebuild.
-        assert_ne!(base, name(&deps[1..], BASE_STAGE_VERSION));
-        let mut reordered = deps.clone();
-        reordered.reverse();
-        assert_ne!(base, name(&reordered, BASE_STAGE_VERSION));
-
-        // The version retires a tree whose ingredients are unchanged — the one thing
-        // only it can express.
-        assert_ne!(base, name(&deps, BASE_STAGE_VERSION - 1));
-
-        // And the separators are required: a package set cannot be written as part
-        // of the archive's identity.
-        assert_ne!(
-            name(&["a", "b"], 1),
-            base_tree_name(
-                SandboxRole::Target.token(),
-                "arm64",
-                "forky",
-                &["a".to_string()],
-                &["b"],
-                1,
-            )
-        );
-    }
-
     /// A cross base has exactly one compiler for the target, and the choice of it is
     /// what keeps two targets — and a native root — in trees of their own.
     ///
-    /// Asserted through [`build_sandbox_dir`] as well as the set, because the set only
-    /// matters here insofar as it affects the tree name: that is what decides whether a
-    /// build re-provisions or silently compiles in the wrong root.
+    /// Asserted through [`base_root_name`] as well as the set, because the set only
+    /// matters here insofar as it affects the name: that is what decides whether a build
+    /// provisions a root or silently compiles in the wrong one.
     #[test]
     fn a_cross_base_names_one_compiler_for_its_target() {
         let arm64 = SandboxRole::Cross { target: "arm64" }.base_packages("amd64");
@@ -2921,21 +1914,17 @@ mod tests {
             CROSS_DEPS.iter().map(|p| p.to_string()).collect::<Vec<_>>()
         );
 
-        let work = Path::new("/w");
         let (archive, _) = crate::bootstrap::test_archive("forky");
-        let dir = |role| build_sandbox_dir(work, role, "amd64", &archive);
-        let cross_arm64 = dir(SandboxRole::Cross { target: "arm64" });
-        assert_ne!(cross_arm64, dir(SandboxRole::Cross { target: "armhf" }));
-        assert_ne!(cross_arm64, dir(SandboxRole::Cross { target: "amd64" }));
-        // And no cross tree is ever a target tree, whatever their package sets digest to.
-        assert_ne!(cross_arm64, dir(SandboxRole::Target));
-        let leaf = cross_arm64
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert!(leaf.starts_with("cross-amd64-forky-"), "{leaf}");
+        let name = |role| base_root_name(role, "amd64", &archive);
+        let cross_arm64 = name(SandboxRole::Cross { target: "arm64" });
+        assert_ne!(cross_arm64, name(SandboxRole::Cross { target: "armhf" }));
+        assert_ne!(cross_arm64, name(SandboxRole::Cross { target: "amd64" }));
+        // And no cross root is ever a target root, whatever their package sets digest to.
+        assert_ne!(cross_arm64, name(SandboxRole::Target));
+        assert!(
+            cross_arm64.starts_with("cross-amd64-forky-"),
+            "{cross_arm64}"
+        );
     }
 
     /// An empty argv is refused before anything is built, rather than reaching the
@@ -3000,7 +1989,7 @@ mod tests {
         let sandbox = |role, arch: &str| {
             RootlessSandbox::new(
                 role,
-                spec(PathBuf::from("/w/rootfs"), arch, "forky"),
+                spec_for_tests(Path::new("/w"), arch, "forky"),
                 PathBuf::from("/w/sandbox/layers"),
             )
         };
@@ -3014,233 +2003,6 @@ mod tests {
             sandbox(SandboxRole::Cross { target: "arm64" }, "amd64").describe(),
             "cross amd64 -> arm64"
         );
-    }
-
-    /// The base's manifest is a sibling of the tree it describes, sharing its cache
-    /// key — so a base and the record of what it contains move together, and a second
-    /// suite or arch in one work dir gets its own record rather than overwriting one.
-    #[test]
-    fn the_base_manifest_sits_beside_the_tree_it_describes() {
-        let work = Path::new("/w");
-        let sb = |arch: &str, suite: &str| {
-            RootlessSandbox::new(
-                SandboxRole::Target,
-                spec(
-                    build_sandbox_dir(
-                        work,
-                        SandboxRole::Target,
-                        arch,
-                        &crate::bootstrap::test_archive(suite).0,
-                    ),
-                    arch,
-                    suite,
-                ),
-                PathBuf::from("/w/sandbox/layers"),
-            )
-        };
-        let arm64 = sb("arm64", "forky");
-        let manifest = arm64.base.manifest_path();
-        assert_eq!(manifest.parent(), arm64.base.rootfs.parent());
-        assert_eq!(
-            manifest.file_name().unwrap().to_str().unwrap(),
-            format!(
-                "{}.pkgs",
-                arm64.base.rootfs.file_name().unwrap().to_str().unwrap()
-            )
-        );
-        // Outside the tree, so no boot2deb file is visible to a build that sees it
-        // as `/`.
-        assert!(!manifest.starts_with(&arm64.base.rootfs));
-        // One per base, not one per work dir.
-        assert_ne!(manifest, sb("armhf", "forky").base.manifest_path());
-        assert_ne!(manifest, sb("arm64", "sid").base.manifest_path());
-    }
-
-    /// A base with no manifest beside it cannot state its own contents, so it is not a
-    /// base this build compiles in: `base_manifest` reports nothing for it, and the
-    /// tree is discarded so the next `ensure_ready` bootstraps one that does.
-    #[test]
-    fn a_base_without_its_manifest_is_not_reusable() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs = tmp.path().join("arm64-forky-0123456789ab");
-        std::fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
-        let sb = RootlessSandbox::new(
-            SandboxRole::Target,
-            spec(rootfs.clone(), "arm64", "forky"),
-            PathBuf::from("/w/sandbox/layers"),
-        );
-        let manifest = sb.base.manifest_path();
-        assert_eq!(sb.base_manifest(), None);
-
-        assert!(discard_unrecordable_base(&rootfs, &manifest).unwrap());
-        assert!(!rootfs.exists(), "the unrecordable tree survived");
-
-        // With a manifest beside it the tree is a base and is kept. It still reports
-        // nothing, because reporting also asks whether this run entered it — see
-        // `a_base_this_run_never_stood_up_is_not_in_the_record`.
-        std::fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
-        std::fs::write(&manifest, "# empty\n").unwrap();
-        assert!(!discard_unrecordable_base(&rootfs, &manifest).unwrap());
-        assert!(
-            rootfs.join("usr/bin").is_dir(),
-            "a recorded base was removed"
-        );
-
-        // Nothing to discard where no tree stands, whether or not a manifest is left
-        // over — so a first build is not a special case.
-        std::fs::remove_dir_all(&rootfs).unwrap();
-        assert!(!discard_unrecordable_base(&rootfs, &manifest).unwrap());
-        std::fs::remove_file(&manifest).unwrap();
-        assert!(!discard_unrecordable_base(&rootfs, &manifest).unwrap());
-    }
-
-    /// A base the *work dir* contains is not a base the *build* used, and only the
-    /// second belongs in the image's provenance. A leftover tree from an unrelated
-    /// command satisfies the manifest-on-disk half and must still report nothing.
-    #[test]
-    fn a_base_this_run_never_stood_up_is_not_in_the_record() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs = tmp.path().join("arm64-forky-0123456789ab");
-        std::fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
-        let sb = RootlessSandbox::new(
-            SandboxRole::Target,
-            spec(rootfs, "arm64", "forky"),
-            PathBuf::from("/w/sandbox/layers"),
-        );
-        let manifest = sb.base.manifest_path();
-        std::fs::write(&manifest, "# empty\n").unwrap();
-        assert_eq!(
-            sb.base_manifest(),
-            None,
-            "a tree this run never entered was reported as a root it compiled in"
-        );
-
-        // What `ensure` records on success is the other half, and with both the base
-        // reports itself.
-        sb.base.used.store(true, Ordering::Relaxed);
-        assert_eq!(sb.base_manifest(), Some(manifest));
-    }
-
-    /// A base for [`settle_base`] that only counts: its version, the version the archive
-    /// gives, and how often it was replaced.
-    struct FakeBase {
-        have: std::cell::Cell<Option<u32>>,
-        archive: u32,
-        replaced: std::cell::Cell<u32>,
-        said: RefCell<Vec<String>>,
-    }
-
-    impl FakeBase {
-        fn new(have: Option<u32>, archive: u32) -> Self {
-            FakeBase {
-                have: have.into(),
-                archive,
-                replaced: 0.into(),
-                said: RefCell::default(),
-            }
-        }
-
-        fn settle(
-            &self,
-            lock: &Path,
-            mine: Option<Arc<LockFile>>,
-            when_busy: BusyBase,
-        ) -> Arc<LockFile> {
-            settle_base(
-                lock,
-                mine,
-                when_busy,
-                &|line| self.said.borrow_mut().push(line),
-                &mut |accept_moved| {
-                    Ok(match self.have.get() {
-                        None => Standing::Missing,
-                        Some(v) if accept_moved || v == self.archive => Standing::Current,
-                        Some(_) => Standing::Moved(Vec::new()),
-                    })
-                },
-                &mut |_| {
-                    // Nobody else has the tree mounted at the moment it is replaced.
-                    assert!(LockFile::try_exclusive(lock).unwrap().is_none());
-                    self.have.set(Some(self.archive));
-                    self.replaced.set(self.replaced.get() + 1);
-                    Ok(())
-                },
-            )
-            .unwrap()
-        }
-    }
-
-    /// Every way of getting a base ends with the shared lock on it, and only a missing or
-    /// a moved base is replaced.
-    #[test]
-    fn a_base_is_replaced_only_when_it_must_be_and_is_locked_from_then_on() {
-        let tmp = tempfile::tempdir().unwrap();
-        for (have, replaced) in [(None, 1), (Some(1), 1), (Some(2), 0)] {
-            let lock = tmp.path().join(format!("{have:?}.use"));
-            let base = FakeBase::new(have, 2);
-            let held = base.settle(&lock, None, BusyBase::Wait);
-            assert_eq!(base.replaced.get(), replaced, "{have:?}");
-            assert_eq!(base.have.get(), Some(2));
-            assert!(LockFile::try_exclusive(&lock).unwrap().is_none());
-            // The next stage of the same run brings the lock it has.
-            let held = base.settle(&lock, Some(held), BusyBase::Wait);
-            assert_eq!(base.replaced.get(), replaced);
-            assert!(base.said.borrow().is_empty());
-            drop(held);
-            assert!(LockFile::try_exclusive(&lock).unwrap().is_some());
-        }
-    }
-
-    /// A base in use is not replaced under its user. A build waits for the other run, and
-    /// a session uses the base as it is and says so.
-    #[test]
-    fn a_moved_base_in_use_is_waited_for_or_used_as_it_is() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lock = tmp.path().join("base.use");
-        let other = LockFile::shared(&lock, || {}).unwrap();
-
-        let session = FakeBase::new(Some(1), 2);
-        drop(session.settle(&lock, None, BusyBase::UseExisting));
-        assert_eq!(session.replaced.get(), 0);
-        assert!(
-            session.said.borrow()[0].contains("using it as it is"),
-            "{:?}",
-            session.said
-        );
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let lock = &lock;
-            s.spawn(move || {
-                let build = FakeBase::new(Some(1), 2);
-                let _held = build.settle(lock, None, BusyBase::Wait);
-                tx.send((build.replaced.get(), build.said.take())).unwrap();
-            });
-            assert!(
-                rx.recv_timeout(std::time::Duration::from_millis(100))
-                    .is_err(),
-                "the build replaced a base another run was using"
-            );
-            drop(other);
-            let (replaced, said) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-            assert_eq!(replaced, 1);
-            assert!(said[0].contains("waiting for another run"), "{said:?}");
-        });
-    }
-
-    /// A run whose own build root is mounted over the base keeps the base. Waiting for the
-    /// lock would be waiting for itself.
-    #[test]
-    fn a_run_never_waits_for_its_own_build_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lock = tmp.path().join("base.use");
-        let base = FakeBase::new(Some(2), 2);
-        let held = base.settle(&lock, None, BusyBase::Wait);
-        let build_root = Arc::clone(&held);
-        let moved = FakeBase::new(Some(1), 2);
-        drop(moved.settle(&lock, Some(held), BusyBase::Wait));
-        assert_eq!(moved.replaced.get(), 0);
-        drop(build_root);
     }
 
     /// The directory the roots are in is the owner's alone, whether it is new or an
@@ -3295,68 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn a_build_root_sweep_takes_every_root_but_the_packaging_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let work = tmp.path();
-        let sandbox = work.join("sandbox");
-        // Both build roles, with the `.lock` and `.pkgs` siblings a bootstrap leaves
-        // beside each; the packaging root with its own; and the uppers directory.
-        for role in [SandboxRole::Target, SandboxRole::Cross { target: "arm64" }] {
-            let leaf = format!("{}-arm64-forky-0123456789ab", role.token());
-            std::fs::create_dir_all(sandbox.join(&leaf)).unwrap();
-            std::fs::write(sandbox.join(format!("{leaf}.lock")), "").unwrap();
-            std::fs::write(sandbox.join(format!("{leaf}.pkgs")), "").unwrap();
-        }
-        let packaging = format!("{PACKAGING_ROLE}-amd64-forky-ba9876543210");
-        std::fs::create_dir_all(sandbox.join(&packaging)).unwrap();
-        std::fs::write(sandbox.join(format!("{packaging}.lock")), "").unwrap();
-        std::fs::create_dir_all(build_root_uppers(work)).unwrap();
-
-        let swept: Vec<String> = build_root_trees(work)
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            swept,
-            [
-                "build-arm64-forky-0123456789ab",
-                "build-arm64-forky-0123456789ab.lock",
-                "build-arm64-forky-0123456789ab.pkgs",
-                "cross-arm64-forky-0123456789ab",
-                "cross-arm64-forky-0123456789ab.lock",
-                "cross-arm64-forky-0123456789ab.pkgs",
-                "layers",
-            ],
-            "the packaging root and its siblings are the only trees spared"
-        );
-    }
-
-    #[test]
-    fn a_build_root_sweep_of_a_work_dir_with_no_sandbox_is_empty() {
-        // `clean` reports each absent target rather than failing, so an unbuilt recipe
-        // has to yield no targets rather than an error.
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(build_root_trees(tmp.path()).is_empty());
-    }
-
-    #[test]
-    fn only_the_packaging_token_with_its_separator_is_read_as_the_packaging_root() {
-        assert!(is_packaging_root("package-amd64-forky-ba9876543210"));
-        assert!(is_packaging_root("package-amd64-forky-ba9876543210.pkgs"));
-        // Neither build role's token is the packaging one, so neither is ever spared.
-        for role in [SandboxRole::Target, SandboxRole::Cross { target: "arm64" }] {
-            assert!(!is_packaging_root(&format!(
-                "{}-arm64-forky-0",
-                role.token()
-            )));
-        }
-        // The separator is required: without it a longer name sharing the token's
-        // letters would be spared, and a build root would survive the sweep.
-        assert!(!is_packaging_root("packages"));
-        assert!(!is_packaging_root("package"));
-    }
-
-    #[test]
     fn a_coherent_staged_tree_passes() {
         let body = [
             "Package: thing",
@@ -3397,126 +2097,11 @@ mod tests {
         assert!(rendered.contains("libc6 (>= 2.43)"), "{rendered}");
         assert!(rendered.contains("2.42-17"), "{rendered}");
         assert!(rendered.contains("ffmpeg"), "names the stage: {rendered}");
-        // The remedy is a command, and naming it is the whole difference between an
-        // error a reader can act on and one that sends them looking for the directory.
+        // An error a reader can act on states what to do.
         assert!(
-            rendered.contains("clean RECIPE --build-roots"),
-            "names the command that clears it: {rendered}"
+            rendered.contains("Run the build again"),
+            "names the remedy: {rendered}"
         );
-    }
-
-    /// The sandbox bootstraps from the build's own archive, not a fixed default.
-    ///
-    /// Under `--snapshot pin` the rootfs node fetches the image's userland from a
-    /// point-in-time archive; the compiler that produces the target `.deb`s lives in
-    /// *this* rootfs, so it has to come from the same place or "pinned" only covers
-    /// half the image.
-    #[test]
-    fn the_sandbox_bootstraps_from_the_builds_own_archive() {
-        let pinned =
-            crate::bootstrap::test_snapshot_archive("forky", "20260628T083000Z", SnapshotMode::Pin);
-        let sb = |archive: Archive| {
-            let mut spec = spec(PathBuf::from("/w/rootfs"), "arm64", "forky");
-            spec.archive = archive;
-            RootlessSandbox::new(
-                SandboxRole::Target,
-                spec,
-                PathBuf::from("/w/sandbox/layers"),
-            )
-        };
-        assert_eq!(sb(pinned.clone()).base.archive, pinned);
-        assert!(sb(pinned).base.archive.point_in_time);
-        let (live, _) = crate::bootstrap::test_archive("forky");
-        assert_eq!(sb(live.clone()).base.archive, live);
-    }
-
-    /// A sandbox bootstrapped from one archive must never be reused for another.
-    ///
-    /// `ensure_ready` fast-paths on an existing directory and never asks where its
-    /// contents came from, so the archive has to reach the *path* — otherwise
-    /// turning on `--snapshot pin` would silently keep compiling in the tree a
-    /// live-mirror build left behind, while the output signature claimed the
-    /// snapshot's toolchain.
-    #[test]
-    fn a_different_archive_gets_a_different_sandbox_tree() {
-        let work = Path::new("/w");
-        let (live, _) = crate::bootstrap::test_archive("forky");
-        let snapshot =
-            |mode| crate::bootstrap::test_snapshot_archive("forky", "20260628T083000Z", mode);
-        let pin = snapshot(SnapshotMode::Pin);
-        let fallback = snapshot(SnapshotMode::Fallback);
-        let dir = |a: &Archive| build_sandbox_dir(work, SandboxRole::Target, "arm64", a);
-
-        assert_eq!(dir(&live), dir(&live), "stable for one archive");
-        assert_ne!(dir(&live), dir(&pin));
-        // A fallback archive is a third tree: it can resolve packages neither of the
-        // single-mirror sandboxes can.
-        assert_ne!(dir(&fallback), dir(&live));
-        assert_ne!(dir(&fallback), dir(&pin));
-        // A pocket more or less is a different archive too.
-        let mut release_only = live.clone();
-        release_only.pockets.truncate(1);
-        assert_ne!(dir(&live), dir(&release_only));
-        // Arch and suite still separate, and the name stays a readable path segment.
-        assert_ne!(
-            dir(&live),
-            build_sandbox_dir(work, SandboxRole::Target, "armhf", &live)
-        );
-        let (sid, _) = crate::bootstrap::test_archive("sid");
-        assert_ne!(dir(&live), dir(&sid));
-        let leaf = dir(&live);
-        let leaf = leaf.file_name().unwrap().to_str().unwrap();
-        assert!(leaf.starts_with("build-arm64-forky-"), "{leaf}");
-        assert!(
-            leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "{leaf}"
-        );
-
-        // The packaging root is keyed the same way and lives in the same directory, so
-        // the two must not collide even at one arch and suite — a tree holding `dpkg`
-        // and `xz-utils` is not one a compile may run in, and vice versa. Their package
-        // sets are what the digest separates them by; the role prefix is what tells a
-        // reader which is which.
-        let pkg = |a: &Archive| packaging_root_dir(work, "arm64", a);
-        assert_eq!(pkg(&live).parent(), dir(&live).parent());
-        assert_ne!(pkg(&live), dir(&live));
-        let pkg_leaf = pkg(&live);
-        let pkg_leaf = pkg_leaf.file_name().unwrap().to_str().unwrap();
-        assert!(pkg_leaf.starts_with("package-arm64-forky-"), "{pkg_leaf}");
-        // And it keys on its own inputs, not the build sandbox's.
-        assert_ne!(pkg(&live), pkg(&pin));
-        assert_ne!(pkg(&live), packaging_root_dir(work, "amd64", &live));
-        assert_ne!(pkg(&live), pkg(&sid));
-    }
-
-    /// The signature input and the directory are the same string, because they are the
-    /// same claim: "this `.deb` was archived by *that* root".
-    ///
-    /// Two functions deriving it independently could drift, and the drift would be
-    /// invisible — a build would provision one tree while the artifact cache keyed on
-    /// another, which is exactly what the tree name's digest exists to prevent.
-    #[test]
-    fn the_packaging_identity_is_the_tree_it_names() {
-        let (live, _) = crate::bootstrap::test_archive("forky");
-        let id = crate::build::packaging_identity("amd64", &live);
-        assert_eq!(
-            id,
-            packaging_root_dir(Path::new("/w"), "amd64", &live)
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "the identity and the tree name disagree"
-        );
-        // Independent of the work dir: the same root on two machines is the same root.
-        assert_eq!(id, crate::build::packaging_identity("amd64", &live));
-        // And it moves with every ingredient that changes what the root contains.
-        assert_ne!(id, crate::build::packaging_identity("arm64", &live));
-        let (sid, _) = crate::bootstrap::test_archive("sid");
-        assert_ne!(id, crate::build::packaging_identity("amd64", &sid));
-        let pin =
-            crate::bootstrap::test_snapshot_archive("forky", "20260628T083000Z", SnapshotMode::Pin);
-        assert_ne!(id, crate::build::packaging_identity("amd64", &pin));
     }
 
     /// The recorded profile is what the manifest claims it is: the declared environment

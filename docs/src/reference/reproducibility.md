@@ -442,23 +442,22 @@ A build runs compilers and package tools in small Debian systems of its own, cal
 | Build sandbox | The board's | Compiles the media packages | `[build_sandbox]` |
 | Packaging root | The host's | Packs the u-boot and kernel module `.deb` files | `[packaging_root]` |
 
-A root is kept between builds. Before using it again, a build checks whether the archive has
-newer versions of its packages. If it does, the build says so and makes the root again:
+Roots are kept in `<root>/cache/sandbox`, and every recipe shares them. Two builds can use the
+same root at the same time. Before using a root, a build checks whether the archive has newer
+versions of its packages. If it does, the build says so and makes another root:
 
 ```
-the archive has moved past the arm64 rootfs at
-build/turing-rk1/forky/sandbox/build-arm64-forky-1d64cce0ea48: 1 package(s) resolve
-differently now, so it is being re-provisioned:
+the archive has moved past the base root at
+cache/sandbox/build-arm64-forky-1d64cce0ea48-7be1f0c2a964: 1 package(s) resolve
+differently now, so another one is being set up:
   libc6:arm64 2.42-17 -> 2.43-3
 ```
 
-Each root is also checked before anything compiles in it. If its packages do not fit together,
-the build stops and shows the conflict. To fix that, delete the roots, and the next build makes
-new ones:
+A build that is still using the old root keeps it. Otherwise the new one replaces it.
 
-```sh
-boot2deb clean <recipe> --build-roots
-```
+Each stage adds its own packages in a layer over the root. The layer is checked before anything
+compiles in it. If its packages do not fit the root, the archive changed during the build. The
+build then stops and shows the conflict. Run it again, and it makes a new root.
 
 The packages in each root are part of the cache keys. A package that was built with one
 compiler is never reused in a build with another.

@@ -658,6 +658,20 @@ pub(crate) fn cache_dir(root: &ConfigRoot) -> PathBuf {
     absolutize(root.path().join("cache"))
 }
 
+/// The base roots every build compiles over (`<root>/cache/sandbox`), one for each
+/// package set, architecture and archive ([`boot2deb_engine::sandbox::BaseRoot`]).
+/// `clean --sandbox` prunes them to the ones a lock's build asks for.
+pub(crate) fn base_roots_dir(root: &ConfigRoot) -> PathBuf {
+    cache_dir(root).join("sandbox")
+}
+
+/// The `.deb`s every provisioner downloads (`<root>/cache/provisioner-debs`), for a base
+/// root, a layer over one, an image's root filesystem and the fixture `try` boots
+/// ([`boot2deb_engine::sandbox::PackageCache`]). `clean --packages` removes it.
+pub(crate) fn package_cache(root: &ConfigRoot) -> PathBuf {
+    cache_dir(root).join("provisioner-debs")
+}
+
 /// The durable Tier-2 artifact store (`<root>/cache/artifacts`): completed node
 /// outputs keyed by node signature, written and read by `build` and consulted by
 /// `why-rebuild`. Shared across recipes — it is what makes a revalidation build cheap.
@@ -692,8 +706,8 @@ pub(crate) fn patches_cache(root: &ConfigRoot) -> PathBuf {
 }
 
 /// `verify-config`'s scratch tree (`<root>/cache/kconfig`), one work dir per recipe
-/// slug. Pure scratch — each contains a provisioned cross root and an out-of-tree kbuild
-/// output dir, both re-created on the next run — which is why `clean --kconfig`
+/// slug. Pure scratch — each contains the layer over the cross root and an out-of-tree
+/// kbuild output dir, both re-created on the next run — which is why `clean --kconfig`
 /// removes the whole tree rather than pruning within it.
 ///
 /// Under the config root's cache and deliberately **not** under `TMPDIR`: the config

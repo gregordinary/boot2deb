@@ -328,8 +328,7 @@ pub fn open(
         None => {
             held = None;
             step.log(format!("root: {}", roots.packaging.describe()));
-            roots.packaging.ensure_ready(&step)?;
-            roots.packaging.profile()
+            roots.packaging.profile(&step)?
         }
         Some(sandbox) => {
             step.log(format!("root: {}", sandbox.describe()));

@@ -13,7 +13,7 @@
 use crate::args::WhyRebuildArgs;
 use crate::config::{device_dts_paths, fragment_paths, kmod_local_patches};
 use crate::workdir::work_dir_for;
-use boot2deb_core::lock::{Lock, SnapshotMode};
+use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::BuildEnv;
@@ -104,16 +104,8 @@ pub(crate) fn predict(
 /// binfmt registration and a digest of the file it points to — no network.
 fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
     let pf = boot2deb_engine::preflight(build.arch);
-    // The archive keys the sandbox identity; it is the lock's captured snapshot mode,
-    // exactly as a build with no `--snapshot` would resolve it.
-    let archive = boot2deb_engine::Archive::resolve(
-        &build.distro,
-        lock.snapshot.as_ref(),
-        lock.snapshot
-            .as_ref()
-            .map(|s| s.mode)
-            .unwrap_or(SnapshotMode::Off),
-    )?;
+    // The archive keys the sandbox identity.
+    let archive = crate::sandboxes::locked_archive(lock, build)?;
     Ok(crate::sandboxes::build_env(
         build,
         // An unmodelled host arch has no root, so it derives no identity; the

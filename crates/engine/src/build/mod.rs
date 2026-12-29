@@ -136,15 +136,14 @@ pub struct BuildEnv {
 /// Compose a [`BuildEnv::sandbox_id`] from the build sandbox's architecture and the
 /// build's archive, plus the interpreter that executes what it compiles.
 ///
-/// The first segment is the tree name the sandbox is provisioned under
-/// ([`build_sandbox_dir`](crate::sandbox::build_sandbox_dir)), which is the identity of
-/// the base. Its digest covers the archive, the base package set and the base recipe
-/// version, and its prefix contains the arch and suite. Deriving the signature input from
-/// the function that *chooses the directory name* is what keeps the two from
-/// disagreeing. A build keyed on one claim while compiling in a differently-provisioned
-/// tree is exactly the failure that digest exists to prevent. A package added to or
-/// removed from the base changes what `./configure` detects, so it has to change the
-/// key as well as the path.
+/// The first segment is the base root's key
+/// ([`base_root_name`](crate::sandbox::base_root_name)). Its digest covers the archive,
+/// the base package set and the base recipe version, and its prefix contains the arch and
+/// suite. The signature input comes from the function that chooses the directory name,
+/// which is what keeps the two from disagreeing. A build keyed on one claim while
+/// compiling in a differently-provisioned tree is exactly the failure that digest exists
+/// to prevent. A package added to or removed from the base changes what `./configure`
+/// detects, so it has to change the key as well as the path.
 ///
 /// The interpreter segment follows where the host cannot execute the target's binaries,
 /// because it then runs every compiler invocation. A build that runs them directly folds
@@ -161,12 +160,7 @@ pub fn sandbox_identity(
     archive: &crate::bootstrap::Archive,
     toolchain: &crate::toolchain::HostToolchain,
 ) -> String {
-    let base = root_identity(crate::sandbox::build_sandbox_dir(
-        Path::new(""),
-        SandboxRole::Target,
-        arch,
-        archive,
-    ));
+    let base = crate::sandbox::base_root_name(SandboxRole::Target, arch, archive);
     match toolchain.qemu_identity() {
         Some(qemu) => format!("{base} | {qemu}"),
         None => base,
@@ -176,10 +170,9 @@ pub fn sandbox_identity(
 /// Compose a [`BuildEnv::toolchain_id`] from the cross sandbox's own architecture, the
 /// `target` its toolchain emits for, and the build's archive.
 ///
-/// The tree name the cross root is provisioned under
-/// ([`build_sandbox_dir`](crate::sandbox::build_sandbox_dir) at
-/// [`SandboxRole::Cross`]), for the reason the other two identities are their trees'
-/// names. The compiler that produces the kernel, u-boot and module bytes *is* a package
+/// It is the cross root's key ([`base_root_name`](crate::sandbox::base_root_name) at
+/// [`SandboxRole::Cross`]), for the reason the other two identities are their roots'
+/// keys. The compiler that produces the kernel, u-boot and module bytes *is* a package
 /// of that root. What the root resolved to therefore shapes the output. Deriving the
 /// key from the function that chooses the directory name is what stops a claim and a tree
 /// from disagreeing.
@@ -198,33 +191,18 @@ pub fn cross_identity(
     target: &'static str,
     archive: &crate::bootstrap::Archive,
 ) -> String {
-    root_identity(crate::sandbox::build_sandbox_dir(
-        Path::new(""),
-        SandboxRole::Cross { target },
-        arch,
-        archive,
-    ))
-}
-
-/// The identity of a provisioned root: the leaf name of the directory it lives in.
-///
-/// The work dir is where a tree *lives*, not part of what it *is*, so only the leaf is
-/// taken. An empty stand-in work dir gives the same answer every real one would, which
-/// is what makes two machines building one lock key alike.
-fn root_identity(dir: PathBuf) -> String {
-    crate::publish::file_name(&dir)
+    crate::sandbox::base_root_name(SandboxRole::Cross { target }, arch, archive)
 }
 
 /// Compose a [`BuildEnv::packaging_id`] from the packaging root's architecture and
 /// the build's archive.
 ///
-/// The tree name the root is provisioned under
-/// ([`packaging_root_dir`](crate::sandbox::packaging_root_dir)), which is the identity
-/// of the base. Its digest already covers the archive, the package set and the recipe
-/// version, and its prefix contains the arch and suite. Deriving the signature input from
-/// the same function that chooses the directory name is what keeps the two from
-/// disagreeing. A claim keyed on one while the tree is provisioned under the other is
-/// exactly the failure the tree name's own digest exists to prevent.
+/// It is the root's key ([`packaging_root_name`](crate::sandbox::packaging_root_name)).
+/// Its digest already covers the archive, the package set and the recipe version, and its
+/// prefix contains the arch and suite. Deriving the signature input from the same
+/// function that chooses the directory name is what keeps the two from disagreeing. A
+/// claim keyed on one while the tree is provisioned under the other is exactly the
+/// failure the tree name's own digest exists to prevent.
 ///
 /// No interpreter segment, unlike [`sandbox_identity`]. The packaging root is host-arch,
 /// so `qemu-user` is never in the path.
@@ -232,11 +210,7 @@ fn root_identity(dir: PathBuf) -> String {
 /// Takes the pieces rather than a [`PackagingSandbox`], because `why-rebuild` asks the
 /// artifact store this question offline, with no root provisioned and none to provision.
 pub fn packaging_identity(arch: &str, archive: &crate::bootstrap::Archive) -> String {
-    root_identity(crate::sandbox::packaging_root_dir(
-        Path::new(""),
-        arch,
-        archive,
-    ))
+    crate::sandbox::packaging_root_name(arch, archive)
 }
 
 impl BuildEnv {
@@ -348,7 +322,6 @@ pub fn stage_root(
     binds: &[PathBuf],
     step: &Step,
 ) -> Result<CompileRoot, EngineError> {
-    sandbox.ensure_ready(step)?;
     let root = sandbox.build_root(spec, step)?;
     let binds = binds
         .iter()
@@ -1579,7 +1552,6 @@ pub(crate) fn write_deb(
     };
     match archiver {
         Archiver::Packaging(root) => {
-            root.ensure_ready(step)?;
             // Which root archived it, on the line before it happens: the archiver is an
             // input to the output, so a build log that does not name it cannot answer
             // what produced the `.deb` it just published.
@@ -1665,7 +1637,7 @@ pub(crate) fn changelog_entry(source: &str, version: &str, what: &str, epoch: u6
 /// such directory is meant to have.
 ///
 /// This covers modes created *during* the build.
-/// [`normalize_overlay_modes`](crate::rootfs) covers the other half, modes that
+/// [`normalize_staged`](crate::rootfs) covers the other half, modes that
 /// already exist on disk. A git checkout materializes an overlay tree at the
 /// developer's umask before boot2deb runs at all. Neither subsumes the other.
 ///
@@ -2639,7 +2611,7 @@ mod tests {
     ///
     /// The property that matters is the coupling, not the string: asserting a literal
     /// would pass just as well if the two functions computed it independently, which is
-    /// the failure mode. So each is compared against the directory function it must
+    /// the failure mode. So each is compared against the naming function it must
     /// track — including the base package set, which affects the digest and which
     /// nothing else in either signature covers.
     #[test]
@@ -2647,35 +2619,24 @@ mod tests {
         use crate::toolchain::HostToolchain;
         let (archive, _) = crate::bootstrap::test_archive("forky");
         let native = HostToolchain::probe(None);
-        let leaf = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
 
         assert_eq!(
             sandbox_identity("arm64", &archive, &native),
-            leaf(crate::sandbox::build_sandbox_dir(
-                Path::new("/some/work/dir"),
-                SandboxRole::Target,
-                "arm64",
-                &archive
-            )),
-            "the build sandbox's identity is its tree's name, whatever work dir holds it"
+            crate::sandbox::base_root_name(SandboxRole::Target, "arm64", &archive),
+            "the build sandbox's identity is its base root's key"
         );
         assert_eq!(
             packaging_identity("amd64", &archive),
-            leaf(crate::sandbox::packaging_root_dir(
-                Path::new("/some/work/dir"),
-                "amd64",
-                &archive
-            )),
+            crate::sandbox::packaging_root_name("amd64", &archive),
             "and so is the packaging root's"
         );
         assert_eq!(
             cross_identity("amd64", "arm64", &archive),
-            leaf(crate::sandbox::build_sandbox_dir(
-                Path::new("/some/work/dir"),
+            crate::sandbox::base_root_name(
                 SandboxRole::Cross { target: "arm64" },
                 "amd64",
                 &archive
-            )),
+            ),
             "and so is the cross root's"
         );
         // No two roles key alike even at one arch and archive: they are different

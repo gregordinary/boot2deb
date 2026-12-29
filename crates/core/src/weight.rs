@@ -2,7 +2,7 @@
 //!
 //! Pure and deterministic: given the per-package rows a published plan document
 //! contains, group them and order them. Reading that document is the engine's job
-//! (`boot2deb_engine::rootfs::read_plan_weights`). Everything here is arithmetic over
+//! (`boot2deb_engine::rootfs::read_plan`). Everything here is arithmetic over
 //! the rows it hands back, so the whole policy is unit-testable without a build.
 //!
 //! **These are the archive's own estimates, not measurements.** `Installed-Size` is a

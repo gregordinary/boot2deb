@@ -2,8 +2,8 @@
 //!
 //! Two commands enter these roots: `build`, which compiles in them, and `shell`, which
 //! opens a session in one. They must land on the *same trees*. A root's directory is
-//! keyed by its role, architecture, suite, mirror list and package set.
-//! `ensure_ready` uses the directory with that name, whatever else is in the work dir.
+//! keyed by its role, architecture, suite, mirror list and package set. Every recipe uses
+//! the ones under the config root's cache.
 //!
 //! So a second site that composed the key from the image suite, where this one
 //! composes it from the packaging suite, would not fail. It would quietly bootstrap a
@@ -16,19 +16,21 @@
 //! publishes only the board's architecture, as Raspbian does. For every other build the
 //! three roots therefore share one archive.
 
+use crate::config::{base_roots_dir, package_cache};
 use boot2deb_core::distro::ResolvedDistro;
+use boot2deb_core::lock::{Lock, SnapshotMode};
 use boot2deb_core::model::ResolvedBuild;
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::build::BuildEnv;
 use boot2deb_engine::sandbox::{
-    build_root_uppers, build_sandbox_dir, packaging_root_dir, BuildSandbox, BusyBase,
+    base_root_name, build_root_uppers, packaging_root_name, BuildSandbox, MovedBase,
     PackagingSandbox, RootlessSandbox, SandboxRole, SandboxSpec,
 };
 use std::path::PathBuf;
 
 /// The three roots a run can provision, standing by. None is bootstrapped here:
-/// constructing one costs nothing, and each provisions its tree the first time something
-/// calls `ensure_ready` on it.
+/// constructing one costs nothing, and each provisions its tree the first time a stage
+/// uses it.
 pub(crate) struct Roots {
     /// The **target-arch** root the userspace and ffmpeg stages compile in — never the
     /// host, even where the architectures match. Those `.deb`s are packaged for the
@@ -54,13 +56,15 @@ pub(crate) struct Roots {
 }
 
 /// What the three roots are provisioned from — the values that key their trees, plus
-/// the caches they share.
+/// where they and their layers are.
 ///
 /// Passed as one value because they are read together and must be the same values at
 /// every site: the archive above all, which is in each tree's key precisely because
 /// `--snapshot pin` must move the *compiler* and not only the image's userland.
 pub(crate) struct RootInputs<'a> {
-    /// The build's scratch tree; every root lives under `<work_dir>/sandbox`.
+    /// The config root, whose cache the base roots and the downloaded packages are in.
+    pub(crate) root: &'a ConfigRoot,
+    /// The build's scratch tree, which the layers over the roots are in.
     pub(crate) work_dir: &'a std::path::Path,
     /// The **host's** Debian architecture, which the cross and packaging roots are
     /// provisioned at so their commands run natively.
@@ -75,86 +79,102 @@ pub(crate) struct RootInputs<'a> {
     pub(crate) host_archive: &'a boot2deb_engine::Archive,
     /// The keyring verifying it, from [`host_keyring`].
     pub(crate) host_keyring: PathBuf,
-    /// Where downloaded `.deb`s are cached, shared with the rootfs node's provisioner.
-    pub(crate) deb_cache: PathBuf,
 }
 
-/// Construct the three roots for `build`. Where the archive has moved past a root that
-/// another run is using, a build waits for that run and then sets the root up again.
-pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs) -> Roots {
-    roots_when_busy(build, inputs, BusyBase::Wait)
+/// What one root at `arch` is provisioned from: `distro`'s archive and all its
+/// components, verified with `keyring`, into the directories every recipe shares.
+pub(crate) fn sandbox_spec(
+    root: &ConfigRoot,
+    arch: &str,
+    archive: &boot2deb_engine::Archive,
+    distro: &ResolvedDistro,
+    keyring: &std::path::Path,
+) -> SandboxSpec {
+    SandboxSpec {
+        bases: base_roots_dir(root),
+        packages: package_cache(root),
+        arch: arch.to_string(),
+        archive: archive.clone(),
+        components: distro.components.clone(),
+        keyring: keyring.to_path_buf(),
+    }
 }
 
-/// The three roots as [`roots`] constructs them, with `when_busy` deciding what happens
-/// to one that has to be set up again while another run is using it.
-pub(crate) fn roots_when_busy(
-    build: &ResolvedBuild,
-    inputs: &RootInputs,
-    when_busy: BusyBase,
-) -> Roots {
+/// Construct the three roots for `build`. `when_moved` decides what happens where the
+/// archive has moved past a root that another run is using: a build sets up another one,
+/// and a session uses the one that is there.
+pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: MovedBase) -> Roots {
+    // The same directory `doctor`'s overlay check probes, so a build root is established
+    // where the host was cleared to establish one.
+    let uppers = build_root_uppers(inputs.work_dir);
     // The image's suite and the packaging suite are one suite on every build that has
     // an image, so the one archive serves all three roots.
     let target = build.image.as_ref().map(|_| {
-        let rootfs = build_sandbox_dir(
-            inputs.work_dir,
-            SandboxRole::Target,
+        let spec = sandbox_spec(
+            inputs.root,
             build.arch.debian_arch(),
             inputs.archive,
+            &build.distro,
+            &inputs.keyring,
         );
-        let sandbox = RootlessSandbox::new(
-            SandboxRole::Target,
-            SandboxSpec {
-                rootfs,
-                arch: build.arch.debian_arch().to_string(),
-                archive: inputs.archive.clone(),
-                components: build.distro.components.clone(),
-                keyring: inputs.keyring.clone(),
-                cache_dir: Some(inputs.deb_cache.clone()),
-            },
-            // The same directory `doctor`'s overlay check probes, so a build root is
-            // established where the host was cleared to establish one.
-            build_root_uppers(inputs.work_dir),
-        );
-        Box::new(sandbox.when_busy(when_busy)) as Box<dyn BuildSandbox>
+        let sandbox = RootlessSandbox::new(SandboxRole::Target, spec, uppers.clone());
+        Box::new(sandbox.when_moved(when_moved)) as Box<dyn BuildSandbox>
     });
-
-    let cross_role = SandboxRole::Cross {
-        target: build.arch.debian_arch(),
-    };
-    let cross = RootlessSandbox::new(
-        cross_role,
-        SandboxSpec {
-            rootfs: build_sandbox_dir(
-                inputs.work_dir,
-                cross_role,
-                inputs.host_deb_arch,
-                inputs.host_archive,
-            ),
-            arch: inputs.host_deb_arch.to_string(),
-            archive: inputs.host_archive.clone(),
-            components: build.host_distro.components.clone(),
-            keyring: inputs.host_keyring.clone(),
-            cache_dir: Some(inputs.deb_cache.clone()),
-        },
-        build_root_uppers(inputs.work_dir),
-    )
-    .when_busy(when_busy);
-
-    let packaging = PackagingSandbox::new(SandboxSpec {
-        rootfs: packaging_root_dir(inputs.work_dir, inputs.host_deb_arch, inputs.host_archive),
-        arch: inputs.host_deb_arch.to_string(),
-        archive: inputs.host_archive.clone(),
-        components: build.host_distro.components.clone(),
-        keyring: inputs.host_keyring.clone(),
-        cache_dir: Some(inputs.deb_cache.clone()),
-    })
-    .when_busy(when_busy);
-
+    let host = sandbox_spec(
+        inputs.root,
+        inputs.host_deb_arch,
+        inputs.host_archive,
+        &build.host_distro,
+        &inputs.host_keyring,
+    );
+    let cross = RootlessSandbox::new(cross_role(build), host.clone(), uppers);
     Roots {
         target,
-        cross,
-        packaging,
+        cross: cross.when_moved(when_moved),
+        packaging: PackagingSandbox::new(host).when_moved(when_moved),
     }
+}
+
+/// The role of the root that emits `build`'s objects on the host.
+pub(crate) fn cross_role(build: &ResolvedBuild) -> SandboxRole {
+    SandboxRole::Cross {
+        target: build.arch.debian_arch(),
+    }
+}
+
+/// The names of the base roots that [`roots`] provisions for `build`, which is what
+/// `clean --sandbox` keeps. A host with no Debian name has only the target's.
+pub(crate) fn root_names(
+    build: &ResolvedBuild,
+    host_deb_arch: Option<&str>,
+    archive: &boot2deb_engine::Archive,
+    host_archive: &boot2deb_engine::Archive,
+) -> Vec<String> {
+    let target = build
+        .image
+        .as_ref()
+        .map(|_| base_root_name(SandboxRole::Target, build.arch.debian_arch(), archive));
+    let host = host_deb_arch.into_iter().flat_map(|arch| {
+        [
+            base_root_name(cross_role(build), arch, host_archive),
+            packaging_root_name(arch, host_archive),
+        ]
+    });
+    target.into_iter().chain(host).collect()
+}
+
+/// The archive a build of `lock` with no `--snapshot` provisions from: `build`'s own, in
+/// the mode the lock captured.
+pub(crate) fn locked_archive(
+    lock: &Lock,
+    build: &ResolvedBuild,
+) -> Result<boot2deb_engine::Archive, Box<dyn std::error::Error>> {
+    let mode = lock.snapshot.as_ref().map_or(SnapshotMode::Off, |s| s.mode);
+    Ok(boot2deb_engine::Archive::resolve(
+        &build.distro,
+        lock.snapshot.as_ref(),
+        mode,
+    )?)
 }
 
 /// The one host binary that still shapes a compiled byte: the `qemu-user` interpreter
@@ -179,8 +199,8 @@ pub(crate) fn host_toolchain(
 ///
 /// `build` compiles under it, and `why-rebuild` and `clean --artifacts` predict from it.
 /// One constructor is what makes the key a build stores under the key a prediction asks
-/// for. Each identity is derived by the function that gives its root its directory name,
-/// from the archive that root provisions from, so a key and a tree cannot disagree:
+/// for. Each identity is derived by the function that names its root, from the archive
+/// that root provisions from, so a key and a tree cannot disagree:
 ///
 /// - The cross and packaging roots are host-arch and provision from `host_archive`
 ///   ([`host_archive`]).
@@ -268,7 +288,7 @@ pub(crate) fn host_archive(
     Ok(boot2deb_engine::Archive::resolve(
         &build.host_distro,
         None,
-        boot2deb_core::lock::SnapshotMode::Off,
+        SnapshotMode::Off,
     )?)
 }
 
@@ -325,19 +345,14 @@ mod tests {
                 .unwrap()
                 .to_path_buf(),
         );
-        let work = std::path::Path::new("/work");
         for (recipe, own_host_distro) in [
             ("raspberrypi-zero-w/forky", false),
             ("turing-rk1/forky", true),
         ] {
             let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
             assert_eq!(build.host_distro == build.distro, own_host_distro);
-            let archive = boot2deb_engine::Archive::resolve(
-                &build.distro,
-                None,
-                boot2deb_core::lock::SnapshotMode::Off,
-            )
-            .unwrap();
+            let archive =
+                boot2deb_engine::Archive::resolve(&build.distro, None, SnapshotMode::Off).unwrap();
             let host_archive = host_archive(&build, &archive).unwrap();
             let env = build_env(
                 &build,
@@ -348,22 +363,16 @@ mod tests {
                 None,
             );
 
-            let target = build.arch.debian_arch();
-            let dir = |role, arch, archive| build_sandbox_dir(work, role, arch, archive);
-            let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_string();
-            assert_eq!(
-                env.toolchain_id,
-                name(dir(SandboxRole::Cross { target }, "amd64", &host_archive))
-            );
-            assert_eq!(
-                env.packaging_id,
-                name(packaging_root_dir(work, "amd64", &host_archive))
-            );
-            let sandbox = name(dir(SandboxRole::Target, target, &archive));
+            let [sandbox, cross, packaging] =
+                root_names(&build, Some("amd64"), &archive, &host_archive)
+                    .try_into()
+                    .unwrap();
+            assert_eq!(env.toolchain_id, cross);
+            assert_eq!(env.packaging_id, packaging);
             assert!(env.sandbox_id.starts_with(&sandbox), "{}", env.sandbox_id);
             // The build's own archive gives the host-arch roots another name, so a key
             // written from it would not match.
-            let from_own = name(dir(SandboxRole::Cross { target }, "amd64", &archive));
+            let from_own = base_root_name(cross_role(&build), "amd64", &archive);
             assert_eq!(env.toolchain_id == from_own, own_host_distro);
         }
     }

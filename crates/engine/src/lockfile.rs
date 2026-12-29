@@ -1,14 +1,14 @@
 //! Advisory locks between boot2deb processes that share a directory.
 //!
-//! A work directory, a cached source tree and a build root each have fixed paths. Two runs
-//! that reach the same one would overwrite each other. The run that uses such a directory
+//! A work directory, a cached source tree, a base root and the package cache each have fixed
+//! paths. Two runs that reach the same one would overwrite each other. The run that uses such a directory
 //! keeps a [`LockFile`] for as long as it does.
 //!
 //! The lock is the kernel's, on an open file. It ends when the holder drops it, or with the
 //! holder and the children it started, however they end. A killed run never leaves one
 //! behind, so nothing has to judge whether a lock is stale. The file itself stays.
 //!
-//! One run does remove it: a run that deletes the directory the file is in, while it
+//! One run does remove it: a run that deletes the directory the file is for, while it
 //! has that lock alone. A run that waited then finds that its file has lost the name,
 //! and locks the file that has the name instead. Two runs therefore never both have the
 //! lock through two different files.
@@ -16,7 +16,9 @@
 //! # Order
 //!
 //! A run that needs several takes the work directory first, then a cached tree, then a
-//! build root. With one order, two runs cannot each wait for the other.
+//! base root, then the package cache. With one order, two runs cannot each wait for the
+//! other. The last two are shared by every recipe, so no run waits to have one *alone*
+//! ([`BaseRoot`](crate::sandbox::BaseRoot)).
 //!
 //! A lock belongs to one [`LockFile`], not to the process. Taking the same path twice in
 //! one process waits forever, so a function whose caller already has the lock says so

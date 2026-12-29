@@ -48,13 +48,12 @@ use super::{
     config, stage_overlay, stage_preinstall_overlay, AptRepo, BootConfig, Partitions,
     RootfsArtifacts, RootfsOptions,
 };
-use crate::archfetch::ArchiveFetch;
 use crate::blobs::HashWriter;
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step};
 use crate::repo::LocalDistsRepo;
 use crate::rootcache::{self, RootfsStore};
-use crate::sandbox::{forward_bootstrap_event, StepObserver};
+use crate::sandbox::{forward_bootstrap_event, PackageCache, SandboxRun};
 use boot2deb_core::distro::InitramfsGenerator;
 use boot2deb_core::initramfs::InitrdReport;
 use boot2deb_core::model::{ImageBuild, ResolvedImage};
@@ -151,12 +150,8 @@ pub fn build_rootfs(
         &step,
     )?;
 
-    // 2. The persistent download cache (content-addressed, reused across
-    //    builds), beside boot2deb's own rootfs cache when one is configured.
-    let deb_cache = match opts.cache_dir {
-        Some(dir) => dir.join("provisioner-debs"),
-        None => work.0.join("debs"),
-    };
+    // 2. The download cache, shared until the bootstrap is over.
+    let deb_cache = PackageCache::open(opts.packages)?;
 
     // 3. The build's own `.deb`s as a trusted `dists/` local mirror, and the
     //    feature repositories, both merged into the provisioner's resolution.
@@ -356,11 +351,7 @@ pub fn build_rootfs(
 /// bootstrap by the provisioner library at `build()` time, so they are not re-checked
 /// here — a mismatch surfaces as its own configuration error naming both values.
 fn read_pinned_plan(path: &Path, step: &Step) -> Result<(Plan, String), EngineError> {
-    let document = std::fs::read_to_string(path).map_err(|s| EngineError::io(path, s))?;
-    let plan = Plan::parse_document(&document).map_err(|e| EngineError::PlanDocument {
-        path: path.display().to_string(),
-        message: cage_message(&e),
-    })?;
+    let (plan, document) = read_document(path)?;
     step.log(format!(
         "replaying the pinned plan {} ({} packages, {} archive(s)) — the archive is not consulted",
         path.display(),
@@ -370,83 +361,66 @@ fn read_pinned_plan(path: &Path, step: &Step) -> Result<(Plan, String), EngineEr
     Ok((plan, document))
 }
 
-/// Read a published plan document into what the provenance manifest records of it.
-///
-/// The digest is of the file's bytes, and the archive rows are parsed from the same
-/// read. The manifest therefore describes the document that was published rather than
-/// a value passed alongside it. An `--stage image` re-run over an existing rootfs tar
-/// therefore records the plan the earlier rootfs stage left in the output directory.
-/// It does so the same way it records that stage's solved manifest.
-pub fn read_plan_record(path: &Path) -> Result<PlanRecord, EngineError> {
-    let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
-    let text = String::from_utf8(bytes.clone()).map_err(|_| EngineError::PlanDocument {
-        path: path.display().to_string(),
-        message: "the document is not valid UTF-8".into(),
-    })?;
-    let plan = Plan::parse_document(&text).map_err(|e| EngineError::PlanDocument {
+/// Read the plan document at `path`: the plan, and the text it was parsed from.
+fn read_document(path: &Path) -> Result<(Plan, String), EngineError> {
+    let document = std::fs::read_to_string(path).map_err(|s| EngineError::io(path, s))?;
+    let plan = Plan::parse_document(&document).map_err(|e| EngineError::PlanDocument {
         path: path.display().to_string(),
         message: cage_message(&e),
     })?;
-    Ok(PlanRecord {
-        sha256: crate::blobs::sha256_hex(&bytes),
-        archives: archive_records(&plan),
-    })
+    Ok((plan, document))
 }
 
-/// What a published plan document contributes to the provenance manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanRecord {
-    /// Lowercase-hex sha256 of the document's bytes on disk.
-    pub sha256: String,
-    /// One row per repository the plan resolved against, in configuration order.
-    pub archives: Vec<boot2deb_core::provenance::ArchiveProvenance>,
-}
-
-/// Read a published plan document into what a size report rolls up.
+/// Read a published plan document: what the provenance manifest records of it, and the
+/// packages a size report rolls up.
 ///
-/// The plan is the right file to read this from, and the solved manifest is the wrong
-/// one. That manifest is a **content pin**. Its sha256 is committed in the lock's
+/// Everything comes from one read of the file. The rootfs stage leaves the document in the
+/// output directory, beside its solved manifest. An `--stage image` re-run over an
+/// existing rootfs tar records both from there.
+///
+/// The plan is the right file to read package sizes from, and the solved manifest is the
+/// wrong one. That manifest is a **content pin**. Its sha256 is committed in the lock's
 /// `RootfsPin.manifest_sha256`, and a mismatch is a hard `ManifestDrift`. Adding
 /// columns to it would invalidate every committed pin for a reason that has nothing to
 /// do with the package set. The plan contains the same rows plus the archive's own
-/// `Installed-Size` and `Source`, and nothing pins its shape.
+/// `Installed-Size` and `Source`, and nothing pins its shape. A document without those
+/// fields parses fine and reports every size as absent.
 ///
-/// A document written before those fields existed parses fine and reports every size as
-/// absent. A report says how many that was rather than presenting the result as
-/// complete.
-pub fn read_plan_weights(path: &Path) -> Result<PlanWeights, EngineError> {
-    let text = std::fs::read_to_string(path).map_err(|s| EngineError::io(path, s))?;
-    let plan = Plan::parse_document(&text).map_err(|e| EngineError::PlanDocument {
-        path: path.display().to_string(),
-        message: cage_message(&e),
-    })?;
-    Ok(PlanWeights {
+/// # Errors
+///
+/// [`EngineError::Io`] when the file cannot be read as text, and
+/// [`EngineError::PlanDocument`] when it is not a plan.
+pub fn read_plan(path: &Path) -> Result<PublishedPlan, EngineError> {
+    let (plan, document) = read_document(path)?;
+    Ok(PublishedPlan {
+        sha256: crate::blobs::sha256_hex(document.as_bytes()),
+        archives: archive_records(&plan),
         packages: plan
             .packages
-            .iter()
+            .into_iter()
             .map(|p| PlannedWeight {
-                name: p.name.clone(),
-                version: p.version.clone(),
-                source: p.source.clone(),
+                name: p.name,
+                version: p.version,
+                source: p.source,
                 installed_kib: p.installed_size,
                 archive: p.archive,
             })
             .collect(),
-        archives: archive_records(&plan),
     })
 }
 
-/// A published plan document's package rows and the repositories they name.
-///
-/// Both halves come from one read, so the labels a report puts on its archive rows are
-/// the ones that document's own packages index into.
+/// A published plan document, read back by [`read_plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanWeights {
+pub struct PublishedPlan {
+    /// Lowercase-hex sha256 of the document's bytes on disk. It is of the file and not of
+    /// the plan written again, so it is what a reader of the published file computes.
+    pub sha256: String,
     /// One row per package the plan installs, in document order.
     pub packages: Vec<PlannedWeight>,
-    /// One row per repository, in configuration order. This is the same projection
-    /// the provenance manifest's `[[archives]]` contains. A `file://` pool is marked
-    /// local, and its build-host path is dropped here too.
+    /// One row per repository the plan resolved against, in configuration order. The
+    /// provenance manifest's `[[archives]]` are these rows, and each package's archive is
+    /// an index into them. A `file://` pool is marked local, and its build-host path is
+    /// dropped.
     pub archives: Vec<boot2deb_core::provenance::ArchiveProvenance>,
 }
 
@@ -600,7 +574,7 @@ fn build_debian(
     opts: &RootfsOptions,
     local_url: &str,
     feature_repos: Vec<Repository>,
-    deb_cache: &Path,
+    deb_cache: &PackageCache,
     preinstall: &Path,
     plan: Option<Plan>,
 ) -> Result<Debian, EngineError> {
@@ -616,12 +590,8 @@ fn build_debian(
         // An epoch past `i64` is not a time any lock records; saturating is the reading
         // the tar export's clamp gives it too.
         .source_date_epoch(i64::try_from(opts.source_date_epoch).unwrap_or(i64::MAX))
-        .cache_dir(deb_cache)
-        .pre_configure_overlay(preinstall)
-        // A feature repository can be published at any URL its vendor chose, and the
-        // library's own client speaks no TLS — so the transport is boot2deb's to
-        // supply. See [`ArchiveFetch`].
-        .fetcher(ArchiveFetch::new());
+        .cache_dir(deb_cache.dir())
+        .pre_configure_overlay(preinstall);
     // Every pocket of the suite, at the image's own components: what the solve may
     // install is what the booted board's apt offers.
     let mut b = opts.archive.configure(b, &image.components, opts.keyring)?;
@@ -634,18 +604,12 @@ fn build_debian(
             .exclude(image.rootfs_exclude.iter().cloned()),
     };
 
-    // The build's own `.deb`s: a trusted `file://` pool, apt's `[trusted=yes]`.
-    let local = Repository::builder(&image.suite)
-        .mirror(local_url)
-        .components(["main"])
-        .trust_unsigned(true)
-        .name(LOCAL_REPO_NAME)
-        .build()
-        .map_err(|e| EngineError::Bootstrap {
-            context: "configure the local .deb repository".into(),
-            message: cage_message(&e),
-        })?;
-    b = b.repository(local);
+    // The build's own `.deb`s.
+    b = b.repository(crate::repo::trusted_pool(
+        &image.suite,
+        local_url,
+        LOCAL_REPO_NAME,
+    )?);
     for repo in feature_repos {
         b = b.repository(repo);
     }
@@ -969,7 +933,7 @@ pub(crate) fn initrd_report(
 /// printed. The same profile and subordinate map as [`run_customize_cage`], because it
 /// reads the tree that cage wrote. `generator` is the one that built the initrd, and
 /// picks the program that lists it. `module_firmware` asks for each initrd module's
-/// declared firmware, which runs `modinfo` once per module.
+/// declared firmware, which reads every module file.
 fn run_initrd_report(
     rootfs: &Path,
     generator: InitramfsGenerator,
@@ -1201,36 +1165,18 @@ fn run_customize_cage(
     env: &[(String, String)],
     step: &Step,
 ) -> Result<(), EngineError> {
-    let mut builder = crate::sandbox::baseline(rootfs)
-        .identity_map(IdentityMap::Subordinate)
-        .command("sh")
-        .args(["-c", CUSTOMIZE])
-        .current_dir("/");
-    for (key, value) in env {
-        builder = builder.env(key, value);
-    }
-    let cage = builder.build().map_err(|source| EngineError::Sandbox {
-        context: "customize the rootfs".into(),
-        source,
-    })?;
-    let mut observer = StepObserver::new(step);
-    let status = cage
-        .run_with(&mut observer)
-        .map_err(|source| EngineError::Sandbox {
-            context: "customize the rootfs".into(),
-            source,
-        })?;
-    observer.flush();
-    if status.success() {
-        Ok(())
-    } else {
-        Err(EngineError::CommandFailed {
-            command: "sh".into(),
-            context: "customize the rootfs".into(),
-            status: status.code(),
-            stderr: observer.stderr_tail(),
-        })
-    }
+    crate::sandbox::run_in(
+        crate::sandbox::baseline(rootfs).identity_map(IdentityMap::Subordinate),
+        &SandboxRun {
+            work: Path::new("/"),
+            binds: &[],
+            env,
+            argv: &["sh".into(), "-c".into(), CUSTOMIZE.into()],
+            context: "customize the rootfs",
+            probe: None,
+        },
+        step,
+    )
 }
 
 /// Export the provisioned tree to the ownership-preserving `tar` the image node
@@ -1287,7 +1233,6 @@ fn export_rootfs_tar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::model::ResolvedBuild;
     use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
 
     /// The partitions every customize test hands over: the raw-gap layout, seed then
@@ -1308,25 +1253,11 @@ mod tests {
             source_date_epoch: 1_790_347_034,
         }
     }
+    use crate::test_support::{c201_build as c201, rk1_build as rk1};
     use boot2deb_core::distro::TimeClient;
     use boot2deb_core::model::{AptSource, InitramfsCompress, SudoPolicy};
     use boot2deb_core::{resolve_recipe, Overrides};
     use std::process::Command;
-
-    /// The media-accel build (includes ffmpeg-rk et al. + depthcharge is absent).
-    fn rk1() -> ResolvedBuild {
-        resolve_recipe(
-            &repo_root(),
-            "turing-rk1/media-accel-forky",
-            &Overrides::default(),
-        )
-        .unwrap()
-    }
-
-    /// A depthcharge board with a distro kernel.
-    fn c201() -> ResolvedBuild {
-        resolve_recipe(&repo_root(), "asus-c201/forky", &Overrides::default()).unwrap()
-    }
 
     /// A minimal plan document standing in for one [`Debian::resolve`] would return, so
     /// the pinned-install configuration is exercisable with no archive to resolve
@@ -1390,6 +1321,7 @@ mod tests {
             archive,
             extra_packages: &[],
             cache_dir: None,
+            packages: dir,
             refresh: false,
             apt_sources: &[],
             source_date_epoch: 1_790_347_034,
@@ -1448,7 +1380,7 @@ mod tests {
         let keyring = crate::bootstrap::test_keyring();
         let identity = sample_identity();
         let opts = sample_options(&archive, &keyring, tmp.path(), &identity);
-        let deb_cache = tmp.path().join("debs");
+        let deb_cache = PackageCache::open(&tmp.path().join("debs")).unwrap();
         let preinstall = tmp.path().join("overlay-pre");
         let local_url = "file:///nonexistent/localrepo";
 
@@ -1481,6 +1413,26 @@ mod tests {
             Some(plan),
         )
         .expect("a pinned plan is refused alongside include/exclude/base_priority");
+    }
+
+    #[test]
+    fn the_image_rootfs_fetches_over_https() {
+        let build = rk1();
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, _) = crate::bootstrap::https_archive("forky");
+        let keyring = crate::bootstrap::test_keyring();
+        let identity = sample_identity();
+        let mut debian = build_debian(
+            pair_of(&build),
+            &sample_options(&archive, &keyring, tmp.path(), &identity),
+            "file:///nonexistent/localrepo",
+            Vec::new(),
+            &PackageCache::open(&tmp.path().join("debs")).unwrap(),
+            &tmp.path().join("overlay-pre"),
+            None,
+        )
+        .unwrap();
+        crate::bootstrap::assert_fetches_https(&mut debian);
     }
 
     /// A plan document is what a `reproduce` run is handed, so the read has to accept
@@ -1640,15 +1592,17 @@ mod tests {
     /// contains — which is what keeps it comparable against a document written by a
     /// library version that had fields this one would re-emit elsewhere.
     #[test]
-    fn the_plan_record_digests_the_published_file() {
+    fn a_published_plan_is_read_back_with_the_digest_of_its_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sample.plan");
         let document = sample_plan("forky", "arm64").to_document().unwrap();
         std::fs::write(&path, &document).unwrap();
 
-        let record = read_plan_record(&path).unwrap();
-        assert_eq!(record.sha256, crate::blobs::sha256_hex(document.as_bytes()));
-        assert_eq!(record.archives.len(), 1);
+        let read = read_plan(&path).unwrap();
+        assert_eq!(read.sha256, crate::blobs::sha256_hex(document.as_bytes()));
+        assert_eq!(read.archives.len(), 1);
+        assert_eq!(read.packages.len(), 1);
+        assert_eq!(read.packages[0].archive, 0);
     }
 
     /// A source name is passed to the `sources.list.d` stem as authored, and one

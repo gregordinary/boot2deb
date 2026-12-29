@@ -34,7 +34,7 @@
 //! other package and needs no separate fetch step.
 
 mod provisioner;
-pub use provisioner::{build_rootfs, read_plan_record, read_plan_weights, PlanRecord, PlanWeights};
+pub use provisioner::{build_rootfs, read_plan, PublishedPlan};
 pub(crate) use provisioner::{
     feature_repositories, initrd_report, provisioned_dir, ProvisionedRoot,
 };
@@ -190,10 +190,11 @@ pub struct RootfsOptions<'a> {
     /// Root of the content-addressed rootfs cache. `Some(dir)` enables the
     /// early-cutoff cache. The resolved plan keys a store under `<dir>/rootfs/`,
     /// and an unchanged solved set restores a stored tree instead of
-    /// re-bootstrapping ([`crate::rootcache`]). It also roots the persistent
-    /// `.deb` download cache the provisioner reuses across builds. `None` always
-    /// bootstraps.
+    /// re-bootstrapping ([`crate::rootcache`]). `None` always bootstraps.
     pub cache_dir: Option<&'a Path>,
+    /// The directory of downloaded `.deb`s every provisioner on this machine shares
+    /// ([`PackageCache`](crate::sandbox::PackageCache)).
+    pub packages: &'a Path,
     /// Ignore a cache hit and re-bootstrap, refreshing the stored entry
     /// (`--refresh-rootfs`). The solve still runs and the fresh tree is re-stored.
     pub refresh: bool,
@@ -299,15 +300,14 @@ pub struct RootfsArtifacts {
     /// parsed — see [`RootfsProvenance::plan_sha256`](boot2deb_core::provenance::RootfsProvenance::plan_sha256).
     ///
     /// What it contributes to the provenance manifest is read back off this file by
-    /// [`read_plan_record`], not passed alongside it. The manifest describes the
+    /// [`read_plan`], not passed alongside it. The manifest describes the
     /// published document, so the digest it records must be the digest of what was
     /// published.
     pub plan: PathBuf,
 }
 
 /// Merge the layer overlay trees into a new `staging`, each existing one in order, so a
-/// later layer wins. The caller normalizes the merged tree's modes with
-/// [`normalize_overlay_modes`].
+/// later layer wins. The caller normalizes the merged tree with [`normalize_staged`].
 fn copy_overlay_trees(staging: &Path, overlay_dirs: &[PathBuf]) -> Result<(), EngineError> {
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging).map_err(|s| EngineError::io(staging, s))?;
@@ -367,55 +367,79 @@ fn merge_layer(from: &Path, to: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Force every mode in a staged overlay tree to the mode the image must ship, so the
-/// build host's umask cannot reach the rootfs: each directory to `0755`, each file to
-/// `0755` if any execute bit is set and `0644` otherwise, symlinks left alone.
+/// Make a staged overlay tree a function of what git and the lock record, so nothing of
+/// the build host is in the image. Every entry gets three things, in one walk:
+///
+/// - **No extended attribute** that the copy into the rootfs would keep
+///   ([`strip_attributes`]).
+/// - **The mode** that git records for it ([`staged_mode_of`]).
+/// - **The time** `epoch`, for a symlink too ([`set_times`]).
+///
+/// The attributes go before the mode is read. Removing an access control list leaves the
+/// mode's group bits at the list's mask, which setting the mode then restates. The time is
+/// set after a directory's entries, since each change to one moves the directory's own.
+///
+/// A symlink is never followed. Its target can be a file of the host that is outside the
+/// tree, and the pass has the builder's permissions there.
+fn normalize_staged(staging: &Path, epoch: u64) -> Result<(), EngineError> {
+    fn walk(path: &Path, rel: &Path, secs: i64) -> Result<(), EngineError> {
+        let io = |source| EngineError::io(path, source);
+        strip_attributes(path)?;
+        let meta = std::fs::symlink_metadata(path).map_err(io)?;
+        if let Some(mode) = staged_mode_of(rel, &meta) {
+            crate::build::set_mode(path, mode)?;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                walk(&entry.path(), &rel.join(entry.file_name()), secs)?;
+            }
+        }
+        set_times(path, secs)
+    }
+    let secs = i64::try_from(epoch).unwrap_or(i64::MAX);
+    walk(staging, Path::new(""), secs)
+}
+
+/// Staged directories whose files the image keeps readable by root alone, which no mode
+/// git records can express. netplan warns on every run about a configuration file
+/// anyone else can read, since one may contain a Wi-Fi passphrase.
+const ROOT_ONLY_DIRS: &[&str] = &["etc/netplan"];
+
+/// The mode the image ships the staged entry `rel` with: `0755` for a directory, and for a
+/// file `0600` under a [`ROOT_ONLY_DIRS`] entry, `0755` if any execute bit is set and
+/// `0644` otherwise. `None` for a symlink, whose own mode the kernel does not consult and
+/// where a `chmod` would rewrite the target.
 ///
 /// The rule is **git's own file model**, and that is what makes it lossless here. Git
 /// records exactly two file modes (`100644` and `100755`) and records directory modes
 /// not at all, so an overlay tree's checked-out modes are not authored data — they are
-/// the developer's umask applied to git's two bits. Restating those bits is therefore
-/// the identity function on everything the repository actually expresses, while
-/// discarding the one thing it does not: under a `002` umask a checkout materializes
-/// `0664`/`0775` files and `0775` directories, and a merge into the staging tree
-/// followed by a mode-preserving copy into the rootfs would stamp a group-writable
-/// `/etc`, `/usr`, and `/boot` into every image. Under `077` it would stamp `0700`
-/// `/etc` and the image would not work at all.
+/// the developer's umask applied to git's two bits. Under a `002` umask a checkout
+/// materializes `0664`/`0775` files and `0775` directories, and a copy that kept them
+/// would stamp a group-writable `/etc`, `/usr`, and `/boot` into every image. Under `077`
+/// it would stamp `0700` `/etc` and the image would not work at all.
 ///
 /// It also covers the generated config: [`place_staged`] sets each file's own mode but
 /// creates missing parent directories with `mkdirat`, which applies the umask.
 ///
 /// An overlay that needs a mode outside git's two — a `0440` sudoers drop-in, a `0700`
 /// home — cannot express it in a git tree in the first place, and so belongs in the
-/// customize script, which runs as root inside the cage. Applying this after the
-/// merge is what keeps that boundary honest rather than accidental.
-fn normalize_overlay_modes(root: &Path) -> Result<(), EngineError> {
-    let meta = std::fs::symlink_metadata(root).map_err(|s| EngineError::io(root, s))?;
-    if meta.file_type().is_symlink() {
-        // A symlink's own mode is not consulted by the kernel, and `chmod` would
-        // follow it and rewrite the target instead.
-        return Ok(());
-    }
+/// customize script, which runs as root inside the cage.
+fn staged_mode_of(rel: &Path, meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
     if meta.is_dir() {
-        set_mode(root, 0o755)?;
-        let mut children: Vec<PathBuf> = std::fs::read_dir(root)
-            .map_err(|s| EngineError::io(root, s))?
-            .map(|e| e.map(|e| e.path()).map_err(|s| EngineError::io(root, s)))
-            .collect::<Result<_, _>>()?;
-        // Deterministic recursion order (cosmetic; modes are order-independent).
-        children.sort();
-        for child in children {
-            normalize_overlay_modes(&child)?;
-        }
+        Some(0o755)
+    } else if meta.file_type().is_symlink() {
+        None
+    } else if ROOT_ONLY_DIRS.iter().any(|dir| rel.starts_with(dir)) {
+        Some(0o600)
+    } else if meta.permissions().mode() & 0o111 != 0 {
+        // The hooks and first-boot scripts, whose `+x` is required: the runner refuses a
+        // non-executable hook.
+        Some(0o755)
     } else {
-        use std::os::unix::fs::PermissionsExt;
-        // Any execute bit means git recorded `100755` — the hooks and first-boot
-        // scripts, whose `+x` is required (the runner refuses a non-executable
-        // hook). Everything else is `100644`.
-        let exec = meta.permissions().mode() & 0o111 != 0;
-        set_mode(root, if exec { 0o755 } else { 0o644 })?;
+        Some(0o644)
     }
-    Ok(())
 }
 
 /// Whether the copy into the rootfs keeps the extended attribute `name`: it lays every
@@ -428,10 +452,8 @@ fn carried_attribute(name: &[u8]) -> bool {
         || name == b"security.capability"
 }
 
-/// Remove from a staged overlay tree every extended attribute the copy into the rootfs
-/// would keep, so the build host's attributes cannot get into the rootfs any more than its
-/// umask or its checkout times can ([`normalize_overlay_modes`],
-/// [`normalize_overlay_times`]).
+/// Remove from the staged `path` every extended attribute the copy into the rootfs would
+/// keep.
 ///
 /// Git records no extended attributes, so none in the tree is authored data. They come
 /// from the host: a default access control list on a directory above the checkout or the
@@ -442,23 +464,13 @@ fn carried_attribute(name: &[u8]) -> bool {
 /// the mode grants. The rootfs cache key reads the staged tree's contents and modes, and
 /// would not see them.
 ///
-/// Runs before [`normalize_overlay_modes`]: removing an access list leaves the mode's
-/// group bits at the list's mask, which the mode pass then restates. An attribute the copy
-/// does not keep, such as an SELinux label, is left to the host. A symlink is read and
-/// stripped as itself and never followed.
-fn strip_overlay_attributes(root: &Path) -> Result<(), EngineError> {
-    let names = attribute_names(root)?;
-    for name in names.split(|&byte| byte == 0) {
+/// An attribute the copy does not keep, such as an SELinux label, is left to the host. A
+/// symlink is read and stripped as itself.
+fn strip_attributes(path: &Path) -> Result<(), EngineError> {
+    for name in attribute_names(path)?.split(|&byte| byte == 0) {
         if carried_attribute(name) {
-            rustix::fs::lremovexattr(root, name)
-                .map_err(|errno| EngineError::io(root, errno.into()))?;
-        }
-    }
-    let meta = std::fs::symlink_metadata(root).map_err(|s| EngineError::io(root, s))?;
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(root).map_err(|s| EngineError::io(root, s))? {
-            let path = entry.map_err(|s| EngineError::io(root, s))?.path();
-            strip_overlay_attributes(&path)?;
+            rustix::fs::lremovexattr(path, name)
+                .map_err(|errno| EngineError::io(path, errno.into()))?;
         }
     }
     Ok(())
@@ -487,85 +499,13 @@ fn attribute_names(path: &Path) -> Result<Vec<u8>, EngineError> {
     }
 }
 
-/// Staged directories whose files the image keeps readable by root alone, which no mode
-/// git records can express. netplan warns on every run about a configuration file
-/// anyone else can read, since one may contain a Wi-Fi passphrase.
-const ROOT_ONLY_DIRS: &[&str] = &["etc/netplan"];
-
-/// Narrow every regular file under a [`ROOT_ONLY_DIRS`] entry of `staging` to `0600`.
-/// Run after [`normalize_overlay_modes`], which gives every file the mode git recorded
-/// for it.
-///
-/// Only files the staging tree itself contains are narrowed. The walk starts only when
-/// every component of the entry is a real directory in the tree, and descends only into
-/// real directories. A layer's symlink there points to a directory on the target, so
-/// following it on the build host would re-mode host files with the builder's
-/// permissions.
-fn restrict_root_only_files(staging: &Path) -> Result<(), EngineError> {
-    fn walk(dir: &Path) -> Result<(), EngineError> {
-        let entries = std::fs::read_dir(dir).map_err(|s| EngineError::io(dir, s))?;
-        for entry in entries {
-            let path = entry.map_err(|s| EngineError::io(dir, s))?.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(|s| EngineError::io(&path, s))?;
-            if meta.is_dir() {
-                walk(&path)?;
-            } else if meta.is_file() {
-                set_mode(&path, 0o600)?;
-            }
-        }
-        Ok(())
-    }
-    for rel in ROOT_ONLY_DIRS {
-        let mut dir = staging.to_path_buf();
-        // `symlink_metadata` describes a link itself, which is never `is_dir`. A missing
-        // component means no layer staged this directory, which is the common case.
-        let real = Path::new(rel).components().all(|component| {
-            dir.push(component);
-            std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
-        });
-        if real {
-            walk(&dir)?;
-        }
-    }
-    Ok(())
-}
-
-/// Force every modification time in a staged overlay tree to `epoch`, so the build
-/// host's *checkout* time cannot reach the rootfs any more than its umask can
-/// ([`normalize_overlay_modes`] is the same pass for the same reason).
+/// Set one path's access and modification times to `secs`, without following a symlink.
 ///
 /// A merged file has the time of the merge, which is a property of the machine and not of
 /// the build. They matter because the tree is laid into the rootfs by
 /// [`provision::CopyIn`](ferroday_cage::provision::CopyIn), which *does* preserve times,
 /// and the tar export's clamp is `min(mtime, SOURCE_DATE_EPOCH)` — so a checkout older
 /// than the epoch would ship its own mtime and two hosts would export different bytes.
-/// Stamping the epoch here makes the clamp a no-op and the tree a function of the lock.
-///
-/// Applied to symlinks too — `tar` records a symlink's own mtime — which is why this
-/// does not go through `std::fs`: `filetime`-style helpers there follow the link and
-/// would stamp its target instead.
-fn normalize_overlay_times(root: &Path, epoch: u64) -> Result<(), EngineError> {
-    let secs = i64::try_from(epoch).unwrap_or(i64::MAX);
-    stamp_times(root, secs)
-}
-
-/// Recursive worker for [`normalize_overlay_times`]: stamp `path`, then descend into it
-/// when it is a real directory (never through a symlink, which would leave the tree and
-/// stamp whatever it points at).
-fn stamp_times(path: &Path, secs: i64) -> Result<(), EngineError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|s| EngineError::io(path, s))?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        for entry in std::fs::read_dir(path).map_err(|s| EngineError::io(path, s))? {
-            let entry = entry.map_err(|s| EngineError::io(path, s))?;
-            stamp_times(&entry.path(), secs)?;
-        }
-    }
-    // The directory itself is stamped after its children, whose creation would
-    // otherwise move its mtime back to now.
-    set_times(path, secs)
-}
-
-/// Set one path's access and modification times to `secs`, without following a symlink.
 ///
 /// `utimensat` with `AT_SYMLINK_NOFOLLOW` stamps a symlink itself. Anything that opens
 /// the path first stamps the link's target, which can lie outside the tree.
@@ -694,10 +634,7 @@ fn stage_preinstall_overlay(
         )?;
     }
 
-    strip_overlay_attributes(staging)?;
-    normalize_overlay_modes(staging)?;
-    restrict_root_only_files(staging)?;
-    normalize_overlay_times(staging, source_date_epoch)?;
+    normalize_staged(staging, source_date_epoch)?;
     step.log(format!(
         "staged pre-install overlay at {} (laid in before any package)",
         staging.display()
@@ -707,8 +644,8 @@ fn stage_preinstall_overlay(
 
 /// Merge the layer `overlay/` trees into `staging` (each existing dir, in order), then write the
 /// *generated* config into it and normalize every mode and modification time
-/// ([`normalize_overlay_modes`], [`normalize_overlay_times`]) so neither the build
-/// host's umask nor its checkout time affects the image. Later layers and the generated
+/// ([`normalize_staged`]) so neither the build host's umask nor its checkout time affects
+/// the image. Later layers and the generated
 /// config win. An `rpi-firmware` build's GPU firmware is staged with the generated
 /// config ([`RootfsOptions::gpu_firmware`]).
 #[allow(clippy::too_many_arguments)] // the node's staging inputs, each its own concern
@@ -837,10 +774,7 @@ fn stage_overlay(
     write_staged(staging, "etc/machine-id", "")?;
     // The sudoers drop-in is not staged here. It needs mode 0440, and the normalization
     // below gives every staged file 0644 or 0755, so the customize script writes it.
-    strip_overlay_attributes(staging)?;
-    normalize_overlay_modes(staging)?;
-    restrict_root_only_files(staging)?;
-    normalize_overlay_times(staging, source_date_epoch)?;
+    normalize_staged(staging, source_date_epoch)?;
     step.log(format!(
         "staged overlay + generated config at {}",
         staging.display()
@@ -886,7 +820,7 @@ fn stage_gpu_firmware(
 /// mode keeps generated `/etc` config reproducible regardless of the build host's
 /// umask (a `002` umask would otherwise leave it group-writable); the parent
 /// directories it creates are covered by the staging tree's closing
-/// [`normalize_overlay_modes`] pass, which the umask affects the same way.
+/// [`normalize_staged`] pass, which the umask affects the same way.
 fn write_staged(
     staging: &Path,
     rel: &str,
@@ -904,7 +838,7 @@ fn write_staged(
 
 /// [`write_staged`] for a file that must be executable — a hook or, in the
 /// pre-install overlay, an [`initramfs_stubs`] placeholder. Mode `0755` rather
-/// than `0644`, which `normalize_overlay_modes` then preserves.
+/// than `0644`, which [`normalize_staged`] then preserves.
 fn write_staged_exec(staging: &Path, rel: &str, content: &str) -> Result<(), EngineError> {
     place_staged(
         staging,
@@ -1059,13 +993,6 @@ fn place_staged(staging: &Path, rel: &str, entry: StagedEntry) -> Result<(), Eng
             rustix::fs::symlinkat(target, &dir, *name).map_err(|errno| failed(&prefix, errno))
         }
     }
-}
-
-/// Set the unix mode of `path`.
-fn set_mode(path: &Path, mode: u32) -> Result<(), EngineError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|s| EngineError::io(path, s))
 }
 
 /// Where the pre-install overlay lays the placeholders that shadow `generator`'s
@@ -1879,19 +1806,11 @@ mod tests {
     use crate::image::PartUuid;
     use boot2deb_core::model::BootVolume;
     use boot2deb_core::model::ResolvedBuild;
+    // `rk1` is the media-accel build: these tests assert that the bootstrap includes the
+    // feature packages (ffmpeg-rk et al.), so they need a recipe that includes userspace.
+    use crate::test_support::{c201_build as c201, rk1_build as rk1};
     use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
     use boot2deb_core::{resolve_recipe, Overrides};
-
-    fn rk1() -> ResolvedBuild {
-        // The media-accel build: these rootfs tests assert the bootstrap includes the
-        // feature packages (ffmpeg-rk et al.), so they need the recipe that includes userspace.
-        resolve_recipe(
-            &repo_root(),
-            "turing-rk1/media-accel-forky",
-            &Overrides::default(),
-        )
-        .unwrap()
-    }
 
     /// A lock with nothing pinned. These tests exercise how the rootfs node *stages* the
     /// identity document, not what it contains — the contents are unit-tested where they
@@ -1947,7 +1866,7 @@ mod tests {
         std::fs::create_dir(root.join("usr")).unwrap();
         std::fs::set_permissions(root.join("usr"), std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        normalize_overlay_modes(&root).unwrap();
+        normalize_staged(&root, 0).unwrap();
 
         let mode = |p: &Path| p.symlink_metadata().unwrap().permissions().mode() & 0o7777;
         for dir in [
@@ -2047,7 +1966,7 @@ mod tests {
             return;
         }
 
-        strip_overlay_attributes(&root).unwrap();
+        normalize_staged(&root, 0).unwrap();
 
         let names = |path: &Path| attribute_names(path).unwrap();
         for path in [
@@ -2091,7 +2010,7 @@ mod tests {
         std::os::unix::fs::symlink("/usr/share/zoneinfo/UTC", &link).unwrap();
 
         const EPOCH: u64 = 1_700_000_000;
-        normalize_overlay_times(&root, EPOCH).unwrap();
+        normalize_staged(&root, EPOCH).unwrap();
 
         let mtime = |p: &Path| {
             use std::os::unix::fs::MetadataExt;
@@ -2140,7 +2059,7 @@ mod tests {
     /// Every first-boot hook any layer ships must be executable.
     ///
     /// The overlay trees are merged and normalized by git's two file modes
-    /// ([`normalize_overlay_modes`]), so a hook's executable bit in the repo is its
+    /// ([`staged_mode_of`]), so a hook's executable bit in the repo is its
     /// executable bit in the image, and
     /// [the runner](../../../base/overlay/usr/lib/boot2deb/first-boot)
     /// refuses to run a non-executable one. The hooks are essential — depthcharge's
@@ -2216,11 +2135,6 @@ mod tests {
                 "{expected} was never checked — the layer-kind list above has a hole in it",
             );
         }
-    }
-
-    /// The other shape: a depthcharge board with a distro kernel.
-    fn c201() -> ResolvedBuild {
-        resolve_recipe(&repo_root(), "asus-c201/forky", &Overrides::default()).unwrap()
     }
 
     #[test]
@@ -3889,7 +3803,7 @@ mod tests {
             let staging = tmp.path().join(link.replace('/', "-"));
             std::fs::create_dir_all(staging.join("etc")).unwrap();
             std::os::unix::fs::symlink(&outside.dir, staging.join(link)).unwrap();
-            restrict_root_only_files(&staging).unwrap();
+            normalize_staged(&staging, 0).unwrap();
         };
 
         std::fs::set_permissions(outside.sentinel(), open.clone()).unwrap();
@@ -3903,7 +3817,7 @@ mod tests {
         let staging = tmp.path().join("linked-etc");
         std::fs::create_dir(&staging).unwrap();
         std::os::unix::fs::symlink(&outside.dir, staging.join("etc")).unwrap();
-        restrict_root_only_files(&staging).unwrap();
+        normalize_staged(&staging, 0).unwrap();
         assert_eq!(staged_mode(&reached), 0o644);
 
         // The staged file itself is still narrowed.
@@ -3911,7 +3825,7 @@ mod tests {
         std::fs::create_dir_all(staging.join("etc/netplan")).unwrap();
         let staged = staging.join("etc/netplan/10-board.yaml");
         std::fs::write(&staged, "network: {}\n").unwrap();
-        restrict_root_only_files(&staging).unwrap();
+        normalize_staged(&staging, 0).unwrap();
         assert_eq!(staged_mode(&staged), 0o600);
     }
 

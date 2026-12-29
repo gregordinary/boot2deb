@@ -10,10 +10,7 @@
 # verify-image also holds the build to the bytes it names for this build host. One exit
 # status covers every point.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit
+. ./gate-recipes.sh
 
-exec cargo run -q -p boot2deb-cli -- verify-image \
-    asus-c201/forky \
-    h96-max-m9/forky \
-    asus-c201-libreboot/mainline-forky \
-    turing-rk1/forky
+b2d verify-image "${gate_recipes[@]}" "${gate_fitted_recipes[@]}"

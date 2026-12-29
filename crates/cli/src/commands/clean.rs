@@ -4,11 +4,9 @@
 //!
 //! Two scopes of selector, distinguished by what they can address.
 //!
-//! The **work-dir** selectors name a subtree of one recipe's scratch:
+//! The **work-dir** selectors name part of one recipe's scratch:
 //!
 //! - `--cache`, the rootfs early-cutoff cache.
-//! - `--sandbox`, the provisioned roots.
-//! - `--build-roots`, the build roots and the layers staged over them.
 //! - No selector at all, which takes the whole tree.
 //!
 //! They need a recipe and they need the ownership stamp. Without that guard a mistyped
@@ -18,6 +16,8 @@
 //! The **root-scoped** selectors name stores under the config root that every recipe
 //! shares:
 //!
+//! - `--sandbox`, the base roots, pruned to what some lock's build uses.
+//! - `--packages`, the `.deb`s the provisioner downloaded.
 //! - `--artifacts`, the Tier-2 artifact store, pruned to what some lock uses.
 //! - `--verify-trees`, the auto-fetched source checkouts and firmware blobs, pruned to
 //!   what some lock pins.
@@ -28,63 +28,54 @@
 //! sweep without a recipe and without the stamp. That is what makes a routine disk
 //! sweep one command instead of one per slug.
 //!
-//! `--build-roots` is the narrow work-dir selector, and the only one whose targets are
-//! not a fixed path. It sweeps the build roots and their overlay layers while sparing
-//! the packaging root, which is what a build root aged past the archive needs.
-//!
 //! Every removal goes through [`boot2deb_engine::sandbox::reclaim_tree`], which is the
 //! only route that gets past the mode-`0` work area an overlay leaves and past a
 //! subuid-owned tree.
 //!
 //! Nothing is removed from under a command that is using it. `clean` takes the locks of
 //! every work dir it removes from ([`lock_for_removal`]), and waits for the builds,
-//! readers and `shell` sessions that have them. `--dry-run` takes none.
+//! readers and `shell` sessions that have them. It does not wait for a store every recipe
+//! shares, since some run could always be using that. A base root, the package cache or a
+//! checkout in use is kept and reported, and `--all-caches` is refused. `--dry-run` takes
+//! no lock.
 //!
-//! Each target has its own [`PublicationLock`]. The removal can take the
-//! `<target>.lock` a published rootfs has beside it, and only this module knows
-//! which targets are such trees. `--build-roots` selects base trees, so its targets are
-//! [`PublicationLock::Take`], and it makes each lock a target in its own right
-//! besides.
-//!
-//! Every other selector is for a directory that merely *contains* published trees: a
-//! work dir, one of its subtrees (`cache/`, `sandbox/`), or a shared store. There the
-//! `.lock` sibling is an unrelated path the caller never asked about. For the
-//! whole-tree default it sits outside the stamped directory the ownership guard
-//! checks.
-//!
-//! `--verify-trees` and `--artifacts` prune *within* a store rather than removing it,
-//! because both stores are addressed by something a lock decides:
+//! `--verify-trees`, `--artifacts` and `--sandbox` prune *within* a store rather than
+//! removing it, because all three stores are addressed by something a lock decides:
 //!
 //! - The three fetch caches (verify trees, `patches` checkouts, firmware blobs) are
 //!   commit-addressed. An entry whose commit no lock in the config tree pins can only
 //!   be re-fetched, never read back from, and is dead.
 //! - The artifact store is addressed by each node's output signature. An entry whose
 //!   key no lock's build predicts ([`live_artifacts`]) is never restored, and is dead.
+//! - A base root is named for what a build asks the archive for. One whose name no lock's
+//!   build gives ([`live_roots`]) is dead, and so is one that a newer root of the same
+//!   name has replaced.
 //!
-//! A checkout another run has locked is in use, and stays whatever the locks pin.
-//!
-//! Either decision is only sound if the live set is complete. A lock that cannot be
-//! read, parsed or (for the artifact keys) resolved therefore aborts the sweep rather
-//! than narrowing it. The one narrowing this cannot detect is a missing `--overlay`. The
-//! locks are read from the search paths, so a sweep invoked without the overlays a
-//! build uses never sees them. The run reports how many locks it read for that reason,
-//! and a count short of the tree the operator knows is the signal.
+//! Each decision is only sound if the live set is complete. A lock that cannot be read,
+//! parsed or (for the artifact keys and the root names) resolved therefore aborts the
+//! sweep rather than narrowing it. The one narrowing this cannot detect is a missing
+//! `--overlay`. The locks are read from the search paths, so a sweep invoked without the
+//! overlays a build uses never sees them. The run reports how many locks it read for that
+//! reason, and a count short of the tree the operator knows is the signal.
 
 use super::why_rebuild::{predict, PredictOptions};
 use crate::args::CleanArgs;
 use crate::config::{
-    artifact_cache, blob_cache, cache_dir, kconfig_cache, lock_files, patches_cache,
-    verify_trees_cache,
+    artifact_cache, base_roots_dir, blob_cache, cache_dir, kconfig_cache, lock_files,
+    package_cache, patches_cache, verify_trees_cache,
 };
 use crate::fsutil::dir_size;
 use crate::render::human_size;
+use crate::sandboxes::{host_archive, locked_archive, root_names};
 use crate::workdir::{check_work_dir_removable, lock_for_removal, work_dir_for, Removal};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::artstore::{self, StoreEntry, StoreKey};
 use boot2deb_engine::lockfile::LockFile;
-use boot2deb_engine::sandbox::PublicationLock;
+use boot2deb_engine::sandbox::{
+    base_roots, unused_base_roots, Claim, PackageCache, PublicationLock,
+};
 use boot2deb_engine::srcfetch::tree_lock_path;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -183,6 +174,40 @@ fn live_artifacts(
     Ok((live, locks.len()))
 }
 
+/// The name of every base root that a build of some lock provisions, and how many locks
+/// were read for them. Each lock counts with the snapshot mode it captured, which is what
+/// a build with no `--snapshot` uses.
+///
+/// # Errors
+///
+/// A lock that does not parse or resolve. A name missing from the set is a root that the
+/// next build has to bootstrap again.
+fn live_roots(root: &ConfigRoot) -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error>> {
+    let locks = lock_files(root)?;
+    let host = boot2deb_core::HostInfo::detect();
+    let mut live = BTreeSet::new();
+    for (reference, path) in &locks {
+        let unknown = |why: String| {
+            format!(
+                "cannot name the base roots of {} ({why}); pruning without them would \
+                 delete roots that lock's build uses",
+                path.display()
+            )
+        };
+        let lock = read_lock(path)?;
+        let build = resolve_recipe(root, reference, &Overrides::default())
+            .map_err(|e| unknown(e.to_string()))?;
+        let archive = locked_archive(&lock, &build)?;
+        live.extend(root_names(
+            &build,
+            host.debian_arch(),
+            &archive,
+            &host_archive(&build, &archive)?,
+        ));
+    }
+    Ok((live, locks.len()))
+}
+
 /// Every subset of `names`, the empty one first, each in `names`' order.
 fn subsets(names: &[String]) -> Vec<Vec<String>> {
     (0..1usize << names.len())
@@ -266,18 +291,6 @@ fn lock_checkouts<'a>(
     Ok(locks)
 }
 
-/// The publication lock a provisioned rootfs at `path` has — `<path>.lock`, beside
-/// the tree rather than inside it.
-///
-/// Listed here because [`boot2deb_engine::sandbox::reclaim_tree`] removes it with the
-/// tree it belongs to, so a run that also has it as a target of its own has to know
-/// it is already gone rather than never present.
-fn publication_lock(path: &Path) -> Option<PathBuf> {
-    let mut name = path.file_name()?.to_os_string();
-    name.push(".lock");
-    Some(path.with_file_name(name))
-}
-
 /// The directories directly under `dir`, sorted. None where `dir` does not exist.
 fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -293,18 +306,83 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// Remove `target`. A work dir in `held` that is `target`, or is inside it, goes through
 /// [`Removal::remove`], which removes the lock files after everything else.
-fn remove(
-    target: &Path,
-    lock: PublicationLock,
-    held: &mut Vec<Removal>,
-) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// A target *contains* published trees rather than being one, so the `<target>.lock`
+/// beside it is an unrelated path the caller never named, and stays. For a whole work dir
+/// it is outside the stamped directory that the ownership guard checks.
+fn remove(target: &Path, held: &mut Vec<Removal>) -> Result<(), Box<dyn std::error::Error>> {
     let mut whole = false;
     for removal in held.extract_if(.., |r| r.dir().starts_with(target)) {
         whole |= removal.dir() == target;
         removal.remove()?;
     }
     if !whole {
-        boot2deb_engine::sandbox::reclaim_tree(target, lock)?;
+        boot2deb_engine::sandbox::reclaim_tree(target, PublicationLock::Keep)?;
+    }
+    Ok(())
+}
+
+/// Take every base root and the package cache out of use, for `--all-caches`.
+///
+/// # Errors
+///
+/// The first one another run is using. The cache is then left as it is.
+fn claim_shared(root: &ConfigRoot) -> Result<Vec<Claim>, Box<dyn std::error::Error>> {
+    let mut claims = Vec::new();
+    for base in base_roots(&base_roots_dir(root))? {
+        claims.push(base.claim()?.ok_or_else(|| in_use(&base.path()))?);
+    }
+    let packages = package_cache(root);
+    claims.push(PackageCache::claim(&packages)?.ok_or_else(|| in_use(&packages))?);
+    Ok(claims)
+}
+
+/// The refusal of `--all-caches` over `path`.
+fn in_use(path: &Path) -> String {
+    format!(
+        "{} is in use by another run, so the cache was left alone; run this again when \
+         that run ends",
+        path.display()
+    )
+}
+
+/// Remove the whole of the config root's cache, given the [`claim_shared`] of it.
+///
+/// The shared directories go through their claims and nothing else in them is touched. A
+/// run that starts while this one is removing can already have set up a root of its own,
+/// and the directory then stays for it.
+fn remove_all_caches(
+    root: &ConfigRoot,
+    claims: Vec<Claim>,
+    held: &mut Vec<Removal>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cache = cache_dir(root);
+    let bases = base_roots_dir(root);
+    let packages = package_cache(root);
+    let packages = packages.file_name().unwrap_or_default().as_encoded_bytes();
+    let entries = std::fs::read_dir(&cache)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in entries {
+        let shared =
+            entry.path() == bases || entry.file_name().as_encoded_bytes().starts_with(packages);
+        if !shared {
+            remove(&entry.path(), held)?;
+        }
+    }
+    for claim in claims {
+        claim.remove()?;
+    }
+    for dir in [&bases, &cache] {
+        match std::fs::remove_dir(dir) {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                return Err(e.into())
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -315,25 +393,27 @@ pub(crate) fn run(
     recipe: Option<&str>,
     args: CleanArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root_scoped = args.artifacts || args.verify_trees || args.kconfig || args.all_caches;
-    let work_scoped = args.cache || args.sandbox || args.build_roots;
+    let root_scoped = args.sandbox
+        || args.packages
+        || args.artifacts
+        || args.verify_trees
+        || args.kconfig
+        || args.all_caches;
     // With no selector at all the target is the whole work dir, which is work-scoped.
-    let work_scoped = work_scoped || !root_scoped;
+    let work_scoped = args.cache || !root_scoped;
     // A shared store is swept for every recipe at once. An operator who names one expects
     // the sweep to stop at it, so the two together are refused rather than swept wider.
     if !work_scoped && (recipe.is_some() || args.work_dir.is_some()) {
         return Err(
-            "`--artifacts`, `--verify-trees`, `--kconfig` and `--all-caches` sweep stores \
-             every recipe shares, so a RECIPE or --work-dir does not narrow them — leave it \
-             out, or add `--cache`, `--sandbox` or `--build-roots` to clean that work dir too"
+            "every selector but `--cache` sweeps a store every recipe shares, so a RECIPE \
+             or --work-dir does not narrow it — leave it out, or add `--cache` to clean \
+             that work dir too"
                 .into(),
         );
     }
 
-    // Each target records what its removal may take beside it: only this module knows
-    // which of them are rootfs trees the provisioner published and which merely hold
-    // some, and `reclaim_tree` cannot tell them apart from the path.
-    let mut targets: Vec<(PathBuf, PublicationLock)> = Vec::new();
+    // Each target, and the claim it is removed through if it is one that every run shares.
+    let mut targets: Vec<(PathBuf, Option<Claim>)> = Vec::new();
     // The work dirs this run removes from, each locked against every other command until
     // the run ends or the directory is gone.
     let mut held: Vec<Removal> = Vec::new();
@@ -341,9 +421,8 @@ pub(crate) fn run(
     if work_scoped {
         let Some(recipe) = recipe else {
             return Err(
-                "clean needs a RECIPE to say whose build scratch to remove; \
-                        `--artifacts`, `--verify-trees`, `--kconfig` and `--all-caches` \
-                        sweep the shared caches without one"
+                "clean needs a RECIPE to say whose build scratch to remove; every \
+                 selector but `--cache` sweeps a shared cache without one"
                     .into(),
             );
         };
@@ -358,44 +437,52 @@ pub(crate) fn run(
         if !args.dry_run {
             held.extend(lock_for_removal(&work_dir)?);
         }
-        if !(args.cache || args.sandbox || args.build_roots) {
-            targets.push((work_dir, PublicationLock::Keep));
+        let target = if args.cache {
+            work_dir.join("cache")
         } else {
-            if args.cache {
-                targets.push((work_dir.join("cache"), PublicationLock::Keep));
-            }
-            if args.sandbox {
-                targets.push((work_dir.join("sandbox"), PublicationLock::Keep));
-            }
-            // Enumerated by the module that creates these trees rather than reconstructed
-            // here, so what is swept and what is spared cannot drift from how they are
-            // named. It returns the trees that exist, which is why this extends
-            // rather than pushes.
-            //
-            // The one selector whose targets are published rootfs trees, so the one
-            // that takes the lock beside each: it makes those locks targets of its
-            // own too, which is what the `taken` bookkeeping below is for.
-            if args.build_roots {
-                targets.extend(
-                    boot2deb_engine::sandbox::build_root_trees(&work_dir)
-                        .into_iter()
-                        .map(|tree| (tree, PublicationLock::Take)),
-                );
-            }
-        }
+            work_dir
+        };
+        targets.push((target, None));
     }
 
-    // Every root-scoped store contains published trees rather than being one — the
-    // kconfig cache has a work dir with a provisioned cross root under it, the checkout
-    // caches have git trees — so none of their `.lock` siblings is this removal's to
-    // take.
     if (args.all_caches || args.kconfig) && !args.dry_run {
         for scratch in subdirectories(&kconfig_cache(root)) {
             held.extend(lock_for_removal(&scratch)?);
         }
     }
     if args.all_caches {
-        targets.push((cache_dir(root), PublicationLock::Keep));
+        targets.push((cache_dir(root), None));
+    }
+    if args.sandbox {
+        let bases = base_roots_dir(root);
+        // Every name is computed before anything is removed, for the reason the artifact
+        // keys are.
+        let (live, locks) = live_roots(root)?;
+        let all = base_roots(&bases)?.len();
+        let unused = unused_base_roots(&bases, &live)?;
+        println!(
+            "  {} of {all} base root(s) used by {locks} lock(s) across {} config root(s)",
+            all - unused.len(),
+            root.search_paths().len()
+        );
+        for base in unused {
+            let claim = if args.dry_run { None } else { base.claim()? };
+            if claim.is_none() && !args.dry_run {
+                println!("  {} (in use by another run, kept)", base.path().display());
+                continue;
+            }
+            targets.push((base.path(), claim));
+        }
+    }
+    if args.packages {
+        let packages = package_cache(root);
+        if args.dry_run || !packages.exists() {
+            targets.push((packages, None));
+        } else if let Some(claim) = PackageCache::claim(&packages)? {
+            targets.push((packages, Some(claim)));
+        } else {
+            println!("  {} (in use by another run, kept)", packages.display());
+        }
     }
     if args.artifacts {
         // Every key is computed before anything is removed: a lock that will not
@@ -412,10 +499,10 @@ pub(crate) fn run(
             if entries.len() == 1 { "y" } else { "ies" },
             root.search_paths().len()
         );
-        targets.extend(dead.into_iter().map(|dir| (dir, PublicationLock::Keep)));
+        targets.extend(dead.into_iter().map(|dir| (dir, None)));
     }
     if args.kconfig {
-        targets.push((kconfig_cache(root), PublicationLock::Keep));
+        targets.push((kconfig_cache(root), None));
     }
     if args.verify_trees {
         // Resolved before anything is removed: a lock that will not parse must abort
@@ -437,7 +524,7 @@ pub(crate) fn run(
             targets.extend(
                 unpinned_checkouts(&store, &pinned)
                     .into_iter()
-                    .map(|checkout| (checkout, PublicationLock::Keep)),
+                    .map(|checkout| (checkout, None)),
             );
         }
     }
@@ -445,6 +532,7 @@ pub(crate) fn run(
     // A checkout another run is reading or patching stays. The locks of the others are
     // kept until this run ends, so none of them is taken into use while it is removed.
     let mut tree_locks = Vec::new();
+    let mut shared = None;
     if !args.dry_run && args.verify_trees {
         let locks = lock_checkouts(targets.iter().map(|(target, _)| target))?;
         targets.retain(|(target, _)| !locks.busy.contains(target));
@@ -453,66 +541,39 @@ pub(crate) fn run(
         }
         tree_locks = locks.held;
     }
-    if !args.dry_run && args.all_caches {
+    if !args.dry_run && args.all_caches && cache_dir(root).exists() {
         let mut checkouts = Vec::new();
         for store in [verify_trees_cache(root), patches_cache(root)] {
             checkouts.extend(unpinned_checkouts(&store, &BTreeSet::new()));
         }
         let locks = lock_checkouts(&checkouts)?;
         if let Some(busy) = locks.busy.first() {
-            return Err(format!(
-                "{} is in use by another run, so the cache was left alone; run this again \
-                 when that run ends",
-                busy.display()
-            )
-            .into());
+            return Err(in_use(busy).into());
         }
         tree_locks = locks.held;
+        shared = Some(claim_shared(root)?);
     }
 
     let mut removed_any = false;
-    // Every path an earlier removal in this run already took. A `PublicationLock::Take`
-    // removal takes the `<tree>.lock` a published rootfs has, along with the tree —
-    // and `--build-roots`, the one selector that asks for that, makes each such lock
-    // a target in its own right. Reporting it "absent" would read as a target that was
-    // never there, and would contradict the `--dry-run` line that listed it.
-    let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
-    for (target, lock) in &targets {
-        if !target.exists() {
-            if taken.contains(target) {
-                println!("  removed {} (with its tree)", target.display());
-                removed_any = true;
-            } else {
-                println!("  {} (absent)", target.display());
-            }
+    for (target, claim) in targets {
+        // A claim is also for what a killed bootstrap left, which has no tree.
+        if !target.exists() && claim.is_none() {
+            println!("  {} (absent)", target.display());
             continue;
         }
-        let size = human_size(dir_size(target));
+        let size = human_size(dir_size(&target));
         if args.dry_run {
             println!("  would remove {} ({size})", target.display());
-        } else {
-            // `--build-roots` lists the `.lock` and `.pkgs` files beside each tree as
-            // well as the trees, and a base is only reusable with its manifest — so
-            // leaving the files would leave a base that re-provisions anyway, having
-            // spared nothing.
-            // A hard-killed build leaves two kinds of directory the caller cannot
-            // delete on its own: a provisioned rootfs whose files belong to
-            // subordinate uids, and the mode-`0` work area an unprivileged overlay
-            // leaves under every layer. `reclaim_tree` removes both, through the id-map
-            // whose uids own them. The kconfig scratch needs this too: each of its work
-            // dirs contains a provisioned cross root.
-            remove(target, *lock, &mut held)
-                .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
-            // Only a removal that was asked to take the lock did; recording one that
-            // was not would report a still-standing file as already gone.
-            if *lock == PublicationLock::Take {
-                if let Some(lock) = publication_lock(target) {
-                    taken.insert(lock);
-                }
-            }
-            println!("  removed {} ({size})", target.display());
-            removed_any = true;
+            continue;
         }
+        match (claim, shared.take_if(|_| target == cache_dir(root))) {
+            (Some(claim), _) => claim.remove().map_err(Into::into),
+            (None, Some(claims)) => remove_all_caches(root, claims, &mut held),
+            (None, None) => remove(&target, &mut held),
+        }
+        .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
+        println!("  removed {} ({size})", target.display());
+        removed_any = true;
     }
     drop(tree_locks);
     if args.dry_run {
@@ -528,38 +589,31 @@ mod tests {
     use super::*;
     use crate::testsupport::repo_root;
     use crate::workdir::mark_work_dir;
+    use boot2deb_engine::sandbox::BaseRoot;
 
-    /// A stamped work dir holding one build root, one packaging root, the files a
-    /// bootstrap leaves beside each, and an overlay upper.
+    /// A stamped work dir with one overlay upper, as a build that was killed leaves it.
     fn stamped_work_dir() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         mark_work_dir(tmp.path()).unwrap();
-        let sandbox = tmp.path().join("sandbox");
-        for leaf in ["build-arm64-forky-0123456789ab", "package-amd64-forky-ba98"] {
-            std::fs::create_dir_all(sandbox.join(leaf)).unwrap();
-            std::fs::write(sandbox.join(leaf).join("marker"), "x").unwrap();
-            std::fs::write(sandbox.join(format!("{leaf}.lock")), "").unwrap();
-            std::fs::write(sandbox.join(format!("{leaf}.pkgs")), "manifest").unwrap();
-        }
-        std::fs::create_dir_all(sandbox.join("layers/ffmpeg/upper")).unwrap();
+        let layers = boot2deb_engine::sandbox::build_root_uppers(tmp.path());
+        std::fs::create_dir_all(layers.join("ffmpeg/upper")).unwrap();
         // What an unprivileged overlay leaves beside the upper: a work area holding a
         // directory the kernel sets to mode `0`. It is owned by the caller and still
         // undeletable, because a recursive remove cannot descend into it.
-        let work = sandbox.join("layers/ffmpeg/.upper.work/work");
+        let work = layers.join("ffmpeg/.upper.work/work");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o000))
             .unwrap();
         tmp
     }
 
-    /// A work-dir-scoped invocation: every root-scoped selector off, so the only
-    /// thing under test is what happens inside `work_dir`.
-    fn args(work_dir: &std::path::Path, build_roots: bool, sandbox: bool) -> CleanArgs {
+    /// An invocation with no selector and no work dir.
+    fn no_args() -> CleanArgs {
         CleanArgs {
-            work_dir: Some(work_dir.to_path_buf()),
+            work_dir: None,
             cache: false,
-            sandbox,
-            build_roots,
+            sandbox: false,
+            packages: false,
             artifacts: false,
             verify_trees: false,
             kconfig: false,
@@ -569,57 +623,125 @@ mod tests {
         }
     }
 
-    /// A root-scoped invocation: no work dir, no recipe, one cache selector.
-    fn cache_args(verify_trees: bool, kconfig: bool, all_caches: bool) -> CleanArgs {
+    /// A work-dir-scoped invocation over `work_dir`.
+    fn args(work_dir: &Path) -> CleanArgs {
         CleanArgs {
-            work_dir: None,
-            cache: false,
-            sandbox: false,
-            build_roots: false,
-            artifacts: false,
-            verify_trees,
-            kconfig,
-            all_caches,
-            dry_run: false,
-            force: false,
+            work_dir: Some(work_dir.to_path_buf()),
+            ..no_args()
         }
     }
 
-    #[test]
-    fn build_roots_removes_the_build_roots_and_layers_and_spares_the_packaging_root() {
-        let tmp = stamped_work_dir();
-        let sandbox = tmp.path().join("sandbox");
-        run(
-            &repo_root(),
-            Some("turing-rk1/forky"),
-            args(tmp.path(), true, false),
-        )
-        .unwrap();
+    /// A root-scoped invocation with one cache selector.
+    fn cache_args(verify_trees: bool, kconfig: bool, all_caches: bool) -> CleanArgs {
+        CleanArgs {
+            verify_trees,
+            kconfig,
+            all_caches,
+            ..no_args()
+        }
+    }
 
-        assert!(!sandbox.join("build-arm64-forky-0123456789ab").exists());
-        // The files beside the tree go with it: a base kept without its manifest is
-        // not reusable, so leaving them would spare nothing and confuse the next read.
-        assert!(!sandbox.join("build-arm64-forky-0123456789ab.lock").exists());
-        assert!(!sandbox.join("build-arm64-forky-0123456789ab.pkgs").exists());
-        assert!(!sandbox.join("layers").exists());
-        // The whole point of the selector: the packaging root is never layered, so it
-        // cannot skew, and re-bootstrapping it is the cost `--sandbox` charges.
-        assert!(sandbox.join("package-amd64-forky-ba98/marker").exists());
-        assert!(sandbox.join("package-amd64-forky-ba98.pkgs").exists());
+    /// Put a base root of `key` in place under `root`, without a bootstrap.
+    fn stand_up(root: &ConfigRoot, key: &str, generation: &str) -> BaseRoot {
+        let tree = base_roots_dir(root).join(format!("{key}-{generation}"));
+        std::fs::create_dir_all(tree.join("usr")).unwrap();
+        std::fs::write(tree.with_extension("pkgs"), "").unwrap();
+        let mut roots = base_roots(&base_roots_dir(root)).unwrap();
+        roots.retain(|r| r.path() == tree);
+        roots.pop().expect("the name is a base root's")
+    }
+
+    /// The shipped tree's recipes in a config root of the test's own, so a sweep of its
+    /// cache removes nothing of the developer's.
+    fn shipped_recipes_elsewhere() -> (tempfile::TempDir, ConfigRoot) {
+        let tmp = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(repo_root().path()).unwrap() {
+            let entry = entry.unwrap();
+            if !["cache", "build", "target"].contains(&entry.file_name().to_str().unwrap()) {
+                std::os::unix::fs::symlink(entry.path(), tmp.path().join(entry.file_name()))
+                    .unwrap();
+            }
+        }
+        let root = ConfigRoot::new(tmp.path());
+        (tmp, root)
+    }
+
+    /// A root is kept for either of two reasons: some lock's build uses it, or a run is
+    /// using it now.
+    #[test]
+    fn sandbox_keeps_the_roots_the_locks_use_and_those_a_run_is_using() {
+        let (_tmp, root) = shipped_recipes_elsewhere();
+        let (live, locks) = live_roots(&root).unwrap();
+        assert_eq!(locks, lock_files(&root).unwrap().len());
+        let used = stand_up(&root, live.first().unwrap(), "000000000001");
+        let dead = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000001");
+        let busy = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000002");
+        let _other_run = LockFile::shared(&busy.path().with_extension("use"), || {}).unwrap();
+        let sandbox = |dry_run| CleanArgs {
+            sandbox: true,
+            dry_run,
+            ..no_args()
+        };
+
+        run(&root, None, sandbox(true)).unwrap();
+        assert!(dead.path().exists(), "a dry run removes nothing");
+        run(&root, None, sandbox(false)).unwrap();
+        assert!(used.path().exists(), "a lock's build uses it");
+        assert!(busy.path().exists(), "another run uses it");
+        assert!(!dead.path().exists());
+        assert!(!dead.path().with_extension("pkgs").exists());
     }
 
     #[test]
-    fn sandbox_removes_the_packaging_root_too() {
-        // The contrast that makes the narrow selector worth having, asserted rather
-        // than assumed — `--sandbox` is the coarse answer to the same skew.
-        let tmp = stamped_work_dir();
-        run(
-            &repo_root(),
-            Some("turing-rk1/forky"),
-            args(tmp.path(), false, true),
-        )
-        .unwrap();
-        assert!(!tmp.path().join("sandbox").exists());
+    fn packages_removes_the_download_cache_unless_a_run_is_using_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let dir = package_cache(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let packages = || CleanArgs {
+            packages: true,
+            ..no_args()
+        };
+        let provisioner = PackageCache::open(&dir).unwrap();
+        run(&root, None, packages()).unwrap();
+        assert!(dir.exists());
+        drop(provisioner);
+        run(&root, None, packages()).unwrap();
+        assert!(!dir.exists());
+        // Nothing to remove is not an error, and leaves nothing behind.
+        run(&root, None, packages()).unwrap();
+        assert_eq!(std::fs::read_dir(cache_dir(&root)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn all_caches_is_refused_while_a_run_uses_a_base_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let base = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000001");
+        let artifacts = tmp.path().join("cache/artifacts/node");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let other = LockFile::shared(&base.path().with_extension("use"), || {}).unwrap();
+        let err = run(&root, None, cache_args(false, false, true)).unwrap_err();
+        assert!(err.to_string().contains("in use by another run"), "{err}");
+        assert!(artifacts.exists() && base.path().exists());
+
+        drop(other);
+        run(&root, None, cache_args(false, false, true)).unwrap();
+        assert!(!cache_dir(&root).exists());
+    }
+
+    /// A run that starts while the cache is being removed sets up a root of its own. That
+    /// one is not removed with the others.
+    #[test]
+    fn all_caches_leaves_what_a_new_run_has_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let old = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000001");
+        let claims = claim_shared(&root).unwrap();
+        let new = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000002");
+        remove_all_caches(&root, claims, &mut Vec::new()).unwrap();
+        assert!(!old.path().exists());
+        assert!(new.path().exists());
     }
 
     #[test]
@@ -629,13 +751,85 @@ mod tests {
         // builds that layer — which is every image build.
         let tmp = stamped_work_dir();
         let work_dir = tmp.path().to_path_buf();
-        run(
-            &repo_root(),
-            Some("turing-rk1/forky"),
-            args(&work_dir, false, false),
-        )
-        .unwrap();
+        run(&repo_root(), Some("turing-rk1/forky"), args(&work_dir)).unwrap();
         assert!(!work_dir.exists(), "the whole work dir goes");
+    }
+
+    #[test]
+    fn a_work_dir_scoped_clean_without_a_recipe_is_refused() {
+        // The whole-tree default and the work-dir selector have nothing to address
+        // without a recipe, so this is a usage error and not an empty sweep.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        for cache in [false, true] {
+            let err = run(&root, None, CleanArgs { cache, ..no_args() }).unwrap_err();
+            assert!(err.to_string().contains("needs a RECIPE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_target_leaves_the_lock_sibling_beside_it() {
+        // A work dir and a part of it *hold* published rootfs trees rather than being one,
+        // so `<target>.lock` is an unrelated path — plausibly someone else's file — that
+        // the caller never named. For the whole-tree default it sits one level up from
+        // the stamped directory the ownership guard checks, which is where a mistyped
+        // `--work-dir` would land.
+        for cache in [false, true] {
+            let outer = tempfile::tempdir().unwrap();
+            let work_dir = outer.path().join("work");
+            mark_work_dir(&work_dir).unwrap();
+            std::fs::create_dir_all(work_dir.join("cache/rootfs")).unwrap();
+            let removed = if cache {
+                work_dir.join("cache")
+            } else {
+                work_dir.clone()
+            };
+            let lock = removed.with_extension("lock");
+            std::fs::write(&lock, "someone else's").unwrap();
+
+            let args = CleanArgs {
+                cache,
+                ..args(&work_dir)
+            };
+            run(&repo_root(), Some("turing-rk1/forky"), args).unwrap();
+
+            assert!(!removed.exists(), "the target itself goes either way");
+            assert_eq!(std::fs::read(&lock).unwrap(), b"someone else's");
+        }
+    }
+
+    #[test]
+    fn a_shared_store_is_not_swept_for_one_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfigRoot::new(tmp.path());
+        let kept = kconfig_cache(&root).join("board");
+        std::fs::create_dir_all(&kept).unwrap();
+        for shared in [
+            CleanArgs {
+                kconfig: true,
+                ..args(&tmp.path().join("w"))
+            },
+            CleanArgs {
+                sandbox: true,
+                ..no_args()
+            },
+        ] {
+            let err = run(&root, Some("board/forky"), shared).unwrap_err();
+            assert!(err.to_string().contains("every recipe shares"), "{err}");
+        }
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn clean_refuses_a_work_dir_it_did_not_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("cache")).unwrap();
+        let args = CleanArgs {
+            cache: true,
+            ..args(tmp.path())
+        };
+        let err = run(&repo_root(), Some("turing-rk1/forky"), args).unwrap_err();
+        assert!(err.to_string().contains("not stamped"), "{err}");
     }
 
     /// A config root holding one recipe lock that pins `pinned`, plus a
@@ -924,82 +1118,6 @@ mod tests {
     }
 
     #[test]
-    fn a_work_dir_scoped_clean_without_a_recipe_is_refused() {
-        // The whole-tree default and the work-dir selectors have nothing to address
-        // without a recipe, so this is a usage error and not an empty sweep.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = ConfigRoot::new(tmp.path());
-        for args in [cache_args(false, false, false), {
-            let mut a = cache_args(false, false, false);
-            a.sandbox = true;
-            a
-        }] {
-            let err = run(&root, None, args).unwrap_err();
-            assert!(err.to_string().contains("needs a RECIPE"), "{err}");
-        }
-    }
-
-    #[test]
-    fn a_container_target_leaves_the_lock_sibling_beside_it() {
-        // The distinction `PublicationLock` exists to make. A work dir and the
-        // `sandbox/` subtree under it *hold* published rootfs trees rather than being
-        // one, so `<target>.lock` is an unrelated path — plausibly someone else's file
-        // — that the caller never named. It is not a target, and for the whole-tree
-        // default it sits one level up from the stamped directory the ownership guard
-        // checks, which is where a mistyped `--work-dir` would land.
-        //
-        // The `.pkgs` sibling is the control: nothing ever took it, and both files are
-        // the test's own in exactly the same sense.
-        for sandbox_only in [false, true] {
-            let outer = tempfile::tempdir().unwrap();
-            let work_dir = outer.path().join("work");
-            mark_work_dir(&work_dir).unwrap();
-            std::fs::create_dir_all(work_dir.join("sandbox/build-arm64-forky-abc")).unwrap();
-            let (removed, sibling_of) = if sandbox_only {
-                (work_dir.join("sandbox"), work_dir.clone())
-            } else {
-                (work_dir.clone(), outer.path().to_path_buf())
-            };
-            let name = removed.file_name().unwrap().to_str().unwrap().to_string();
-            let lock = sibling_of.join(format!("{name}.lock"));
-            let pkgs = sibling_of.join(format!("{name}.pkgs"));
-            std::fs::write(&lock, "someone else's").unwrap();
-            std::fs::write(&pkgs, "someone else's").unwrap();
-
-            run(
-                &repo_root(),
-                Some("turing-rk1/forky"),
-                args(&work_dir, false, sandbox_only),
-            )
-            .unwrap();
-
-            assert!(!removed.exists(), "the target itself goes either way");
-            assert_eq!(
-                std::fs::read(&lock).unwrap(),
-                b"someone else's",
-                "the lock beside {} is not this removal's to take",
-                removed.display(),
-            );
-            assert!(pkgs.exists(), "nor is anything else beside it");
-        }
-    }
-
-    #[test]
-    fn a_shared_store_is_not_swept_for_one_recipe() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = ConfigRoot::new(tmp.path());
-        let kept = kconfig_cache(&root).join("board");
-        std::fs::create_dir_all(&kept).unwrap();
-        let kconfig = || CleanArgs {
-            kconfig: true,
-            ..args(&tmp.path().join("w"), false, false)
-        };
-        let err = run(&root, Some("board/forky"), kconfig()).unwrap_err();
-        assert!(err.to_string().contains("every recipe shares"), "{err}");
-        assert!(kept.exists());
-    }
-
-    #[test]
     fn a_checkout_in_use_is_reported_busy() {
         let tmp = tempfile::tempdir().unwrap();
         let [used, free] = ["a", "b"].map(|c| tmp.path().join(c.repeat(40)));
@@ -1007,32 +1125,5 @@ mod tests {
         let locks = lock_checkouts([&used, &free, &tmp.path().join("kconfig")]).unwrap();
         assert_eq!(locks.busy, [used]);
         assert_eq!(locks.held.len(), 1);
-    }
-
-    #[test]
-    fn a_trees_publication_lock_is_named_beside_it_not_inside_it() {
-        // What `reclaim_tree` takes along with a tree, and therefore what the removal
-        // report has to recognize as already gone rather than never present.
-        assert_eq!(
-            publication_lock(Path::new("/w/sandbox/build-arm64-forky-abc")),
-            Some(PathBuf::from("/w/sandbox/build-arm64-forky-abc.lock"))
-        );
-        // A path with no final component is no tree, so it has no lock.
-        assert_eq!(publication_lock(Path::new("/")), None);
-    }
-
-    #[test]
-    fn build_roots_refuses_a_work_dir_it_did_not_stamp() {
-        // The guard covers every selector that removes within a caller-named path,
-        // and this one names paths it discovered by reading that directory.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("sandbox")).unwrap();
-        let err = run(
-            &repo_root(),
-            Some("turing-rk1/forky"),
-            args(tmp.path(), true, false),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("not stamped"), "{err}");
     }
 }

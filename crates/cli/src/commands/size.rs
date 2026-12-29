@@ -51,12 +51,12 @@ pub(crate) fn run(
     json: bool,
 ) -> Result<()> {
     let path = locate(root, target, features)?;
-    let weights = boot2deb_engine::rootfs::read_plan_weights(&path)?;
+    let plan = boot2deb_engine::rootfs::read_plan(&path)?;
     // A repository is shown as the mirror that served it. The build's own pool has no
     // URL in the record — it is a per-run path on the build host — so it is shown as
     // what it *is*, which is also what a reader wants to see against a row: the
     // difference that matters is Debian's packages against this build's own.
-    let labels: Vec<String> = weights
+    let labels: Vec<String> = plan
         .archives
         .iter()
         .map(|a| match (&a.mirror, a.local) {
@@ -65,7 +65,7 @@ pub(crate) fn run(
             (None, _) => format!("archive {}", a.index),
         })
         .collect();
-    let report = WeightReport::build(&weights.packages, by.into(), &labels);
+    let report = WeightReport::build(&plan.packages, by.into(), &labels);
 
     if json {
         // The whole report, not the truncated view: `--top` is a reading aid for a

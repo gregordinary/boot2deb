@@ -93,14 +93,15 @@ impl AppNuget<'_> {
         let roots = crate::sandboxes::roots(
             build,
             &crate::sandboxes::RootInputs {
+                root,
                 work_dir: &work_dir,
                 host_deb_arch,
                 archive: &archive,
                 host_archive: &host_archive,
                 host_keyring: crate::sandboxes::host_keyring(root, build, &keyring)?,
                 keyring,
-                deb_cache: work_dir.join("cache").join("provisioner-debs"),
             },
+            boot2deb_engine::sandbox::MovedBase::SetUp,
         );
         Ok(Some(AppNuget {
             root,

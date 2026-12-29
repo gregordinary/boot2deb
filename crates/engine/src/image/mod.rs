@@ -531,6 +531,33 @@ pub fn part_uuids(ib: ImageBuild, identity: &ImageIdentity) -> Result<PartUuids,
     Ok(table::part_uuids(&region, identity))
 }
 
+/// Make `disk` a sparse file of `total` bytes with `ib`'s partition table under `identity`
+/// and nothing in the partitions, for a test of what reads one.
+#[cfg(test)]
+pub(crate) fn write_table_for_tests(
+    disk: &Path,
+    ib: ImageBuild,
+    identity: &ImageIdentity,
+    rootfs_label: &str,
+    total: u64,
+) {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(disk)
+        .unwrap();
+    file.set_len(total).unwrap();
+    let volume = bootvol::volume(ib).unwrap();
+    let geom = Geometry::resolve(&ib.build.boot, volume, total).unwrap();
+    let image = ImageFile {
+        file: &file,
+        name: disk,
+    };
+    table::write(image, &geom, rootfs_label, identity).unwrap();
+}
+
 /// Validate the resolved build's image geometry (offsets, size, GPT/rootfs fit)
 /// without writing anything. It is the cheap up-front check `build` runs right after
 /// resolution, so a bad layout fails before any stage compiles.

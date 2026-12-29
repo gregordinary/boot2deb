@@ -17,14 +17,14 @@ use crate::artifacts::published_packages;
 use crate::config::{device_dts_paths, fragment_paths};
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, Verbosity};
-use crate::sandboxes::{host_deb_arch, keyring, roots_when_busy, RootInputs};
+use crate::sandboxes::{host_deb_arch, keyring, roots, RootInputs};
 use crate::workdir::open_session;
 use boot2deb_core::inventory::Stage;
 use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{ExtraDebTarget, Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::event::Event;
-use boot2deb_engine::sandbox::BusyBase;
+use boot2deb_engine::sandbox::MovedBase;
 use boot2deb_engine::shell::{ShellOptions, ShellRoots, ShellStage};
 use std::path::PathBuf;
 
@@ -92,17 +92,17 @@ pub(crate) fn run(
     let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
     let keyring = keyring(root, &resolved.distro, args.keyring, false)?;
     let inputs = RootInputs {
+        root,
         work_dir: &work_dir,
         host_deb_arch,
         archive: &archive,
         host_archive: &host_archive,
         host_keyring: crate::sandboxes::host_keyring(root, &resolved, &keyring)?,
         keyring,
-        deb_cache: work_dir.join("cache").join("provisioner-debs"),
     };
-    // A build that is using a root can take an hour, so a session does not wait for one to
-    // be set up again.
-    let provisioned = roots_when_busy(&resolved, &inputs, BusyBase::UseExisting);
+    // A session opened beside a build looks at what that build compiles in, also when the
+    // archive has moved since it started.
+    let provisioned = roots(&resolved, &inputs, MovedBase::UseRunning);
 
     // What lives outside the work dir and a compile in this root still reads by absolute
     // path: the kernel's config fragments and the board's own device-tree sources, both

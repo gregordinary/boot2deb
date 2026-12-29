@@ -27,26 +27,21 @@ pub enum EngineError {
 
     /// A staged build root does not satisfy its own declared dependencies.
     ///
-    /// The base is provisioned once and cached. The layer over it is resolved against
-    /// the archive as it stands when the build runs. When those two describe different
-    /// archive states, a layer package can install whose declared dependency the base
-    /// does not meet. Nothing fails at that moment. The failure arrives later as a
-    /// link or compile error naming a library that is present and correct. That sends
-    /// a reader after the wrong thing entirely.
+    /// A run checks its base against the archive once, when it first needs it. The layer
+    /// over it is resolved when its stage starts, which can be an hour later. When the
+    /// archive published in between, a layer package can install whose declared
+    /// dependency the base does not meet. Nothing fails at that moment. The failure
+    /// arrives later as a link or compile error naming a library that is present and
+    /// correct. That sends a reader after the wrong thing entirely.
     ///
     /// Raised as soon as the layer is staged, naming the package, the constraint it
     /// declared, and what is actually installed. The skew is therefore stated rather
-    /// than inferred. Dropping the cached build roots is what clears it. They are
-    /// provisioned again against the archive as it stands, and
-    /// [`build_root_trees`](crate::sandbox::build_root_trees) is the set that has to go.
-    ///
-    /// `RECIPE` in the message is a placeholder. The engine knows the stage that staged
-    /// the layer, not the build point the caller gave for it.
+    /// than inferred. A new run clears it, since it checks its base again. What the
+    /// earlier stages built restores from the artifact cache.
     #[error(
-        "the {stage} build root does not satisfy its own dependencies — the cached base \
-         and the freshly resolved layer describe different archive states:\n{}\n\
-         Drop the cached build roots so the next build provisions them against the \
-         current archive: `boot2deb clean RECIPE --build-roots`.",
+        "the {stage} build root does not satisfy its own dependencies — its base and the \
+         freshly resolved layer describe different archive states:\n{}\n\
+         Run the build again. It sets up a base from the archive as it is now.",
         .unmet.join("\n")
     )]
     LayerIncoherent {

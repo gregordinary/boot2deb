@@ -223,24 +223,25 @@ other boards have their own pages in this book.
 ## Where the build runs
 
 You don't need this section to build an image. It explains where the compilers come from,
-and what's taking up space in the work directory.
+and what's taking up space in the cache.
 
 A build sets up as many as four Debian roots, one for each kind of work:
 
 | Root | Architecture | What runs in it |
 | --- | --- | --- |
-| `sandbox/cross-<arch>-<suite>-<digest>/` | Your host's | The kernel, u-boot, out-of-tree modules and the patched Jellyfin server, built with a cross toolchain (about 800 MB) |
-| `sandbox/build-<arch>-<suite>-<digest>/` | The image's | The hardware video packages, such as `ffmpeg-rk` and `librga2` |
-| `sandbox/package-<arch>-<suite>-<digest>/` | Your host's | `dpkg-deb`, which packs the u-boot and module `.deb`s (about 130 MB) |
+| `cross-<arch>-<suite>-<digests>/` | Your host's | The kernel, u-boot, out-of-tree modules and the patched Jellyfin server, built with a cross toolchain (about 800 MB) |
+| `build-<arch>-<suite>-<digests>/` | The image's | The hardware video packages, such as `ffmpeg-rk` and `librga2` |
+| `package-<arch>-<suite>-<digests>/` | Your host's | `dpkg-deb`, which packs the u-boot and module `.deb`s (about 130 MB) |
 | The root filesystem | The image's | The image's own packages |
 
-The first and third use your host's architecture because that's much faster than emulation.
-The hardware video packages can't be built that way. Debian works out their dependencies
-from the libraries installed beside them, so those have to be the image's own.
+The first three are in `cache/sandbox/`, and all your builds share them. The first and third
+use your host's architecture because that's much faster than emulation. The hardware video
+packages can't be built that way. Debian works out their dependencies from the libraries
+installed beside them, so those have to be the image's own.
 
 An Ubuntu image uses Ubuntu roots in the same way. A Raspbian image uses Debian for the two
 roots with your host's architecture, because Raspbian only publishes `armhf`.
 
 Next to the image, the build lists every package in each root, with its version and sha256.
-You can therefore check exactly which compiler was used. To delete the roots and free the
-space, run `boot2deb clean --sandbox`.
+You can therefore check exactly which compiler was used. To delete the roots that no recipe
+uses any more, run `boot2deb clean --sandbox`.

@@ -353,25 +353,24 @@ fn verify_point(
     });
 
     // 3. The plan parses, and it is the document the provenance describes.
-    let record = boot2deb_engine::rootfs::read_plan_record(&plan_path)?;
-    let weights = boot2deb_engine::rootfs::read_plan_weights(&plan_path)?;
+    let plan = boot2deb_engine::rootfs::read_plan(&plan_path)?;
     checks.push(Check {
         what: "plan",
         detail: format!(
             "{} packages from {} archive(s)",
-            weights.packages.len(),
-            record.archives.len()
+            plan.packages.len(),
+            plan.archives.len()
         ),
-        ok: !weights.packages.is_empty(),
+        ok: !plan.packages.is_empty(),
     });
     checks.push(Check {
         what: "plan sha256",
-        detail: if record.sha256 == prov.rootfs.plan_sha256 {
+        detail: if plan.sha256 == prov.rootfs.plan_sha256 {
             "matches the provenance record".into()
         } else {
-            format!("{} != recorded {}", record.sha256, prov.rootfs.plan_sha256)
+            format!("{} != recorded {}", plan.sha256, prov.rootfs.plan_sha256)
         },
-        ok: record.sha256 == prov.rootfs.plan_sha256,
+        ok: plan.sha256 == prov.rootfs.plan_sha256,
     });
 
     // 4. The archive rows.

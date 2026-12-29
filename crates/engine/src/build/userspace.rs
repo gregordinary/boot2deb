@@ -1114,17 +1114,14 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         fn describe(&self) -> String {
             "refusing (test)".into()
         }
-        fn ensure_ready(&self, _step: &Step) -> Result<(), EngineError> {
-            Err(EngineError::ArtifactMissing {
-                what: "compile".into(),
-                location: "test".into(),
-            })
-        }
         fn base_manifest(&self) -> Option<PathBuf> {
             None
         }
         fn build_root(&self, _: &BuildRootSpec, _: &Step) -> Result<BuildRoot, EngineError> {
-            unreachable!("provisioning fails first")
+            Err(EngineError::ArtifactMissing {
+                what: "compile".into(),
+                location: "test".into(),
+            })
         }
     }
 

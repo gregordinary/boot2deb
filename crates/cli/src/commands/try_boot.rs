@@ -115,7 +115,6 @@ pub(crate) fn run(
     let _reading = crate::workdir::lock_for_scratch(&work_dir, reading)?;
     let try_dir = work_dir.join("try");
     let _trial = crate::workdir::lock_trial(&try_dir)?;
-    let deb_cache = work_dir.join("cache").join("provisioner-debs");
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
     let fixture = {
@@ -127,7 +126,7 @@ pub(crate) fn run(
                 archive: &archive,
                 components: &resolved.distro.components,
                 keyring: &keyring,
-                deb_cache: &deb_cache,
+                packages: &crate::config::package_cache(root),
                 scratch_dir: &try_dir,
                 // The firmware the UEFI phase boots an efi image's ESP under.
                 uefi: resolved_image
@@ -158,6 +157,7 @@ pub(crate) fn run(
     let opts = tryboot::TryOptions {
         build: &resolved,
         resolved_image,
+        identity: boot2deb_engine::image::ImageIdentity::derive(recipe, &resolved.device),
         image: &image,
         disk: try_dir.join(format!("{stem}.try.img")),
         fixture: &fixture,

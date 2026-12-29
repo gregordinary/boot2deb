@@ -381,7 +381,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         args: ShellArgs,
     },
-    /// Remove a recipe's build scratch (clones, sandbox, rootfs cache) under its work
+    /// Remove a recipe's build scratch (clones, build layers, rootfs cache) under its work
     /// dir, or sweep the durable caches every recipe shares. Either reclaims disk or
     /// forces a clean rebuild. Waits for any command that is using the work dir.
     Clean {
@@ -842,11 +842,9 @@ pub(crate) struct ShellArgs {
 /// (`--dry-run` preview, `--force` past the ownership stamp).
 ///
 /// The selectors fall in two scopes, and which scope is asked for decides whether the
-/// `RECIPE` positional is required. `--cache`/`--sandbox`/`--build-roots` (and the
-/// no-selector whole-tree default) name a subtree of *one recipe's* work dir.
-/// `--artifacts`/`--verify-trees`/`--kconfig`/`--all-caches` name a store under the
-/// config root that every recipe shares, so they sweep without naming one and refuse one on its
-/// own.
+/// `RECIPE` positional is required. `--cache` (and the no-selector whole-tree default)
+/// are for *one recipe's* work dir. Every other selector is for a store under the config
+/// root that every recipe shares. Those sweep without a recipe and refuse one on its own.
 #[derive(Args)]
 pub(crate) struct CleanArgs {
     /// Build scratch dir to clean (default: `<root>/build/RECIPE`).
@@ -856,20 +854,18 @@ pub(crate) struct CleanArgs {
     /// compiled source trees and artifacts.
     #[arg(long)]
     pub(crate) cache: bool,
-    /// Remove only the provisioned roots (WORK_DIR/sandbox: the target-arch build
-    /// sandbox and the host-arch packaging root). This is the largest reclaimable
-    /// tree.
-    #[arg(long)]
+    /// Prune the base roots that builds compile and package in (`<root>/cache/sandbox`).
+    /// What stays is the newest one for each package set, architecture and archive that
+    /// some lock's build asks for. A root in use by another run is kept. Every build sets
+    /// up the roots it lacks, so this only reclaims space. Root-scoped. Pass the same
+    /// `--overlay` flags a build uses, for the reason given under `--verify-trees`.
+    #[arg(long, conflicts_with = "all_caches")]
     pub(crate) sandbox: bool,
-    /// Remove the provisioned *build* roots and the layers staged over them, sparing
-    /// the packaging root. The next build then provisions them against the archive as
-    /// it stands now. This is the answer to `the <stage> build root does not satisfy
-    /// its own dependencies`, where a cached base has aged past the archive its layer
-    /// resolved from. `--sandbox` clears the same skew but takes the packaging root
-    /// with it. That is a second bootstrap for a root that is never layered and
-    /// cannot skew.
-    #[arg(long, conflicts_with = "sandbox")]
-    pub(crate) build_roots: bool,
+    /// Remove the downloaded `.deb`s (`<root>/cache/provisioner-debs`) that base roots,
+    /// build roots and images are installed from. The next build downloads what it needs
+    /// again. The cache is kept while another run is using it. Root-scoped.
+    #[arg(long, conflicts_with = "all_caches")]
+    pub(crate) packages: bool,
     /// Prune the durable Tier-2 artifact store (`<root>/cache/artifacts`) down to the
     /// entries a build of some lock would restore. Each entry is keyed by its node's
     /// full input signature, so one no lock's build asks for is never read again and
@@ -895,15 +891,16 @@ pub(crate) struct CleanArgs {
     #[arg(long, conflicts_with = "all_caches")]
     pub(crate) verify_trees: bool,
     /// Remove `verify-config`'s scratch tree (`<root>/cache/kconfig`), one work dir
-    /// per recipe holding a provisioned cross root and a kbuild output dir. Pure
-    /// scratch, since the next `verify-config` re-provisions. Root-scoped.
+    /// per recipe holding a kbuild output dir. Pure scratch, since the next
+    /// `verify-config` makes it again. Root-scoped.
     #[arg(long, conflicts_with = "all_caches")]
     pub(crate) kconfig: bool,
-    /// Remove the whole durable cache tree (`<root>/cache`) — artifacts, every
-    /// auto-fetched checkout *including the pinned ones*, the kconfig scratch, and the
-    /// pre-built extra-deb store. Root-scoped, and the nuclear option. Everything here
-    /// is reclaimable by construction, but re-earning it costs a full re-fetch and a
-    /// cache-cold rebuild.
+    /// Remove the whole durable cache tree (`<root>/cache`). It contains artifacts, the
+    /// base roots, the downloaded `.deb`s, the kconfig scratch and the pre-built
+    /// extra-deb store. It also contains every auto-fetched checkout, *including the
+    /// pinned ones*. Refused while another run is using part of it. Root-scoped, and the
+    /// nuclear option. Everything here is reclaimable by construction, but re-earning it
+    /// costs a full re-fetch and a cache-cold rebuild.
     #[arg(long)]
     pub(crate) all_caches: bool,
     /// Show what would be removed (with sizes) without removing anything.

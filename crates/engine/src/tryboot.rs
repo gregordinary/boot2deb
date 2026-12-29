@@ -53,10 +53,12 @@
 
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step, Stream};
+use crate::image::ImageIdentity;
 use crate::rootfs::{initramfs_modules_drop_in, initrd_report, provisioned_dir, ProvisionedRoot};
-use crate::sandbox::{forward_bootstrap_event, SandboxRun};
+use crate::sandbox::{forward_bootstrap_event, PackageCache, SandboxRun};
 use boot2deb_core::distro::{InitramfsGenerator, ResolvedDistro};
 use boot2deb_core::model::{Arch, Loader, ResolvedBuild, ResolvedImage, SudoPolicy};
+use boot2deb_core::ImageBuild;
 use ferroday_cage::provision;
 use ferroday_cage::provision::debian::{Debian, DebianEvent};
 use ferroday_cage::IdentityMap;
@@ -208,9 +210,9 @@ pub struct FixtureSpec<'a> {
     pub components: &'a [String],
     /// The archive keyring verifying every pocket's `Release` signature.
     pub keyring: &'a Path,
-    /// Where downloaded `.deb`s are cached, shared with the build's own provisioner
-    /// runs so a `try` after a `build` refetches nothing it already has.
-    pub deb_cache: &'a Path,
+    /// The directory of downloaded `.deb`s every provisioner on this machine shares
+    /// ([`PackageCache`]), so a `try` after a `build` refetches nothing it already has.
+    pub packages: &'a Path,
     /// The directory the transient root is provisioned under, inside the work dir. Not
     /// `TMPDIR`: the tree is a Debian userland with real ownership, and `clean` reclaims
     /// it from here. The caller has it to itself, since what an earlier run left there is
@@ -289,11 +291,13 @@ pub fn fixture_kernel(
 
     let root = provisioned_dir(spec.scratch_dir, "fixture")?;
     let overlay = fixture_overlay(root.parent().unwrap_or(spec.scratch_dir))?;
+    let cache = PackageCache::open(spec.packages)?;
     let mut debian = fixture_provisioner(
         spec,
         package,
         firmware.as_ref().map(|(f, _)| f.package),
         overlay.path(),
+        &cache,
     )?;
     let mut sink = |event: DebianEvent<'_>| forward_bootstrap_event(step, event);
     provision::ensure(&root, &mut debian.observe(&mut sink)).map_err(|source| {
@@ -543,11 +547,12 @@ fn fixture_provisioner(
     package: &str,
     firmware: Option<&str>,
     overlay: &Path,
+    cache: &PackageCache,
 ) -> Result<Debian, EngineError> {
     let b = Debian::builder(spec.archive.suite())
         .architecture(spec.arch.debian_arch())
         .identity_map(IdentityMap::Subordinate)
-        .cache_dir(spec.deb_cache)
+        .cache_dir(cache.dir())
         .pre_configure_overlay(overlay)
         .include(
             [package, "initramfs-tools", "busybox"]
@@ -574,6 +579,8 @@ pub struct TryOptions<'a> {
     /// reached in the guest. `try` boots an image, so a deliverable without one never
     /// gets here.
     pub resolved_image: &'a ResolvedImage,
+    /// What the image was assembled with, which finds its rootfs partition.
+    pub identity: ImageIdentity,
     /// The built image artifact (`.img`, or its `.xz`/`.gz` compression).
     /// Never mutated: the run boots a decompressed copy.
     pub image: &'a Path,
@@ -735,10 +742,6 @@ const ESP_MOUNT_UNIT: &str = "boot-efi.mount";
 
 /// The QEMU invocation for one boot. Pure so the shape is testable; `kvm` is a
 /// host fact the caller supplies ([`Accel::detect`]).
-///
-/// An armv7 guest runs with `highmem=off`. `-M virt` otherwise places the PCIe
-/// configuration window above 4 GiB, and Debian's `armmp` kernel has no LPAE to address
-/// it with, so the host bridge fails to probe and the guest has no disk.
 fn qemu_argv(
     arch: Arch,
     fixture: &FixtureKernel,
@@ -746,6 +749,33 @@ fn qemu_argv(
     append: &str,
     kvm: bool,
 ) -> Result<Vec<String>, EngineError> {
+    let mut argv = qemu_machine(arch, disk, kvm)?;
+    argv.extend([
+        "-kernel".into(),
+        fixture.kernel.display().to_string(),
+        "-initrd".into(),
+        fixture.initrd.display().to_string(),
+        "-append".into(),
+        append.to_string(),
+        // User-mode networking: the guest gets a NIC and DHCP with no host
+        // privileges, so dhcpcd/NetworkManager configure something real.
+        "-netdev".into(),
+        "user,id=net0".into(),
+        "-device".into(),
+        "virtio-net-pci,netdev=net0".into(),
+    ]);
+    Ok(argv)
+}
+
+/// The machine every boot of `disk` runs on: its CPU, its memory, the disk, and a console
+/// on the terminal. What it boots from is the caller's to add.
+///
+/// An armv7 guest runs with `highmem=off`. `-M virt` otherwise places the PCIe
+/// configuration window above 4 GiB, and Debian's `armmp` kernel has no LPAE to address
+/// it with, so the host bridge fails to probe and the guest has no disk.
+fn qemu_machine(arch: Arch, disk: &Path, kvm: bool) -> Result<Vec<String>, EngineError> {
+    let _ = qemu_system(arch)?; // arch gate; the program name is the caller's
+
     // `max` is TCG's most capable CPU either way; under KVM the host CPU is the
     // only honest choice.
     let (machine, cpu, memory) = match arch {
@@ -763,43 +793,36 @@ fn qemu_argv(
         "2".into(),
         "-nographic".into(),
         "-no-reboot".into(),
-        "-kernel".into(),
-        fixture.kernel.display().to_string(),
-        "-initrd".into(),
-        fixture.initrd.display().to_string(),
-        "-append".into(),
-        append.to_string(),
         "-drive".into(),
         format!("file={},format=raw,if=virtio", option_path(disk)),
-        // User-mode networking: the guest gets a NIC and DHCP with no host
-        // privileges, so dhcpcd/NetworkManager configure something real.
-        "-netdev".into(),
-        "user,id=net0".into(),
-        "-device".into(),
-        "virtio-net-pci,netdev=net0".into(),
     ];
     if kvm {
         argv.push("-enable-kvm".into());
     }
-    let _ = qemu_system(arch)?; // arch gate; the program name is the caller's
     Ok(argv)
 }
 
-/// The rootfs partition's PARTUUID, read back from the prepared disk's own GPT —
-/// no assumption about which index the rootfs was placed at.
-fn rootfs_partuuid(disk: &Path) -> Result<String, EngineError> {
+/// The PARTUUID that `identity` gives the rootfs partition of `ib`'s image, once the
+/// prepared disk's own table has a partition with it.
+///
+/// The label is not consulted: `build --rootfs-label` changes it, and an MBR has none.
+fn rootfs_partuuid(
+    disk: &Path,
+    ib: ImageBuild,
+    identity: &ImageIdentity,
+) -> Result<String, EngineError> {
+    let want = crate::image::part_uuids(ib, identity)?.rootfs;
     let table = crate::press::verify::read_back_table(disk)?;
-    table
-        .iter()
-        .find(|e| e.name == "rootfs")
-        .map(|e| e.partuuid.to_string())
-        .ok_or_else(|| EngineError::TryBoot {
-            context: "find the rootfs partition".into(),
-            message: format!(
-                "no GPT entry named 'rootfs' on {} — is this artifact a boot image?",
+    if !table.iter().any(|entry| entry.partuuid == want) {
+        return Err(err(
+            "find the rootfs partition",
+            format!(
+                "{} has no partition with this build's rootfs PARTUUID {want}",
                 disk.display()
             ),
-        })
+        ));
+    }
+    Ok(want.to_string())
 }
 
 fn err(context: &str, message: impl Into<String>) -> EngineError {
@@ -1581,31 +1604,15 @@ fn qemu_uefi_argv(
     monitor: &Path,
     kvm: bool,
 ) -> Result<Vec<String>, EngineError> {
-    let _ = qemu_system(arch)?; // arch gate; the program name is the caller's
-    let cpu = if kvm { "host" } else { "max" };
-    let mut argv: Vec<String> = vec![
-        "-M".into(),
-        "virt".into(),
-        "-cpu".into(),
-        cpu.into(),
-        "-m".into(),
-        "2048".into(),
-        "-smp".into(),
-        "2".into(),
-        "-nographic".into(),
-        "-no-reboot".into(),
+    let mut argv = qemu_machine(arch, disk, kvm)?;
+    argv.extend([
         "-bios".into(),
         firmware.display().to_string(),
-        "-drive".into(),
-        format!("file={},format=raw,if=virtio", option_path(disk)),
         "-nic".into(),
         "none".into(),
         "-monitor".into(),
         format!("unix:{},server=on,wait=off", option_path(monitor)),
-    ];
-    if kvm {
-        argv.push("-enable-kvm".into());
-    }
+    ]);
     Ok(argv)
 }
 
@@ -1806,7 +1813,11 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
         dest.sync_all()
             .map_err(|s| EngineError::io(&opts.disk, s))?;
     }
-    let partuuid = rootfs_partuuid(&opts.disk)?;
+    let ib = ImageBuild {
+        build: opts.build,
+        image: opts.resolved_image,
+    };
+    let partuuid = rootfs_partuuid(&opts.disk, ib, &opts.identity)?;
     step.log(format!("rootfs PARTUUID {partuuid}"));
     let new_password = replacement_password()?;
     let expect_change = opts.resolved_image.first_boot_password.expire;
@@ -2000,9 +2011,42 @@ mod tests {
             archive,
             components,
             keyring,
-            deb_cache: dirs,
+            packages: dirs,
             scratch_dir: dirs,
             uefi: false,
+        }
+    }
+
+    fn cache_of(spec: &FixtureSpec) -> PackageCache {
+        PackageCache::open(spec.packages).unwrap()
+    }
+
+    /// The rootfs is found on a disk whose label is not the default one, and on one whose
+    /// table has no labels. A disk of another build is refused.
+    #[test]
+    fn the_rootfs_partition_is_found_by_the_images_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = tmp.path().join("disk.img");
+        for recipe in ["turing-rk1/forky", "raspberrypi-zero-w/forky"] {
+            let build = boot2deb_core::resolve_recipe(
+                &crate::test_support::repo_root(),
+                recipe,
+                &boot2deb_core::Overrides::default(),
+            )
+            .unwrap();
+            let ib = build.as_image().unwrap();
+            let identity = ImageIdentity::derive(recipe, &build.device);
+            crate::image::write_table_for_tests(&disk, ib, &identity, "my-root", 2 << 30);
+            let want = crate::image::part_uuids(ib, &identity).unwrap().rootfs;
+            let found = rootfs_partuuid(&disk, ib, &identity).unwrap();
+            assert_eq!(found, want.to_string(), "{recipe}");
+
+            let other = ImageIdentity::derive("another/build", &build.device);
+            let refused = rootfs_partuuid(&disk, ib, &other).unwrap_err();
+            assert!(
+                refused.to_string().contains("no partition with"),
+                "{refused}"
+            );
         }
     }
 
@@ -2019,7 +2063,8 @@ mod tests {
         let overlay = fixture_overlay(tmp.path()).unwrap();
         let rendered = format!(
             "{:?}",
-            fixture_provisioner(&spec, spec.kernel, None, overlay.path()).unwrap()
+            fixture_provisioner(&spec, spec.kernel, None, overlay.path(), &cache_of(&spec))
+                .unwrap()
         );
         assert!(!rendered.contains("qemu-efi-aarch64"), "{rendered}");
         assert!(
@@ -2036,11 +2081,28 @@ mod tests {
         let firmware = uefi_firmware(Arch::Arm64).unwrap();
         let rendered = format!(
             "{:?}",
-            fixture_provisioner(&spec, spec.kernel, Some(firmware.package), overlay.path())
-                .unwrap()
+            fixture_provisioner(
+                &spec,
+                spec.kernel,
+                Some(firmware.package),
+                overlay.path(),
+                &cache_of(&spec)
+            )
+            .unwrap()
         );
         assert!(rendered.contains("qemu-efi-aarch64"), "{rendered}");
         assert!(uefi_firmware(Arch::Armv7).is_err());
+    }
+
+    #[test]
+    fn the_fixture_root_fetches_over_https() {
+        let (archive, components) = crate::bootstrap::https_archive("forky");
+        let keyring = crate::bootstrap::test_keyring();
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fixture_spec(&archive, &components, &keyring, tmp.path());
+        let mut debian =
+            fixture_provisioner(&spec, spec.kernel, None, tmp.path(), &cache_of(&spec)).unwrap();
+        crate::bootstrap::assert_fetches_https(&mut debian);
     }
 
     /// The guest's drivers are listed where `mkinitramfs` reads them, and the provisioner
@@ -2064,7 +2126,8 @@ mod tests {
         );
         let rendered = format!(
             "{:?}",
-            fixture_provisioner(&spec, spec.kernel, None, overlay.path()).unwrap()
+            fixture_provisioner(&spec, spec.kernel, None, overlay.path(), &cache_of(&spec))
+                .unwrap()
         );
         assert!(
             rendered.contains(&overlay.path().display().to_string()),

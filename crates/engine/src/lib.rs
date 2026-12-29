@@ -189,6 +189,7 @@ pub(crate) mod test_support {
     use boot2deb_core::{resolve_recipe, Overrides};
     use std::io::Cursor;
     use std::path::PathBuf;
+    use std::sync::LazyLock;
     use uuid::Uuid;
 
     /// A [`BuildSandbox`] for the stage options of tests that never compile.
@@ -203,10 +204,6 @@ pub(crate) mod test_support {
     impl BuildSandbox for UnusedSandbox {
         fn describe(&self) -> String {
             "unused (test)".into()
-        }
-
-        fn ensure_ready(&self, _step: &Step) -> Result<(), EngineError> {
-            unreachable!("this test reaches no command, so it provisions no root")
         }
 
         fn base_manifest(&self) -> Option<PathBuf> {
@@ -248,8 +245,17 @@ pub(crate) mod test_support {
 
     /// The resolved `turing-rk1/media-accel-forky` build, for stage tests that need
     /// real device / offset / soc values *and* the media userspace + ffmpeg pins.
+    ///
+    /// Resolved once for the whole test binary, since most stage tests ask for it.
     pub(crate) fn rk1_build() -> ResolvedBuild {
-        build_of(RK1_MEDIA_ACCEL)
+        static BUILD: LazyLock<ResolvedBuild> = LazyLock::new(|| build_of(RK1_MEDIA_ACCEL));
+        BUILD.clone()
+    }
+
+    /// The resolved `asus-c201/forky` build: a depthcharge board with Debian's kernel.
+    pub(crate) fn c201_build() -> ResolvedBuild {
+        static BUILD: LazyLock<ResolvedBuild> = LazyLock::new(|| build_of("asus-c201/forky"));
+        BUILD.clone()
     }
 
     /// The kconfig fragments and the device-tree sources a build of the shipped tree

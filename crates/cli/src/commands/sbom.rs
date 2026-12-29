@@ -211,7 +211,7 @@ fn plan_rows(
 ) -> Vec<boot2deb_core::weight::PlannedWeight> {
     let read = || -> Result<Vec<_>> {
         read_recorded(plan, &provenance.rootfs.plan_sha256)?;
-        Ok(boot2deb_engine::rootfs::read_plan_weights(plan)?.packages)
+        Ok(boot2deb_engine::rootfs::read_plan(plan)?.packages)
     };
     read().unwrap_or_else(|e| {
         eprintln!("warning: {e}\n{}", without_plan(provenance));

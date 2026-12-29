@@ -522,7 +522,7 @@ fn install_modules(
         let entry = entry.map_err(|s| EngineError::io(&mods_dir, s))?;
         if entry.file_name() != std::ffi::OsStr::new("updates") {
             let p = entry.path();
-            if p.is_dir() {
+            if is_real_dir(&entry)? {
                 std::fs::remove_dir_all(&p).map_err(|s| EngineError::io(&p, s))?;
             } else {
                 std::fs::remove_file(&p).map_err(|s| EngineError::io(&p, s))?;
@@ -584,12 +584,22 @@ fn prune_and_verify_modules(
     Ok(())
 }
 
+/// Whether `entry` is a directory itself. A symlink to one is not: what a build linked to
+/// can be outside the staged tree, and these walks remove files.
+fn is_real_dir(entry: &std::fs::DirEntry) -> Result<bool, EngineError> {
+    let kind = entry
+        .file_type()
+        .map_err(|s| EngineError::io(&entry.path(), s))?;
+    Ok(kind.is_dir())
+}
+
 /// Collect every `.ko` under `dir`, recursing into subdirectories (modules install into
 /// their build-relative subdir, not flat).
 fn collect_ko(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineError> {
     for entry in std::fs::read_dir(dir).map_err(|s| EngineError::io(dir, s))? {
-        let path = entry.map_err(|s| EngineError::io(dir, s))?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|s| EngineError::io(dir, s))?;
+        let path = entry.path();
+        if is_real_dir(&entry)? {
             collect_ko(&path, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("ko") {
             out.push(path);
@@ -602,8 +612,9 @@ fn collect_ko(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineError> {
 /// pruning unlisted modules, so the deb ships no empty module directories.
 fn prune_empty_dirs(root: &Path) -> Result<(), EngineError> {
     for entry in std::fs::read_dir(root).map_err(|s| EngineError::io(root, s))? {
-        let path = entry.map_err(|s| EngineError::io(root, s))?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|s| EngineError::io(root, s))?;
+        let path = entry.path();
+        if is_real_dir(&entry)? {
             prune_empty_dirs(&path)?;
             if std::fs::read_dir(&path)
                 .map_err(|s| EngineError::io(&path, s))?
@@ -1295,6 +1306,27 @@ mod tests {
         // A named module that was never built is a hard error, not a silent empty deb.
         std::fs::remove_dir_all(updates.join("aic8800_fdrv")).unwrap();
         assert!(prune_and_verify_modules(&updates, &kmod(), &step).is_err());
+    }
+
+    /// A link out of the staged tree is not followed: the pass removes files, and those
+    /// belong to whoever the link points to.
+    #[test]
+    fn prune_never_leaves_the_staged_tree() {
+        let sink = |_e: crate::event::Event| {};
+        let step = Step::start(&sink, "kmod");
+        let dir = tempfile::tempdir().unwrap();
+        let updates = dir.path().join("updates");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&updates).unwrap();
+        std::fs::create_dir_all(outside.join("empty")).unwrap();
+        std::fs::write(outside.join("host.ko"), b"ko").unwrap();
+        for m in ["aic8800_bsp", "aic8800_fdrv"] {
+            std::fs::write(updates.join(format!("{m}.ko")), b"ko").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, updates.join("linked")).unwrap();
+        prune_and_verify_modules(&updates, &kmod(), &step).unwrap();
+        assert!(outside.join("host.ko").exists());
+        assert!(outside.join("empty").exists());
     }
 
     #[test]

@@ -722,15 +722,10 @@ fn run_point(
         }
     }
 
-    // The content-addressed caches — provisioner downloads and finished rootfs trees —
-    // live under the work dir, so they persist across `--stage` invocations and are
-    // shared by every build using this work dir.
+    // The content-addressed cache of finished rootfs trees lives under the work dir, so
+    // it persists across `--stage` invocations and is shared by every build using this
+    // work dir.
     let cache_dir = work_dir.join("cache");
-    // Downloaded `.deb`s, shared by the build sandbox's base and the image's rootfs.
-    // Both provision the same suite and architecture, so their package sets overlap
-    // heavily and each cached entry is content-addressed and digest-verified before
-    // reuse — one cache is a smaller download, not a collision.
-    let deb_cache = cache_dir.join("provisioner-debs");
     // Sweep stale `.partial` staging temps a hard-killed prior run may have left in the
     // artifact dir before the compile stages publish into it. No-op when the
     // dir does not exist yet.
@@ -860,7 +855,7 @@ fn run_point(
 
     // The three roots this build compiles, cross-compiles and archives in. Which of them
     // a run actually provisions is decided by the stages it runs: each is bootstrapped
-    // lazily, on the first `ensure_ready`, so a build whose artifacts all restore from
+    // lazily, by the first stage that uses it, so a build whose artifacts all restore from
     // the cache stands up none of them.
     //
     // The target-arch one is the userspace and ffmpeg stages' — those `.deb`s are
@@ -875,6 +870,7 @@ fn run_point(
     } = crate::sandboxes::roots(
         &resolved,
         &crate::sandboxes::RootInputs {
+            root,
             work_dir: &work_dir,
             host_deb_arch,
             // The build's own mirror list, not the default: under `--snapshot pin` the
@@ -884,8 +880,8 @@ fn run_point(
             keyring: keyring.clone(),
             host_archive: &host_archive,
             host_keyring: crate::sandboxes::host_keyring(root, &resolved, &keyring)?,
-            deb_cache: deb_cache.clone(),
         },
+        boot2deb_engine::sandbox::MovedBase::SetUp,
     );
 
     // Resolve the patches source only when there is a series to apply: the lock pins
@@ -1831,7 +1827,7 @@ fn write_provenance(
                 r.stem
             )
         })?;
-        let plan_record = boot2deb_engine::rootfs::read_plan_record(plan_path)?;
+        let plan = boot2deb_engine::rootfs::read_plan(plan_path)?;
         let plan_name = format!("{}.plan", r.stem);
         // The three provisioned roots that produced this build's `.deb`s — the
         // target-arch base that compiled the media-accel ones, the host-arch cross root
@@ -1850,7 +1846,7 @@ fn write_provenance(
         // Each root is recorded for the run and not for the directory. A work dir can
         // hold a published tree an earlier command stood up, and a record listing a root
         // this build never entered would claim a provenance it does not have — so
-        // `base_manifest` reports only a base this run's own `ensure_ready` published.
+        // `base_manifest` reports only a base this run used.
         let build_sandbox = match (
             Some(&r.ib.image.suite),
             r.sandbox.and_then(|s| s.base_manifest()),
@@ -1912,8 +1908,8 @@ fn write_provenance(
             // Named by the leaf the rootfs stage publishes it under, so the manifest
             // refers to a sibling rather than to a path on this machine.
             plan: &plan_name,
-            plan_sha256: &plan_record.sha256,
-            archives: &plan_record.archives,
+            plan_sha256: &plan.sha256,
+            archives: &plan.archives,
             user: &r.ib.image.user,
             // Stamped by build.rs from the boot2deb checkout; the commit is empty when
             // built outside a git tree (e.g. a source tarball), leaving only the version.
@@ -2103,7 +2099,7 @@ struct RootfsStage<'a> {
     out_dir: &'a std::path::Path,
     /// The build's scratch tree.
     work_dir: &'a std::path::Path,
-    /// The durable download cache.
+    /// The work dir's cache of finished rootfs trees.
     cache_dir: &'a std::path::Path,
     /// The commit-addressed firmware blob cache the GPU firmware is fetched into.
     blob_cache: &'a std::path::Path,
@@ -2293,6 +2289,7 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
         archive: s.archive,
         extra_packages: &extra_packages,
         cache_dir: Some(s.cache_dir),
+        packages: &crate::config::package_cache(s.root),
         refresh: s.args.refresh_rootfs,
         apt_sources: &apt_repos,
         // The lock's rootfs epoch: every time the rootfs stage stamps derives from it,

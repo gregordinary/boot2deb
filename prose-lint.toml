@@ -57,6 +57,7 @@ include = [
   "arches/*.toml",
   "socs/*.toml",
   "boot-methods/*.toml",
+  "loaders/*.toml",
   "distros/*.toml",
   "devices/*.toml",
   "kernels/*.toml",
