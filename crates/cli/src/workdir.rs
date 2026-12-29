@@ -16,44 +16,90 @@
 //! |---|---|---|
 //! | [`lock_for_writing`] | `build`, `reproduce`, `update` with a .NET app | sessions |
 //! | [`lock_scratch`] | `verify-config`, on its own work dir | nothing |
-//! | [`lock_for_reading`] | `press`, `verify-image`, `sbom`, `try` | other readers, sessions |
+//! | [`lock_for_reading`] | `press`, `verify-image`, `sbom`, `size`, `try` | other readers, sessions |
 //! | [`lock_trial`] | `try`, on its own directory in the work dir | everything except `try` |
 //! | [`open_session`] | `shell` | everything except `clean` |
 //! | [`lock_for_removal`] | `clean` | nothing |
 //!
-//! A command that has to wait says what it waits for, and then waits. `why-rebuild`,
-//! `size` and `diff` only report, and take no lock.
+//! A command that has to wait says what it waits for, and then waits. `why-rebuild`
+//! and `diff` only report, and take no lock.
 //!
 //! A command takes the lock once and passes it to whatever it calls. A second
 //! acquisition in the same process waits for the first, which never ends.
 
 use crate::fsutil::absolutize;
-use crate::render::waiting;
+use crate::render::{advise, waiting};
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::error::EngineError;
 use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::sandbox::{reclaim_tree, PublicationLock};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-/// The scratch tree a build of `recipe` uses: `explicit` when `--work-dir` gives one,
-/// else `<root>/build/<recipe>`.
+/// A build's scratch tree and the places in it.
 ///
-/// The default is anchored to the config root, not the process CWD, so every durable
-/// location a run touches lives in one tree: the artifact, patches, extra-deb, and
-/// verify-tree caches are all `<root>/cache/...`, and a `--root` run from elsewhere
-/// must not split its state between the config root and wherever it was invoked. An
-/// explicit `--work-dir` is the operator naming a path, so it keeps the ordinary
-/// CWD-relative meaning.
+/// Every command names a directory of the tree through this type, so the command that
+/// creates one, the commands that read it and the `clean` that removes it agree. It
+/// dereferences to the tree's own path, which is always absolute: the sandbox binds the
+/// tree at its host path, and a relative one would resolve against the wrong root there.
 ///
-/// Always absolute. The sandbox binds the work tree into the target-arch rootfs at its
-/// host path and chdirs there, and a relative path would resolve against the wrong root
-/// inside the namespace.
-///
-/// Shared by `build`, `why-rebuild`, `clean`, and `doctor` — the prediction, the
-/// removal, and the overlay probe are all only right if they name the same directory
-/// the build will use.
-pub(crate) fn work_dir_for(root: &ConfigRoot, recipe: &str, explicit: Option<PathBuf>) -> PathBuf {
-    absolutize(explicit.unwrap_or_else(|| root.path().join("build").join(recipe)))
+/// The layers a build stages over the shared base roots are the engine's own layout
+/// ([`build_root_uppers`](boot2deb_engine::sandbox::build_root_uppers)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkDir(PathBuf);
+
+impl Deref for WorkDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl WorkDir {
+    /// The scratch tree at `path`.
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self(absolutize(path))
+    }
+
+    /// The scratch tree a build of `recipe` uses: `explicit` when `--work-dir` gives one,
+    /// else `<root>/build/<recipe>`.
+    ///
+    /// The default is anchored to the config root, not the process CWD, so every durable
+    /// location a run touches lives in one tree: the artifact, patches, extra-deb, and
+    /// verify-tree caches are all `<root>/cache/...`, and a `--root` run from elsewhere
+    /// must not split its state between the config root and wherever it was invoked. An
+    /// explicit `--work-dir` is the operator naming a path, so it keeps the ordinary
+    /// CWD-relative meaning.
+    pub(crate) fn of(root: &ConfigRoot, recipe: &str, explicit: Option<PathBuf>) -> Self {
+        Self::at(explicit.unwrap_or_else(|| root.path().join("build").join(recipe)))
+    }
+
+    /// Where a build publishes: `explicit` when `--out-dir` gives one, else
+    /// [`artifacts`](Self::artifacts). Always absolute, since a sandbox binds it too.
+    pub(crate) fn out_dir(&self, explicit: Option<PathBuf>) -> PathBuf {
+        explicit.map_or_else(|| self.artifacts(), absolutize)
+    }
+
+    /// The default output directory.
+    pub(crate) fn artifacts(&self) -> PathBuf {
+        self.0.join("artifacts")
+    }
+
+    /// The cache of finished rootfs trees. It stays across `--stage` runs.
+    pub(crate) fn cache(&self) -> PathBuf {
+        self.0.join("cache")
+    }
+
+    /// The disk and the guest kernel a `try` run boots.
+    pub(crate) fn trial(&self) -> PathBuf {
+        self.0.join("try")
+    }
+
+    /// The fetched GPU firmware of a board whose firmware partition contains it.
+    pub(crate) fn gpu_firmware(&self) -> PathBuf {
+        self.0.join("gpu-firmware")
+    }
 }
 
 /// The marker file [`mark_work_dir`] stamps into every work dir `build` creates
@@ -88,11 +134,11 @@ pub(crate) fn mark_work_dir(work_dir: &Path) -> Result<(), Box<dyn std::error::E
         return Ok(());
     }
     if has_foreign_files(work_dir)? {
-        eprintln!(
-            "note: {} already had files in it, so it is not marked as a boot2deb work dir; \
+        advise(format!(
+            "{} already had files in it, so it is not marked as a boot2deb work dir; \
              `boot2deb clean` will not remove it without --force",
             work_dir.display()
-        );
+        ));
         return Ok(());
     }
     std::fs::write(
@@ -151,12 +197,12 @@ pub(crate) fn lock_scratch(work_dir: &Path, json: bool) -> Locked<LockFile> {
 /// Nothing is created there.
 /// `None` as well where no command has locked the directory yet and this user cannot
 /// create the lock file, which is how one account reads what another one built.
-pub(crate) fn lock_for_reading(work_dir: &Path, json: bool) -> Locked<Option<LockFile>> {
+pub(crate) fn lock_for_reading(work_dir: &Path) -> Locked<Option<LockFile>> {
     let path = work_dir.join(WORK_DIR_LOCK);
     if !work_dir.join(WORK_DIR_MARKER).exists() && !path.exists() {
         return Ok(None);
     }
-    match share(work_dir, json) {
+    match share(work_dir) {
         Ok(lock) => Ok(Some(lock)),
         Err(_) if !path.exists() => Ok(None),
         Err(e) => Err(e.into()),
@@ -164,10 +210,11 @@ pub(crate) fn lock_for_reading(work_dir: &Path, json: bool) -> Locked<Option<Loc
 }
 
 /// Take the lock on `work_dir` together with other readers.
-fn share(work_dir: &Path, json: bool) -> Result<LockFile, EngineError> {
+fn share(work_dir: &Path) -> Result<LockFile, EngineError> {
     LockFile::shared(&work_dir.join(WORK_DIR_LOCK), || {
+        // No reader prints an event stream, so a wait is a line on stderr.
         waiting(
-            json,
+            false,
             format!(
                 "waiting for the boot2deb command that is writing {}",
                 work_dir.display()
@@ -183,7 +230,7 @@ fn share(work_dir: &Path, json: bool) -> Result<LockFile, EngineError> {
 pub(crate) fn lock_for_scratch(work_dir: &Path, reading: Option<LockFile>) -> Locked<LockFile> {
     let reading = match reading {
         Some(lock) => lock,
-        None => share(work_dir, false)?,
+        None => share(work_dir)?,
     };
     mark_work_dir(work_dir)?;
     Ok(reading)
@@ -350,14 +397,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = ConfigRoot::new(tmp.path());
         assert_eq!(
-            work_dir_for(&root, "turing-rk1/forky", None),
+            &*WorkDir::of(&root, "turing-rk1/forky", None),
             tmp.path().join("build/turing-rk1/forky")
         );
         // An explicit --work-dir is the operator naming a path, so it keeps the
         // ordinary CWD-relative meaning — and comes out absolute either way.
-        let explicit = work_dir_for(&root, "turing-rk1/forky", Some(PathBuf::from("scratch")));
+        let explicit = WorkDir::of(&root, "turing-rk1/forky", Some(PathBuf::from("scratch")));
         assert!(explicit.is_absolute());
-        assert_eq!(explicit, std::env::current_dir().unwrap().join("scratch"));
+        assert_eq!(*explicit, *std::env::current_dir().unwrap().join("scratch"));
     }
 
     #[test]
@@ -438,18 +485,18 @@ mod tests {
     fn readers_share_a_work_dir_and_leave_no_file_in_one_that_is_not() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("work");
-        assert!(lock_for_reading(&dir, false).unwrap().is_none());
+        assert!(lock_for_reading(&dir).unwrap().is_none());
         assert!(!dir.exists());
         std::fs::create_dir(&dir).unwrap();
-        assert!(lock_for_reading(&dir, false).unwrap().is_none());
+        assert!(lock_for_reading(&dir).unwrap().is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         // An operator's own directory that a build writes into has no stamp, only the lock.
         std::fs::write(dir.join("notes"), "").unwrap();
         drop(lock_for_writing(&dir, false).unwrap());
         assert!(!dir.join(WORK_DIR_MARKER).exists());
-        let one = lock_for_reading(&dir, false).unwrap().unwrap();
-        let two = lock_for_reading(&dir, false).unwrap().unwrap();
+        let one = lock_for_reading(&dir).unwrap().unwrap();
+        let two = lock_for_reading(&dir).unwrap().unwrap();
         assert!(!free(&dir, WORK_DIR_LOCK));
         drop((one, two));
         assert!(free(&dir, WORK_DIR_LOCK));

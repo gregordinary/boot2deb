@@ -58,7 +58,7 @@ A run boots the same disk twice. Each boot must pass all of these checks:
 
 A generated password comes from the image's credentials file. For a
 [password you supplied](../access.md#supplying-your-own-password), pass
-`--password-file <path>`.
+`--password-file <path>`, or `--password-file -` to read it from standard input.
 
 `try` stops at the first check that fails. It exits with a non-zero status, and the error
 quotes the end of the guest's console output. A guest that exits early, for example on a

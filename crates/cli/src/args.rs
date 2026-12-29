@@ -5,9 +5,10 @@
 use crate::commands;
 use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{
-    Bl31Provider, BootMethod, Keymap, Layout, Loader, Overrides, SudoPolicy,
+    Bl31Provider, BootMethod, Keymap, Layout, Loader, Overrides, ResolvedBuild, SudoPolicy,
 };
 use boot2deb_core::series::Scope;
+use boot2deb_core::BuildPoint;
 use boot2deb_engine::image::ImageCompression;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -30,12 +31,10 @@ pub(crate) struct Cli {
     #[arg(long = "overlay", global = true)]
     pub(crate) overlay: Vec<PathBuf>,
 
-    /// Machine-readable output. `list-*`, `resolve`, `doctor`, the `verify-*` commands,
-    /// `diff`, `size`, `outdated`, `affected` and `why-rebuild` print a JSON document.
-    /// `build` and `reproduce` stream NDJSON events (one JSON object per line, tagged by
-    /// its `event` field, artifacts included) instead of the human rendering. A command
-    /// with no machine form rejects the flag rather than ignoring it. Errors still go to
-    /// stderr as text.
+    /// Machine-readable output: one JSON document on stdout. `build` and `reproduce`
+    /// stream NDJSON events instead (one JSON object per line, tagged by its `event`
+    /// field, artifacts included). A command with no machine form refuses the flag, and
+    /// lists the ones that have one. Errors still go to stderr as text.
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
@@ -124,34 +123,34 @@ pub(crate) enum Command {
     /// present — with the exact per-distro install command for anything missing. With
     /// a target it asks only for what *that* recipe will invoke. Bare, it runs the
     /// requirements every board shares. A missing required tool is a non-zero exit.
+    /// `--work-dir` decides which filesystem the overlay check reads.
     Doctor {
         /// Device/recipe to preflight. Omit to check only the requirements no board
         /// can opt out of (user namespaces, a seccomp filter, the vendored apt
         /// trust anchors) — the answerable half before a board is chosen.
         target: Option<String>,
-        /// Scratch dir the target would build in. Default: `<root>/build/<target>`.
-        /// Only the overlay check reads it, and it probes the filesystem that dir
-        /// is on. Checking a build you will run with `--work-dir` therefore needs
-        /// the same path here.
-        #[arg(long)]
-        work_dir: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        work: WorkDirArg,
         #[command(flatten)]
         overrides: OverrideArgs,
     },
     /// Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU
     /// firmware), and write the recipe's `.lock`. The sole path that consults upstream.
     /// `build` reads only the lock.
+    ///
+    /// With `--feature`, it pins a variant of the recipe and leaves the recipe's own lock
+    /// alone. A variant has no `[support]` claim, since the claim belongs to the recipe.
     Update {
-        /// Recipe to resolve (e.g. turing-rk1/forky).
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: UpdateArgs,
     },
     /// Dry-run the locked patch series against source checkouts with
     /// `git am --3way`, hard-erroring on the first patch that does not apply.
     VerifyPatches {
-        /// Recipe whose lock pins the kernel ref + patch series.
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: VerifyArgs,
     },
@@ -159,8 +158,8 @@ pub(crate) enum Command {
     /// `merge_config.sh`) on a patched kernel tree. With a reference config, it
     /// additionally checks byte-identical `CONFIG_*` parity against it.
     VerifyConfig {
-        /// Recipe whose resolved kernel sets the base defconfig + fragments.
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: ConfigArgs,
     },
@@ -169,8 +168,10 @@ pub(crate) enum Command {
     /// without a conflict. Reads the release files and the package lists, and downloads no
     /// package. One pass reports every problem at once, before any build work starts.
     VerifyPackages {
-        /// Recipe whose resolved package set to check (e.g. turing-rk1/forky).
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
+        #[command(flatten)]
+        args: VerifyPackagesArgs,
     },
     /// Hold a finished image artifact to the invariants that are checkable without a
     /// board. It compares the files with the digests in the provenance manifest. It
@@ -183,13 +184,14 @@ pub(crate) enum Command {
     /// file in its own directory, which needs the space for it.
     VerifyImage {
         /// Build points whose built images to verify (e.g. turing-rk1/forky). Each is
-        /// verified in turn, and one exit status covers them all.
+        /// verified in turn, and one exit status covers them all. Several share the flags,
+        /// and a flag that sets one point's directory is then refused.
         #[arg(required = true, value_name = "RECIPE")]
         recipes: Vec<String>,
-        /// Directory holding the built artifacts (default: each point's own
-        /// `<work>/artifacts`). Points to one point's directory, so it takes one point.
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
+        #[command(flatten)]
+        features: FeatureArgs,
+        #[command(flatten)]
+        dirs: DirArgs,
     },
     /// Probe each locked source pin against its *configured* upstream URL and
     /// report whether it is a durable tag, an ephemeral branch, or ORPHANED (on no
@@ -239,7 +241,7 @@ pub(crate) enum Command {
     ///
     /// Takes every `build` flag. With `--stage`, only that stage's outputs are judged.
     Reproduce {
-        /// Recipe to reproduce (e.g. turing-rk1/forky). Its `.lock` must exist.
+        /// Build point to reproduce (e.g. turing-rk1/forky). Its `.lock` must exist.
         recipe: String,
         /// Directory holding the published `<stem>.plan` and `<stem>.provenance.toml`,
         /// the directory the image shipped from. Default: this build point's own output
@@ -285,8 +287,9 @@ pub(crate) enum Command {
     /// — boot2deb records none, and inventing them would produce a field that looks
     /// authoritative and is not. Offline, and builds nothing.
     Sbom {
-        /// Recipe whose published image to describe (e.g. turing-rk1/forky), or a path
-        /// to a `.provenance.toml` shipped with an image.
+        /// Build point whose published image to describe (e.g. turing-rk1/forky), or a
+        /// path to a `.provenance.toml` shipped with an image. A path is for one image
+        /// already, so the flags that find a build are then refused.
         target: String,
         /// Document format to write.
         #[arg(long, value_enum, default_value = "spdx")]
@@ -294,13 +297,10 @@ pub(crate) enum Command {
         /// Write to this file instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Rootfs feature the published image was built with, repeatable — the same
-        /// selection `build --feature` used. It selects which image's documents to
-        /// read, and passing the reference directly
-        /// (`sbom turing-rk1/forky+jellyfin`) is equivalent. Ignored when a
-        /// `.provenance.toml` path is given, which is already for one image.
-        #[arg(long = "feature")]
-        features: Vec<String>,
+        #[command(flatten)]
+        features: FeatureArgs,
+        #[command(flatten)]
+        dirs: DirArgs,
     },
     /// Break down what an image's package set weighs, from the plan document a build
     /// published — per binary package, per source package, or per repository. The
@@ -309,8 +309,9 @@ pub(crate) enum Command {
     /// They exclude filesystem overhead and everything the image gains after `dpkg`.
     /// Offline, and builds nothing.
     Size {
-        /// Recipe whose published image to weigh (e.g. turing-rk1/forky), or a path to
-        /// a `.plan` shipped with an image.
+        /// Build point whose published image to weigh (e.g. turing-rk1/forky), or a path
+        /// to a `.plan` shipped with an image. A path is for one image already, so the
+        /// flags that find a build are then refused.
         target: String,
         /// Axis to roll up on: one row per binary package, per source package (which
         /// attributes a source's several outputs to the thing that was built), or per
@@ -322,13 +323,10 @@ pub(crate) enum Command {
         /// describe the whole set, so a truncated view still says what it is a view of.
         #[arg(long, default_value = "25")]
         top: usize,
-        /// Rootfs feature the published image was built with, repeatable — the same
-        /// selection `build --feature` used. It selects which image's plan to read, and
-        /// passing the reference directly (`size turing-rk1/forky+jellyfin`) is
-        /// equivalent. Ignored when a `.plan` path is given, which is already for
-        /// one image.
-        #[arg(long = "feature")]
-        features: Vec<String>,
+        #[command(flatten)]
+        features: FeatureArgs,
+        #[command(flatten)]
+        dirs: DirArgs,
     },
     /// Survey what has moved upstream since the locks were pinned. For each recipe's
     /// git source pins, it reports whether a newer release tag exists (and how far
@@ -338,8 +336,8 @@ pub(crate) enum Command {
     /// not a failure, so this always exits zero. `verify-sources` is the gate, and it
     /// checks something else: whether a pin is still fetchable at all.
     Outdated {
-        /// Recipes to survey (e.g. turing-rk1/forky). Default: every recipe in the
-        /// config tree.
+        /// Build points to survey (e.g. turing-rk1/forky). Default: every lock in the
+        /// config tree, feature variants included.
         recipes: Vec<String>,
     },
     /// List the build points a change affects: those whose build reads a file that
@@ -367,8 +365,8 @@ pub(crate) enum Command {
     /// Offline: it reads the lock, the build stamps and the artifact store, and runs no
     /// build.
     WhyRebuild {
-        /// Recipe to inspect (e.g. turing-rk1/forky). Its `.lock` must exist.
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: WhyRebuildArgs,
     },
@@ -377,9 +375,13 @@ pub(crate) enum Command {
     /// environment the compile has. The way to diagnose a failed compile by looking at
     /// it rather than by reading what it printed. Provisions the root if this work dir
     /// has none. Can be opened during a build of the same recipe. Needs a terminal.
+    ///
+    /// Pass the flags the build used, because they decide which root it compiled in. Only
+    /// `--stage ffmpeg` reads `--out-dir`: its root contains the build's own userspace
+    /// packages.
     Shell {
-        /// Recipe whose root to enter (e.g. turing-rk1/forky). Its `.lock` must exist.
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: ShellArgs,
     },
@@ -401,8 +403,8 @@ pub(crate) enum Command {
     /// re-assemble the image from the kept rootfs tar). boot2deb does not write
     /// devices — hand the pressed file to any flasher, `dd` included.
     Press {
-        /// Recipe whose artifacts to press (e.g. turing-rk1/forky).
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         /// The image file to write, for a build with one artifact (a combined image
         /// or a u-boot deliverable). A split build is two files for two media and
         /// takes `--boot-out` + `--rootfs-out` instead.
@@ -431,9 +433,8 @@ pub(crate) enum Command {
     /// the suite's generic kernel as a fixture. The shipped kernel and the board are not
     /// under test.
     Try {
-        /// Recipe whose built image to boot (e.g. turing-rk1/forky). Run
-        /// `boot2deb build` first.
-        recipe: String,
+        #[command(flatten)]
+        point: PointArgs,
         #[command(flatten)]
         args: TryArgs,
     },
@@ -488,6 +489,231 @@ pub(crate) fn image_compression(
     Ok(out)
 }
 
+/// The rootfs features that select a variant of a recipe.
+///
+/// Flattened into every command that takes a build point, so a variant is reachable from
+/// all of them.
+#[derive(Args, Clone, Default)]
+pub(crate) struct FeatureArgs {
+    /// Rootfs feature to select, repeatable (`--feature jellyfin --feature
+    /// media-accel-rockchip`). The selection replaces the recipe's own feature list and
+    /// gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work
+    /// directory and artifacts. `update` writes that lock and the other commands need it.
+    /// Order is significant, because kernel fragments and patch series compose in
+    /// selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent.
+    #[arg(long = "feature")]
+    pub(crate) features: Vec<String>,
+}
+
+impl FeatureArgs {
+    /// The build point `reference` names under this selection.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_point`](crate::config::build_point).
+    pub(crate) fn point(&self, reference: &str) -> Result<BuildPoint, Box<dyn std::error::Error>> {
+        crate::config::build_point(reference, self.features.clone())
+    }
+}
+
+/// One build point: a recipe, and the features that select a variant of it.
+#[derive(Args, Clone)]
+pub(crate) struct PointArgs {
+    /// Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g.
+    /// turing-rk1/forky+jellyfin).
+    recipe: String,
+    #[command(flatten)]
+    features: FeatureArgs,
+}
+
+impl PointArgs {
+    /// The point both halves name.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_point`](crate::config::build_point).
+    pub(crate) fn point(&self) -> Result<BuildPoint, Box<dyn std::error::Error>> {
+        self.features.point(&self.recipe)
+    }
+}
+
+/// The work directory of a build.
+#[derive(Args, Clone, Default)]
+pub(crate) struct WorkDirArg {
+    /// The build's scratch directory, for clones, build roots and output (default:
+    /// `<root>/build/RECIPE`). A command that uses what a build left there needs the
+    /// directory that build used.
+    #[arg(long)]
+    pub(crate) work_dir: Option<PathBuf>,
+}
+
+/// Where a build works and where it publishes.
+#[derive(Args, Clone, Default)]
+pub(crate) struct DirArgs {
+    #[command(flatten)]
+    pub(crate) work: WorkDirArg,
+    /// Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact
+    /// has the recipe in its name, so several builds can share one directory.
+    #[arg(long)]
+    pub(crate) out_dir: Option<PathBuf>,
+}
+
+impl DirArgs {
+    /// The directory flags that were given. A command for several build points refuses
+    /// them, since each point has directories of its own.
+    pub(crate) fn given(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.work.work_dir.is_some(), "--work-dir"),
+            (self.out_dir.is_some(), "--out-dir"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+    }
+}
+
+/// Where the patch series is read from.
+#[derive(Args, Clone, Default)]
+pub(crate) struct PatchesSourceArgs {
+    /// `patches` repo checkout the series and patches are read from, as they stand. Omit
+    /// to use the config root's sibling `../patches` if present, else auto-fetch the
+    /// series at the lock's `patches.commit`. An explicit path is for co-developing the
+    /// series, so a checkout that is not at the pin is a loud warning there.
+    #[arg(long)]
+    pub(crate) patches_path: Option<PathBuf>,
+    /// Clone URL for auto-fetching the `patches` series when no local checkout is
+    /// present. Default: the repo in the lock's patch pin. The series is fetched at the
+    /// lock's `patches.commit` into a durable cache. Ignored when `--patches-path` or the
+    /// sibling `../patches` supplies a checkout.
+    #[arg(long)]
+    pub(crate) patches_url: Option<String>,
+}
+
+/// Where the kernel is cloned from.
+#[derive(Args, Clone, Default)]
+pub(crate) struct KernelSrcArg {
+    /// Kernel clone source (git URL or local path), in place of the kernel definition's
+    /// upstream URL. A local checkout (e.g. ../linux) that contains the locked commit
+    /// makes the fetch near-instant.
+    #[arg(long)]
+    pub(crate) kernel_src: Option<String>,
+}
+
+/// Where each patched source tree is cloned from.
+#[derive(Args, Clone, Default)]
+pub(crate) struct SourceArgs {
+    #[command(flatten)]
+    pub(crate) kernel: KernelSrcArg,
+    /// u-boot clone source (git URL or local path). Default: the boot method's
+    /// `uboot_source`. Every clone is made at the locked commit, so a local checkout must
+    /// contain it. This flag and its siblings are refused when the recipe does not have
+    /// the source they set.
+    #[arg(long)]
+    pub(crate) uboot_src: Option<String>,
+    /// Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that
+    /// tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each
+    /// override is for one (`--userspace-src mpp=../mpp-rockchip`).
+    #[arg(long = "userspace-src", value_name = "NAME=SRC", value_parser = parse_named_source)]
+    pub(crate) userspace_srcs: Vec<(String, String)>,
+    /// ffmpeg base clone source (git URL or local path). Default: the SoC layer's
+    /// `ffmpeg.base` URL.
+    #[arg(long)]
+    pub(crate) ffmpeg_base_src: Option<String>,
+}
+
+impl SourceArgs {
+    /// Each flag, whether it was given, and whether `build` has the source it sets, for
+    /// [`refuse_absent`](crate::sourceflags::refuse_absent). `userspace` says whether the
+    /// command uses any userspace tree.
+    pub(crate) fn flags(
+        &self,
+        build: &ResolvedBuild,
+        userspace: bool,
+    ) -> [(&'static str, bool, bool); 4] {
+        [
+            (
+                "--kernel-src",
+                self.kernel.kernel_src.is_some(),
+                build.compiles_kernel(),
+            ),
+            (
+                "--uboot-src",
+                self.uboot_src.is_some(),
+                build.rkbin_boot().is_some(),
+            ),
+            (
+                "--userspace-src",
+                !self.userspace_srcs.is_empty(),
+                userspace,
+            ),
+            (
+                "--ffmpeg-base-src",
+                self.ffmpeg_base_src.is_some(),
+                build.image.as_ref().is_some_and(|i| i.ffmpeg.is_some()),
+            ),
+        ]
+    }
+}
+
+/// The optional userspace trees a build compiles.
+#[derive(Args, Clone, Default)]
+pub(crate) struct UserspaceArg {
+    /// Also build an *optional* media-accel userspace tree, by name, repeatable.
+    ///
+    /// A tree the SoC marks `optional`, such as libmali, is skipped unless listed here.
+    /// The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a
+    /// headless box never needs that blob. Naming an optional tree changes what the
+    /// *whole* userspace stage layers, so every tree's cache key moves with it. Pass the
+    /// same set to a command that looks at such a build.
+    #[arg(long = "userspace", value_name = "NAME")]
+    pub(crate) userspace: Vec<String>,
+}
+
+/// Whether a build uses the archive snapshot its lock captured.
+#[derive(Args, Clone, Default)]
+pub(crate) struct SnapshotArg {
+    /// Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot
+    /// archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the
+    /// lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot
+    /// (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a
+    /// command that looks at a build needs the mode that build used.
+    #[arg(long)]
+    pub(crate) snapshot: Option<SnapshotMode>,
+}
+
+/// What the archive a root is provisioned from is verified against.
+#[derive(Args, Clone, Default)]
+pub(crate) struct KeyringArgs {
+    /// Archive keyring the recipe's distribution is verified against. Default: the one the
+    /// distribution's layer sets, under `blobs/keyrings/`.
+    #[arg(long)]
+    pub(crate) keyring: Option<PathBuf>,
+    /// Trust an overlay-shipped copy of a distribution's archive keyring. By default an
+    /// overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is
+    /// refused as a trust-anchor swap. This opts into the overlay's copy explicitly.
+    #[arg(long)]
+    pub(crate) unsafe_overlay_keyring: bool,
+}
+
+/// Whether a build uses the durable artifact cache.
+#[derive(Args, Clone, Default)]
+pub(crate) struct ArtifactCacheArg {
+    /// Disable the Tier-2 artifact cache. Every compiled `.deb` is then recompiled instead
+    /// of restored on a signature hit, and a build stores none of its outputs. The durable
+    /// store at `<root>/cache/artifacts` is left untouched.
+    #[arg(long)]
+    pub(crate) no_artifact_cache: bool,
+}
+
+/// `verify-packages`' flags: the archive it asks, which is the one a build resolves
+/// against.
+#[derive(Args)]
+pub(crate) struct VerifyPackagesArgs {
+    #[command(flatten)]
+    pub(crate) snapshot: SnapshotArg,
+    #[command(flatten)]
+    pub(crate) keyring: KeyringArgs,
+}
+
 /// Which stage(s) `build` runs.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum StageArg {
@@ -525,41 +751,18 @@ pub(crate) enum StageArg {
 /// scratch/output locations, and the lock-independent image + cache options.
 #[derive(Args, Clone)]
 pub(crate) struct BuildArgs {
-    /// Rootfs feature to select, repeatable — the same selection `update --feature`
-    /// pinned. It selects which lock to build from (`<recipe>+<feature>...`), and does
-    /// not re-resolve one. `update` must have written that variant's lock first, and
-    /// a selection with no lock is an error naming the `update` line to run. Passing
-    /// the reference directly (`build turing-rk1/forky+jellyfin`) is equivalent.
-    #[arg(long = "feature")]
-    pub(crate) features: Vec<String>,
+    #[command(flatten)]
+    pub(crate) features: FeatureArgs,
     /// Which stage(s) to run.
     #[arg(long, value_enum, default_value_t = StageArg::All)]
     pub(crate) stage: StageArg,
-    /// Kernel clone source (git URL or local path). Default: the kernel
-    /// definition's source URL. A local clone (e.g. ../linux) is far faster. This flag
-    /// and its siblings are refused when the recipe does not have the source they set.
-    #[arg(long)]
-    pub(crate) kernel_src: Option<String>,
-    /// u-boot clone source (git URL or local path). Default: the boot method's
-    /// `uboot_source`.
-    #[arg(long)]
-    pub(crate) uboot_src: Option<String>,
+    #[command(flatten)]
+    pub(crate) sources: SourceArgs,
     /// Trusted Firmware-A clone source (git URL or local path), for a build point
     /// whose BL31 provider is `tfa`. Default: the SoC's `[tfa].git`. A mirror with the
     /// same tags serves where the canonical host is unreachable.
     #[arg(long)]
     pub(crate) tfa_src: Option<String>,
-    /// Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that
-    /// tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each
-    /// override is for one (`--userspace-src mpp=../mpp-rockchip`). A local checkout is
-    /// far faster than a fresh clone. The clone is still made at the locked commit, so
-    /// that checkout must contain it.
-    #[arg(long = "userspace-src", value_name = "NAME=SRC", value_parser = parse_named_source)]
-    pub(crate) userspace_srcs: Vec<(String, String)>,
-    /// ffmpeg base clone source. Default: the SoC layer's `ffmpeg.base`
-    /// URL. A local checkout makes the fetch near-instant.
-    #[arg(long)]
-    pub(crate) ffmpeg_base_src: Option<String>,
     /// Out-of-tree module clone source, as `NAME=SRC`, repeatable. Default: that
     /// kmod's locked `source`. Unlike the single-tree axes there are several modules,
     /// so each override gives the `device_kmods` entry it applies to
@@ -567,52 +770,19 @@ pub(crate) struct BuildArgs {
     /// commit, so that checkout must contain it.
     #[arg(long = "kmod-src", value_name = "NAME=SRC", value_parser = parse_named_source)]
     pub(crate) kmod_srcs: Vec<(String, String)>,
-    /// Also build an *optional* media-accel userspace tree, by name, repeatable.
-    ///
-    /// A tree the SoC marks `optional` is skipped unless listed here. libmali is the
-    /// live case. The transcode pipeline runs on the VPU and the RGA rather than the
-    /// GPU, so a headless box never needs the blob. Compiling its variant matrix
-    /// is minutes for nothing. Naming an optional tree also changes what the *whole*
-    /// userspace stage layers, so every tree's cache key moves with it.
-    #[arg(long = "userspace", value_name = "NAME")]
-    pub(crate) userspace: Vec<String>,
-    /// `patches` repo checkout the series is read from. Omit to use the config
-    /// root's sibling `../patches` (if present, with the lock's `patches.commit`
-    /// enforced), else auto-fetch the series at the pinned commit from
-    /// `--patches-url`/the repo in the pin. Pass an explicit path to
-    /// co-develop the series from a working checkout, which downgrades a pin
-    /// mismatch to a loud warning.
-    #[arg(long)]
-    pub(crate) patches_path: Option<PathBuf>,
-    /// Clone URL for auto-fetching the `patches` series when no local checkout is
-    /// present. Default: the repo in the lock's patch pin. The series is
-    /// fetched at the lock's `patches.commit` into a durable cache and its pin
-    /// enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a
-    /// checkout.
-    #[arg(long)]
-    pub(crate) patches_url: Option<String>,
+    #[command(flatten)]
+    pub(crate) userspace: UserspaceArg,
+    #[command(flatten)]
+    pub(crate) patches: PatchesSourceArgs,
     /// Read the rkbin blobs from this directory instead of fetching them from the
     /// rkbin repository at the locked commit. Each file is still verified against
     /// the lock's sha256 pin. For an offline build or a blob under test.
     #[arg(long)]
     pub(crate) blobs_dir: Option<PathBuf>,
-    /// Archive keyring the roots this build provisions from the recipe's distribution
-    /// are verified against. Default: the one the distribution's layer sets, under
-    /// `blobs/keyrings/`.
-    #[arg(long)]
-    pub(crate) keyring: Option<PathBuf>,
-    /// Trust an overlay-shipped copy of a distribution's archive keyring. By default an
-    /// overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is
-    /// refused as a trust-anchor swap. This opts into the overlay's copy explicitly.
-    #[arg(long)]
-    pub(crate) unsafe_overlay_keyring: bool,
-    /// Scratch dir for clones + builds (default: `<root>/build/RECIPE`).
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
-    /// Where produced artifacts are staged (default: WORK_DIR/artifacts). Every
-    /// artifact has the recipe in its name, so several builds can share one directory.
-    #[arg(long)]
-    pub(crate) out_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) keyring: KeyringArgs,
+    #[command(flatten)]
+    pub(crate) dirs: DirArgs,
     /// `make -j` parallelism (default: host available parallelism). Must be at
     /// least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means.
     #[arg(long, value_parser = parse_jobs)]
@@ -654,19 +824,15 @@ pub(crate) struct BuildArgs {
     /// Image layout override (`combined` | `split`). Default: the recipe/device
     /// layout. Lock-independent — it changes only image packaging, not any pinned
     /// source, so it is safe to set against an existing lock.
-    #[arg(long, value_parser = parse_layout)]
+    #[arg(long)]
     pub(crate) layout: Option<Layout>,
     /// Image-size override (e.g. `4G`, or `fit+20%` to size the image to its contents
     /// with a fifth of the rootfs left free). Default: the recipe/device `image_size`.
     /// Lock-independent — it changes only image geometry, not any pinned source.
     #[arg(long = "image-size")]
     pub(crate) image_size: Option<String>,
-    /// Snapshot activation for the rootfs bootstrap: `off` (live mirror),
-    /// `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot
-    /// only, fully deterministic). Default: the lock's captured mode (off if none).
-    /// `fallback`/`pin` need a captured snapshot (`--save-snapshot`).
-    #[arg(long, value_parser = parse_snapshot_mode)]
-    pub(crate) snapshot: Option<SnapshotMode>,
+    #[command(flatten)]
+    pub(crate) snapshot: SnapshotArg,
     /// After a successful build, capture the current UTC time as a
     /// snapshot timestamp into the lock (dormant, `mode = off`). The
     /// solved versions then stay fetchable after they rotate off the live mirror. A later
@@ -707,12 +873,8 @@ pub(crate) struct BuildArgs {
     /// you want a clean bootstrap regardless.
     #[arg(long)]
     pub(crate) refresh_rootfs: bool,
-    /// Disable the Tier-2 artifact cache. The kernel, u-boot, userspace and ffmpeg
-    /// `.deb`s are always recompiled instead of restored on a signature hit, and this
-    /// build's outputs are not stored. The durable store at
-    /// `<root>/cache/artifacts` is left untouched.
-    #[arg(long)]
-    pub(crate) no_artifact_cache: bool,
+    #[command(flatten)]
+    pub(crate) artifact_cache: ArtifactCacheArg,
     /// Build even though this `boot2deb` binary does not match the source checkout it
     /// is being run from. It was compiled before the checkout's current commit, or
     /// before edits under `crates/`. The image is built by the *running* binary either
@@ -727,25 +889,19 @@ pub(crate) struct BuildArgs {
 /// that change what the prediction assumes.
 #[derive(Args)]
 pub(crate) struct WhyRebuildArgs {
-    /// Build scratch dir to inspect (default: `<root>/build/RECIPE`). It must match
-    /// the dir the build used, since the stamps live there.
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) work: WorkDirArg,
     /// The build being reasoned about used an explicit `--patches-path` co-dev
     /// checkout (folded into the kernel/u-boot/ffmpeg signatures). Pass the same
     /// value so the prediction matches what that build would reuse.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
-    /// The build being reasoned about selects these optional userspace trees
-    /// (`--userspace <name>`). Pass the same set. An optional tree changes what the
-    /// whole userspace stage layers, so it moves every userspace node's key.
-    #[arg(long = "userspace", value_name = "NAME")]
-    pub(crate) userspace: Vec<String>,
-    /// The build being reasoned about passes `--no-artifact-cache`. The Tier-2
-    /// artifact cache is then off, so no node restores a stored `.deb` and every one
-    /// recompiles. Pass it here to see that prediction rather than the cached one.
-    #[arg(long)]
-    pub(crate) no_artifact_cache: bool,
+    #[command(flatten)]
+    pub(crate) userspace: UserspaceArg,
+    #[command(flatten)]
+    pub(crate) snapshot: SnapshotArg,
+    #[command(flatten)]
+    pub(crate) artifact_cache: ArtifactCacheArg,
 }
 
 /// Which root `shell` enters. One per root a build command can fail in.
@@ -805,34 +961,14 @@ pub(crate) struct ShellArgs {
     /// *particular* stage's root, and no default is more likely right than another.
     #[arg(long, value_enum)]
     pub(crate) stage: ShellStageArg,
-    /// Rootfs feature to select, repeatable — the same selection `build --feature`
-    /// used, since a variant builds in a work dir of its own. Passing the reference
-    /// directly (`shell turing-rk1/forky+jellyfin`) is equivalent.
-    #[arg(long = "feature")]
-    pub(crate) features: Vec<String>,
-    /// Build scratch dir whose roots to enter (default: `<root>/build/RECIPE`). That
-    /// is the same default `build` uses, so a session enters the tree a build made.
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
-    /// Directory holding the `.deb`s the compile stages staged (default:
-    /// `WORK_DIR/artifacts`). Read only by `--stage ffmpeg`, whose root layers this
-    /// build's own userspace packages out of it.
-    #[arg(long)]
-    pub(crate) out_dir: Option<PathBuf>,
-    /// Enter the userspace root as a build naming these optional trees would see it,
-    /// containing the development packages their own probes need. This is the same set
-    /// the userspace stage ran under.
-    #[arg(long = "userspace", value_name = "NAME")]
-    pub(crate) userspace: Vec<String>,
-    /// Snapshot activation, as `build` takes it. Default: the lock's captured mode.
-    /// It is in every provisioned root's cache key. A session opened under a
-    /// different mode than the build ran under would therefore enter a different tree.
-    #[arg(long, value_parser = parse_snapshot_mode)]
-    pub(crate) snapshot: Option<SnapshotMode>,
-    /// Archive keyring for the bootstrap, if the root has to be provisioned. Default:
-    /// the one the distribution's layer sets, under `blobs/keyrings/`.
-    #[arg(long)]
-    pub(crate) keyring: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) dirs: DirArgs,
+    #[command(flatten)]
+    pub(crate) userspace: UserspaceArg,
+    #[command(flatten)]
+    pub(crate) snapshot: SnapshotArg,
+    #[command(flatten)]
+    pub(crate) keyring: KeyringArgs,
     /// The command to run in the root, and its arguments. Default: an interactive
     /// `bash`. Everything after `--` is taken verbatim, so a command's own flags reach
     /// it rather than boot2deb.
@@ -849,9 +985,10 @@ pub(crate) struct ShellArgs {
 /// root that every recipe shares. Those sweep without a recipe and refuse one on its own.
 #[derive(Args)]
 pub(crate) struct CleanArgs {
-    /// Build scratch dir to clean (default: `<root>/build/RECIPE`).
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) features: FeatureArgs,
+    #[command(flatten)]
+    pub(crate) work: WorkDirArg,
     /// Remove only the rootfs early-cutoff cache (WORK_DIR/cache), keeping the
     /// compiled source trees and artifacts.
     #[arg(long)]
@@ -1050,21 +1187,13 @@ pub(crate) struct PressArgs {
     /// without writing anything.
     #[arg(long)]
     pub(crate) dry_run: bool,
-    /// Image layout override (`combined` | `split`), matching the `build` that
-    /// produced the artifacts.
-    #[arg(long, value_parser = parse_layout)]
-    pub(crate) layout: Option<Layout>,
-    /// ext4 volume label / GPT partition name for a re-assembled rootfs (default:
-    /// `rootfs`) — match the `build --rootfs-label` the artifacts were made with. At most
-    /// 16 bytes. Refused when the press copies the build's image unchanged.
+    /// ext4 volume label / GPT partition name for a re-assembled rootfs. Default: the
+    /// label the build gave it. At most 16 bytes. Refused when the press copies the
+    /// build's image unchanged.
     #[arg(long, value_parser = parse_rootfs_label)]
     pub(crate) rootfs_label: Option<String>,
-    /// Build scratch dir holding the artifacts (default: `<root>/build/RECIPE`).
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
-    /// Directory the build wrote its artifacts to (default: `WORK_DIR/artifacts`).
-    #[arg(long)]
-    pub(crate) out_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) dirs: DirArgs,
 }
 
 /// `seed`'s flags: the keys to write, or none to reset the seed to the empty
@@ -1095,18 +1224,10 @@ pub(crate) struct TryArgs {
     /// is how a new point release of the generic kernel is picked up.
     #[arg(long)]
     pub(crate) refresh_fixture: bool,
-    /// Build scratch directory (default `build/<recipe>` under the config root),
-    /// where the disk copy and the fixture kernel live.
-    #[arg(long)]
-    pub(crate) work_dir: Option<PathBuf>,
-    /// Where the build's artifacts were written, when not the default
-    /// `<work-dir>/artifacts`.
-    #[arg(long)]
-    pub(crate) out_dir: Option<PathBuf>,
-    /// Archive keyring for the fixture-kernel root's bootstrap. Default: the one the
-    /// distribution's layer sets, under `blobs/keyrings/`.
-    #[arg(long)]
-    pub(crate) keyring: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) dirs: DirArgs,
+    #[command(flatten)]
+    pub(crate) keyring: KeyringArgs,
     /// File whose first line is the plaintext of a supplied first-boot password
     /// (`first_boot_password = "supplied"`), which `try` logs in with. Required for a
     /// supplied password, since the build never saw it. Refused for a generated one,
@@ -1166,15 +1287,6 @@ pub(crate) struct NewDeviceArgs {
 /// declared ref when omitted) plus the blob/patches/manifest inputs.
 #[derive(Args)]
 pub(crate) struct UpdateArgs {
-    /// Rootfs feature to select, repeatable (`--feature jellyfin --feature
-    /// media-accel-rockchip`). Replaces the recipe's own feature list and pins the
-    /// result as a *variant* of the recipe. The lock, its solved package manifest,
-    /// and the build directory are all called `<recipe>+<feature>...`. The recipe's
-    /// own lock is left alone, and two selections never collide. Order is significant,
-    /// because kernel fragments and patch series compose in selection order. A variant
-    /// has no `[support]` claim, since the claim belongs to the recipe.
-    #[arg(long = "feature")]
-    pub(crate) features: Vec<String>,
     /// Kernel ref to pin, resolved to a commit (e.g. v7.4). Optional once a lock
     /// exists. Omitting it re-pins the *previous lock's* kernel ref, so a routine
     /// re-pin (e.g. after importing a patch) needs no kernel tag the user did not
@@ -1232,51 +1344,25 @@ pub(crate) struct VerifyArgs {
     /// Verification then works on a fresh clone, with no hand-cloned tree.
     #[arg(long)]
     pub(crate) kernel_path: Option<PathBuf>,
-    /// Kernel clone source (git URL or local path) for the auto-fetch, in place of
-    /// the kernel definition's upstream URL. A local checkout (e.g. ../linux) that
-    /// contains the locked commit makes the fetch near-instant. Ignored with
-    /// `--kernel-path`, and only used on the first materialization (the cache keys on
-    /// the commit, so later runs are hits regardless).
-    #[arg(long)]
-    pub(crate) kernel_src: Option<String>,
+    #[command(flatten)]
+    pub(crate) sources: SourceArgs,
     /// ffmpeg checkout to verify the ffmpeg series against. Optional. Omit it and,
     /// when the series includes ffmpeg patches, the locked ffmpeg base is
     /// auto-fetched at its pin.
     #[arg(long)]
     pub(crate) ffmpeg_path: Option<PathBuf>,
-    /// ffmpeg base clone source (git URL or local path) for the auto-fetch, in place
-    /// of the SoC layer's `ffmpeg.base` URL. A local checkout makes the fetch
-    /// near-instant. Ignored with `--ffmpeg-path`.
-    #[arg(long)]
-    pub(crate) ffmpeg_base_src: Option<String>,
     /// u-boot checkout to verify the u-boot series against. Optional. Omit it and,
     /// when the recipe pins a u-boot series, the locked u-boot is auto-fetched at
     /// its pin.
     #[arg(long)]
     pub(crate) uboot_path: Option<PathBuf>,
-    /// u-boot clone source (git URL or local path) for the auto-fetch, in place of
-    /// the boot method's `uboot_source`. Ignored with `--uboot-path`.
-    #[arg(long)]
-    pub(crate) uboot_src: Option<String>,
     /// Userspace (MPP/RGA) checkout to verify the userspace series against. Optional.
     /// Omit it and, when the series includes userspace patches, the locked MPP tree
     /// is auto-fetched at its pin.
     #[arg(long)]
     pub(crate) userspace_path: Option<PathBuf>,
-    /// Clone source (git URL or local path) for the auto-fetch of the *patched*
-    /// userspace tree, in place of that tree's own `[[userspace]]` URL. A local checkout
-    /// makes the fetch near-instant. Ignored with `--userspace-path`.
-    #[arg(long)]
-    pub(crate) userspace_src: Option<String>,
-    /// `patches` repo checkout the series + patches are read from. Omit to use the
-    /// config root's sibling `../patches` if present, else auto-fetch the series at
-    /// the lock's `patches.commit`.
-    #[arg(long)]
-    pub(crate) patches_path: Option<PathBuf>,
-    /// Clone URL for auto-fetching the `patches` series when no local checkout is
-    /// present. Default: the repo in the lock's patch pin.
-    #[arg(long)]
-    pub(crate) patches_url: Option<String>,
+    #[command(flatten)]
+    pub(crate) patches: PatchesSourceArgs,
     /// Verify against this kernel version instead of the one the lock pins, leaving
     /// the lock untouched. It shows whether the series would survive 7.4 before
     /// adopting 7.4. Takes a kernel tag (`v7.4`, `v7.4-rc3`). Needs `--kernel-path`
@@ -1325,22 +1411,14 @@ pub(crate) struct ConfigArgs {
     /// `<root>/cache/kconfig/`, with one directory per recipe).
     #[arg(long)]
     pub(crate) work_dir: Option<PathBuf>,
-    /// Kernel clone source (git URL or local path) for the auto-fetch, in place of
-    /// the kernel definition's upstream URL. A local checkout (e.g. ../linux) that
-    /// contains the locked commit makes the fetch near-instant. Ignored with
-    /// `--kernel-path`.
-    #[arg(long)]
-    pub(crate) kernel_src: Option<String>,
-    /// `patches` repo checkout the kernel series is read from when auto-fetching the
-    /// tree (ignored with `--kernel-path`, which is assumed already patched). Omit to
-    /// use the config root's sibling `../patches` if present, else auto-fetch at the
-    /// lock's `patches.commit`.
-    #[arg(long)]
-    pub(crate) patches_path: Option<PathBuf>,
-    /// Clone URL for auto-fetching the `patches` series. Default: the repo in the
-    /// lock's patch pin. Used only when auto-fetching the kernel tree.
-    #[arg(long)]
-    pub(crate) patches_url: Option<String>,
+    #[command(flatten)]
+    pub(crate) kernel_src: KernelSrcArg,
+    #[command(flatten)]
+    pub(crate) patches: PatchesSourceArgs,
+    #[command(flatten)]
+    pub(crate) snapshot: SnapshotArg,
+    #[command(flatten)]
+    pub(crate) keyring: KeyringArgs,
 }
 
 /// `patch`'s subcommands.
@@ -1367,7 +1445,7 @@ pub(crate) struct PatchImportArgs {
     #[arg(long)]
     pub(crate) series: String,
     /// Which source tree's ordered list to insert into.
-    #[arg(long, value_parser = parse_scope)]
+    #[arg(long)]
     pub(crate) scope: Scope,
     /// 1-based position in the scope list to insert at (default: append to the
     /// end). 0 or a value past one-beyond-the-end is an error, not a clamp.
@@ -1428,7 +1506,7 @@ pub(crate) struct OverrideArgs {
     /// Where the BL31 inside `u-boot.itb` comes from: `rkbin` (Rockchip's prebuilt
     /// blob) or `tfa` (Trusted Firmware-A built from source). Default: the
     /// recipe/device `default_bl31`. Must be one of the device's `supported_bl31`.
-    #[arg(long, value_parser = parse_bl31)]
+    #[arg(long)]
     pub(crate) bl31: Option<Bl31Provider>,
     /// Debian suite the image is built for (e.g. `forky`, `trixie`). Default: the
     /// recipe/device `default_suite`. Re-pinning it for a build is `update`'s job —
@@ -1438,19 +1516,19 @@ pub(crate) struct OverrideArgs {
     /// Image packaging: `combined` (one whole-disk image) or `split` (a
     /// bootloader-only image plus a separate rootfs image, for a two-medium install).
     /// Default: the recipe/device `default_layout`.
-    #[arg(long, value_parser = parse_layout)]
+    #[arg(long)]
     pub(crate) layout: Option<Layout>,
     /// What finds the kernel on the image and starts it: `extlinux` (u-boot reads
     /// `/boot/extlinux/extlinux.conf`) or `efi` (the firmware starts GRUB from an EFI
     /// system partition). Default: the recipe's `loader`, else the boot method's
     /// `default_loader`. Must be one of the boot method's `loaders`.
-    #[arg(long, value_parser = parse_loader)]
+    #[arg(long)]
     pub(crate) loader: Option<Loader>,
     /// How the board boots: `rockchip-rkbin` (u-boot compiled into a raw gap),
     /// `depthcharge` (a signed ChromeOS kernel partition) or `rpi-firmware` (the
     /// Raspberry Pi firmware loads u-boot from a FAT partition). Default: the device's own.
     /// Must be one of the device's `supported_boot_methods`.
-    #[arg(long = "boot-method", value_parser = parse_boot_method)]
+    #[arg(long = "boot-method")]
     pub(crate) boot_method: Option<BootMethod>,
     /// Depthcharge board profile (e.g. `speedy-libreboot`). A profile describes the
     /// *firmware* a unit runs, not the board model, so a unit with replacement
@@ -1494,7 +1572,7 @@ pub(crate) struct OverrideArgs {
     pub(crate) keymap: Option<String>,
     /// What `sudo` asks of the default account: `nopasswd` (root with no prompt) or
     /// `password` (prompts for the account's own). Default: the recipe/base `sudo`.
-    #[arg(long, value_parser = parse_sudo_policy)]
+    #[arg(long)]
     pub(crate) sudo: Option<SudoPolicy>,
     /// Length of the generated per-image first-boot password. Default: the recipe/base
     /// `first_boot_password_length`. Shorter is friendlier to transcribe at a console,
@@ -1551,40 +1629,9 @@ impl From<OverrideArgs> for Overrides {
     }
 }
 
-// clap value parsing reuses the model's FromStr (kebab-case).
-fn parse_layout(s: &str) -> Result<Layout, String> {
-    s.parse()
-}
 fn parse_rootfs_label(s: &str) -> Result<String, String> {
     boot2deb_engine::image::check_rootfs_label(s).map_err(|e| e.to_string())?;
     Ok(s.to_string())
-}
-fn parse_loader(s: &str) -> Result<Loader, String> {
-    s.parse()
-}
-fn parse_boot_method(s: &str) -> Result<BootMethod, String> {
-    s.parse()
-}
-fn parse_bl31(s: &str) -> Result<Bl31Provider, String> {
-    s.parse()
-}
-fn parse_sudo_policy(s: &str) -> Result<SudoPolicy, String> {
-    s.parse()
-}
-/// Parse the `--snapshot` activation mode, matching the lock's serialized form.
-fn parse_snapshot_mode(s: &str) -> Result<SnapshotMode, String> {
-    match s {
-        "off" => Ok(SnapshotMode::Off),
-        "fallback" => Ok(SnapshotMode::Fallback),
-        "pin" => Ok(SnapshotMode::Pin),
-        other => Err(format!(
-            "unknown snapshot mode '{other}' (expected off|fallback|pin)"
-        )),
-    }
-}
-/// Parse the `patch import --scope` value, reusing the model's `FromStr`.
-fn parse_scope(s: &str) -> Result<Scope, String> {
-    s.parse()
 }
 
 /// Parse a `NAME=SRC` clone-source override into its two halves.

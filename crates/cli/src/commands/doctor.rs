@@ -8,12 +8,16 @@
 //! else typed. Missing *required* tools are a non-zero exit either way, so it doubles
 //! as a CI gate. `--json` renders the same verdict as one document for one to parse.
 
+use crate::clock;
 use crate::config::resolve;
-use crate::workdir::work_dir_for;
+use crate::render::{print_json, verdict};
+use crate::workdir::WorkDir;
+use boot2deb_core::assets;
 use boot2deb_core::model::{AppBuild, Overrides};
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::checks::{Check, CheckStatus};
 use boot2deb_engine::keyring::{KeyHorizon, Lapse};
+use boot2deb_engine::publish::file_name;
 use serde_json::json;
 
 /// Run `doctor [target]`.
@@ -152,7 +156,7 @@ pub(crate) fn run(
         // the filesystem the build would actually put its overlay uppers on, which is
         // the work dir's — not `/tmp`'s, which can answer differently.
         compiles: build.compiles_from_source().then(|| {
-            boot2deb_engine::sandbox::build_root_uppers(&work_dir_for(root, &target, work_dir))
+            boot2deb_engine::sandbox::build_root_uppers(&WorkDir::of(root, &target, work_dir))
         }),
         // The image path is the only one that enters a target-arch root, which is what
         // makes qemu a requirement. A u-boot-only deliverable emits payloads and asks
@@ -211,22 +215,18 @@ fn trust_anchors(
 ) -> Result<Vec<Anchor>, Box<dyn std::error::Error>> {
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     for keyring in distro_keyrings {
-        if let Some(archive) = root.find_trust_anchor(format!("blobs/keyrings/{keyring}"), false)? {
+        if let Some(archive) = assets::archive_keyring(root, keyring, false)? {
             paths.push(archive);
         }
     }
     for source in apt_sources {
-        if let Some(path) = crate::config::apt_source_keyring(root, &source.signed_by)? {
+        if let Some(path) = assets::apt_source_keyring(root, &source.signed_by)? {
             paths.push(path);
         }
     }
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let name = file_name(&path);
         out.push((name, boot2deb_engine::keyring::horizon(&path)?));
     }
     Ok(out)
@@ -250,9 +250,7 @@ fn report(
     doc: &mut serde_json::Value,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let blocking = checks.iter().filter(|c| c.is_blocking()).count();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = i64::try_from(clock::now_secs()?)?;
     if json {
         doc["checks"] = checks
             .iter()
@@ -335,9 +333,9 @@ fn finish(
     pass_line: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     doc["blocking"] = json!(blocking);
-    doc["result"] = json!(if blocking == 0 { "pass" } else { "fail" });
+    doc["result"] = json!(verdict(blocking == 0));
     if json {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        print_json(&doc)?;
     } else {
         println!();
         if blocking == 0 {

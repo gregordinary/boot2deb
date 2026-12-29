@@ -46,8 +46,10 @@
 //! not in the pure lock-only `why-rebuild` plan.
 
 use ferroday_cage::provision::debian::foreign_interpreter;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 /// The interpreter a build's target-arch commands run under, identified by content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,9 +155,20 @@ impl HostToolchain {
     /// something probed here. The reader this delegates to has its own, more
     /// conservative rule for which pairs are native. boot2deb's rule is the one that
     /// decides whether an interpreter is an input to this build.
+    ///
+    /// Each architecture is probed once per process, since a probe hashes the whole
+    /// interpreter and runs it. `clean --artifacts` asks for every lock.
     pub fn probe(arch: Option<&str>) -> Self {
+        static PROBED: Mutex<BTreeMap<String, Interpreter>> = Mutex::new(BTreeMap::new());
         HostToolchain {
-            qemu: arch.map(Interpreter::probe),
+            qemu: arch.map(|arch| {
+                // A panic in another probe leaves the map as it was, so it stays usable.
+                let mut probed = PROBED.lock().unwrap_or_else(PoisonError::into_inner);
+                probed
+                    .entry(arch.to_string())
+                    .or_insert_with(|| Interpreter::probe(arch))
+                    .clone()
+            }),
         }
     }
 

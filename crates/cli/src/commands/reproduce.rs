@@ -41,9 +41,11 @@
 
 use crate::args::{BuildArgs, StageArg};
 use crate::builder::ConfigStamp;
-use crate::render::{note, Verbosity};
+use crate::published::read_provenance;
+use crate::render::{note, print_columns, Verbosity};
 use boot2deb_core::outputs::{Output, Verdict};
 use boot2deb_core::provenance::{BuiltWithProvenance, ProvenanceManifest};
+use boot2deb_core::published::{plan_name, provenance_name};
 use boot2deb_core::ConfigRoot;
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
@@ -61,19 +63,21 @@ pub(crate) fn run(
     // The same point resolution `build` performs, for the same reason: every published
     // artifact is named for the build point, so a feature variant's plan sits beside a
     // variant-named image and never beside the base recipe's.
-    let point = crate::config::build_point(recipe, args.features.clone())?;
+    let point = args.features.point(recipe)?;
     let reference = point.reference();
     let stem = point.artifact_stem();
 
     // Where the earlier build published. Defaulted to where this build point's own
     // artifacts land, so checking a build made on this machine needs no flag.
-    let work_dir = crate::workdir::work_dir_for(root, reference.as_str(), args.work_dir.clone());
-    let own_artifacts = work_dir.join("artifacts");
+    let work_dir =
+        crate::workdir::WorkDir::of(root, reference.as_str(), args.dirs.work.work_dir.clone());
+    let own_artifacts = work_dir.artifacts();
     let published = crate::fsutil::absolutize(from.unwrap_or_else(|| own_artifacts.clone()));
     // Where the rebuild writes: a directory of its own, so the originals it is judged
     // against are still there afterwards.
     let rebuilt = crate::fsutil::absolutize(
-        args.out_dir
+        args.dirs
+            .out_dir
             .clone()
             .unwrap_or_else(|| own_artifacts.join("reproduce")),
     );
@@ -87,11 +91,11 @@ pub(crate) fn run(
         )
         .into());
     }
-    args.out_dir = Some(rebuilt.clone());
+    args.dirs.out_dir = Some(rebuilt.clone());
     // A restored output is the earlier build's. Off unless asked for, so every output
     // judged below is this run's own.
     if !with_caches {
-        args.no_artifact_cache = true;
+        args.artifact_cache.no_artifact_cache = true;
         args.refresh_rootfs = true;
     }
 
@@ -99,7 +103,7 @@ pub(crate) fn run(
     // unless a flag says otherwise, and another build would replace either.
     let work_lock = crate::workdir::lock_for_writing(&work_dir, json)?;
 
-    let plan = published.join(format!("{stem}.plan"));
+    let plan = published.join(plan_name(&stem));
     if !plan.exists() {
         return Err(format!(
             "no plan document at {} — `reproduce` replays the one a build publishes \
@@ -134,10 +138,10 @@ pub(crate) fn run(
     // from the provenance manifest beside the plan when one is there. A plan alone is
     // enough to replay, so its absence is said now, before the build, and decides only
     // the judgment at the end.
-    let provenance = published.join(format!("{stem}.provenance.toml"));
     //
     // Read whole: a record that will not parse is worth knowing about before the hours a
     // rebuild takes.
+    let provenance = published.join(provenance_name(&stem));
     let original = provenance
         .exists()
         .then(|| read_provenance(&provenance))
@@ -191,16 +195,6 @@ fn of_stage(outputs: Vec<Output>, stage: StageArg) -> Vec<Output> {
         .collect()
 }
 
-/// Read a published provenance manifest.
-fn read_provenance(path: &Path) -> Result<ProvenanceManifest, Box<dyn std::error::Error>> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(ProvenanceManifest::from_toml_str(
-        &text,
-        &path.display().to_string(),
-    )?)
-}
-
 /// Judge what `run` wrote to `rebuilt` against what `original` records of `published`.
 ///
 /// The images are compared through the two rootfs file manifests and the disks around
@@ -214,7 +208,7 @@ fn judge(
     stem: &str,
 ) -> Result<boot2deb_core::outputs::Reproduction, Box<dyn std::error::Error>> {
     let images = if run.provenance {
-        let rebuild = read_provenance(&rebuilt.join(format!("{stem}.provenance.toml")))?;
+        let rebuild = read_provenance(&rebuilt.join(provenance_name(stem)))?;
         compare_images(original, published, &rebuild, rebuilt)?
     } else {
         None
@@ -323,30 +317,36 @@ fn report(
         return;
     }
     println!("\nreproduction, output by output:");
-    for o in &judged.outputs {
-        let verdict = match &o.verdict {
-            Verdict::Identical => "identical".to_string(),
-            Verdict::Differs { detail } => format!("DIFFERS  {detail}"),
-            Verdict::Missing => "MISSING  not written by the rebuild".to_string(),
-            Verdict::NotComparable { reason } => format!("not comparable: {reason}"),
-        };
-        println!("  {:<48} {verdict}", o.file);
-    }
+    let mut rows: Vec<Vec<String>> = judged
+        .outputs
+        .iter()
+        .map(|o| {
+            let verdict = match &o.verdict {
+                Verdict::Identical => "identical".to_string(),
+                Verdict::Differs { detail } => format!("DIFFERS  {detail}"),
+                Verdict::Missing => "MISSING  not written by the rebuild".to_string(),
+                Verdict::NotComparable { reason } => format!("not comparable: {reason}"),
+            };
+            vec![format!("  {}", o.file), verdict]
+        })
+        .collect();
+    rows.extend(judged.unrecorded.iter().map(|file| {
+        let verdict = "written by the rebuild, recorded by no original";
+        vec![format!("  {file}"), verdict.to_string()]
+    }));
+    print_columns(&rows);
     if !judged.set_aside.is_empty() {
         println!(
             "  (set aside as different by design: {})",
             judged.set_aside.join(", ")
         );
     }
-    for file in &judged.unrecorded {
-        println!("  {file:<48} written by the rebuild, recorded by no original");
-    }
     let image_differs = judged
         .outputs
         .iter()
         .any(|o| o.role == "files-manifest" && o.verdict.is_failure());
     if image_differs {
-        let record = format!("{stem}.provenance.toml");
+        let record = provenance_name(stem);
         println!(
             "\nevery path the images differ in:\n  boot2deb diff {} {} --section files",
             published.join(&record).display(),

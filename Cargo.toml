@@ -36,6 +36,11 @@ boot2deb-engine = { path = "crates/engine" }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# `clippy.toml` sets the length. A step that is part of a long function can be called by
+# nothing else, so the next command that needs it writes it again.
+[workspace.lints.clippy]
+too_many_lines = "warn"
+
 # These crates do nearly all the work of a test run: they compress, hash, format
 # filesystems and unpack packages. Optimized, the engine's unit tests take a fifth of the
 # time they take at `opt-level = 0`, for one slower compile of each crate.

@@ -255,22 +255,6 @@ pub(crate) struct ConfigStamp {
 }
 
 impl ConfigStamp {
-    /// Combine the two `git` reads by the rule [`SourceState::of`] states for the
-    /// binary's sources: a read that proves the tree dirty decides it, both reads clean
-    /// make it clean, and anything else is unknown.
-    ///
-    /// `tracked` is whether tracked content differs from `HEAD`, and `untracked` whether
-    /// a file git neither tracks nor ignores sits under a build-input path. `None` in
-    /// either is a read that failed.
-    fn of(commit: String, tracked: Option<bool>, untracked: Option<bool>) -> Self {
-        let changes = match (tracked, untracked) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), Some(false)) => Some(false),
-            _ => None,
-        };
-        Self { commit, changes }
-    }
-
     /// The value the provenance record's `config_dirty` takes. That field has no third
     /// value, so "could not tell" reads as `true`, the answer that claims nothing about
     /// the commit, as the binary's own [`dirty`] does.
@@ -317,11 +301,13 @@ pub(crate) fn config_stamp(root: &ConfigRoot) -> Option<ConfigStamp> {
     // An untracked file counts too, under the paths a build reads. The loader walks
     // those directories, so a new overlay file ships in the image with no tracked change
     // to show for it. A scratch file anywhere else is not input and does not count.
-    Some(ConfigStamp::of(
-        head.chars().take(STAMP_WIDTH).collect(),
-        boot2deb_engine::git::tracked_changes(path, &[]),
-        boot2deb_engine::git::has_untracked(path, boot2deb_core::loader::BUILD_INPUT_PATHS),
-    ))
+    Some(ConfigStamp {
+        commit: head.chars().take(STAMP_WIDTH).collect(),
+        changes: any_changed(
+            boot2deb_engine::git::tracked_changes(path, &[]),
+            boot2deb_engine::git::has_untracked(path, boot2deb_core::loader::BUILD_INPUT_PATHS),
+        ),
+    })
 }
 
 /// Whether `path` is a boot2deb *source* checkout rather than only a config tree.
@@ -643,19 +629,6 @@ mod tests {
 
         std::fs::write(repo.join("devices/board.toml"), "y").unwrap();
         assert_eq!(config_stamp(&root).unwrap().changes, Some(true));
-    }
-
-    /// A read that proves the tree dirty decides it. Otherwise a failed read is unknown,
-    /// never clean.
-    #[test]
-    fn a_config_read_that_failed_is_unknown_unless_the_other_proves_dirty() {
-        let at = |tracked, untracked| ConfigStamp::of("cafe1234".into(), tracked, untracked);
-        assert_eq!(at(Some(false), Some(false)).changes, Some(false));
-        assert_eq!(at(Some(true), None).changes, Some(true));
-        assert_eq!(at(None, Some(true)).changes, Some(true));
-        assert_eq!(at(None, Some(false)).changes, None);
-        assert_eq!(at(Some(false), None).changes, None);
-        assert_eq!(at(None, None).changes, None);
     }
 
     /// Without a commit there is nothing to stamp, whether there is no `.git` at all or

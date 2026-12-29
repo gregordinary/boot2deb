@@ -215,6 +215,8 @@ pub enum EngineError {
         target: String,
         /// The patch that failed (patches-repo-relative path).
         patch: String,
+        /// How many patches before it applied.
+        applied: usize,
         /// Trimmed `git am` output explaining the conflict.
         detail: String,
     },

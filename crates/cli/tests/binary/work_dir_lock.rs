@@ -4,30 +4,13 @@
 //! The commands run as processes, since a lock is between processes. Each one stops on its
 //! own error as soon as it has the lock: the work directory contains no build.
 
+use crate::support::{boot2deb, config_root};
 use boot2deb_engine::lockfile::LockFile;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Stdio;
 
 const RECIPE: &str = "turing-rk1/forky";
-
-/// A config root of links into the shipped tree, so its `build/` is the test's own.
-fn config_root(dir: &Path) -> PathBuf {
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let shipped = shipped.canonicalize().unwrap();
-    let root = dir.join("root");
-    std::fs::create_dir(&root).unwrap();
-    for entry in std::fs::read_dir(&shipped).unwrap() {
-        let name = entry.unwrap().file_name();
-        if !["build", "cache", "target", ".git"]
-            .iter()
-            .any(|n| name == *n)
-        {
-            std::os::unix::fs::symlink(shipped.join(&name), root.join(&name)).unwrap();
-        }
-    }
-    root
-}
 
 /// Run `args` while another run is writing the work directory, and return what the command
 /// printed on its `json` or plain-text stream up to the wait. The lock is released after
@@ -38,7 +21,7 @@ fn first_line_while_locked(root: &Path, args: &[&str], json: bool) -> String {
     std::fs::write(work.join(".boot2deb-work"), "").unwrap();
     let held = LockFile::exclusive(&work.join(".boot2deb-lock"), || {}).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_boot2deb"))
+    let mut child = boot2deb()
         .arg("--root")
         .arg(root)
         .args(args)

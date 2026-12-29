@@ -5,6 +5,7 @@
 //! [`guard`], and refuses if the lock is not the one it started from. The guard is taken
 //! last, after any lock on a work dir or a cached tree, and only for the write.
 
+use crate::render::waiting;
 use boot2deb_core::lock::Lock;
 use boot2deb_core::{BuildPoint, ConfigError, ConfigRoot};
 use boot2deb_engine::lockfile::LockFile;
@@ -30,12 +31,17 @@ pub(crate) fn read(root: &ConfigRoot, point: &BuildPoint) -> Result<Option<Lock>
 ///
 /// The lock file is in the config root's cache rather than beside the lock, since a file
 /// there would make the config tree read as changed.
-pub(crate) fn guard(root: &ConfigRoot, point: &BuildPoint) -> Result<LockFile> {
+///
+/// `json` says that stdout is an event stream, so a wait is reported on that stream.
+pub(crate) fn guard(root: &ConfigRoot, point: &BuildPoint, json: bool) -> Result<LockFile> {
     let path = crate::config::cache_dir(root)
         .join("recipe-locks")
         .join(format!("{}.lock", point.reference().replace('/', "__")));
     Ok(LockFile::exclusive(&path, || {
-        eprintln!("waiting for another run to write the lock of '{point}'")
+        waiting(
+            json,
+            format!("waiting for another run to write the lock of '{point}'"),
+        )
     })?)
 }
 

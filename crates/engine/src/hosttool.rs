@@ -2,32 +2,47 @@
 //!
 //! Two questions, with one rule for each:
 //!
-//! - **Presence**, which decides whether a test that needs the tool runs, is whether the probe **spawns**. A tool that rejects the
-//!   version flag and exits non-zero is still present. `e2fsck --version` exits 16,
-//!   which is why this rule is written down rather than assumed. Keying presence
-//!   on exit status silently reports such a tool absent, which downgrades a real check
-//!   into a skipped one.
+//! - **Presence** ([`find`], [`have`]) is whether `PATH` has an executable file of that
+//!   name. Nothing is run, so a tool that has no version flag is present like any other.
 //! - **Version** ([`version`]) is the first line the tool prints, from stdout *or*
 //!   stderr, since which stream contains it is per-tool (`e2fsck -V` writes to stderr).
 //!   Only for a caller that must gate on a minimum version. Presence never needs it.
 //!
-//! Side-effecting (it spawns processes), so it lives in the engine rather than `core`.
+//! Side-effecting (it reads `PATH` and spawns processes), so it lives in the engine rather than `core`.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// True when `tool` is runnable on this host: whether the probe **spawns**, whatever its
-/// exit status. The module docs say why.
-#[cfg(test)]
-fn have(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok()
+/// The file that this host executes for `tool`. It is the first executable file of that
+/// name on `PATH`, or `tool` itself where it is a path.
+pub fn find(tool: &str) -> Option<PathBuf> {
+    if tool.contains('/') {
+        let path = PathBuf::from(tool);
+        return is_executable(&path).then_some(path);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| is_executable(candidate))
+}
+
+/// Whether this host has `tool` ([`find`]).
+pub fn have(tool: &str) -> bool {
+    find(tool).is_some()
+}
+
+/// Whether `path` is a regular file with an execute bit set.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// The first non-empty line `tool <flag>` prints, from stdout or stderr, or `None`
 /// when the tool could not be spawned or printed nothing.
 ///
 /// `flag` is per-tool because the conventional spelling is not universal: GNU tools
-/// take `--version`, `e2fsck` takes `-V`. The exit status is ignored, as it is for
-/// presence.
+/// take `--version`, `e2fsck` takes `-V`. The exit status is ignored, because a tool can
+/// print its version and exit non-zero.
 pub fn version(tool: &str, flag: &str) -> Option<String> {
     let out = Command::new(tool).arg(flag).output().ok()?;
     // stdout first: a tool that writes to both (a banner plus a warning) should be
@@ -113,24 +128,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presence_is_whether_the_probe_spawns_not_its_exit_status() {
-        assert!(have("sh"));
+    fn a_tool_is_present_when_path_has_an_executable_file_of_its_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = find("sh").expect("every unix host has a shell");
+        assert!(sh.is_absolute(), "{}", sh.display());
         assert!(!have("boot2deb-definitely-not-a-real-binary"));
-        // The case the rule exists for: `e2fsck --version` is an invalid option and
-        // exits 16. An exit-status probe would call a present e2fsck absent and quietly
-        // drop the image cross-check.
-        if have("e2fsck") {
-            let status = std::process::Command::new("e2fsck")
-                .arg("--version")
-                .output()
-                .unwrap()
-                .status;
-            assert!(
-                !status.success(),
-                "e2fsck --version is expected to fail; if it now succeeds this test has \
-                 stopped covering the exit-status trap"
-            );
-        }
+        // A path names one file, and a file nothing may execute is not a tool.
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tmp.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\nexit 16\n").unwrap();
+        let set = |mode| {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(0o644);
+        assert!(!have(tool.to_str().unwrap()));
+        set(0o755);
+        assert_eq!(find(tool.to_str().unwrap()), Some(tool.clone()));
     }
 
     #[test]

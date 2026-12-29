@@ -23,8 +23,8 @@
 //! the `--json` document.
 
 use crate::builder::SOURCE_PATHS;
-use crate::config::{build_inputs, lock_files};
-use crate::render::print_columns;
+use crate::config::build_inputs;
+use crate::render::{print_columns, print_json, warn};
 use boot2deb_core::affected::{is_toml_input, toml_equivalent, touched, under_any};
 use boot2deb_core::hex::short;
 use boot2deb_core::model::{Support, SupportStatus};
@@ -45,22 +45,16 @@ struct PointInputs {
 }
 
 /// Run `affected <rev>` or `affected --claims`.
-pub(crate) fn run(
-    root: &ConfigRoot,
-    since: Option<&str>,
-    claims: bool,
-    json_out: bool,
-) -> Result<()> {
+pub(crate) fn run(root: &ConfigRoot, since: Option<&str>, json_out: bool) -> Result<()> {
     let repo = boot2deb_engine::git::toplevel(root.path()).ok_or_else(|| {
         format!(
             "{} is not in a git work tree, so there is no history to compare against",
             root.path().display()
         )
     })?;
-    match (since, claims) {
-        (Some(rev), false) => run_since(root, &repo, rev, json_out),
-        (None, true) => run_claims(root, &repo, json_out),
-        _ => Err("give a revision to compare against, or --claims".into()),
+    match since {
+        Some(rev) => run_since(root, &repo, rev, json_out),
+        None => run_claims(root, &repo, json_out),
     }
 }
 
@@ -72,14 +66,12 @@ fn run_since(root: &ConfigRoot, repo: &Path, rev: &str, json_out: bool) -> Resul
         .map(String::as_str)
         .filter(|p| under_any(p, &SOURCE_PATHS))
         .collect();
-    let mut references: Vec<String> = lock_files(root)?.into_iter().map(|(r, _)| r).collect();
-    references.dedup();
 
     let mut reached: Vec<(String, Vec<String>)> = Vec::new();
     let mut unaffected: Vec<String> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut outside = 0usize;
-    for reference in references {
+    for reference in root.list_locks()? {
         match point_inputs(root, repo, &reference) {
             Ok(p) => {
                 outside += p.outside;
@@ -100,22 +92,19 @@ fn run_since(root: &ConfigRoot, repo: &Path, rev: &str, json_out: bool) -> Resul
     }
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "since": rev,
-                "changed": changed,
-                "builder": builder,
-                "affected": reached.iter().map(|(p, hit)| json!({
-                    "point": p, "inputs": hit,
-                })).collect::<Vec<_>>(),
-                "unaffected": unaffected,
-                "skipped": skipped.iter().map(|(p, why)| json!({
-                    "point": p, "error": why,
-                })).collect::<Vec<_>>(),
-                "outside_repository": outside,
-            }))?
-        );
+        print_json(&json!({
+            "since": rev,
+            "changed": changed,
+            "builder": builder,
+            "affected": reached.iter().map(|(p, hit)| json!({
+                "point": p, "inputs": hit,
+            })).collect::<Vec<_>>(),
+            "unaffected": unaffected,
+            "skipped": skipped.iter().map(|(p, why)| json!({
+                "point": p, "error": why,
+            })).collect::<Vec<_>>(),
+            "outside_repository": outside,
+        }))?;
         return Ok(());
     }
     println!(
@@ -134,7 +123,7 @@ fn run_since(root: &ConfigRoot, repo: &Path, rev: &str, json_out: bool) -> Resul
     }
     print_builder_line(&builder);
     for (point, why) in &skipped {
-        eprintln!("  skipped {point}: {why}");
+        warn(format!("skipped {point}: {why}"));
     }
     if outside > 0 {
         println!(
@@ -220,38 +209,35 @@ fn run_claims(root: &ConfigRoot, repo: &Path, json_out: bool) -> Result<()> {
     }
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "claims": rows.iter().map(|r| {
-                    let mut row = json!({
-                        "recipe": r.recipe,
-                        "date": r.date,
-                        "commit": r.commit,
-                        "builder_changes": r.builder,
-                    });
-                    let object = row.as_object_mut().expect("a claim row is a map");
-                    match &r.verdict {
-                        Ok(hit) => {
-                            object.insert("status".into(), json!(if hit.is_empty() { "holds" } else { "moved" }));
-                            object.insert("inputs".into(), json!(hit));
-                        }
-                        Err(why) => {
-                            object.insert("status".into(), json!("unknown"));
-                            object.insert("error".into(), json!(why));
-                        }
+        print_json(&json!({
+            "claims": rows.iter().map(|r| {
+                let mut row = json!({
+                    "recipe": r.recipe,
+                    "date": r.date,
+                    "commit": r.commit,
+                    "builder_changes": r.builder,
+                });
+                let object = row.as_object_mut().expect("a claim row is a map");
+                match &r.verdict {
+                    Ok(hit) => {
+                        object.insert("status".into(), json!(if hit.is_empty() { "holds" } else { "moved" }));
+                        object.insert("inputs".into(), json!(hit));
                     }
-                    row
-                }).collect::<Vec<_>>(),
-                "skipped": skipped.iter().map(|(p, why)| json!({
-                    "point": p, "error": why,
-                })).collect::<Vec<_>>(),
-            }))?
-        );
+                    Err(why) => {
+                        object.insert("status".into(), json!("unknown"));
+                        object.insert("error".into(), json!(why));
+                    }
+                }
+                row
+            }).collect::<Vec<_>>(),
+            "skipped": skipped.iter().map(|(p, why)| json!({
+                "point": p, "error": why,
+            })).collect::<Vec<_>>(),
+        }))?;
         return Ok(());
     }
     for (recipe, why) in &skipped {
-        eprintln!("  skipped {recipe}: {why}");
+        warn(format!("skipped {recipe}: {why}"));
     }
     if rows.is_empty() {
         println!("no recipe contains a validated claim, so there is nothing to check.");

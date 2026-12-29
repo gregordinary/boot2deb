@@ -8,33 +8,72 @@
 //! the data. A listing whose widest name decides its own column stays readable as
 //! they grow. A hardcoded width silently breaks the day one does.
 
-use crate::render::{constraint, finish_listing, print_columns};
-use boot2deb_core::{BuildPoint, ConfigRoot};
+use crate::render::{constraint, print_columns, print_json, warn};
+use boot2deb_core::model::KernelDef;
+use boot2deb_core::{BuildPoint, ConfigError, ConfigRoot};
+use serde_json::{json, Value};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
+/// Print the entries `names`, each read with `read`: one row of `row`'s cells for each, or
+/// under `json` one array of what `document` makes of them. `kind` is what an entry is, for
+/// the line that says some cannot be read.
+///
+/// An entry that cannot be read is an `{name, error}` object of the array, and an
+/// `(unreadable)` row of the table with its error on stderr.
+fn listing<T>(
+    json: bool,
+    kind: &str,
+    names: Vec<String>,
+    read: impl Fn(&str) -> std::result::Result<T, ConfigError>,
+    document: impl Fn(&str, &T) -> Value,
+    row: impl Fn(String, &T) -> Vec<String>,
+) -> Result {
+    let entries = names.into_iter().map(|name| {
+        let entry = read(&name);
+        (name, entry)
+    });
+    if json {
+        let documents: Vec<Value> = entries
+            .map(|(name, entry)| match entry {
+                Ok(entry) => document(&name, &entry),
+                Err(e) => json!({"name": name, "error": e.to_string()}),
+            })
+            .collect();
+        return print_json(&documents);
+    }
+    let mut broken = Vec::new();
+    let table: Vec<Vec<String>> = entries
+        .map(|(name, entry)| match entry {
+            Ok(entry) => row(name, &entry),
+            Err(e) => {
+                broken.push(format!("  {name}: {e}"));
+                vec![name, "(unreadable)".into()]
+            }
+        })
+        .collect();
+    print_columns(&table);
+    if !broken.is_empty() {
+        let plural = if broken.len() == 1 { "y" } else { "ies" };
+        warn(format!(
+            "{} {kind} entr{plural} unreadable:\n{}",
+            broken.len(),
+            broken.join("\n")
+        ));
+    }
+    Ok(())
+}
+
 /// `list-devices`: every device layer, with its description.
 pub(crate) fn devices(root: &ConfigRoot, json: bool) -> Result {
-    let mut broken = Vec::new();
-    let mut rows = Vec::new();
-    let mut table = Vec::new();
-    for name in root.list("devices")? {
-        match root.device(&name) {
-            Ok(d) if json => {
-                rows.push(serde_json::json!({"name": name, "description": d.description}));
-            }
-            Ok(d) => table.push(vec![name, d.description.clone()]),
-            Err(e) if json => {
-                rows.push(serde_json::json!({"name": name, "error": e.to_string()}));
-            }
-            Err(e) => {
-                table.push(vec![name.clone(), "(unreadable)".into()]);
-                broken.push((name, e.to_string()));
-            }
-        }
-    }
-    print_columns(&table);
-    finish_listing(json, rows, "device", &broken)
+    listing(
+        json,
+        "device",
+        root.list("devices")?,
+        |name| root.device(name),
+        |name, d| json!({"name": name, "description": d.description}),
+        |name, d| vec![name, d.description.clone()],
+    )
 }
 
 /// `list-recipes`: every recipe, its device, its support claim, and whether it has a
@@ -45,48 +84,37 @@ pub(crate) fn devices(root: &ConfigRoot, json: bool) -> Result {
 /// wants to know about it; `support-matrix` is the same claim beside the pins it was
 /// made against. A locally authored recipe declaring none renders `-`.
 pub(crate) fn recipes(root: &ConfigRoot, json: bool) -> Result {
-    let mut broken = Vec::new();
-    let mut rows = Vec::new();
-    let mut table = Vec::new();
-    for name in root.list_recipes()? {
-        let (lock_state, lock_note) =
-            match BuildPoint::parse(&name).and_then(|point| root.lock(&point)) {
-                Ok(_) => ("ok", ""),
-                Err(boot2deb_core::ConfigError::NotFound { .. }) => (
-                    "missing",
-                    "[no lock — run `boot2deb update` to make it buildable]",
-                ),
-                Err(_) => ("unreadable", "[lock unreadable]"),
-            };
-        match root.recipe(&name) {
-            Ok(r) if json => {
-                rows.push(serde_json::json!({
-                    "name": name, "device": r.device, "lock": lock_state,
-                    "support": r.support.as_ref().map(|s| serde_json::json!({
-                        "status": s.status.as_str(), "date": s.date,
-                    })),
-                }));
-            }
-            Ok(r) => {
-                let support = r.support.as_ref().map_or("-", |s| s.status.as_str());
-                table.push(vec![
-                    name,
-                    format!("device={}", r.device),
-                    format!("support={support}"),
-                    lock_note.to_string(),
-                ]);
-            }
-            Err(e) if json => {
-                rows.push(serde_json::json!({"name": name, "error": e.to_string()}));
-            }
-            Err(e) => {
-                table.push(vec![name.clone(), "(unreadable)".into()]);
-                broken.push((name, e.to_string()));
-            }
-        }
-    }
-    print_columns(&table);
-    finish_listing(json, rows, "recipe", &broken)
+    let lock_state = |name: &str| match BuildPoint::parse(name).and_then(|p| root.lock(&p)) {
+        Ok(_) => ("ok", ""),
+        Err(ConfigError::NotFound { .. }) => (
+            "missing",
+            "[no lock — run `boot2deb update` to make it buildable]",
+        ),
+        Err(_) => ("unreadable", "[lock unreadable]"),
+    };
+    listing(
+        json,
+        "recipe",
+        root.list_recipes()?,
+        |name| Ok((root.recipe(name)?, lock_state(name))),
+        |name, (r, (lock, _))| {
+            json!({
+                "name": name, "device": r.device, "lock": lock,
+                "support": r.support.as_ref().map(|s| json!({
+                    "status": s.status.as_str(), "date": s.date,
+                })),
+            })
+        },
+        |name, (r, (_, note))| {
+            let support = r.support.as_ref().map_or("-", |s| s.status.as_str());
+            vec![
+                name,
+                format!("device={}", r.device),
+                format!("support={support}"),
+                note.to_string(),
+            ]
+        },
+    )
 }
 
 /// `list-kernels`: the `--kernel` override's valid values, each with the
@@ -94,60 +122,42 @@ pub(crate) fn recipes(root: &ConfigRoot, json: bool) -> Result {
 /// package a distro kernel installs) and the SoCs it accepts, so a reader can pick
 /// one and know it fits their device.
 pub(crate) fn kernels(root: &ConfigRoot, json: bool) -> Result {
-    let mut broken = Vec::new();
-    let mut rows = Vec::new();
-    let mut table = Vec::new();
-    for name in root.list("kernels")? {
-        match root.kernel(&name) {
-            Ok(k) if json => {
-                let socs: Vec<&str> = k.supported_socs().iter().map(|s| s.as_str()).collect();
-                let (flavor, track, patches) = kernel_fields(&k);
-                rows.push(serde_json::json!({
-                    "name": name,
-                    "flavor": flavor,
-                    "track": track,
-                    "socs": socs,
-                    "patches": patches,
-                }));
-            }
-            Ok(k) => {
-                let (flavor, track, patches) = kernel_fields(&k);
-                let socs = k
-                    .supported_socs()
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                // The version setting is labelled for what it *is*: a compiled kernel
-                // tracks an upstream version, a distro kernel gives a package and lets
-                // the suite decide the version.
-                let version = match &k {
-                    boot2deb_core::model::KernelDef::Compiled(_) => {
-                        format!("track={}", track.as_deref().unwrap_or("-"))
-                    }
-                    boot2deb_core::model::KernelDef::Distro(_) => {
-                        format!("package={}", track.as_deref().unwrap_or("-"))
-                    }
-                };
-                table.push(vec![
-                    name,
-                    flavor,
-                    version,
-                    format!("socs={socs}"),
-                    format!("patches={patches}"),
-                ]);
-            }
-            Err(e) if json => {
-                rows.push(serde_json::json!({"name": name, "error": e.to_string()}));
-            }
-            Err(e) => {
-                table.push(vec![name.clone(), "(unreadable)".into()]);
-                broken.push((name, e.to_string()));
-            }
-        }
-    }
-    print_columns(&table);
-    finish_listing(json, rows, "kernel", &broken)
+    let socs = |k: &KernelDef| -> Vec<&'static str> {
+        k.supported_socs().iter().map(|s| s.as_str()).collect()
+    };
+    listing(
+        json,
+        "kernel",
+        root.list("kernels")?,
+        |name| root.kernel(name),
+        |name, k| {
+            let (flavor, track, patches) = kernel_fields(k);
+            json!({
+                "name": name,
+                "flavor": flavor,
+                "track": track,
+                "socs": socs(k),
+                "patches": patches,
+            })
+        },
+        |name, k| {
+            let (flavor, track, patches) = kernel_fields(k);
+            // The version setting is labelled for what it *is*: a compiled kernel
+            // tracks an upstream version, a distro kernel gives a package and lets
+            // the suite decide the version.
+            let label = match k {
+                KernelDef::Compiled(_) => "track",
+                KernelDef::Distro(_) => "package",
+            };
+            vec![
+                name,
+                flavor,
+                format!("{label}={}", track.as_deref().unwrap_or("-")),
+                format!("socs={}", socs(k).join(",")),
+                format!("patches={patches}"),
+            ]
+        },
+    )
 }
 
 /// The three display fields of a kernel definition, per flavor: how it is obtained,
@@ -157,8 +167,7 @@ pub(crate) fn kernels(root: &ConfigRoot, json: bool) -> Result {
 /// version and applies a patch series; a distro kernel has neither — its version
 /// comes from the suite and it is patched by Debian — so what a reader wants to see
 /// there is the package that installs it.
-fn kernel_fields(k: &boot2deb_core::model::KernelDef) -> (String, Option<String>, String) {
-    use boot2deb_core::model::KernelDef;
+fn kernel_fields(k: &KernelDef) -> (String, Option<String>, String) {
     match k {
         KernelDef::Compiled(k) => (
             k.flavor.as_str().to_string(),
@@ -186,100 +195,80 @@ fn kernel_fields(k: &boot2deb_core::model::KernelDef) -> (String, Option<String>
 /// sends a user down — the error lists the providers, and this is where they see what
 /// else each one includes.
 pub(crate) fn features(root: &ConfigRoot, json: bool) -> Result {
-    let mut broken = Vec::new();
-    let mut rows = Vec::new();
-    let mut table = Vec::new();
-    for name in root.list("features")? {
-        match root.feature(&name) {
-            Ok(f) if json => {
-                let socs: Vec<String> = f.requires_soc.iter().map(|s| s.to_string()).collect();
-                let arches: Vec<String> = f.requires_arch.iter().map(|a| a.to_string()).collect();
-                rows.push(serde_json::json!({
-                    "name": name,
-                    "requires_soc": socs,
-                    "requires_arch": arches,
-                    "conflicts": f.conflicts,
-                    "provides": f.provides,
-                    "requires_capability": f.requires_capability,
-                    "description": f.description,
-                }));
-            }
-            Ok(f) => {
-                // The cell is empty rather than absent for a feature with no relations,
-                // so every row's description still lines up in one column.
-                let relations = [
-                    ("conflicts", &f.conflicts),
-                    ("provides", &f.provides),
-                    ("needs", &f.requires_capability),
-                ]
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(label, v)| format!("{label}={}", v.join(",")))
-                .collect::<Vec<_>>()
-                .join(" ");
-                table.push(vec![
-                    name,
-                    format!("soc={}", constraint(&f.requires_soc)),
-                    format!("arch={}", constraint(&f.requires_arch)),
-                    relations,
-                    f.description.clone(),
-                ]);
-            }
-            Err(e) if json => {
-                rows.push(serde_json::json!({"name": name, "error": e.to_string()}));
-            }
-            Err(e) => {
-                table.push(vec![name.clone(), "(unreadable)".into()]);
-                broken.push((name, e.to_string()));
-            }
-        }
-    }
-    print_columns(&table);
-    finish_listing(json, rows, "feature", &broken)
+    listing(
+        json,
+        "feature",
+        root.list("features")?,
+        |name| root.feature(name),
+        |name, f| {
+            let socs: Vec<String> = f.requires_soc.iter().map(|s| s.to_string()).collect();
+            let arches: Vec<String> = f.requires_arch.iter().map(|a| a.to_string()).collect();
+            json!({
+                "name": name,
+                "requires_soc": socs,
+                "requires_arch": arches,
+                "conflicts": f.conflicts,
+                "provides": f.provides,
+                "requires_capability": f.requires_capability,
+                "description": f.description,
+            })
+        },
+        |name, f| {
+            // The cell is empty rather than absent for a feature with no relations,
+            // so every row's description still lines up in one column.
+            let relations = [
+                ("conflicts", &f.conflicts),
+                ("provides", &f.provides),
+                ("needs", &f.requires_capability),
+            ]
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(label, v)| format!("{label}={}", v.join(",")))
+            .collect::<Vec<_>>()
+            .join(" ");
+            vec![
+                name,
+                format!("soc={}", constraint(&f.requires_soc)),
+                format!("arch={}", constraint(&f.requires_arch)),
+                relations,
+                f.description.clone(),
+            ]
+        },
+    )
 }
 
 /// `list-kmods`: the out-of-tree kernel-module sets a device's `device_kmods` may name,
 /// with the driver ref they track and the modules they ship — the two things that decide
 /// whether an existing kmod already covers a new board's chip.
 pub(crate) fn kmods(root: &ConfigRoot, json: bool) -> Result {
-    let mut broken = Vec::new();
-    let mut rows = Vec::new();
-    let mut table = Vec::new();
-    for name in root.list("kmods")? {
-        match root.kmod(&name) {
-            Ok(k) if json => {
-                rows.push(serde_json::json!({
-                    "name": name,
-                    "git": k.git,
-                    "ref": k.git_ref,
-                    "modules": k.modules,
-                    "description": k.description,
-                }));
-            }
-            Ok(k) => {
-                let modules = if k.modules.is_empty() {
-                    "all".to_string()
-                } else {
-                    k.modules.join(",")
-                };
-                table.push(vec![
-                    name,
-                    format!("ref={}", k.git_ref),
-                    format!("modules={modules}"),
-                    k.description.clone(),
-                ]);
-            }
-            Err(e) if json => {
-                rows.push(serde_json::json!({"name": name, "error": e.to_string()}));
-            }
-            Err(e) => {
-                table.push(vec![name.clone(), "(unreadable)".into()]);
-                broken.push((name, e.to_string()));
-            }
-        }
-    }
-    print_columns(&table);
-    finish_listing(json, rows, "kmod", &broken)
+    listing(
+        json,
+        "kmod",
+        root.list("kmods")?,
+        |name| root.kmod(name),
+        |name, k| {
+            json!({
+                "name": name,
+                "git": k.git,
+                "ref": k.git_ref,
+                "modules": k.modules,
+                "description": k.description,
+            })
+        },
+        |name, k| {
+            let modules = if k.modules.is_empty() {
+                "all".to_string()
+            } else {
+                k.modules.join(",")
+            };
+            vec![
+                name,
+                format!("ref={}", k.git_ref),
+                format!("modules={modules}"),
+                k.description.clone(),
+            ]
+        },
+    )
 }
 
 #[cfg(test)]

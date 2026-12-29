@@ -4,17 +4,11 @@
 //! whose lock pins small local repositories in place of its upstreams. Nothing here
 //! reaches the network.
 
+use crate::support::{boot2deb, config_root, edit_lock};
+use boot2deb_core::testsupport::repo_dir;
 use boot2deb_engine::testrepo::{git, TestRepo};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-/// The shipped config tree.
-fn shipped() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
+use std::path::Path;
+use std::process::Output;
 
 /// A repository at `dir` with one commit of `file`; returns the commit.
 fn repository(dir: &Path, file: &str, text: &str) -> String {
@@ -23,26 +17,7 @@ fn repository(dir: &Path, file: &str, text: &str) -> String {
     repo.commit("base")
 }
 
-/// `lock` with the value of each `key` in table `[table]` replaced.
-fn with_values(lock: &str, table: &str, values: &[(&str, &str)]) -> String {
-    let mut current = "";
-    lock.lines()
-        .map(|line| {
-            if line.starts_with('[') {
-                current = line;
-            }
-            let key = line.split(" = ").next().unwrap_or_default();
-            match values.iter().find(|(k, _)| *k == key) {
-                Some((_, value)) if current == format!("[{table}]") => {
-                    format!("{key} = {value}\n")
-                }
-                _ => format!("{line}\n"),
-            }
-        })
-        .collect()
-}
-
-/// A config root with one recipe, whose `source` table and patch series pin local
+/// A config root in which the lock of one recipe has a `source` table and patch series that pin local
 /// repositories. The patches checkout has moved past its pin, which every gate that reads
 /// it warns about.
 struct Fixture {
@@ -53,16 +28,7 @@ struct Fixture {
 impl Fixture {
     fn new(recipe: &'static str, source: &str, patches: &str, scope: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        for entry in std::fs::read_dir(shipped()).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name().into_string().unwrap();
-            let own = ["recipes", "cache", "build", "target"];
-            if !name.starts_with('.') && !own.contains(&name.as_str()) {
-                std::os::unix::fs::symlink(entry.path(), root.join(&name)).unwrap();
-            }
-        }
+        let root = config_root(tmp.path());
 
         let tree = tmp.path().join("tree");
         let base = repository(&tree, "Makefile", "all:\n");
@@ -80,21 +46,13 @@ impl Fixture {
         git(&checkout, &["commit", "-q", "-m", "patch"]);
 
         let quoted = |s: &str| format!("\"{s}\"");
-        for extension in ["toml", "lock"] {
-            let name = format!("recipes/{recipe}.{extension}");
-            let mut text = std::fs::read_to_string(shipped().join(&name)).unwrap();
-            if extension == "lock" {
-                text = with_values(&text, source, &[("commit", &quoted(&base))]);
-                text = with_values(
-                    &text,
-                    patches,
-                    &[("commit", &quoted(&pinned)), ("series", "[\"fixture\"]")],
-                );
-            }
-            let path = root.join(&name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
+        edit_lock(&root, recipe, source, &[("commit", &quoted(&base))]);
+        edit_lock(
+            &root,
+            recipe,
+            patches,
+            &[("commit", &quoted(&pinned)), ("series", "[\"fixture\"]")],
+        );
         Fixture { tmp, recipe }
     }
 
@@ -103,7 +61,7 @@ impl Fixture {
     }
 
     fn run(&self, command: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_boot2deb"))
+        boot2deb()
             .args(["--root", &self.path("root"), "--json", command, self.recipe])
             .args(["--patches-path", &self.path("patches")])
             .args(args)
@@ -145,6 +103,29 @@ fn verify_config_json_keeps_its_progress_and_warnings_off_stdout() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
+/// The search path is made absolute before any command sees it, so a path a command joins
+/// onto it is one that a sandbox can bind and an operator can open from anywhere.
+#[test]
+fn a_relative_root_and_overlay_are_shown_absolute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let here = tmp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(repo_dir(), here.join("root")).unwrap();
+    std::fs::create_dir_all(here.join("over/devices")).unwrap();
+    std::fs::write(here.join("over/devices/broken.toml"), "not toml").unwrap();
+    let run = |args: &[&str]| {
+        let out = boot2deb().current_dir(&here).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let missing = run(&["--root", "./root", "resolve", "no-such-board/forky"]);
+    let shown = here.join("root/recipes/no-such-board/forky.toml");
+    assert!(missing.contains(shown.to_str().unwrap()), "{missing}");
+    let args = ["--root", "root", "--overlay", "over", "resolve", "broken"];
+    let broken = run(&args);
+    let shown = here.join("over/devices/broken.toml");
+    assert!(broken.contains(shown.to_str().unwrap()), "{broken}");
+}
+
 /// `boot2deb ... | head -0`, on both streams: the reader is gone before the first line.
 #[test]
 fn a_closed_pipe_is_not_an_error() {
@@ -160,9 +141,9 @@ fn a_closed_pipe_is_not_an_error() {
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let status = Command::new(env!("CARGO_BIN_EXE_boot2deb"))
+        let status = boot2deb()
             .arg("--root")
-            .arg(shipped())
+            .arg(repo_dir())
             .args(args)
             .stdout(writer.try_clone().unwrap())
             .stderr(writer)

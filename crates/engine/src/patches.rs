@@ -129,11 +129,8 @@ pub enum OnFailure {
     KeepGoing,
 }
 
-/// What a multi-tree verify produces: the per-tree `(label, applied count)` in the
-/// order the trees were given, plus every failure collected across all of them.
-pub type ProfileReport = (Vec<(String, usize)>, Vec<PatchFailure>);
-
-/// One patch that did not apply, from a [`OnFailure::KeepGoing`] pass.
+/// One patch that did not apply: an item of a [`OnFailure::KeepGoing`] pass, or the patch
+/// an [`OnFailure::Stop`] pass ended at ([`EngineError::patch_failure`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchFailure {
     /// The tree the series was applied to (`"kernel"`, `"uboot"`, …).
@@ -188,6 +185,7 @@ fn apply_series(
                     tree: tree.to_string(),
                     target: target.to_string(),
                     patch: patch.label.clone(),
+                    applied,
                     detail: indent(&detail),
                 })
             }
@@ -207,6 +205,31 @@ fn indent(s: &str) -> String {
         .map(|l| format!("  {l}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+impl EngineError {
+    /// For [`PatchDoesNotApply`](Self::PatchDoesNotApply), how many patches applied before
+    /// the failing one, and that failure as a [`OnFailure::KeepGoing`] pass lists it.
+    /// `None` for any other error.
+    pub fn patch_failure(&self) -> Option<(usize, PatchFailure)> {
+        match self {
+            EngineError::PatchDoesNotApply {
+                tree,
+                patch,
+                applied,
+                detail,
+                ..
+            } => Some((
+                *applied,
+                PatchFailure {
+                    tree: tree.clone(),
+                    patch: patch.clone(),
+                    detail: detail.clone(),
+                },
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,13 +428,9 @@ mod tests {
             OnFailure::Stop,
         )
         .unwrap_err();
-        match err {
-            EngineError::PatchDoesNotApply { patch, tree, .. } => {
-                assert_eq!(patch, label);
-                assert_eq!(tree, "kernel");
-            }
-            other => panic!("expected PatchDoesNotApply, got {other:?}"),
-        }
+        let (applied, failure) = err.patch_failure().expect("a patch that does not apply");
+        assert_eq!((applied, failure.tree.as_str()), (0, "kernel"));
+        assert_eq!(failure.patch, label);
         // Even on failure the worktree is restored.
         assert_eq!(git(&src, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&src, &["status", "--porcelain"]), "");

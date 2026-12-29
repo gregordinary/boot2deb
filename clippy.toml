@@ -1,0 +1,2 @@
+# Lines of code in one function, comments and blank lines aside.
+too-many-lines-threshold = 200

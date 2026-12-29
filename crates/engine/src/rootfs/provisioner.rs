@@ -219,7 +219,9 @@ pub fn build_rootfs(
     // replayed, so every build's artifact set has the same shape and a replay's own
     // output is itself replayable. It is written outside the cache branch because a
     // cache hit skips the bootstrap, not the plan — the resolve above already happened.
-    let plan_out = opts.out_dir.join(format!("{}.plan", opts.stem));
+    let plan_out = opts
+        .out_dir
+        .join(boot2deb_core::published::plan_name(opts.stem));
     crate::publish::write(&plan_out, plan_document.as_bytes())?;
     step.log(format!(
         "wrote the plan document ({} packages, {} archive(s)) to {}",

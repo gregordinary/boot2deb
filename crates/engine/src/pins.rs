@@ -376,58 +376,12 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
     // Pin each application a selected feature compiles from source, in resolution
     // order. There is no `--app-ref` flag: unlike a userspace tree or an out-of-tree
     // module, an app is upstream software pinned at a release tag, and moving it is
-    // an edit to the feature rather than a per-build choice. Its trees are pinned
-    // first, and the NuGet set a `dotnet-deb` build restores is resolved from them.
+    // an edit to the feature rather than a per-build choice.
     let apps = image
         .map(|i| i.apps.as_slice())
         .unwrap_or(&[])
         .iter()
-        .map(|a| -> Result<AppPin, EngineError> {
-            let pin = git_pin(opts.remotes, &a.git, &a.git_ref)?;
-            let patches = (!a.patch_series.is_empty()).then(|| PatchesPin {
-                series: a.patch_series.clone(),
-                source: a
-                    .patches_url
-                    .clone()
-                    .expect("resolution rejects an app series without a patches_url"),
-                reference: a
-                    .patches_ref
-                    .clone()
-                    .expect("resolution pairs an app's patches_ref with its series"),
-                commit: patches_commit
-                    .clone()
-                    .expect("an app series means the checkout was read"),
-            });
-            let dotnet = match &a.build {
-                AppBuild::DotnetDeb(d) => {
-                    let packaging = git_pin(opts.remotes, &d.packaging.git, &d.packaging.git_ref)?;
-                    let nuget = opts.nuget.resolve(
-                        a,
-                        &AppTreePins {
-                            app: &pin,
-                            packaging: &packaging,
-                            patches: patches.as_ref(),
-                            sdk: &d.sdk,
-                        },
-                    )?;
-                    Some(DotnetPins {
-                        packaging,
-                        sdk: d.sdk.clone(),
-                        nuget,
-                    })
-                }
-            };
-            Ok(AppPin {
-                name: a.name.clone(),
-                source: pin.source,
-                reference: pin.reference,
-                commit: pin.commit,
-                revision: 1,
-                inputs_sha256: String::new(),
-                patches,
-                dotnet,
-            })
-        })
+        .map(|a| pin_app(a, opts, patches_commit.as_deref()))
         .collect::<Result<Vec<_>, EngineError>>()?;
     let mut lock = assemble_lock(
         build,
@@ -447,6 +401,60 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
     // The digests cover pins of several axes, so they are taken from the whole lock.
     package_inputs::record(&mut lock, build, opts.kmod_local_patches)?;
     Ok(lock)
+}
+
+/// Pin one application's trees, then the NuGet set a `dotnet-deb` build restores, which is
+/// resolved from them. `patches_commit` is the `patches` checkout's, read when any axis has
+/// a series.
+fn pin_app(
+    a: &App,
+    opts: &UpdateOptions,
+    patches_commit: Option<&str>,
+) -> Result<AppPin, EngineError> {
+    let pin = git_pin(opts.remotes, &a.git, &a.git_ref)?;
+    let patches = (!a.patch_series.is_empty()).then(|| PatchesPin {
+        series: a.patch_series.clone(),
+        source: a
+            .patches_url
+            .clone()
+            .expect("resolution rejects an app series without a patches_url"),
+        reference: a
+            .patches_ref
+            .clone()
+            .expect("resolution pairs an app's patches_ref with its series"),
+        commit: patches_commit
+            .map(str::to_string)
+            .expect("an app series means the checkout was read"),
+    });
+    let dotnet = match &a.build {
+        AppBuild::DotnetDeb(d) => {
+            let packaging = git_pin(opts.remotes, &d.packaging.git, &d.packaging.git_ref)?;
+            let nuget = opts.nuget.resolve(
+                a,
+                &AppTreePins {
+                    app: &pin,
+                    packaging: &packaging,
+                    patches: patches.as_ref(),
+                    sdk: &d.sdk,
+                },
+            )?;
+            Some(DotnetPins {
+                packaging,
+                sdk: d.sdk.clone(),
+                nuget,
+            })
+        }
+    };
+    Ok(AppPin {
+        name: a.name.clone(),
+        source: pin.source,
+        reference: pin.reference,
+        commit: pin.commit,
+        revision: 1,
+        inputs_sha256: String::new(),
+        patches,
+        dotnet,
+    })
 }
 
 /// Resolve one git source's ref to an exact commit and record all three into a

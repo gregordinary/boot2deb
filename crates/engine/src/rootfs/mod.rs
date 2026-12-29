@@ -2078,7 +2078,8 @@ mod tests {
         let mut checked: Vec<std::path::PathBuf> = Vec::new();
         // Every layer kind that can contain an overlay tree, which is every kind the
         // rootfs stage merges: base, then distro, soc, boot method, loader, device,
-        // feature. This list must stay in step with the CLI's `overlay_dirs` — a kind
+        // feature. This list must stay in step with
+        // `boot2deb_core::assets::overlay_dirs` — a kind
         // missing here is not a failing test but a *vacuous* one, silently exempting
         // whatever is in it.
         let layer_dirs = std::iter::once(root.join("base")).chain(
@@ -2102,7 +2103,7 @@ mod tests {
         );
 
         for layer in layer_dirs {
-            for overlay in ["overlay", "overlay-pre", "overlay-nonfree"] {
+            for overlay in boot2deb_core::assets::OVERLAY_TREES {
                 let hooks = layer.join(overlay).join("etc/boot2deb/first-boot.d");
                 let Ok(entries) = std::fs::read_dir(&hooks) else {
                     continue; // this layer ships no hooks, which is the common case

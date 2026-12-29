@@ -14,19 +14,22 @@
 
 use crate::args::ShellArgs;
 use crate::artifacts::published_packages;
-use crate::config::{device_dts_paths, fragment_paths};
-use crate::fsutil::absolutize;
-use crate::render::{print_event_at, Verbosity};
-use crate::sandboxes::{host_deb_arch, keyring, roots, RootInputs};
-use crate::workdir::open_session;
+use crate::config::{PinnedBuild, Staleness};
+use crate::render::{print_event_at, warn, Verbosity};
+use crate::sandboxes;
+use crate::sourceflags::stage_absent;
+use crate::workdir::{open_session, WorkDir};
+use boot2deb_core::assets::BuildAssets;
 use boot2deb_core::inventory::Stage;
-use boot2deb_core::lock::SnapshotMode;
 use boot2deb_core::model::{ExtraDebTarget, Overrides, ResolvedBuild};
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{BuildPoint, ConfigRoot};
+use boot2deb_engine::build::{node, NodeKind};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::sandbox::MovedBase;
 use boot2deb_engine::shell::{ShellOptions, ShellRoots, ShellStage};
 use std::path::PathBuf;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// A session that ended non-zero, passed out of `main` as the process's own status.
 ///
@@ -49,71 +52,51 @@ impl std::error::Error for SessionExit {}
 /// Run `shell <recipe> --stage <stage> [-- command...]`.
 pub(crate) fn run(
     root: &ConfigRoot,
-    recipe: &str,
+    point: BuildPoint,
     args: ShellArgs,
     verbosity: Verbosity,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let point = crate::config::build_point(recipe, args.features.clone())?;
-    let reference = point.reference();
-    let recipe = reference.as_str();
+) -> Result<()> {
     // A session stamps nothing, so a builder that predates the checkout is worth saying
     // and not worth refusing over — unlike a build, which would write that commit into
     // an image's provenance.
     if let Some(line) = crate::builder::freshness(root).note() {
-        eprintln!("warning: {line}");
+        warn(line);
     }
 
-    let lock = root.lock(&point)?;
-    let resolved = resolve_recipe(root, recipe, &Overrides::default())?;
+    // The session is in the root and the trees of the lock's build, so a lock no build
+    // accepts has neither.
+    let pinned = PinnedBuild::load(root, point, &Overrides::default(), Staleness::Enforce)?;
+    let resolved = &pinned.build;
     let stage = ShellStage::from(args.stage);
-    ensure_build_has(&resolved, stage, recipe)?;
+    ensure_build_has(resolved, stage, &pinned.reference)?;
 
-    // The archive keys every provisioned root, so it is resolved the way `build`
-    // resolves it — the flag, else the lock's captured mode. A session opened under a
-    // different mode would enter a different tree.
-    let snapshot_mode = args
-        .snapshot
-        .or(lock.snapshot.as_ref().map(|s| s.mode))
-        .unwrap_or(SnapshotMode::Off);
-    let archive =
-        boot2deb_engine::Archive::resolve(&resolved.distro, lock.snapshot.as_ref(), snapshot_mode)?;
-
-    let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir);
+    let archive = sandboxes::archive_for(resolved, Some(&pinned.lock), args.snapshot.snapshot)?;
+    let work_dir = WorkDir::of(root, &pinned.reference, args.dirs.work.work_dir);
     // The session's working directory and its bind, so it exists and is stamped before
     // anything enters it — a session opened before this recipe's first build is a valid
     // thing to want, and it starts in an empty work dir rather than failing. The session
     // keeps `clean` out, and nothing else: it can run beside a build of the same recipe.
     let _session = open_session(&work_dir)?;
-    let out_dir = absolutize(args.out_dir.unwrap_or_else(|| work_dir.join("artifacts")));
+    let out_dir = work_dir.out_dir(args.dirs.out_dir);
 
-    let pf = boot2deb_engine::preflight(resolved.arch);
-    pf.ensure_can_build()?;
-    let host_deb_arch = host_deb_arch(&pf)?;
-    let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
-    let keyring = keyring(root, &resolved.distro, args.keyring, false)?;
-    let inputs = RootInputs {
-        root,
-        work_dir: &work_dir,
-        host_deb_arch,
-        archive: &archive,
-        host_archive: &host_archive,
-        host_keyring: crate::sandboxes::host_keyring(root, &resolved, &keyring)?,
-        keyring,
-    };
     // A session opened beside a build looks at what that build compiles in, also when the
     // archive has moved since it started.
-    let provisioned = roots(&resolved, &inputs, MovedBase::UseRunning);
+    let prepared = sandboxes::prepare(
+        root,
+        resolved,
+        &work_dir,
+        archive,
+        &args.keyring,
+        MovedBase::UseRunning,
+    )?;
 
     // What lives outside the work dir and a compile in this root still reads by absolute
     // path: the kernel's config fragments and the board's own device-tree sources, both
     // in the config root. Bound exactly as the kernel stage binds them — see
     // `ShellOptions::binds`.
-    let mut binds = fragment_paths(root, &resolved)?;
-    binds.extend(device_dts_paths(root, &resolved)?);
-    let binds: Vec<PathBuf> = binds
-        .into_iter()
-        .map(|path| std::path::absolute(&path).unwrap_or(path))
-        .collect();
+    let assets = BuildAssets::resolve(root, resolved)?;
+    let mut binds = assets.fragments;
+    binds.extend(assets.device_dts);
 
     // The one host value the declared sandbox environment has no reason to contain: a
     // build has no terminal to describe, and a session does. Passed here rather than in
@@ -129,23 +112,16 @@ pub(crate) fn run(
 
     // The same narrowing `build` applies, so a session enters the root that build
     // compiled in rather than one that resembles it.
-    let userspace = crate::config::enabled_userspace(
-        resolved
-            .image
-            .as_ref()
-            .map(|i| i.userspace.as_slice())
-            .unwrap_or(&[]),
-        &args.userspace,
-    )?;
+    let userspace = pinned.userspace(&args.userspace.userspace)?;
     // An ffmpeg session's layer resolves the userspace packages the ffmpeg stage
     // compiles against, so it takes the same set: the ones the userspace stage
     // published for this lock, each checked against its recorded digest.
     let userspace_debs: Vec<PathBuf> = if stage == ShellStage::Ffmpeg {
         published_packages(
             &out_dir,
-            &point.artifact_stem(),
-            recipe,
-            &crate::inventory::lock_digest(root, &point)?,
+            &pinned.stem,
+            &pinned.reference,
+            &pinned.lock_sha256,
             &[Stage::Userspace],
         )?
         .into_iter()
@@ -157,7 +133,7 @@ pub(crate) fn run(
     let sink = move |e: Event| print_event_at(verbosity, &e);
     // The prebuilt libraries the build adds to the same pool.
     let extra_debs: Vec<PathBuf> = if stage == ShellStage::Ffmpeg {
-        super::build::materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?
+        super::build::materialize_extra_debs(&pinned.lock, root, ExtraDebTarget::Ffmpeg, &sink)?
             .into_iter()
             .map(|deb| deb.path)
             .collect()
@@ -165,8 +141,8 @@ pub(crate) fn run(
         Vec::new()
     };
     let code = boot2deb_engine::shell::open(
-        &resolved,
-        &lock,
+        resolved,
+        &pinned.lock,
         &ShellOptions {
             stage,
             work_dir: &work_dir,
@@ -179,13 +155,13 @@ pub(crate) fn run(
             // The cross root emits the target's objects → the compile is passed a
             // prefix; it *is* the target's architecture → there is none to pass. The
             // same decision `build` makes, made the same way.
-            cross_compile: (host_deb_arch != resolved.arch.debian_arch())
+            cross_compile: (prepared.host_deb_arch != resolved.arch.debian_arch())
                 .then_some(resolved.cross_compile.as_str()),
         },
         &ShellRoots {
-            target: provisioned.target.as_deref(),
-            cross: &provisioned.cross,
-            packaging: &provisioned.packaging,
+            target: prepared.roots.target.as_deref(),
+            cross: &prepared.roots.cross,
+            packaging: &prepared.roots.packaging,
         },
         &sink,
     )?;
@@ -197,52 +173,28 @@ pub(crate) fn run(
     }
 }
 
-/// Refuse a stage this build does not have, naming why — the same gate `build` applies
-/// to `--stage`, and for the same reason: a session in a root whose stage never runs
-/// would provision a tree to look at nothing.
+/// Refuse a stage this build does not have, with the reason `build` gives for the same
+/// `--stage`. A session in a root whose stage never runs would provision a tree to look at
+/// nothing.
 ///
-/// The packaging root is not gated: every deliverable archives something.
-fn ensure_build_has(
-    build: &ResolvedBuild,
-    stage: ShellStage,
-    recipe: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let refuse = |why: &str| -> Box<dyn std::error::Error> {
-        format!(
-            "recipe '{recipe}' has no {} stage: {why}. Its roots are the ones its \
-             stages compile in, so there is none to enter.",
-            stage.as_str()
-        )
-        .into()
+/// The packaging root is not checked: every build makes a package.
+fn ensure_build_has(build: &ResolvedBuild, stage: ShellStage, recipe: &str) -> Result<()> {
+    let kind = match stage {
+        ShellStage::Kernel => NodeKind::Kernel,
+        ShellStage::Uboot => NodeKind::Uboot,
+        ShellStage::Tfa => NodeKind::Tfa,
+        ShellStage::Kmod => NodeKind::Kmod,
+        ShellStage::Userspace => NodeKind::Userspace,
+        ShellStage::Ffmpeg => NodeKind::Ffmpeg,
+        ShellStage::Packaging => return Ok(()),
     };
-    match stage {
-        ShellStage::Kernel if !build.compiles_kernel() => Err(refuse(
-            "it installs Debian's kernel from the mirror rather than compiling one",
-        )),
-        ShellStage::Uboot if build.rkbin_boot().is_none() => Err(refuse(
-            "this board's boot method builds no bootloader — its firmware is its own",
-        )),
-        ShellStage::Tfa if build.rkbin_boot().and_then(|b| b.bl31.tfa()).is_none() => Err(refuse(
-            "its BL31 is not built from Trusted Firmware-A — it packs the rkbin blob, \
-                 or builds no bootloader at all",
-        )),
-        ShellStage::Kmod
-            if build
-                .image
-                .as_ref()
-                .is_none_or(|i| i.device_kmods.is_empty()) =>
-        {
-            Err(refuse("this board declares no out-of-tree kernel modules"))
-        }
-        ShellStage::Userspace | ShellStage::Ffmpeg
-            if build.image.as_ref().is_none_or(|i| i.userspace.is_empty()) =>
-        {
-            Err(refuse(
-                "no selected feature requires the media-accel stack, so it compiles no \
-                 userspace or ffmpeg packages",
-            ))
-        }
-        _ => Ok(()),
+    match node(build, kind).why_absent {
+        None => Ok(()),
+        Some(why) => Err(format!(
+            "{}. A session enters the root a stage compiles in, so there is none to enter.",
+            stage_absent(recipe, kind.as_str(), why)
+        )
+        .into()),
     }
 }
 
@@ -251,6 +203,7 @@ mod tests {
     use super::*;
     use crate::args::ShellStageArg;
     use crate::testsupport::repo_root;
+    use boot2deb_core::resolve_recipe;
 
     fn resolved(recipe: &str) -> ResolvedBuild {
         resolve_recipe(&repo_root(), recipe, &Overrides::default()).unwrap()

@@ -9,10 +9,12 @@
 //! All the deciding is [`boot2deb_core::sbom`]. This module finds the files, reads
 //! them, and writes the JSON.
 
+use crate::args::{DirArgs, FeatureArgs};
+use crate::published::{locate, read_provenance, Located, PROVENANCE};
+use crate::render::warn;
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
-use boot2deb_core::{pins::PinKind, provenance::ProvenanceManifest, ConfigRoot};
+use boot2deb_core::{pins::PinKind, provenance::ProvenanceManifest, published, ConfigRoot};
 use boot2deb_engine::error::EngineError;
-use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::manifest::{read_recorded, read_verified};
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
@@ -39,13 +41,11 @@ pub(crate) fn run(
     target: &str,
     format: FormatArg,
     out: Option<PathBuf>,
-    features: Vec<String>,
+    features: &FeatureArgs,
+    dirs: &DirArgs,
 ) -> Result<()> {
-    let (path, _reading) = locate(root, target, features)?;
-    let manifest_text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("read provenance manifest {}: {e}", path.display()))?;
-    let provenance =
-        ProvenanceManifest::from_toml_str(&manifest_text, &path.display().to_string())?;
+    let Located { path, _reading } = locate(root, target, &PROVENANCE, features, dirs)?;
+    let provenance = read_provenance(&path)?;
 
     // The solved manifest published beside it, named for the same artifact stem. The
     // *committed* manifest the provenance names lives beside the lock under a
@@ -55,10 +55,7 @@ pub(crate) fn run(
     let dir = path.parent().unwrap_or(Path::new("."));
     let packages_path = dir.join(boot2deb_core::manifest::manifest_name(&stem));
     let sbom = read_sbom(&provenance, &stem, dir, &packages_path)?;
-    let json = match format {
-        FormatArg::Spdx => serde_json::to_string_pretty(&spdx::Document::render(&sbom))?,
-        FormatArg::Cyclonedx => serde_json::to_string_pretty(&cyclonedx::Bom::render(&sbom))?,
-    };
+    let json = format.render(&sbom)?;
     match out {
         // A written file gets its trailing newline; a piped document does too, so a
         // shell prompt does not land on the closing brace.
@@ -78,6 +75,14 @@ pub(crate) fn run(
 }
 
 impl FormatArg {
+    /// `sbom` as the text of a document of this format.
+    fn render(self, sbom: &Sbom) -> serde_json::Result<String> {
+        match self {
+            FormatArg::Spdx => serde_json::to_string_pretty(&spdx::Document::render(sbom)),
+            FormatArg::Cyclonedx => serde_json::to_string_pretty(&cyclonedx::Bom::render(sbom)),
+        }
+    }
+
     /// The format's name, for the confirmation line.
     fn label(self) -> &'static str {
         match self {
@@ -120,10 +125,7 @@ pub(crate) fn write_beside(
     let mut written = Vec::with_capacity(formats.len());
     for format in formats {
         let path = out_dir.join(format!("{stem}.{}.json", format.extension()));
-        let json = match format {
-            FormatArg::Spdx => serde_json::to_string_pretty(&spdx::Document::render(&sbom))?,
-            FormatArg::Cyclonedx => serde_json::to_string_pretty(&cyclonedx::Bom::render(&sbom))?,
-        };
+        let json = format.render(&sbom)?;
         boot2deb_engine::publish::write(&path, format!("{json}\n").as_bytes())?;
         written.push(path);
     }
@@ -145,7 +147,7 @@ fn read_sbom(
         read_verified(packages_path, &provenance.rootfs.manifest_sha256),
         "an SBOM would list an image's sources and none of its packages",
     )?;
-    let plan = plan_rows(provenance, &dir.join(format!("{stem}.plan")));
+    let plan = plan_rows(provenance, &dir.join(published::plan_name(stem)));
     let nuget = nuget_sidecars(provenance, dir, stem)?;
     Ok(Sbom::from_provenance(
         provenance,
@@ -214,7 +216,7 @@ fn plan_rows(
         Ok(boot2deb_engine::rootfs::read_plan(plan)?.packages)
     };
     read().unwrap_or_else(|e| {
-        eprintln!("warning: {e}\n{}", without_plan(provenance));
+        warn(format!("{e}\n{}", without_plan(provenance)));
         Vec::new()
     })
 }
@@ -240,57 +242,12 @@ fn without_plan(provenance: &ProvenanceManifest) -> String {
     lacks
 }
 
-/// Resolve `target` to a provenance manifest path.
-///
-/// A path is taken as given. A recipe resolves to the manifest in its own output
-/// directory — where a build on this machine published it — and a missing one is an
-/// error naming the build that would write it, since there is nothing to describe yet.
-///
-/// The recipe form comes with the shared lock on its work directory, so that no build
-/// replaces the documents while they are read.
-fn locate(
-    root: &ConfigRoot,
-    target: &str,
-    features: Vec<String>,
-) -> Result<(PathBuf, Option<LockFile>)> {
-    let as_path = Path::new(target);
-    if target.ends_with(".provenance.toml") || as_path.is_file() {
-        if !as_path.is_file() {
-            return Err(format!("no provenance manifest at {target}").into());
-        }
-        return Ok((as_path.to_path_buf(), None));
-    }
-    // The same point resolution `build` and `reproduce` perform: a feature variant's
-    // artifacts are named for the variant, so its SBOM must not be read from the base
-    // recipe's document.
-    let point = crate::config::build_point(target, features)?;
-    let stem = point.artifact_stem();
-    let work_dir = crate::workdir::work_dir_for(root, point.reference().as_str(), None);
-    let reading = crate::workdir::lock_for_reading(&work_dir, false)?;
-    let path = work_dir
-        .join("artifacts")
-        .join(format!("{stem}.provenance.toml"));
-    if !path.is_file() {
-        return Err(format!(
-            "no provenance manifest at {} — an SBOM describes an image that exists, so \
-             build one first (`boot2deb build {target}`) or pass the path to a \
-             `.provenance.toml` shipped with an image.",
-            path.display()
-        )
-        .into());
-    }
-    Ok((path, reading))
-}
-
 /// The artifact stem a published document's name starts with: `turing-rk1-forky` out of
 /// `turing-rk1-forky.provenance.toml`. It is the start of every other file name of that
 /// build, which is how the solved manifest beside it is found.
 fn artifact_stem(path: &Path) -> Result<String> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{} has no file name", path.display()))?;
-    name.strip_suffix(".provenance.toml")
+    let name = crate::inventory::file_name(path)?;
+    published::provenance_stem(&name)
         .map(str::to_string)
         .ok_or_else(|| {
             format!(
@@ -319,10 +276,7 @@ fn created_from(source_date_epoch: Option<&str>) -> Result<String> {
         Some(value) => value.trim().parse::<u64>().map_err(|_| {
             format!("SOURCE_DATE_EPOCH is '{value}', which is not a whole number of seconds")
         })?,
-        None => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .map_err(|_| "the host clock is before the Unix epoch")?,
+        None => crate::clock::now_secs()?,
     };
     Ok(boot2deb_core::datetime::format_rfc3339(secs))
 }

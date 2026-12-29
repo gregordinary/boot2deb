@@ -1,22 +1,25 @@
 //! The provisioned roots a run stands up, and the trust anchor they bootstrap under.
 //!
-//! Two commands enter these roots: `build`, which compiles in them, and `shell`, which
-//! opens a session in one. They must land on the *same trees*. A root's directory is
-//! keyed by its role, architecture, suite, mirror list and package set. Every recipe uses
-//! the ones under the config root's cache.
+//! `build` compiles in these roots, and `shell` opens a session in one. `verify-config`
+//! and `update` run a gate and a restore in the cross root. They must all use the *same
+//! trees*. A root's directory is keyed by its role, architecture, suite, mirror list and
+//! package set. Every recipe uses the ones under the config root's cache.
 //!
 //! So a second site that composed the key from the image suite, where this one
 //! composes it from the packaging suite, would not fail. It would quietly bootstrap a
 //! second tree and open a session in a root the build never used.
 //!
-//! One definition of the three, here, is what makes that impossible.
+//! One route to the three, [`prepare`], is what makes that impossible.
 //!
 //! The two host-arch roots provision from the build's host distribution
 //! ([`ResolvedBuild::host_distro`]). It is the build's own distribution unless that one
 //! publishes only the board's architecture, as Raspbian does. For every other build the
 //! three roots therefore share one archive.
 
+use crate::args::KeyringArgs;
 use crate::config::{base_roots_dir, package_cache};
+use crate::workdir::WorkDir;
+use boot2deb_core::assets;
 use boot2deb_core::distro::ResolvedDistro;
 use boot2deb_core::lock::{Lock, SnapshotMode};
 use boot2deb_core::model::ResolvedBuild;
@@ -26,7 +29,10 @@ use boot2deb_engine::sandbox::{
     base_root_name, build_root_uppers, packaging_root_name, BuildSandbox, MovedBase,
     PackagingSandbox, RootlessSandbox, SandboxRole, SandboxSpec,
 };
-use std::path::PathBuf;
+use boot2deb_engine::Archive;
+use std::path::{Path, PathBuf};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The three roots a run can provision, standing by. None is bootstrapped here:
 /// constructing one costs nothing, and each provisions its tree the first time a stage
@@ -61,34 +67,116 @@ pub(crate) struct Roots {
 /// Passed as one value because they are read together and must be the same values at
 /// every site: the archive above all, which is in each tree's key precisely because
 /// `--snapshot pin` must move the *compiler* and not only the image's userland.
-pub(crate) struct RootInputs<'a> {
+struct RootInputs<'a> {
     /// The config root, whose cache the base roots and the downloaded packages are in.
-    pub(crate) root: &'a ConfigRoot,
+    root: &'a ConfigRoot,
     /// The build's scratch tree, which the layers over the roots are in.
-    pub(crate) work_dir: &'a std::path::Path,
+    work_dir: &'a Path,
     /// The **host's** Debian architecture, which the cross and packaging roots are
     /// provisioned at so their commands run natively.
-    pub(crate) host_deb_arch: &'a str,
+    host_deb_arch: &'a str,
     /// The build's own archive: every pocket of its suite, at its resolved mirrors. The
     /// target root provisions from it.
-    pub(crate) archive: &'a boot2deb_engine::Archive,
+    archive: &'a Archive,
     /// The distribution's archive keyring verifying each target bootstrap's `Release`
     /// signature, from [`keyring`].
-    pub(crate) keyring: PathBuf,
+    keyring: &'a Path,
     /// The archive the cross and packaging roots provision from, from [`host_archive`].
-    pub(crate) host_archive: &'a boot2deb_engine::Archive,
+    host_archive: &'a Archive,
     /// The keyring verifying it, from [`host_keyring`].
-    pub(crate) host_keyring: PathBuf,
+    host_keyring: &'a Path,
+}
+
+/// A build's roots, with the host and archive facts they were constructed from.
+pub(crate) struct Prepared {
+    /// The host preflight, which allows a build.
+    pub(crate) preflight: boot2deb_engine::Preflight,
+    /// The host's Debian architecture.
+    pub(crate) host_deb_arch: &'static str,
+    /// The archive the target root and the image provision from.
+    pub(crate) archive: Archive,
+    /// The keyring that verifies it.
+    pub(crate) keyring: PathBuf,
+    /// The archive the host-arch roots provision from ([`host_archive`]).
+    pub(crate) host_archive: Archive,
+    /// The roots. Nothing is bootstrapped yet.
+    pub(crate) roots: Roots,
+}
+
+/// Prepare the roots of a build of `build`, whose layers are in `work_dir`: check that the
+/// host can build, find the keyrings, and construct the three roots.
+///
+/// The one route to a root. `build`, `shell`, `update` with a .NET app and
+/// `verify-config` all take it, so they all name the same trees for the same inputs.
+/// `archive` is from [`archive_for`]. `when_moved` is as [`roots`] describes it.
+///
+/// # Errors
+///
+/// A host that cannot build or that Debian has no architecture name for, and a keyring
+/// that is missing, is an overlay's, or does not match its fingerprints.
+pub(crate) fn prepare(
+    root: &ConfigRoot,
+    build: &ResolvedBuild,
+    work_dir: &WorkDir,
+    archive: Archive,
+    keyrings: &KeyringArgs,
+    when_moved: MovedBase,
+) -> Result<Prepared> {
+    let preflight = boot2deb_engine::preflight(build.arch);
+    // Every root is provisioned and entered with Linux namespaces.
+    preflight.ensure_can_build()?;
+    let host_deb_arch = host_deb_arch(&preflight)?;
+    let host_archive = host_archive(build, &archive)?;
+    let keyring = keyring(root, &build.distro, keyrings)?;
+    let host_keyring = host_keyring(root, build, &keyring, keyrings.unsafe_overlay_keyring)?;
+    let inputs = RootInputs {
+        root,
+        work_dir,
+        host_deb_arch,
+        archive: &archive,
+        keyring: &keyring,
+        host_archive: &host_archive,
+        host_keyring: &host_keyring,
+    };
+    let roots = roots(build, &inputs, when_moved);
+    Ok(Prepared {
+        preflight,
+        host_deb_arch,
+        archive,
+        keyring,
+        host_archive,
+        roots,
+    })
+}
+
+/// The archive a build of `lock` provisions from: `flag` decides the snapshot's part in it
+/// (`--snapshot`), else the mode the lock captured, else the live mirror alone.
+///
+/// `None` for a point with no lock is the live archive.
+///
+/// # Errors
+///
+/// A mode that needs a snapshot, for a lock that captured none.
+pub(crate) fn archive_for(
+    build: &ResolvedBuild,
+    lock: Option<&Lock>,
+    flag: Option<SnapshotMode>,
+) -> Result<Archive> {
+    let captured = lock.and_then(|l| l.snapshot.as_ref());
+    let mode = flag
+        .or(captured.map(|s| s.mode))
+        .unwrap_or(SnapshotMode::Off);
+    Ok(Archive::resolve(&build.distro, captured, mode)?)
 }
 
 /// What one root at `arch` is provisioned from: `distro`'s archive and all its
 /// components, verified with `keyring`, into the directories every recipe shares.
-pub(crate) fn sandbox_spec(
+fn sandbox_spec(
     root: &ConfigRoot,
     arch: &str,
-    archive: &boot2deb_engine::Archive,
+    archive: &Archive,
     distro: &ResolvedDistro,
-    keyring: &std::path::Path,
+    keyring: &Path,
 ) -> SandboxSpec {
     SandboxSpec {
         bases: base_roots_dir(root),
@@ -103,7 +191,7 @@ pub(crate) fn sandbox_spec(
 /// Construct the three roots for `build`. `when_moved` decides what happens where the
 /// archive has moved past a root that another run is using: a build sets up another one,
 /// and a session uses the one that is there.
-pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: MovedBase) -> Roots {
+fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: MovedBase) -> Roots {
     // The same directory `doctor`'s overlay check probes, so a build root is established
     // where the host was cleared to establish one.
     let uppers = build_root_uppers(inputs.work_dir);
@@ -115,7 +203,7 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: Move
             build.arch.debian_arch(),
             inputs.archive,
             &build.distro,
-            &inputs.keyring,
+            inputs.keyring,
         );
         let sandbox = RootlessSandbox::new(SandboxRole::Target, spec, uppers.clone());
         Box::new(sandbox.when_moved(when_moved)) as Box<dyn BuildSandbox>
@@ -125,7 +213,7 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: Move
         inputs.host_deb_arch,
         inputs.host_archive,
         &build.host_distro,
-        &inputs.host_keyring,
+        inputs.host_keyring,
     );
     let cross = RootlessSandbox::new(cross_role(build), host.clone(), uppers);
     Roots {
@@ -136,7 +224,7 @@ pub(crate) fn roots(build: &ResolvedBuild, inputs: &RootInputs, when_moved: Move
 }
 
 /// The role of the root that emits `build`'s objects on the host.
-pub(crate) fn cross_role(build: &ResolvedBuild) -> SandboxRole {
+fn cross_role(build: &ResolvedBuild) -> SandboxRole {
     SandboxRole::Cross {
         target: build.arch.debian_arch(),
     }
@@ -147,8 +235,8 @@ pub(crate) fn cross_role(build: &ResolvedBuild) -> SandboxRole {
 pub(crate) fn root_names(
     build: &ResolvedBuild,
     host_deb_arch: Option<&str>,
-    archive: &boot2deb_engine::Archive,
-    host_archive: &boot2deb_engine::Archive,
+    archive: &Archive,
+    host_archive: &Archive,
 ) -> Vec<String> {
     let target = build
         .image
@@ -161,20 +249,6 @@ pub(crate) fn root_names(
         ]
     });
     target.into_iter().chain(host).collect()
-}
-
-/// The archive a build of `lock` with no `--snapshot` provisions from: `build`'s own, in
-/// the mode the lock captured.
-pub(crate) fn locked_archive(
-    lock: &Lock,
-    build: &ResolvedBuild,
-) -> Result<boot2deb_engine::Archive, Box<dyn std::error::Error>> {
-    let mode = lock.snapshot.as_ref().map_or(SnapshotMode::Off, |s| s.mode);
-    Ok(boot2deb_engine::Archive::resolve(
-        &build.distro,
-        lock.snapshot.as_ref(),
-        mode,
-    )?)
 }
 
 /// The one host binary that still shapes a compiled byte: the `qemu-user` interpreter
@@ -211,8 +285,8 @@ pub(crate) fn host_toolchain(
 pub(crate) fn build_env(
     build: &ResolvedBuild,
     host_deb_arch: Option<&str>,
-    archive: &boot2deb_engine::Archive,
-    host_archive: &boot2deb_engine::Archive,
+    archive: &Archive,
+    host_archive: &Archive,
     toolchain: &boot2deb_engine::toolchain::HostToolchain,
     jobs: Option<usize>,
 ) -> BuildEnv {
@@ -248,25 +322,33 @@ pub(crate) fn build_env(
 /// A distro layer naming a keyring the tree does not contain is an error rather than a
 /// fallback. No other anchor would verify that distribution's archive.
 ///
-/// `unsafe_overlay` allows an overlay to supply it; without that the anchor is resolved
-/// from the primary root only, since an overlay copy would be a fail-closed swap.
+/// `--unsafe-overlay-keyring` allows an overlay to supply it; without that the anchor is
+/// resolved from the primary root only, since an overlay copy would be a fail-closed swap.
 pub(crate) fn keyring(
     root: &ConfigRoot,
     distro: &ResolvedDistro,
-    explicit: Option<PathBuf>,
-    unsafe_overlay: bool,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(explicit) = explicit {
-        return Ok(explicit);
+    args: &KeyringArgs,
+) -> Result<PathBuf> {
+    match &args.keyring {
+        Some(explicit) => Ok(explicit.clone()),
+        None => vendored_keyring(root, distro, args.unsafe_overlay_keyring),
     }
-    let rel = format!("blobs/keyrings/{}", distro.keyring);
-    let vendored = root
-        .find_trust_anchor(&rel, unsafe_overlay)?
-        .ok_or_else(|| {
+}
+
+/// The keyring `distro`'s layer sets, checked against its fingerprint manifest.
+fn vendored_keyring(
+    root: &ConfigRoot,
+    distro: &ResolvedDistro,
+    unsafe_overlay: bool,
+) -> Result<PathBuf> {
+    let vendored =
+        assets::archive_keyring(root, &distro.keyring, unsafe_overlay)?.ok_or_else(|| {
             format!(
-                "distro '{}' names the archive keyring {rel}, which the config tree does not \
+                "distro '{}' names the archive keyring {}/{}, which the config tree does not \
              contain",
-                distro.name
+                distro.name,
+                assets::KEYRING_DIR,
+                distro.keyring
             )
         })?;
     boot2deb_engine::keyring::verify(&vendored)?;
@@ -279,14 +361,11 @@ pub(crate) fn keyring(
 ///
 /// A snapshot the lock captured is of the build's distribution, so it does not reach a
 /// host distribution's archive: those roots then provision from its live mirror.
-pub(crate) fn host_archive(
-    build: &ResolvedBuild,
-    archive: &boot2deb_engine::Archive,
-) -> Result<boot2deb_engine::Archive, Box<dyn std::error::Error>> {
+pub(crate) fn host_archive(build: &ResolvedBuild, archive: &Archive) -> Result<Archive> {
     if build.host_distro == build.distro {
         return Ok(archive.clone());
     }
-    Ok(boot2deb_engine::Archive::resolve(
+    Ok(Archive::resolve(
         &build.host_distro,
         None,
         SnapshotMode::Off,
@@ -296,16 +375,17 @@ pub(crate) fn host_archive(
 /// The keyring verifying [`host_archive`]'s: `keyring`, the build's own, when the
 /// build's distribution is its own host distribution, and otherwise the host
 /// distribution's vendored keyring, checked against its fingerprint manifest
-/// ([`keyring`]). An explicit `--keyring` anchors the build's own archive alone.
-pub(crate) fn host_keyring(
+/// ([`vendored_keyring`]). An explicit `--keyring` anchors the build's own archive alone.
+fn host_keyring(
     root: &ConfigRoot,
     build: &ResolvedBuild,
-    keyring: &std::path::Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    keyring: &Path,
+    unsafe_overlay: bool,
+) -> Result<PathBuf> {
     if build.host_distro == build.distro {
         return Ok(keyring.to_path_buf());
     }
-    self::keyring(root, &build.host_distro, None, false)
+    vendored_keyring(root, &build.host_distro, unsafe_overlay)
 }
 
 /// The host's Debian architecture, or a refusal naming why a build needs one.
@@ -314,9 +394,7 @@ pub(crate) fn host_keyring(
 /// its commands run natively. A host this cannot name has no architecture to provision
 /// one at, and every deliverable both compiles and packages — so the answer is owed up
 /// front rather than at the first stage that needs a root.
-pub(crate) fn host_deb_arch(
-    preflight: &boot2deb_engine::Preflight,
-) -> Result<&'static str, Box<dyn std::error::Error>> {
+fn host_deb_arch(preflight: &boot2deb_engine::Preflight) -> Result<&'static str> {
     preflight.host.debian_arch().ok_or_else(|| {
         format!(
             "cannot name a Debian architecture for this host ({}) — boot2deb \
@@ -339,21 +417,14 @@ mod tests {
     /// wrong archive.
     #[test]
     fn the_identities_are_the_roots_a_build_provisions() {
-        let root = ConfigRoot::new(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        );
+        let root = crate::testsupport::repo_root();
         for (recipe, own_host_distro) in [
             ("raspberrypi-zero-w/forky", false),
             ("turing-rk1/forky", true),
         ] {
             let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
             assert_eq!(build.host_distro == build.distro, own_host_distro);
-            let archive =
-                boot2deb_engine::Archive::resolve(&build.distro, None, SnapshotMode::Off).unwrap();
+            let archive = Archive::resolve(&build.distro, None, SnapshotMode::Off).unwrap();
             let host_archive = host_archive(&build, &archive).unwrap();
             let env = build_env(
                 &build,

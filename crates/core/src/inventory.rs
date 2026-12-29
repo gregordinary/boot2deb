@@ -138,6 +138,16 @@ pub struct StageEntry {
     /// entry only, since nothing the other stages publish depends on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<Layout>,
+    /// The size of the image's disk as the build was asked for it: the recipe's
+    /// `image_size`, or `--image-size` in its place. Present on the image stage's entry
+    /// only. A command that assembles the disk again uses it, so its image has the
+    /// build's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<String>,
+    /// The ext4 label of the image's rootfs. Present on the image stage's entry only. A
+    /// command that assembles the disk again uses it, so its image has the build's label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_label: Option<String>,
     /// Whether the rootfs the image stage formatted came from outside the point
     /// (`--rootfs-tar`) rather than from its own rootfs stage under the same lock. Set on
     /// the image stage's entry only. An image from an external tree is published and
@@ -207,6 +217,30 @@ impl InventoryFile {
 }
 
 impl StageEntry {
+    /// The entry of `stage`, which published `artifacts` at `finished` under the lock
+    /// whose bytes hash to `lock_sha256`. It lists no inputs, and none of the fields that
+    /// only an image has. A stage that has them sets them.
+    #[must_use]
+    pub fn published(
+        stage: Stage,
+        lock_sha256: impl Into<String>,
+        finished: impl Into<String>,
+        artifacts: Vec<InventoryFile>,
+    ) -> Self {
+        Self {
+            stage,
+            lock_sha256: lock_sha256.into(),
+            finished: finished.into(),
+            layout: None,
+            image_size: None,
+            rootfs_label: None,
+            external_rootfs: false,
+            first_boot_password: None,
+            inputs: Vec::new(),
+            artifacts,
+        }
+    }
+
     /// Every file this entry publishes under `role`, in recorded order.
     pub fn files<'a>(&'a self, role: &'a str) -> impl Iterator<Item = &'a InventoryFile> + 'a {
         self.artifacts.iter().filter(move |f| f.role == role)
@@ -343,19 +377,20 @@ mod tests {
     }
 
     fn entry(stage: Stage, lock: &str, artifacts: Vec<InventoryFile>) -> StageEntry {
+        let entry = StageEntry::published(stage, lock, "2026-11-21T00:00:00Z", artifacts);
+        if stage != Stage::Image {
+            return entry;
+        }
         StageEntry {
-            stage,
-            lock_sha256: lock.into(),
-            finished: "2026-11-21T00:00:00Z".into(),
-            layout: (stage == Stage::Image).then_some(Layout::Combined),
-            external_rootfs: false,
-            first_boot_password: (stage == Stage::Image).then(|| crate::model::PasswordRecord {
+            layout: Some(Layout::Combined),
+            image_size: Some("4G".into()),
+            rootfs_label: Some("root".into()),
+            first_boot_password: Some(crate::model::PasswordRecord {
                 source: crate::model::PasswordSourceKind::Supplied,
                 expires: false,
                 hash_fingerprint: Some("sha256:0123456789abcdef".into()),
             }),
-            inputs: Vec::new(),
-            artifacts,
+            ..entry
         }
     }
 

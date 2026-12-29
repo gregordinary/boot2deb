@@ -18,7 +18,7 @@ Accepted by every subcommand.
 | --- | --- | --- |
 | `--root` | `<ROOT>` (default `.`) | Config root (the boot2deb repo dir holding devices/, socs/, ...) |
 | `--overlay` | `<OVERLAY>`, repeatable | Out-of-tree overlay directory holding your own devices/, socs/, kernels/, features/, or recipes/ files. Repeatable. Later overlays win, and any overlay wins over the shipped root. A layer with the same name is deep-merged last-wins, and one with a new name adds a target. Fragments/blobs/overlay trees an overlay ships are resolved along the same path |
-| `--json` |  | Machine-readable output. `list-*`, `resolve`, `doctor`, the `verify-*` commands, `diff`, `size`, `outdated`, `affected` and `why-rebuild` print a JSON document. `build` and `reproduce` stream NDJSON events (one JSON object per line, tagged by its `event` field, artifacts included) instead of the human rendering. A command with no machine form rejects the flag rather than ignoring it. Errors still go to stderr as text |
+| `--json` |  | Machine-readable output: one JSON document on stdout. `build` and `reproduce` stream NDJSON events instead (one JSON object per line, tagged by its `event` field, artifacts included). A command with no machine form refuses the flag, and lists the ones that have one. Errors still go to stderr as text |
 | `--quiet`, `-q` |  | Print only what a command produced — artifact paths and errors — and none of its progress. Conflicts with `--verbose`. Ignored under `--json`, where the stream is the record |
 | `--verbose`, `-v` |  | Print every line the build's subprocesses emit (`make`, `git`, `dpkg-buildpackage`) as well as the step boundaries and each stage's own decisions. The default shows the latter only, which keeps a tens-of-minutes compile readable. Reach for this when a stage fails or hangs |
 
@@ -142,7 +142,7 @@ Resolve a device or recipe to a complete build (no build work)
 
 ## doctor
 
-Preflight the host: arch/OS facts, and whether every tool a build needs is present — with the exact per-distro install command for anything missing. With a target it asks only for what *that* recipe will invoke. Bare, it runs the requirements every board shares. A missing required tool is a non-zero exit
+Preflight the host: arch/OS facts, and whether every tool a build needs is present — with the exact per-distro install command for anything missing. With a target it asks only for what *that* recipe will invoke. Bare, it runs the requirements every board shares. A missing required tool is a non-zero exit. `--work-dir` decides which filesystem the overlay check reads
 
 | argument | required | what it is |
 | --- | --- | --- |
@@ -150,7 +150,7 @@ Preflight the host: arch/OS facts, and whether every tool a build needs is prese
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--work-dir` | `<WORK_DIR>` | Scratch dir the target would build in. Default: `<root>/build/<target>`. Only the overlay check reads it, and it probes the filesystem that dir is on. Checking a build you will run with `--work-dir` therefore needs the same path here |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
 | `--kernel` | `<KERNEL>` | Kernel definition id (`list-kernels` shows the valid values). Default: the recipe/device `default_kernel`. Must be one of the device's `supported_kernels` |
 | `--uboot-series` | `<UBOOT_SERIES>` | u-boot patch series (e.g. `rk3576-display`). Default: the recipe/device `default_uboot_series`. Must be one of the device's `supported_uboot_series`. An error on a board whose boot method builds no u-boot |
 | `--bl31` | `<BL31>` | Where the BL31 inside `u-boot.itb` comes from: `rkbin` (Rockchip's prebuilt blob) or `tfa` (Trusted Firmware-A built from source). Default: the recipe/device `default_bl31`. Must be one of the device's `supported_bl31` |
@@ -176,11 +176,11 @@ Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU 
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe to resolve (e.g. turing-rk1/forky) |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). Replaces the recipe's own feature list and pins the result as a *variant* of the recipe. The lock, its solved package manifest, and the build directory are all called `<recipe>+<feature>...`. The recipe's own lock is left alone, and two selections never collide. Order is significant, because kernel fragments and patch series compose in selection order. A variant has no `[support]` claim, since the claim belongs to the recipe |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--kernel-ref` | `<KERNEL_REF>` | Kernel ref to pin, resolved to a commit (e.g. v7.4). Optional once a lock exists. Omitting it re-pins the *previous lock's* kernel ref, so a routine re-pin (e.g. after importing a patch) needs no kernel tag the user did not touch. Required only for the first update, which has no prior ref to inherit. Auto-resolving a kernel `track` to its latest tag is a later refinement. This flag and its siblings are refused when the recipe does not have the source they pin |
 | `--uboot-ref` | `<UBOOT_REF>` | u-boot ref to pin. Defaults to the boot-method's `uboot_ref`, re-read on every update, so bumping that one constraint moves every board on the method. The exception is a lock already pinned to a bare commit sha, which is kept as the deliberate hand-pin only this flag can have created |
 | `--tfa-ref` | `<TFA_REF>` | Trusted Firmware-A ref to pin, for a recipe whose BL31 provider is `tfa`. Defaults to the SoC's `[tfa].ref`, re-read on every update. A feature-release tag does not move, so the pin moves only when the constraint or this flag does. A lock pinned to a bare commit sha is kept instead |
@@ -197,20 +197,21 @@ Dry-run the locked patch series against source checkouts with `git am --3way`, h
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose lock pins the kernel ref + patch series |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
 | flag | value | what it does |
 | --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--kernel-path` | `<KERNEL_PATH>` | Kernel checkout to verify the kernel series against. Optional. Omit it and the locked kernel is auto-fetched at its pinned ref into a durable cache. Verification then works on a fresh clone, with no hand-cloned tree |
-| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path) for the auto-fetch, in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant. Ignored with `--kernel-path`, and only used on the first materialization (the cache keys on the commit, so later runs are hits regardless) |
+| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path), in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant |
+| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path). Default: the boot method's `uboot_source`. Every clone is made at the locked commit, so a local checkout must contain it. This flag and its siblings are refused when the recipe does not have the source they set |
+| `--userspace-src` | `<NAME=SRC>`, repeatable | Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each override is for one (`--userspace-src mpp=../mpp-rockchip`) |
+| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source (git URL or local path). Default: the SoC layer's `ffmpeg.base` URL |
 | `--ffmpeg-path` | `<FFMPEG_PATH>` | ffmpeg checkout to verify the ffmpeg series against. Optional. Omit it and, when the series includes ffmpeg patches, the locked ffmpeg base is auto-fetched at its pin |
-| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source (git URL or local path) for the auto-fetch, in place of the SoC layer's `ffmpeg.base` URL. A local checkout makes the fetch near-instant. Ignored with `--ffmpeg-path` |
 | `--uboot-path` | `<UBOOT_PATH>` | u-boot checkout to verify the u-boot series against. Optional. Omit it and, when the recipe pins a u-boot series, the locked u-boot is auto-fetched at its pin |
-| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path) for the auto-fetch, in place of the boot method's `uboot_source`. Ignored with `--uboot-path` |
 | `--userspace-path` | `<USERSPACE_PATH>` | Userspace (MPP/RGA) checkout to verify the userspace series against. Optional. Omit it and, when the series includes userspace patches, the locked MPP tree is auto-fetched at its pin |
-| `--userspace-src` | `<USERSPACE_SRC>` | Clone source (git URL or local path) for the auto-fetch of the *patched* userspace tree, in place of that tree's own `[[userspace]]` URL. A local checkout makes the fetch near-instant. Ignored with `--userspace-path` |
-| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series + patches are read from. Omit to use the config root's sibling `../patches` if present, else auto-fetch the series at the lock's `patches.commit` |
-| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin |
+| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series and patches are read from, as they stand. Omit to use the config root's sibling `../patches` if present, else auto-fetch the series at the lock's `patches.commit`. An explicit path is for co-developing the series, so a checkout that is not at the pin is a loud warning there |
+| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
 | `--kernel` | `<VERSION>` | Verify against this kernel version instead of the one the lock pins, leaving the lock untouched. It shows whether the series would survive 7.4 before adopting 7.4. Takes a kernel tag (`v7.4`, `v7.4-rc3`). Needs `--kernel-path` pointing at a tree that contains it. `--kernel-src` does not serve, since the auto-fetch only gets the locked commit. — A version outside the series' declared `applies_to_kernel` is measured rather than refused. That is the case worth asking about, and gating on the envelope would answer the question by assuming it. The run says so and reports what `git am` actually does, so a clean result is the evidence for widening the envelope. — A release candidate is matched against its base release here, so an `-rc` tree is answerable. The build path stays release-strict. — Kernel axis only. A recipe that pins no kernel (a `deliverable = "uboot"` one) rejects it, rather than quietly verifying its u-boot series and reporting a green that means nothing. |
 | `--keep-going` |  | Report every patch that fails to apply rather than stopping at the first. — One boundary usually spawns adjacent ones, so the first failure is rarely the whole story. Note that each failing patch is skipped, so later results are measured against a tree missing it. That is a map of the damage, not a final verdict. |
 
@@ -221,16 +222,20 @@ Generate the kernel `.config` (base defconfig + fragments via `merge_config.sh`)
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose resolved kernel sets the base defconfig + fragments |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
 | flag | value | what it does |
 | --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--kernel-path` | `<KERNEL_PATH>` | Kernel checkout (at the locked ref, patch series applied) to configure. Optional. Omit it and the locked kernel is auto-fetched at its pinned ref, with the kernel patch series applied for you. The gate then works on a fresh clone |
 | `--reference-config` | `<REFERENCE_CONFIG>` | Reference `.config` to check byte-identical `CONFIG_*` parity against. Omit for a clean-merge check only |
 | `--work-dir` | `<WORK_DIR>` | Directory for the two out-of-tree config builds (default: `<root>/cache/kconfig/`, with one directory per recipe) |
-| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path) for the auto-fetch, in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant. Ignored with `--kernel-path` |
-| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the kernel series is read from when auto-fetching the tree (ignored with `--kernel-path`, which is assumed already patched). Omit to use the config root's sibling `../patches` if present, else auto-fetch at the lock's `patches.commit` |
-| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series. Default: the repo in the lock's patch pin. Used only when auto-fetching the kernel tree |
+| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path), in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant |
+| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series and patches are read from, as they stand. Omit to use the config root's sibling `../patches` if present, else auto-fetch the series at the lock's `patches.commit`. An explicit path is for co-developing the series, so a checkout that is not at the pin is a loud warning there |
+| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
 
 
 ## verify-packages
@@ -239,9 +244,15 @@ Ask the archives a build would resolve against whether they contain every packag
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose resolved package set to check (e.g. turing-rk1/forky) |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
-This command takes no flags of its own.
+| flag | value | what it does |
+| --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
+
 
 ## verify-image
 
@@ -249,11 +260,13 @@ Hold a finished image artifact to the invariants that are checkable without a bo
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipes` | yes | Build points whose built images to verify (e.g. turing-rk1/forky). Each is verified in turn, and one exit status covers them all |
+| `recipes` | yes | Build points whose built images to verify (e.g. turing-rk1/forky). Each is verified in turn, and one exit status covers them all. Several share the flags, and a flag that sets one point's directory is then refused |
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--out-dir` | `<OUT_DIR>` | Directory holding the built artifacts (default: each point's own `<work>/artifacts`). Points to one point's directory, so it takes one point |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 
 
 ## verify-sources
@@ -305,22 +318,22 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | flag | value | what it does |
 | --- | --- | --- |
 | `--keep-going` |  | With several points, build the rest after one fails rather than stopping there. Every point's outcome is recorded beside its artifacts either way, and the run exits non-zero if any failed |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable — the same selection `update --feature` pinned. It selects which lock to build from (`<recipe>+<feature>...`), and does not re-resolve one. `update` must have written that variant's lock first, and a selection with no lock is an error naming the `update` line to run. Passing the reference directly (`build turing-rk1/forky+jellyfin`) is equivalent |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--stage` | `all` \| `kernel` \| `dtb` \| `kmod` \| `uboot` \| `userspace` \| `ffmpeg` \| `app` \| `rootfs` \| `image` (default `all`) | Which stage(s) to run |
-| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path). Default: the kernel definition's source URL. A local clone (e.g. ../linux) is far faster. This flag and its siblings are refused when the recipe does not have the source they set |
-| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path). Default: the boot method's `uboot_source` |
+| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path), in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant |
+| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path). Default: the boot method's `uboot_source`. Every clone is made at the locked commit, so a local checkout must contain it. This flag and its siblings are refused when the recipe does not have the source they set |
+| `--userspace-src` | `<NAME=SRC>`, repeatable | Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each override is for one (`--userspace-src mpp=../mpp-rockchip`) |
+| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source (git URL or local path). Default: the SoC layer's `ffmpeg.base` URL |
 | `--tfa-src` | `<TFA_SRC>` | Trusted Firmware-A clone source (git URL or local path), for a build point whose BL31 provider is `tfa`. Default: the SoC's `[tfa].git`. A mirror with the same tags serves where the canonical host is unreachable |
-| `--userspace-src` | `<NAME=SRC>`, repeatable | Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each override is for one (`--userspace-src mpp=../mpp-rockchip`). A local checkout is far faster than a fresh clone. The clone is still made at the locked commit, so that checkout must contain it |
-| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source. Default: the SoC layer's `ffmpeg.base` URL. A local checkout makes the fetch near-instant |
 | `--kmod-src` | `<NAME=SRC>`, repeatable | Out-of-tree module clone source, as `NAME=SRC`, repeatable. Default: that kmod's locked `source`. Unlike the single-tree axes there are several modules, so each override gives the `device_kmods` entry it applies to (`--kmod-src aic8800=../aic8800`). The clone is still made at the locked commit, so that checkout must contain it |
-| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional` is skipped unless listed here. libmali is the live case. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs the blob. Compiling its variant matrix is minutes for nothing. Naming an optional tree also changes what the *whole* userspace stage layers, so every tree's cache key moves with it. |
-| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series is read from. Omit to use the config root's sibling `../patches` (if present, with the lock's `patches.commit` enforced), else auto-fetch the series at the pinned commit from `--patches-url`/the repo in the pin. Pass an explicit path to co-develop the series from a working checkout, which downgrades a pin mismatch to a loud warning |
-| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache and its pin enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
+| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional`, such as libmali, is skipped unless listed here. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs that blob. Naming an optional tree changes what the *whole* userspace stage layers, so every tree's cache key moves with it. Pass the same set to a command that looks at such a build. |
+| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series and patches are read from, as they stand. Omit to use the config root's sibling `../patches` if present, else auto-fetch the series at the lock's `patches.commit`. An explicit path is for co-developing the series, so a checkout that is not at the pin is a loud warning there |
+| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
 | `--blobs-dir` | `<BLOBS_DIR>` | Read the rkbin blobs from this directory instead of fetching them from the rkbin repository at the locked commit. Each file is still verified against the lock's sha256 pin. For an offline build or a blob under test |
-| `--keyring` | `<KEYRING>` | Archive keyring the roots this build provisions from the recipe's distribution are verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
 | `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
-| `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
-| `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
 | `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere, and with `--stage image`: any other stage selection is refused |
 | `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
@@ -329,14 +342,14 @@ Drive the build stages from the recipe's lock, streaming the structured build ev
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which contains a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
 | `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`). Default: the recipe/device layout. Lock-independent — it changes only image packaging, not any pinned source, so it is safe to set against an existing lock |
 | `--image-size` | `<IMAGE_SIZE>` | Image-size override (e.g. `4G`, or `fit+20%` to size the image to its contents with a fifth of the rootfs left free). Default: the recipe/device `image_size`. Lock-independent — it changes only image geometry, not any pinned source |
-| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
 | `--save-snapshot` |  | After a successful build, capture the current UTC time as a snapshot timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin`. Needs the rootfs stage, or a whole build. Refused if the lock's pins change while the build runs |
 | `--save-manifest` |  | After the rootfs stage, commit the solved package manifest beside the lock and record its sha256 in the lock (`[rootfs].manifest_sha256`). That is the reproducibility pin later builds verify a fresh solve against. A `--stage` without it is refused, and so is a lock whose pins change while the build runs |
 | `--save-outputs` |  | After a whole build, record the sha256 of every output it wrote as this lock's committed outputs, `recipes/<recipe>.outputs`, under this build host's architecture. `verify-image` then compares a later build of the lock with those bytes. Outputs that contain the per-image password are left out |
 | `--allow-manifest-drift` |  | Downgrade a solved-manifest drift from the committed pin to a warning instead of a hard error — for co-development or a knowingly-moved mirror. Re-pin deliberately with `--save-manifest` (which skips the drift check entirely, so combining the two is rejected as contradictory) |
 | `--sbom` | `spdx` \| `cyclonedx`, repeatable | Also write a software bill of materials beside the image, in this format (repeatable — `--sbom spdx --sbom cyclonedx` writes both). Off by default, so a build never silently gains a file. The same documents can be produced later from the published provenance manifest with `boot2deb sbom`. Set `SOURCE_DATE_EPOCH` for a byte-reproducible document — everything else in it is derived from the image's own content. Needs a stage that assembles an image, and is refused with `--rootfs-tar`, whose packages nothing records |
 | `--refresh-rootfs` |  | Ignore a rootfs cache hit and re-bootstrap, refreshing the stored tree. The plan is still resolved. The rootfs cache keys on the *solved* set, so a moved mirror already rebuilds automatically. This is the manual escape for when you want a clean bootstrap regardless |
-| `--no-artifact-cache` |  | Disable the Tier-2 artifact cache. The kernel, u-boot, userspace and ffmpeg `.deb`s are always recompiled instead of restored on a signature hit, and this build's outputs are not stored. The durable store at `<root>/cache/artifacts` is left untouched |
+| `--no-artifact-cache` |  | Disable the Tier-2 artifact cache. Every compiled `.deb` is then recompiled instead of restored on a signature hit, and a build stores none of its outputs. The durable store at `<root>/cache/artifacts` is left untouched |
 | `--allow-stale-builder` |  | Build even though this `boot2deb` binary does not match the source checkout it is being run from. It was compiled before the checkout's current commit, or before edits under `crates/`. The image is built by the *running* binary either way. What the mismatch costs is the truth of the `[built_with]` stamp, which would name a commit that is not what ran. The fix is normally `cargo build`, which takes seconds. This is for the case where you mean it |
 
 
@@ -346,28 +359,28 @@ Rebuild an image from the plan document a previous build published, then judge e
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe to reproduce (e.g. turing-rk1/forky). Its `.lock` must exist |
+| `recipe` | yes | Build point to reproduce (e.g. turing-rk1/forky). Its `.lock` must exist |
 
 | flag | value | what it does |
 | --- | --- | --- |
 | `--from` | `<FROM>` | Directory holding the published `<stem>.plan` and `<stem>.provenance.toml`, the directory the image shipped from. Default: this build point's own output dir, which is where a build on this machine already published them |
 | `--with-caches` |  | Keep the Tier-2 artifact cache and the rootfs cache on. By default a reproduction restores nothing, since a restored output is the earlier build's and proves nothing about this one |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable — the same selection `update --feature` pinned. It selects which lock to build from (`<recipe>+<feature>...`), and does not re-resolve one. `update` must have written that variant's lock first, and a selection with no lock is an error naming the `update` line to run. Passing the reference directly (`build turing-rk1/forky+jellyfin`) is equivalent |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--stage` | `all` \| `kernel` \| `dtb` \| `kmod` \| `uboot` \| `userspace` \| `ffmpeg` \| `app` \| `rootfs` \| `image` (default `all`) | Which stage(s) to run |
-| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path). Default: the kernel definition's source URL. A local clone (e.g. ../linux) is far faster. This flag and its siblings are refused when the recipe does not have the source they set |
-| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path). Default: the boot method's `uboot_source` |
+| `--kernel-src` | `<KERNEL_SRC>` | Kernel clone source (git URL or local path), in place of the kernel definition's upstream URL. A local checkout (e.g. ../linux) that contains the locked commit makes the fetch near-instant |
+| `--uboot-src` | `<UBOOT_SRC>` | u-boot clone source (git URL or local path). Default: the boot method's `uboot_source`. Every clone is made at the locked commit, so a local checkout must contain it. This flag and its siblings are refused when the recipe does not have the source they set |
+| `--userspace-src` | `<NAME=SRC>`, repeatable | Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each override is for one (`--userspace-src mpp=../mpp-rockchip`) |
+| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source (git URL or local path). Default: the SoC layer's `ffmpeg.base` URL |
 | `--tfa-src` | `<TFA_SRC>` | Trusted Firmware-A clone source (git URL or local path), for a build point whose BL31 provider is `tfa`. Default: the SoC's `[tfa].git`. A mirror with the same tags serves where the canonical host is unreachable |
-| `--userspace-src` | `<NAME=SRC>`, repeatable | Media-accel userspace clone source, as `NAME=SRC`, repeatable. Default: that tree's own `[[userspace]]` URL. The SoC declares which trees it has, so each override is for one (`--userspace-src mpp=../mpp-rockchip`). A local checkout is far faster than a fresh clone. The clone is still made at the locked commit, so that checkout must contain it |
-| `--ffmpeg-base-src` | `<FFMPEG_BASE_SRC>` | ffmpeg base clone source. Default: the SoC layer's `ffmpeg.base` URL. A local checkout makes the fetch near-instant |
 | `--kmod-src` | `<NAME=SRC>`, repeatable | Out-of-tree module clone source, as `NAME=SRC`, repeatable. Default: that kmod's locked `source`. Unlike the single-tree axes there are several modules, so each override gives the `device_kmods` entry it applies to (`--kmod-src aic8800=../aic8800`). The clone is still made at the locked commit, so that checkout must contain it |
-| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional` is skipped unless listed here. libmali is the live case. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs the blob. Compiling its variant matrix is minutes for nothing. Naming an optional tree also changes what the *whole* userspace stage layers, so every tree's cache key moves with it. |
-| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series is read from. Omit to use the config root's sibling `../patches` (if present, with the lock's `patches.commit` enforced), else auto-fetch the series at the pinned commit from `--patches-url`/the repo in the pin. Pass an explicit path to co-develop the series from a working checkout, which downgrades a pin mismatch to a loud warning |
-| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache and its pin enforced. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
+| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional`, such as libmali, is skipped unless listed here. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs that blob. Naming an optional tree changes what the *whole* userspace stage layers, so every tree's cache key moves with it. Pass the same set to a command that looks at such a build. |
+| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout the series and patches are read from, as they stand. Omit to use the config root's sibling `../patches` if present, else auto-fetch the series at the lock's `patches.commit`. An explicit path is for co-developing the series, so a checkout that is not at the pin is a loud warning there |
+| `--patches-url` | `<PATCHES_URL>` | Clone URL for auto-fetching the `patches` series when no local checkout is present. Default: the repo in the lock's patch pin. The series is fetched at the lock's `patches.commit` into a durable cache. Ignored when `--patches-path` or the sibling `../patches` supplies a checkout |
 | `--blobs-dir` | `<BLOBS_DIR>` | Read the rkbin blobs from this directory instead of fetching them from the rkbin repository at the locked commit. Each file is still verified against the lock's sha256 pin. For an offline build or a blob under test |
-| `--keyring` | `<KEYRING>` | Archive keyring the roots this build provisions from the recipe's distribution are verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
 | `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
-| `--work-dir` | `<WORK_DIR>` | Scratch dir for clones + builds (default: `<root>/build/RECIPE`) |
-| `--out-dir` | `<OUT_DIR>` | Where produced artifacts are staged (default: WORK_DIR/artifacts). Every artifact has the recipe in its name, so several builds can share one directory |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 | `--jobs` | `<JOBS>` | `make -j` parallelism (default: host available parallelism). Must be at least 1, since 0 would reach `make -j0` ("unlimited"), never what a typo means |
 | `--rootfs-tar` | `<ROOTFS_TAR>` | Rootfs `tar` archive for the image stage. Optional: `--stage image` otherwise uses the tar the rootfs stage recorded in the artifact inventory for the current lock. Pass it only for a tar built elsewhere, and with `--stage image`: any other stage selection is refused |
 | `--rootfs-label` | `<ROOTFS_LABEL>` (default `rootfs`) | ext4 volume label / GPT partition name for the image rootfs. At most 16 bytes |
@@ -376,14 +389,14 @@ Rebuild an image from the plan document a previous build published, then judge e
 | `--credentials-group` | `<GROUP>` | Make the image's credential document, which contains a generated first-boot password, readable by this group as well as by you (mode `0640`). Use it when a service account builds and someone else flashes. The group is a name or id you are in, checked before any stage runs. Default: the document is yours only (`0600`) |
 | `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`). Default: the recipe/device layout. Lock-independent — it changes only image packaging, not any pinned source, so it is safe to set against an existing lock |
 | `--image-size` | `<IMAGE_SIZE>` | Image-size override (e.g. `4G`, or `fit+20%` to size the image to its contents with a fifth of the rootfs left free). Default: the recipe/device `image_size`. Lock-independent — it changes only image geometry, not any pinned source |
-| `--snapshot` | `<SNAPSHOT>` | Snapshot activation for the rootfs bootstrap: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s), `pin` (snapshot only, fully deterministic). Default: the lock's captured mode (off if none). `fallback`/`pin` need a captured snapshot (`--save-snapshot`) |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
 | `--save-snapshot` |  | After a successful build, capture the current UTC time as a snapshot timestamp into the lock (dormant, `mode = off`). The solved versions then stay fetchable after they rotate off the live mirror. A later build activates it with `--snapshot fallback\|pin`. Needs the rootfs stage, or a whole build. Refused if the lock's pins change while the build runs |
 | `--save-manifest` |  | After the rootfs stage, commit the solved package manifest beside the lock and record its sha256 in the lock (`[rootfs].manifest_sha256`). That is the reproducibility pin later builds verify a fresh solve against. A `--stage` without it is refused, and so is a lock whose pins change while the build runs |
 | `--save-outputs` |  | After a whole build, record the sha256 of every output it wrote as this lock's committed outputs, `recipes/<recipe>.outputs`, under this build host's architecture. `verify-image` then compares a later build of the lock with those bytes. Outputs that contain the per-image password are left out |
 | `--allow-manifest-drift` |  | Downgrade a solved-manifest drift from the committed pin to a warning instead of a hard error — for co-development or a knowingly-moved mirror. Re-pin deliberately with `--save-manifest` (which skips the drift check entirely, so combining the two is rejected as contradictory) |
 | `--sbom` | `spdx` \| `cyclonedx`, repeatable | Also write a software bill of materials beside the image, in this format (repeatable — `--sbom spdx --sbom cyclonedx` writes both). Off by default, so a build never silently gains a file. The same documents can be produced later from the published provenance manifest with `boot2deb sbom`. Set `SOURCE_DATE_EPOCH` for a byte-reproducible document — everything else in it is derived from the image's own content. Needs a stage that assembles an image, and is refused with `--rootfs-tar`, whose packages nothing records |
 | `--refresh-rootfs` |  | Ignore a rootfs cache hit and re-bootstrap, refreshing the stored tree. The plan is still resolved. The rootfs cache keys on the *solved* set, so a moved mirror already rebuilds automatically. This is the manual escape for when you want a clean bootstrap regardless |
-| `--no-artifact-cache` |  | Disable the Tier-2 artifact cache. The kernel, u-boot, userspace and ffmpeg `.deb`s are always recompiled instead of restored on a signature hit, and this build's outputs are not stored. The durable store at `<root>/cache/artifacts` is left untouched |
+| `--no-artifact-cache` |  | Disable the Tier-2 artifact cache. Every compiled `.deb` is then recompiled instead of restored on a signature hit, and a build stores none of its outputs. The durable store at `<root>/cache/artifacts` is left untouched |
 | `--allow-stale-builder` |  | Build even though this `boot2deb` binary does not match the source checkout it is being run from. It was compiled before the checkout's current commit, or before edits under `crates/`. The image is built by the *running* binary either way. What the mismatch costs is the truth of the `[built_with]` stamp, which would name a commit that is not what ran. The fix is normally `cargo build`, which takes seconds. This is for the case where you mean it |
 
 
@@ -408,13 +421,15 @@ Export an image's bill of materials as SPDX 2.3 or CycloneDX 1.6 JSON, from the 
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `target` | yes | Recipe whose published image to describe (e.g. turing-rk1/forky), or a path to a `.provenance.toml` shipped with an image |
+| `target` | yes | Build point whose published image to describe (e.g. turing-rk1/forky), or a path to a `.provenance.toml` shipped with an image. A path is for one image already, so the flags that find a build are then refused |
 
 | flag | value | what it does |
 | --- | --- | --- |
 | `--format` | `spdx` \| `cyclonedx` (default `spdx`) | Document format to write |
 | `--out` | `<OUT>` | Write to this file instead of stdout |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature the published image was built with, repeatable — the same selection `build --feature` used. It selects which image's documents to read, and passing the reference directly (`sbom turing-rk1/forky+jellyfin`) is equivalent. Ignored when a `.provenance.toml` path is given, which is already for one image |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 
 
 ## size
@@ -423,13 +438,15 @@ Break down what an image's package set weighs, from the plan document a build pu
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `target` | yes | Recipe whose published image to weigh (e.g. turing-rk1/forky), or a path to a `.plan` shipped with an image |
+| `target` | yes | Build point whose published image to weigh (e.g. turing-rk1/forky), or a path to a `.plan` shipped with an image. A path is for one image already, so the flags that find a build are then refused |
 
 | flag | value | what it does |
 | --- | --- | --- |
 | `--by` | `package` \| `source` \| `archive` (default `package`) | Axis to roll up on: one row per binary package, per source package (which attributes a source's several outputs to the thing that was built), or per repository (which separates what Debian shipped from what this build compiled) |
 | `--top` | `<TOP>` (default `25`) | Show only the heaviest N rows. `0` shows every row. The totals always describe the whole set, so a truncated view still says what it is a view of |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature the published image was built with, repeatable — the same selection `build --feature` used. It selects which image's plan to read, and passing the reference directly (`size turing-rk1/forky+jellyfin`) is equivalent. Ignored when a `.plan` path is given, which is already for one image |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 
 
 ## outdated
@@ -438,7 +455,7 @@ Survey what has moved upstream since the locks were pinned. For each recipe's gi
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipes` | no | Recipes to survey (e.g. turing-rk1/forky). Default: every recipe in the config tree |
+| `recipes` | no | Build points to survey (e.g. turing-rk1/forky). Default: every lock in the config tree, feature variants included |
 
 This command takes no flags of its own.
 
@@ -461,14 +478,16 @@ Explain, per compile node, what the next `build` will actually redo. It says whe
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe to inspect (e.g. turing-rk1/forky). Its `.lock` must exist |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--work-dir` | `<WORK_DIR>` | Build scratch dir to inspect (default: `<root>/build/RECIPE`). It must match the dir the build used, since the stamps live there |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
 | `--patches-path` | `<PATCHES_PATH>` | The build being reasoned about used an explicit `--patches-path` co-dev checkout (folded into the kernel/u-boot/ffmpeg signatures). Pass the same value so the prediction matches what that build would reuse |
-| `--userspace` | `<NAME>`, repeatable | The build being reasoned about selects these optional userspace trees (`--userspace <name>`). Pass the same set. An optional tree changes what the whole userspace stage layers, so it moves every userspace node's key |
-| `--no-artifact-cache` |  | The build being reasoned about passes `--no-artifact-cache`. The Tier-2 artifact cache is then off, so no node restores a stored `.deb` and every one recompiles. Pass it here to see that prediction rather than the cached one |
+| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional`, such as libmali, is skipped unless listed here. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs that blob. Naming an optional tree changes what the *whole* userspace stage layers, so every tree's cache key moves with it. Pass the same set to a command that looks at such a build. |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
+| `--no-artifact-cache` |  | Disable the Tier-2 artifact cache. Every compiled `.deb` is then recompiled instead of restored on a signature hit, and a build stores none of its outputs. The durable store at `<root>/cache/artifacts` is left untouched |
 
 
 ## shell
@@ -477,18 +496,19 @@ Open an interactive shell in the root a build stage compiles in. It has the same
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose root to enter (e.g. turing-rk1/forky). Its `.lock` must exist |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 | `command` | no | The command to run in the root, and its arguments. Default: an interactive `bash`. Everything after `--` is taken verbatim, so a command's own flags reach it rather than boot2deb |
 
 | flag | value | what it does |
 | --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--stage` | `kernel` \| `uboot` \| `tfa` \| `kmod` \| `userspace` \| `ffmpeg` \| `packaging` | Which root to enter. Required, because the whole point is entering a *particular* stage's root, and no default is more likely right than another |
-| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable — the same selection `build --feature` used, since a variant builds in a work dir of its own. Passing the reference directly (`shell turing-rk1/forky+jellyfin`) is equivalent |
-| `--work-dir` | `<WORK_DIR>` | Build scratch dir whose roots to enter (default: `<root>/build/RECIPE`). That is the same default `build` uses, so a session enters the tree a build made |
-| `--out-dir` | `<OUT_DIR>` | Directory holding the `.deb`s the compile stages staged (default: `WORK_DIR/artifacts`). Read only by `--stage ffmpeg`, whose root layers this build's own userspace packages out of it |
-| `--userspace` | `<NAME>`, repeatable | Enter the userspace root as a build naming these optional trees would see it, containing the development packages their own probes need. This is the same set the userspace stage ran under |
-| `--snapshot` | `<SNAPSHOT>` | Snapshot activation, as `build` takes it. Default: the lock's captured mode. It is in every provisioned root's cache key. A session opened under a different mode than the build ran under would therefore enter a different tree |
-| `--keyring` | `<KEYRING>` | Archive keyring for the bootstrap, if the root has to be provisioned. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
+| `--userspace` | `<NAME>`, repeatable | Also build an *optional* media-accel userspace tree, by name, repeatable. — A tree the SoC marks `optional`, such as libmali, is skipped unless listed here. The transcode pipeline runs on the VPU and the RGA rather than the GPU, so a headless box never needs that blob. Naming an optional tree changes what the *whole* userspace stage layers, so every tree's cache key moves with it. Pass the same set to a command that looks at such a build. |
+| `--snapshot` | `<SNAPSHOT>` | Snapshot activation: `off` (live mirror), `fallback` (live first, the snapshot archive fills 404s) or `pin` (snapshot only, fully deterministic). Default: the lock's captured mode, `off` if none. `fallback` and `pin` need a captured snapshot (`build --save-snapshot`). The mode is in every provisioned root's cache key, so a command that looks at a build needs the mode that build used |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
 
 
 ## clean
@@ -501,7 +521,8 @@ Remove a recipe's build scratch (clones, build layers, rootfs cache) under its w
 
 | flag | value | what it does |
 | --- | --- | --- |
-| `--work-dir` | `<WORK_DIR>` | Build scratch dir to clean (default: `<root>/build/RECIPE`) |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
 | `--cache` |  | Remove only the rootfs early-cutoff cache (WORK_DIR/cache), keeping the compiled source trees and artifacts |
 | `--sandbox` |  | Prune the base roots that builds compile and package in (`<root>/cache/sandbox`). What stays is the newest one for each package set, architecture and archive that some lock's build asks for. A root in use by another run is kept. Every build sets up the roots it lacks, so this only reclaims space. Root-scoped. Pass the same `--overlay` flags a build uses, for the reason given under `--sources` |
 | `--packages` |  | Remove the downloaded `.deb`s (`<root>/cache/provisioner-debs`) that base roots, build roots and images are installed from. The next build downloads what it needs again. The cache is kept while another run is using it. Root-scoped |
@@ -519,11 +540,12 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose artifacts to press (e.g. turing-rk1/forky) |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 | `output` | no | The image file to write, for a build with one artifact (a combined image or a u-boot deliverable). A split build is two files for two media and takes `--boot-out` + `--rootfs-out` instead |
 
 | flag | value | what it does |
 | --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--boot-out` | `<BOOT_OUT>` | The boot image's output file, for a `split` build — what goes onto the eMMC/SPI medium the board boots from |
 | `--rootfs-out` | `<ROOTFS_OUT>` | The rootfs image's output file, for a `split` build — what goes onto the disk the OS lives on |
 | `--hostname` | `<HOSTNAME>` | Per-unit hostname, written into the image's seed partition and applied by the device at first boot |
@@ -542,10 +564,9 @@ Produce a ready-to-flash image file from a build's artifacts, verified and optio
 | `--overwrite` |  | Replace output files that already exist. Without it a press refuses, before writing anything, when any file it would produce (the image, its file manifest, its credentials file) is already there. A replaced file is swapped in whole once its replacement is verified, never written into |
 | `--credentials-group` | `<GROUP>` | Make the credential document a re-assembled image gets readable by this group as well as by you (mode `0640`). The group is a name or id you are in, checked before anything is written. Default: the document is yours only (`0600`). A press that writes no credential document refuses it |
 | `--dry-run` |  | Print what would be pressed — artifacts, outputs, additions, seed keys — without writing anything |
-| `--layout` | `<LAYOUT>` | Image layout override (`combined` \| `split`), matching the `build` that produced the artifacts |
-| `--rootfs-label` | `<ROOTFS_LABEL>` | ext4 volume label / GPT partition name for a re-assembled rootfs (default: `rootfs`) — match the `build --rootfs-label` the artifacts were made with. At most 16 bytes. Refused when the press copies the build's image unchanged |
-| `--work-dir` | `<WORK_DIR>` | Build scratch dir holding the artifacts (default: `<root>/build/RECIPE`) |
-| `--out-dir` | `<OUT_DIR>` | Directory the build wrote its artifacts to (default: `WORK_DIR/artifacts`) |
+| `--rootfs-label` | `<ROOTFS_LABEL>` | ext4 volume label / GPT partition name for a re-assembled rootfs. Default: the label the build gave it. At most 16 bytes. Refused when the press copies the build's image unchanged |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
 
 
 ## seed
@@ -574,15 +595,17 @@ Boot the built image under QEMU before it is flashed, and assert the userland wo
 
 | argument | required | what it is |
 | --- | --- | --- |
-| `recipe` | yes | Recipe whose built image to boot (e.g. turing-rk1/forky). Run `boot2deb build` first |
+| `recipe` | yes | Build point: a recipe (e.g. turing-rk1/forky), or a variant of one (e.g. turing-rk1/forky+jellyfin) |
 
 | flag | value | what it does |
 | --- | --- | --- |
+| `--feature` | `<FEATURES>`, repeatable | Rootfs feature to select, repeatable (`--feature jellyfin --feature media-accel-rockchip`). The selection replaces the recipe's own feature list and gives a *variant* of the recipe, `<recipe>+<feature>...`, with its own lock, work directory and artifacts. `update` writes that lock and the other commands need it. Order is significant, because kernel fragments and patch series compose in selection order. Naming the variant (`turing-rk1/forky+jellyfin`) is equivalent |
 | `--timeout` | `<TIMEOUT>` (default `900`) | Seconds one boot is allowed to take to reach a login prompt (and to settle after it). The default is sized for TCG emulation on a loaded host. With KVM a boot takes a fraction of it, and the timeout is a limit, not a wait |
 | `--keep-disk` |  | Keep the booted disk copy under the work dir after the run, for a post-mortem or to boot it by hand. Its account password was changed at first login, and the run's report prints the one now set |
 | `--refresh-fixture` |  | Discard the cached fixture kernel and harvest the suite's current one. This is how a new point release of the generic kernel is picked up |
-| `--work-dir` | `<WORK_DIR>` | Build scratch directory (default `build/<recipe>` under the config root), where the disk copy and the fixture kernel live |
-| `--out-dir` | `<OUT_DIR>` | Where the build's artifacts were written, when not the default `<work-dir>/artifacts` |
-| `--keyring` | `<KEYRING>` | Archive keyring for the fixture-kernel root's bootstrap. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--work-dir` | `<WORK_DIR>` | The build's scratch directory, for clones, build roots and output (default: `<root>/build/RECIPE`). A command that uses what a build left there needs the directory that build used |
+| `--out-dir` | `<OUT_DIR>` | Directory of the build's artifacts (default: `WORK_DIR/artifacts`). Every artifact has the recipe in its name, so several builds can share one directory |
+| `--keyring` | `<KEYRING>` | Archive keyring the recipe's distribution is verified against. Default: the one the distribution's layer sets, under `blobs/keyrings/` |
+| `--unsafe-overlay-keyring` |  | Trust an overlay-shipped copy of a distribution's archive keyring. By default an overlay that ships one, such as blobs/keyrings/debian-archive-keyring.gpg, is refused as a trust-anchor swap. This opts into the overlay's copy explicitly |
 | `--password-file` | `<PATH>` | File whose first line is the plaintext of a supplied first-boot password (`first_boot_password = "supplied"`), which `try` logs in with. Required for a supplied password, since the build never saw it. Refused for a generated one, whose credential document beside the image is its only source. A file rather than a value, so the password never appears in a command line other users can read |
 

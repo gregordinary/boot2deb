@@ -1,12 +1,8 @@
 # Rockchip RK3588 hardware acceleration device permissions.
 #
-# These two are misc devices, which udev creates root-only. The V4L2, media-controller,
-# render and NPU nodes have their groups from udev's own rules, and the DMA-BUF heaps
-# from the base overlay's.
+# udev creates a misc device root-only. The V4L2, media-controller, render and NPU nodes
+# have their groups from udev's own rules, and the RGA and the DMA-BUF heaps from the
+# base overlay's.
 
 # VEPU580 RKVENC — registered as a misc device by the MPP service
 KERNEL=="mpp_service", GROUP="video", MODE="0660"
-
-# Vendor multicore RGA — registered as a misc device by rga3.ko. librga2, scale_rkrga
-# and vpp_rkrga open this directly.
-KERNEL=="rga", GROUP="video", MODE="0660"

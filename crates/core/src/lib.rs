@@ -33,6 +33,7 @@
 #![warn(rustdoc::broken_intra_doc_links)]
 
 pub mod affected;
+pub mod assets;
 pub mod authkeys;
 pub mod base64;
 pub mod buildpoint;
@@ -68,6 +69,7 @@ pub mod outputs;
 pub mod pins;
 pub mod press;
 pub mod provenance;
+pub mod published;
 pub mod repin;
 pub mod resolve;
 pub mod sbom;
@@ -88,7 +90,7 @@ pub use error::ConfigError;
 pub use feature::Feature;
 pub use host::HostInfo;
 pub use kconfig::KernelConfig;
-pub use loader::ConfigRoot;
+pub use loader::{read_lock, ConfigRoot};
 pub use model::*;
 pub use resolve::{resolve_device, resolve_recipe};
 pub use series::{load_series, PatchEntry, PatchSeries, RangeMatch, SeriesSet};

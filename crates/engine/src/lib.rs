@@ -78,6 +78,7 @@ pub mod hosttool;
 pub mod image;
 pub mod kconfig;
 pub mod keyring;
+pub mod lockcheck;
 pub mod lockfile;
 pub mod manifest;
 pub mod netfetch;

@@ -59,19 +59,19 @@
 //! overlays a build uses never sees them. The run reports how many locks it read for that
 //! reason, and a count short of the tree the operator knows is the signal.
 
-use super::why_rebuild::{predict, PredictOptions};
+use super::why_rebuild::{PredictOptions, Predictor};
 use crate::args::CleanArgs;
 use crate::config::{
-    artifact_cache, base_roots_dir, blob_cache, cache_dir, kconfig_cache, lock_files,
-    package_cache, patches_cache, sources_cache,
+    artifact_cache, base_roots_dir, blob_cache, cache_dir, kconfig_cache, lock_digest,
+    package_cache, patches_cache, sources_cache, PinnedBuild, Staleness,
 };
 use crate::fsutil::dir_size;
-use crate::render::human_size;
-use crate::sandboxes::{host_archive, locked_archive, root_names};
-use crate::workdir::{check_work_dir_removable, lock_for_removal, work_dir_for, Removal};
-use boot2deb_core::lock::Lock;
+use crate::sandboxes;
+use crate::workdir::{check_work_dir_removable, lock_for_removal, Removal, WorkDir};
+use boot2deb_core::lock::{Lock, SnapshotMode};
 use boot2deb_core::model::Overrides;
-use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_core::weight::format_bytes;
+use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::artstore::{self, StoreEntry, StoreKey};
 use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::sandbox::{
@@ -81,132 +81,182 @@ use boot2deb_engine::srcfetch::{submodule_commits, tree_lock_path};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Read and parse one lock file by path.
-fn read_lock(path: &Path) -> Result<Lock, Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    Ok(Lock::from_toml_str(&text, &path.display().to_string())?)
+/// One lock file of the config tree, read.
+struct ReadLock {
+    /// Where it is.
+    path: PathBuf,
+    /// The build point it is named for.
+    reference: String,
+    lock: Lock,
+    /// The sha256 of the file, from the same read.
+    sha256: String,
 }
 
-/// Every commit any lock in the config tree pins — the liveness set
-/// [`unpinned_checkouts`] sweeps a commit-addressed cache against.
+impl ReadLock {
+    /// The build point as the config resolves it now, with this lock.
+    fn pinned(
+        &self,
+        root: &ConfigRoot,
+        staleness: Staleness,
+    ) -> Result<PinnedBuild, Box<dyn std::error::Error>> {
+        PinnedBuild::of_lock(
+            root,
+            BuildPoint::parse(&self.reference)?,
+            (self.lock.clone(), self.sha256.clone()),
+            &Overrides::default(),
+            staleness,
+        )
+    }
+}
+
+/// Every lock file in the config tree, which each prune decides what is live from.
 ///
-/// Returns the commits and how many locks were read for them. The count is reported to
-/// the operator because the one way this set can be silently narrow is outside the
-/// command's reach. The search paths come from `--overlay`, so a sweep invoked without
-/// the overlays a build uses reads fewer locks and calls their checkouts dead. A count
-/// that does not match the tree the operator knows is the signal for that.
+/// How many there are is reported to the operator, because the one way a live set can be
+/// silently narrow is outside the command's reach. The search paths come from `--overlay`,
+/// so a sweep invoked without the overlays a build uses reads fewer locks and calls their
+/// entries dead. A count that does not match the tree the operator knows is the signal.
 ///
 /// # Errors
 ///
-/// Any unreadable directory or unparseable lock. The sweep must not proceed on a
-/// partial answer, because a commit missing from this set is a live checkout deleted.
-fn pinned_commits(
-    root: &ConfigRoot,
-) -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error>> {
-    let locks = lock_files(root)?;
-    let mut pinned = BTreeSet::new();
-    for (_, path) in &locks {
-        let lock = read_lock(path)?;
-        pinned.extend(lock.pinned_commits());
-    }
-    Ok((pinned, locks.len()))
+/// Any unreadable directory or unparseable lock. The sweep must not proceed on a partial
+/// answer, because what is missing from a live set is deleted.
+fn read_locks(root: &ConfigRoot) -> Result<Vec<ReadLock>, Box<dyn std::error::Error>> {
+    root.lock_files()?
+        .into_iter()
+        .map(|(reference, path)| {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            Ok(ReadLock {
+                lock: Lock::from_toml_str(&text, &path.display().to_string())?,
+                sha256: lock_digest(&text),
+                path,
+                reference,
+            })
+        })
+        .collect()
+}
+
+/// Every commit that `locks` pin: the liveness set [`unpinned_checkouts`] sweeps a
+/// commit-addressed cache against.
+fn pinned_commits(locks: &[ReadLock]) -> BTreeSet<String> {
+    locks.iter().flat_map(|l| l.lock.pinned_commits()).collect()
 }
 
 /// Every artifact-store key a build of some lock would restore from — the liveness set
 /// [`dead_artifacts`] sweeps the store against.
 ///
 /// Each lock is resolved and its compile nodes predicted exactly as `why-rebuild`
-/// predicts them ([`predict`]), once for every selection
-/// of the SoC's optional userspace trees, since naming one moves every userspace key.
+/// predicts them ([`Predictor`]), once for every choice a build of it can make that moves
+/// a key:
+///
+/// - Every selection of the SoC's optional userspace trees, since naming one moves every
+///   userspace key.
+/// - Every `--snapshot` mode the lock supports, since the mode is in each root's identity.
+///   A lock with no captured snapshot supports only `off`.
+///
 /// Pinned mode only: a `--patches-path` co-dev build keys on a live checkout no lock
 /// pins, so what it stored is reachable from no lock.
 ///
-/// Returns the keys and how many locks were read for them, for the same reason
-/// [`pinned_commits`] reports its count.
-///
 /// # Errors
 ///
-/// A lock that does not parse or resolve, and a node whose key cannot be computed. The
-/// key set must be complete, because an entry missing from it is a live entry deleted
-/// and the cost of that is a recompile of up to an hour.
+/// A lock that does not resolve, one the config has moved away from, and a node
+/// whose key cannot be computed. The key set must be complete, because an entry missing
+/// from it is a live entry deleted and the cost of that is a recompile of up to an hour.
 fn live_artifacts(
     root: &ConfigRoot,
-) -> Result<(BTreeSet<StoreKey>, usize), Box<dyn std::error::Error>> {
-    let locks = lock_files(root)?;
+    locks: &[ReadLock],
+) -> Result<BTreeSet<StoreKey>, Box<dyn std::error::Error>> {
     let mut live = BTreeSet::new();
-    for (reference, path) in &locks {
-        let unknown = |why: String| -> Box<dyn std::error::Error> {
+    for lock in locks {
+        let keys = lock_artifacts(root, lock).map_err(|why| {
             format!(
                 "cannot compute the artifact keys of {} ({why}); pruning without them \
                  would delete entries that lock's build still restores",
-                path.display()
+                lock.path.display()
             )
-            .into()
-        };
-        let lock = read_lock(path)?;
-        let build = resolve_recipe(root, reference, &Overrides::default())
-            .map_err(|e| unknown(e.to_string()))?;
-        let optional: Vec<String> = build
-            .image
-            .iter()
-            .flat_map(|i| &i.userspace)
-            .filter(|t| t.optional)
-            .map(|t| t.name.clone())
-            .collect();
+        })?;
+        live.extend(keys);
+    }
+    Ok(live)
+}
+
+/// The keys of [`live_artifacts`] that `lock` adds.
+fn lock_artifacts(
+    root: &ConfigRoot,
+    lock: &ReadLock,
+) -> Result<BTreeSet<StoreKey>, Box<dyn std::error::Error>> {
+    let pinned = lock.pinned(root, Staleness::Enforce)?;
+    let predictor = Predictor::new(root, &pinned)?;
+    let work_dir = WorkDir::of(root, &lock.reference, None);
+    let optional: Vec<String> = pinned
+        .build
+        .image
+        .iter()
+        .flat_map(|i| &i.userspace)
+        .filter(|t| t.optional)
+        .map(|t| t.name.clone())
+        .collect();
+    let mut keys = BTreeSet::new();
+    for &mode in snapshot_modes(&pinned.lock) {
+        let env = predictor.env(Some(mode))?;
         for selection in subsets(&optional) {
-            let nodes = predict(
-                root,
-                &lock,
-                &build,
+            let nodes = predictor.nodes(
+                &env,
                 &PredictOptions {
-                    work_dir: work_dir_for(root, reference, None),
-                    userspace: selection,
+                    work_dir: &work_dir,
+                    userspace: &pinned.userspace(&selection)?,
                     patches_path: None,
                     artifact_store: None,
                 },
-            )
-            .map_err(|e| unknown(e.to_string()))?;
+            )?;
             for node in nodes {
-                live.extend(node.keys);
+                keys.extend(node.keys);
             }
         }
     }
-    Ok((live, locks.len()))
+    Ok(keys)
 }
 
-/// The name of every base root that a build of some lock provisions, and how many locks
-/// were read for them. Each lock counts with the snapshot mode it captured, which is what
-/// a build with no `--snapshot` uses.
+/// The `--snapshot` modes a build of `lock` can run under.
+fn snapshot_modes(lock: &Lock) -> &'static [SnapshotMode] {
+    match lock.snapshot {
+        Some(_) => &[SnapshotMode::Off, SnapshotMode::Fallback, SnapshotMode::Pin],
+        None => &[SnapshotMode::Off],
+    }
+}
+
+/// The name of every base root that a build of one of `locks` provisions. Each lock counts
+/// with the snapshot mode it captured, which is what a build with no `--snapshot` uses.
 ///
 /// # Errors
 ///
-/// A lock that does not parse or resolve. A name missing from the set is a root that the
-/// next build has to bootstrap again.
-fn live_roots(root: &ConfigRoot) -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error>> {
-    let locks = lock_files(root)?;
+/// A lock that does not resolve. A name missing from the set is a root that the next build
+/// has to bootstrap again.
+fn live_roots(
+    root: &ConfigRoot,
+    locks: &[ReadLock],
+) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
     let host = boot2deb_core::HostInfo::detect();
     let mut live = BTreeSet::new();
-    for (reference, path) in &locks {
-        let unknown = |why: String| {
+    for lock in locks {
+        // A root is only the cost of a bootstrap, so a lock that is waiting for its
+        // `update` keeps its roots and does not stop the sweep.
+        let pinned = lock.pinned(root, Staleness::Skip).map_err(|why| {
             format!(
                 "cannot name the base roots of {} ({why}); pruning without them would \
                  delete roots that lock's build uses",
-                path.display()
+                lock.path.display()
             )
-        };
-        let lock = read_lock(path)?;
-        let build = resolve_recipe(root, reference, &Overrides::default())
-            .map_err(|e| unknown(e.to_string()))?;
-        let archive = locked_archive(&lock, &build)?;
-        live.extend(root_names(
-            &build,
+        })?;
+        let archive = sandboxes::archive_for(&pinned.build, Some(&pinned.lock), None)?;
+        live.extend(sandboxes::root_names(
+            &pinned.build,
             host.debian_arch(),
             &archive,
-            &host_archive(&build, &archive)?,
+            &sandboxes::host_archive(&pinned.build, &archive)?,
         ));
     }
-    Ok((live, locks.len()))
+    Ok(live)
 }
 
 /// Every subset of `names`, the empty one first, each in `names`' order.
@@ -276,13 +326,48 @@ fn unpinned_checkouts(store: &Path, pinned: &BTreeSet<String>) -> Vec<PathBuf> {
     dead
 }
 
+/// The checkouts that `store` has only the lock file of, by the path each would have, for
+/// commits that no lock pins. A fetch that failed leaves one.
+fn stray_tree_locks(store: &Path, pinned: &BTreeSet<String>) -> Vec<PathBuf> {
+    let mut stray: Vec<PathBuf> = std::fs::read_dir(store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let commit = name.to_str()?.strip_prefix('.')?.strip_suffix(".lock")?;
+            (boot2deb_core::sources::is_full_sha(commit)
+                && !pinned.contains(&commit.to_lowercase()))
+            .then(|| store.join(commit))
+        })
+        .filter(|checkout| !checkout.exists())
+        .collect();
+    stray.sort();
+    stray
+}
+
 /// What [`lock_checkouts`] found.
 #[derive(Default)]
 struct CheckoutLocks {
-    /// The locks it took.
-    held: Vec<LockFile>,
+    /// The locks it took, each with its checkout and its file.
+    held: Vec<(PathBuf, PathBuf, LockFile)>,
     /// The checkouts another run is using.
     busy: Vec<PathBuf>,
+}
+
+impl CheckoutLocks {
+    /// Remove the lock file of every checkout that is gone, and release the locks. A lock
+    /// file is removed only while this run has the lock, which is what lets a run that
+    /// waits for it see that it has to open the file again.
+    fn finish(self) -> Result<(), Box<dyn std::error::Error>> {
+        for (checkout, file, _lock) in &self.held {
+            if !checkout.exists() && file.exists() {
+                std::fs::remove_file(file)
+                    .map_err(|e| format!("failed to remove {}: {e}", file.display()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Take the lock of each cached checkout in `paths` without waiting for any. A path not
@@ -301,8 +386,9 @@ fn lock_checkouts<'a>(
         else {
             continue;
         };
-        match LockFile::try_exclusive(&tree_lock_path(store, commit))? {
-            Some(lock) => locks.held.push(lock),
+        let file = tree_lock_path(store, commit);
+        match LockFile::try_exclusive(&file)? {
+            Some(lock) => locks.held.push((path.clone(), file, lock)),
             None => locks.busy.push(path.clone()),
         }
     }
@@ -405,6 +491,231 @@ fn remove_all_caches(
     Ok(())
 }
 
+/// What a run removes, and the locks that keep every other command out of it.
+#[derive(Default)]
+struct Sweep {
+    /// Each path to remove, and the claim it is removed through if it is one that every
+    /// run shares.
+    targets: Vec<(PathBuf, Option<Claim>)>,
+    /// The work dirs this run removes from, each locked against every other command until
+    /// the run ends or the directory is gone.
+    held: Vec<Removal>,
+    /// The locks of the cached checkouts it removes. They are kept until the run ends, so
+    /// no checkout is taken into use while it is removed.
+    checkouts: CheckoutLocks,
+    /// The claims of a run that removes the whole cache.
+    shared: Option<Vec<Claim>>,
+}
+
+impl Sweep {
+    /// Add what `args` selects of `recipe`'s work dir.
+    fn add_work_dir(
+        &mut self,
+        root: &ConfigRoot,
+        recipe: Option<&str>,
+        args: &CleanArgs,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(recipe) = recipe else {
+            return Err(
+                "clean needs a RECIPE to say whose build scratch to remove; every \
+                 selector but `--cache` sweeps a shared cache without one"
+                    .into(),
+            );
+        };
+        let point = args.features.point(recipe)?;
+        let work_dir = WorkDir::of(root, &point.reference(), args.work.work_dir.clone());
+        // Every work-dir target sits inside a path the caller may have chosen, so the
+        // ownership stamp gates all of them. The root-scoped stores are exempt: their
+        // paths come from `--root`, not from a caller-supplied directory name.
+        check_work_dir_removable(&work_dir, args.force)?;
+        if !args.dry_run {
+            self.held.extend(lock_for_removal(&work_dir)?);
+        }
+        let target = if args.cache {
+            work_dir.cache()
+        } else {
+            work_dir.to_path_buf()
+        };
+        self.targets.push((target, None));
+        Ok(())
+    }
+
+    /// Add what `args` selects of the stores every recipe shares.
+    ///
+    /// Every key, name and commit is read before anything is removed: a lock that will not
+    /// parse or resolve must abort the whole run, not leave it half-swept. How many locks
+    /// were read is said before any removal, because it is the one input to the liveness
+    /// rules the command cannot check for itself: a sweep run without the `--overlay` flags
+    /// a build uses reads fewer locks and calls their entries dead.
+    fn add_stores(
+        &mut self,
+        root: &ConfigRoot,
+        args: &CleanArgs,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if (args.all_caches || args.kconfig) && !args.dry_run {
+            for scratch in subdirectories(&kconfig_cache(root)) {
+                self.held.extend(lock_for_removal(&scratch)?);
+            }
+        }
+        if args.all_caches {
+            self.targets.push((cache_dir(root), None));
+        }
+        let locks = if args.sandbox || args.artifacts || args.sources {
+            read_locks(root)?
+        } else {
+            Vec::new()
+        };
+        if args.sandbox {
+            self.add_unused_roots(root, &locks, args.dry_run)?;
+        }
+        if args.packages {
+            let packages = package_cache(root);
+            if args.dry_run || !packages.exists() {
+                self.targets.push((packages, None));
+            } else if let Some(claim) = PackageCache::claim(&packages)? {
+                self.targets.push((packages, Some(claim)));
+            } else {
+                println!("  {} (in use by another run, kept)", packages.display());
+            }
+        }
+        if args.artifacts {
+            let live = live_artifacts(root, &locks)?;
+            let entries = artstore::entries(&artifact_cache(root))?;
+            let dead = dead_artifacts(&entries, &live);
+            println!(
+                "  {} of {} artifact entr{} reached by {} lock(s) across {} config root(s)",
+                entries.len() - dead.len(),
+                entries.len(),
+                if entries.len() == 1 { "y" } else { "ies" },
+                locks.len(),
+                root.search_paths().len()
+            );
+            self.targets.extend(dead.into_iter().map(|dir| (dir, None)));
+        }
+        if args.kconfig {
+            self.targets.push((kconfig_cache(root), None));
+        }
+        if args.sources {
+            self.add_unpinned_checkouts(root, &locks, args.dry_run)?;
+        }
+        if args.all_caches && !args.dry_run && cache_dir(root).exists() {
+            let mut checkouts = Vec::new();
+            for store in [sources_cache(root), patches_cache(root)] {
+                checkouts.extend(unpinned_checkouts(&store, &BTreeSet::new()));
+            }
+            self.checkouts = lock_checkouts(&checkouts)?;
+            if let Some(busy) = self.checkouts.busy.first() {
+                return Err(in_use(busy).into());
+            }
+            self.shared = Some(claim_shared(root)?);
+        }
+        Ok(())
+    }
+
+    /// Add every base root that no lock's build uses, except the ones another run has.
+    fn add_unused_roots(
+        &mut self,
+        root: &ConfigRoot,
+        locks: &[ReadLock],
+        dry_run: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bases = base_roots_dir(root);
+        let live = live_roots(root, locks)?;
+        let all = base_roots(&bases)?.len();
+        let unused = unused_base_roots(&bases, &live)?;
+        println!(
+            "  {} of {all} base root(s) used by {} lock(s) across {} config root(s)",
+            all - unused.len(),
+            locks.len(),
+            root.search_paths().len()
+        );
+        for base in unused {
+            let claim = if dry_run { None } else { base.claim()? };
+            if claim.is_none() && !dry_run {
+                println!("  {} (in use by another run, kept)", base.path().display());
+                continue;
+            }
+            self.targets.push((base.path(), claim));
+        }
+        Ok(())
+    }
+
+    /// Add every cached checkout whose commit no lock pins, except the ones another run is
+    /// reading or patching.
+    fn add_unpinned_checkouts(
+        &mut self,
+        root: &ConfigRoot,
+        locks: &[ReadLock],
+        dry_run: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = pinned_commits(locks);
+        println!(
+            "  {} commit(s) pinned by {} lock(s) across {} config root(s)",
+            pinned.len(),
+            locks.len(),
+            root.search_paths().len()
+        );
+        let kept = with_submodules(&sources_cache(root), pinned)?;
+        let stores = [sources_cache(root), patches_cache(root), blob_cache(root)];
+        let mut dead: Vec<PathBuf> = stores
+            .iter()
+            .flat_map(|store| unpinned_checkouts(store, &kept))
+            .collect();
+        if !dry_run {
+            let stray = stores.iter().flat_map(|s| stray_tree_locks(s, &kept));
+            let candidates: Vec<PathBuf> = dead.iter().cloned().chain(stray).collect();
+            self.checkouts = lock_checkouts(&candidates)?;
+            for busy in self.checkouts.busy.iter().filter(|c| c.exists()) {
+                println!("  {} (in use by another run, kept)", busy.display());
+            }
+            dead.retain(|checkout| !self.checkouts.busy.contains(checkout));
+        }
+        self.targets.extend(dead.into_iter().map(|dir| (dir, None)));
+        Ok(())
+    }
+
+    /// Print each target and its size, and remove nothing.
+    fn preview(&self) {
+        for (target, _) in &self.targets {
+            if target.exists() {
+                let size = format_bytes(dir_size(target));
+                println!("  would remove {} ({size})", target.display());
+            } else {
+                println!("  {} (absent)", target.display());
+            }
+        }
+        println!("(dry run — nothing removed)");
+    }
+
+    /// Remove every target, printing each.
+    ///
+    /// No size is printed, since adding one up reads the metadata of every file, and that
+    /// is as much work again as the removal. `--dry-run` is the preview that has them.
+    fn remove_all(mut self, root: &ConfigRoot) -> Result<(), Box<dyn std::error::Error>> {
+        let mut removed_any = false;
+        for (target, claim) in self.targets {
+            // A claim is also for what a killed bootstrap left, which has no tree.
+            if !target.exists() && claim.is_none() {
+                println!("  {} (absent)", target.display());
+                continue;
+            }
+            match (claim, self.shared.take_if(|_| target == cache_dir(root))) {
+                (Some(claim), _) => claim.remove().map_err(Into::into),
+                (None, Some(claims)) => remove_all_caches(root, claims, &mut self.held),
+                (None, None) => remove(&target, &mut self.held),
+            }
+            .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
+            println!("  removed {}", target.display());
+            removed_any = true;
+        }
+        self.checkouts.finish()?;
+        if !removed_any {
+            println!("nothing to remove");
+        }
+        Ok(())
+    }
+}
+
 /// Run `clean [RECIPE]`.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -421,189 +732,37 @@ pub(crate) fn run(
     let work_scoped = args.cache || !root_scoped;
     // A shared store is swept for every recipe at once. An operator who names one expects
     // the sweep to stop at it, so the two together are refused rather than swept wider.
-    if !work_scoped && (recipe.is_some() || args.work_dir.is_some()) {
+    let names_a_build =
+        recipe.is_some() || args.work.work_dir.is_some() || !args.features.features.is_empty();
+    if !work_scoped && names_a_build {
         return Err(
-            "every selector but `--cache` sweeps a store every recipe shares, so a RECIPE \
-             or --work-dir does not narrow it — leave it out, or add `--cache` to clean \
-             that work dir too"
+            "every selector but `--cache` sweeps a store every recipe shares, so a RECIPE, \
+             --feature or --work-dir does not narrow it — leave it out, or add `--cache` to \
+             clean that work dir too"
                 .into(),
         );
     }
-
-    // Each target, and the claim it is removed through if it is one that every run shares.
-    let mut targets: Vec<(PathBuf, Option<Claim>)> = Vec::new();
-    // The work dirs this run removes from, each locked against every other command until
-    // the run ends or the directory is gone.
-    let mut held: Vec<Removal> = Vec::new();
-
+    let mut sweep = Sweep::default();
     if work_scoped {
-        let Some(recipe) = recipe else {
-            return Err(
-                "clean needs a RECIPE to say whose build scratch to remove; every \
-                 selector but `--cache` sweeps a shared cache without one"
-                    .into(),
-            );
-        };
-        // Validate the recipe-name shape (reject `..`/absolute/separators) before it is
-        // joined into a filesystem path, consistent with the config write paths.
-        BuildPoint::parse(recipe)?;
-        let work_dir = work_dir_for(root, recipe, args.work_dir);
-        // Every work-dir target sits inside a path the caller may have chosen, so the
-        // ownership stamp gates all of them. The root-scoped stores are exempt: their
-        // paths come from `--root`, not from a caller-supplied directory name.
-        check_work_dir_removable(&work_dir, args.force)?;
-        if !args.dry_run {
-            held.extend(lock_for_removal(&work_dir)?);
-        }
-        let target = if args.cache {
-            work_dir.join("cache")
-        } else {
-            work_dir
-        };
-        targets.push((target, None));
+        sweep.add_work_dir(root, recipe, &args)?;
     }
-
-    if (args.all_caches || args.kconfig) && !args.dry_run {
-        for scratch in subdirectories(&kconfig_cache(root)) {
-            held.extend(lock_for_removal(&scratch)?);
-        }
+    if root_scoped {
+        sweep.add_stores(root, &args)?;
     }
-    if args.all_caches {
-        targets.push((cache_dir(root), None));
-    }
-    if args.sandbox {
-        let bases = base_roots_dir(root);
-        // Every name is computed before anything is removed, for the reason the artifact
-        // keys are.
-        let (live, locks) = live_roots(root)?;
-        let all = base_roots(&bases)?.len();
-        let unused = unused_base_roots(&bases, &live)?;
-        println!(
-            "  {} of {all} base root(s) used by {locks} lock(s) across {} config root(s)",
-            all - unused.len(),
-            root.search_paths().len()
-        );
-        for base in unused {
-            let claim = if args.dry_run { None } else { base.claim()? };
-            if claim.is_none() && !args.dry_run {
-                println!("  {} (in use by another run, kept)", base.path().display());
-                continue;
-            }
-            targets.push((base.path(), claim));
-        }
-    }
-    if args.packages {
-        let packages = package_cache(root);
-        if args.dry_run || !packages.exists() {
-            targets.push((packages, None));
-        } else if let Some(claim) = PackageCache::claim(&packages)? {
-            targets.push((packages, Some(claim)));
-        } else {
-            println!("  {} (in use by another run, kept)", packages.display());
-        }
-    }
-    if args.artifacts {
-        // Every key is computed before anything is removed: a lock that will not
-        // resolve must abort the whole run, not leave it half-swept.
-        let (live, locks) = live_artifacts(root)?;
-        let entries = artstore::entries(&artifact_cache(root))?;
-        let dead = dead_artifacts(&entries, &live);
-        // Said before any removal, for the reason the `--sources` count is: a sweep
-        // run without the `--overlay` flags a build uses reads fewer locks.
-        println!(
-            "  {} of {} artifact entr{} reached by {locks} lock(s) across {} config root(s)",
-            entries.len() - dead.len(),
-            entries.len(),
-            if entries.len() == 1 { "y" } else { "ies" },
-            root.search_paths().len()
-        );
-        targets.extend(dead.into_iter().map(|dir| (dir, None)));
-    }
-    if args.kconfig {
-        targets.push((kconfig_cache(root), None));
-    }
-    if args.sources {
-        // Resolved before anything is removed: a lock that will not parse must abort
-        // the whole run, not leave it half-swept.
-        let (pinned, locks) = pinned_commits(root)?;
-        // Said before any removal, because this is the one input to the liveness rule
-        // the command cannot check for itself: a sweep run without the `--overlay`
-        // flags a build uses reads fewer locks and calls their checkouts dead.
-        println!(
-            "  {} commit(s) pinned by {locks} lock(s) across {} config root(s)",
-            pinned.len(),
-            root.search_paths().len()
-        );
-        let kept = with_submodules(&sources_cache(root), pinned)?;
-        for store in [sources_cache(root), patches_cache(root), blob_cache(root)] {
-            targets.extend(
-                unpinned_checkouts(&store, &kept)
-                    .into_iter()
-                    .map(|checkout| (checkout, None)),
-            );
-        }
-    }
-
-    // A checkout another run is reading or patching stays. The locks of the others are
-    // kept until this run ends, so none of them is taken into use while it is removed.
-    let mut tree_locks = Vec::new();
-    let mut shared = None;
-    if !args.dry_run && args.sources {
-        let locks = lock_checkouts(targets.iter().map(|(target, _)| target))?;
-        targets.retain(|(target, _)| !locks.busy.contains(target));
-        for busy in &locks.busy {
-            println!("  {} (in use by another run, kept)", busy.display());
-        }
-        tree_locks = locks.held;
-    }
-    if !args.dry_run && args.all_caches && cache_dir(root).exists() {
-        let mut checkouts = Vec::new();
-        for store in [sources_cache(root), patches_cache(root)] {
-            checkouts.extend(unpinned_checkouts(&store, &BTreeSet::new()));
-        }
-        let locks = lock_checkouts(&checkouts)?;
-        if let Some(busy) = locks.busy.first() {
-            return Err(in_use(busy).into());
-        }
-        tree_locks = locks.held;
-        shared = Some(claim_shared(root)?);
-    }
-
-    let mut removed_any = false;
-    for (target, claim) in targets {
-        // A claim is also for what a killed bootstrap left, which has no tree.
-        if !target.exists() && claim.is_none() {
-            println!("  {} (absent)", target.display());
-            continue;
-        }
-        let size = human_size(dir_size(&target));
-        if args.dry_run {
-            println!("  would remove {} ({size})", target.display());
-            continue;
-        }
-        match (claim, shared.take_if(|_| target == cache_dir(root))) {
-            (Some(claim), _) => claim.remove().map_err(Into::into),
-            (None, Some(claims)) => remove_all_caches(root, claims, &mut held),
-            (None, None) => remove(&target, &mut held),
-        }
-        .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
-        println!("  removed {} ({size})", target.display());
-        removed_any = true;
-    }
-    drop(tree_locks);
     if args.dry_run {
-        println!("(dry run — nothing removed)");
-    } else if !removed_any {
-        println!("nothing to remove");
+        sweep.preview();
+        return Ok(());
     }
-    Ok(())
+    sweep.remove_all(root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testsupport::repo_root;
+    use crate::args::{FeatureArgs, WorkDirArg};
+    use crate::testsupport::{editable_recipes, repo_root};
     use crate::workdir::mark_work_dir;
+    use boot2deb_core::lock::SnapshotPin;
     use boot2deb_engine::sandbox::BaseRoot;
     use boot2deb_engine::testrepo::TestRepo;
 
@@ -626,7 +785,8 @@ mod tests {
     /// An invocation with no selector and no work dir.
     fn no_args() -> CleanArgs {
         CleanArgs {
-            work_dir: None,
+            features: FeatureArgs::default(),
+            work: WorkDirArg::default(),
             cache: false,
             sandbox: false,
             packages: false,
@@ -642,7 +802,9 @@ mod tests {
     /// A work-dir-scoped invocation over `work_dir`.
     fn args(work_dir: &Path) -> CleanArgs {
         CleanArgs {
-            work_dir: Some(work_dir.to_path_buf()),
+            work: WorkDirArg {
+                work_dir: Some(work_dir.to_path_buf()),
+            },
             ..no_args()
         }
     }
@@ -667,28 +829,12 @@ mod tests {
         roots.pop().expect("the name is a base root's")
     }
 
-    /// The shipped tree's recipes in a config root of the test's own, so a sweep of its
-    /// cache removes nothing of the developer's.
-    fn shipped_recipes_elsewhere() -> (tempfile::TempDir, ConfigRoot) {
-        let tmp = tempfile::tempdir().unwrap();
-        for entry in std::fs::read_dir(repo_root().path()).unwrap() {
-            let entry = entry.unwrap();
-            if !["cache", "build", "target"].contains(&entry.file_name().to_str().unwrap()) {
-                std::os::unix::fs::symlink(entry.path(), tmp.path().join(entry.file_name()))
-                    .unwrap();
-            }
-        }
-        let root = ConfigRoot::new(tmp.path());
-        (tmp, root)
-    }
-
     /// A root is kept for either of two reasons: some lock's build uses it, or a run is
     /// using it now.
     #[test]
     fn sandbox_keeps_the_roots_the_locks_use_and_those_a_run_is_using() {
-        let (_tmp, root) = shipped_recipes_elsewhere();
-        let (live, locks) = live_roots(&root).unwrap();
-        assert_eq!(locks, lock_files(&root).unwrap().len());
+        let (_tmp, root) = editable_recipes();
+        let live = live_roots(&root, &read_locks(&root).unwrap()).unwrap();
         let used = stand_up(&root, live.first().unwrap(), "000000000001");
         let dead = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000001");
         let busy = stand_up(&root, "build-arm64-forky-0123456789ab", "000000000002");
@@ -918,24 +1064,26 @@ mod tests {
         // Over the shipped tree, offline: every key is derived from the locks and the
         // resolution, never probed from a store.
         let root = repo_root();
-        let (live, locks) = live_artifacts(&root).unwrap();
-        assert_eq!(locks, lock_files(&root).unwrap().len());
+        let locks = read_locks(&root).unwrap();
+        assert_eq!(locks.len(), root.lock_files().unwrap().len());
+        let live = live_artifacts(&root, &locks).unwrap();
         // The RK1 recipe's kernel key is the one `why-rebuild` predicts for it.
         let recipe = "turing-rk1/forky";
-        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
-        let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
-        let nodes = predict(
-            &root,
-            &lock,
-            &build,
-            &PredictOptions {
-                work_dir: PathBuf::from("/nonexistent"),
-                userspace: Vec::new(),
-                patches_path: None,
-                artifact_store: None,
-            },
-        )
-        .unwrap();
+        let point = BuildPoint::parse(recipe).unwrap();
+        let pinned =
+            PinnedBuild::load(&root, point, &Overrides::default(), Staleness::Enforce).unwrap();
+        let predictor = Predictor::new(&root, &pinned).unwrap();
+        let nodes = predictor
+            .nodes(
+                &predictor.env(None).unwrap(),
+                &PredictOptions {
+                    work_dir: &WorkDir::at("/nonexistent".into()),
+                    userspace: &pinned.userspace(&[]).unwrap(),
+                    patches_path: None,
+                    artifact_store: None,
+                },
+            )
+            .unwrap();
         let kernel = nodes.iter().find(|n| n.node == "kernel").unwrap();
         for key in &kernel.keys {
             assert!(live.contains(key), "{key:?} is reached by {recipe}");
@@ -947,7 +1095,8 @@ mod tests {
         // A lock with no recipe behind it resolves to nothing, so its build's keys are
         // unknown. Pruning anyway would delete what that build restores.
         let tmp = config_root_with_checkouts(&"a".repeat(40), &"b".repeat(40));
-        let err = live_artifacts(&ConfigRoot::new(tmp.path())).unwrap_err();
+        let root = ConfigRoot::new(tmp.path());
+        let err = live_artifacts(&root, &read_locks(&root).unwrap()).unwrap_err();
         assert!(
             err.to_string().contains("cannot compute the artifact keys"),
             "{err}"
@@ -1158,6 +1307,68 @@ mod tests {
             tmp.path().join("recipes/turing-rk1/forky.lock").exists(),
             "the config tree is not a cache"
         );
+    }
+
+    /// A cached checkout's lock file goes with it, and so does one whose checkout a failed
+    /// fetch never made. The pinned checkout keeps its own.
+    #[test]
+    fn sources_removes_the_lock_files_of_the_checkouts_that_are_gone() {
+        let [pinned, dead, stray] = ["a", "b", "c"].map(|c| c.repeat(40));
+        let tmp = config_root_with_checkouts(&pinned, &dead);
+        let store = tmp.path().join("cache/sources");
+        let lock_of = |commit: &str| tree_lock_path(&store, commit);
+        for commit in [&pinned, &dead, &stray] {
+            std::fs::write(lock_of(commit), "").unwrap();
+        }
+        run(
+            &ConfigRoot::new(tmp.path()),
+            None,
+            cache_args(true, false, false),
+        )
+        .unwrap();
+        assert!(lock_of(&pinned).exists());
+        assert!(!lock_of(&dead).exists());
+        assert!(!lock_of(&stray).exists());
+    }
+
+    /// A build can ask for any snapshot mode its lock has a capture for, and each one has
+    /// keys of its own. All of them are live.
+    #[test]
+    fn the_live_artifact_set_has_the_keys_of_every_snapshot_mode() {
+        let root = repo_root();
+        let mut locks = read_locks(&root).unwrap();
+        locks.retain(|l| l.reference == "turing-rk1/forky");
+        let [captured] = locks.as_mut_slice() else {
+            panic!("one lock of the recipe");
+        };
+        captured.lock.snapshot = Some(SnapshotPin {
+            timestamp: "20261228T000000Z".into(),
+            mode: SnapshotMode::Fallback,
+        });
+        let captured = &locks[0];
+        let live = live_artifacts(&root, &locks).unwrap();
+        let pinned = captured.pinned(&root, Staleness::Enforce).unwrap();
+        let predictor = Predictor::new(&root, &pinned).unwrap();
+        let mut kernels = BTreeSet::new();
+        for mode in [SnapshotMode::Off, SnapshotMode::Fallback, SnapshotMode::Pin] {
+            let nodes = predictor
+                .nodes(
+                    &predictor.env(Some(mode)).unwrap(),
+                    &PredictOptions {
+                        work_dir: &WorkDir::at("/nonexistent".into()),
+                        userspace: &pinned.userspace(&[]).unwrap(),
+                        patches_path: None,
+                        artifact_store: None,
+                    },
+                )
+                .unwrap();
+            let kernel = nodes.into_iter().find(|n| n.node == "kernel").unwrap();
+            for key in kernel.keys {
+                assert!(live.contains(&key), "{mode:?}: {key:?}");
+                kernels.insert(key);
+            }
+        }
+        assert!(kernels.len() > 1, "the mode is part of a key");
     }
 
     #[test]

@@ -64,7 +64,7 @@ with it, and errors are still plain text on stderr.
 | `list-*` | An array. An entry that cannot be read appears as `{"name", "error"}` |
 | `resolve` | The complete build. Everything that only an image has is under `image`, which a bootloader-only recipe does not have |
 | `doctor` | The host, each check with its fix, the archive keys with their expiry dates, and a `result` |
-| `verify-patches` | For each source tree, how many patches applied and which failed |
+| `verify-patches` | For each source tree, how many patches applied and which failed. It has the first failure even without `--keep-going` |
 | `verify-config` | The verdict, and each `CONFIG_*` symbol that differs |
 | `verify-packages` | The packages found, provided and missing, and the result of the dependency check |
 | `verify-image` | For each build, every check with its verdict |
@@ -242,6 +242,21 @@ environment to do this.
 
 [Moving a board to a newer kernel](../tutorials/newer-kernel.md) shows how to deal with each
 one. To see what an `update` changed, [compare the two locks](#comparing-two-build-points).
+
+### A lock that is out of date
+
+A lock is out of date if the config has changed since `update` wrote it. For example, you
+edited a kernel config fragment, or the recipe has a new suite. What a command does then depends
+on how it uses the lock:
+
+| Commands | An out-of-date lock |
+| --- | --- |
+| `build`, `reproduce`, `why-rebuild`, `shell`, `press`, `try`, `verify-image`, `verify-packages`, `verify-sources`, `support-matrix`, `clean --artifacts` | Is an error that says what changed. Run `update` |
+| `verify-config`, `verify-patches` | Is a warning, so you can check a change before you pin it |
+| `update`, `outdated`, `diff`, `clean --sandbox`, `clean --sources` | Is accepted |
+
+`build --stage dtb` accepts a change to the kernel's config or device tree. See
+[Single stages](#single-stages).
 
 ## build
 
@@ -585,7 +600,7 @@ u-boot. `update` prints a note and continues. `build` stops:
 
 ```
 note: kernel v7.5 is outside series 'rk3588-accel' (declared >=7.4, <7.5) — a build
-will refuse it. Measure it first, which needs no re-pin:
+will refuse it. Verify it first, which needs no re-pin:
   boot2deb verify-patches turing-rk1/forky --kernel v7.5 --kernel-path <checkout> --keep-going
 then widen applies_to_kernel in the series if it comes back clean, or retire the patches
 it names.
@@ -667,9 +682,9 @@ reports that and stops. It then checks these things:
 
 | Part | Check |
 | --- | --- |
-| Records | The image and the `.plan` file have the digests that the build recorded, and the archive records are complete |
+| Records | The image, the disk inside it and the `.plan` file have the digests that the build recorded, and the archive records are complete |
 | Partition table | It is valid, and the disk has the recorded size. On a GPT disk, both copies agree |
-| Root filesystem | It fills its partition exactly. The partition has the right type and identifier |
+| Root filesystem | It fills its partition exactly. The partition has the right type and identifier, the filesystem has the right UUID, and `/etc/fstab` refers to the disk's own partitions |
 | Boot partition | The partition that the bootloader looks for is marked. An EFI or Raspberry Pi boot partition is valid and has the files it needs |
 | Seed partition | It has the name or type that the board looks for, and a valid FAT volume with `seed.txt` |
 | Kernel partition | On a `depthcharge` board, the first one has a signed kernel that starts this image. The spare one is empty |
@@ -881,7 +896,7 @@ boot2deb made, if the format has changed since. Build the image again in that ca
 `outdated` shows which pins have a newer version. It changes nothing:
 
 ```sh
-# Every recipe.
+# Every lock, feature variants included.
 boot2deb outdated
 
 # Only these.
@@ -989,16 +1004,13 @@ Each line says two things:
 - `artifact cache hit` says that the compiled packages are in the [cache](#caches). The build
   does not compile them, even if the source tree has changed.
 
-If the lock is out of date, `why-rebuild` stops with the same error as `build`. Run `update`
-first.
-
 It does not predict the root filesystem, which depends on the package versions in the archive.
 A `builder  blocks` line means that `build` will refuse to run, because your `boot2deb` program
 does not match its source. Compile it again. `builder  warns` means that the source has changes
 that you have not committed.
 
-If your build uses `--no-artifact-cache`, `--patches-path` or `--userspace`, pass the same flags
-to `why-rebuild`.
+If your build uses `--no-artifact-cache`, `--patches-path`, `--snapshot` or `--userspace`, pass
+the same flags to `why-rebuild`.
 
 ### Removing build files
 

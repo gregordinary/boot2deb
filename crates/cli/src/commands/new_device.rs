@@ -21,6 +21,76 @@ pub(crate) fn run(
     name: &str,
     args: NewDeviceArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_name(name)?;
+    let scaffold = choose(root, name, &args)?;
+
+    // Write into the highest-precedence search path: the last `--overlay` if any
+    // (the third-party's own tree), else the primary root.
+    let out_dir = root
+        .search_paths()
+        .last()
+        .expect("a config root always has a primary path")
+        .clone();
+    let device_path = out_dir.join("devices").join(format!("{name}.toml"));
+    write_scaffold_file(&device_path, &scaffold.device_toml(), args.force)?;
+    println!("wrote {}", device_path.display());
+    // Recipes nest under their device folder; the scaffolded starter's leaf is the
+    // suite, so its reference is `<device>/<suite>` (e.g. `my-board/forky`).
+    let recipe_ref = format!("{name}/{}", scaffold.suite);
+    if let Some(recipe) = scaffold.recipe_toml() {
+        let recipe_path = out_dir
+            .join("recipes")
+            .join(name)
+            .join(format!("{}.toml", scaffold.suite));
+        write_scaffold_file(&recipe_path, &recipe, args.force)?;
+        println!("wrote {}", recipe_path.display());
+    }
+
+    // Resolve-check the freshly written device against the same root (which already
+    // includes `out_dir` in its search path). The scaffold's placeholder values are
+    // structurally valid, so this should pass — proving the layer composition — while
+    // the research notes below name what still fails at build time if left as-is.
+    //
+    // Name the tree it actually resolved against: saying "the config root" for a
+    // scaffold that was written into an overlay would credit the wrong tree, and the whole
+    // point of the check is that the composition across the two works.
+    let wrote_into = if out_dir == root.path() {
+        "the config root".to_string()
+    } else {
+        format!("overlay {}", out_dir.display())
+    };
+    match resolve_device(root, name, &Overrides::default()) {
+        Ok(_) => println!("\nresolves cleanly against {wrote_into}."),
+        Err(e) => println!(
+            "\nnote: resolve reported: {e}\n  (fix the flagged values, then re-run `boot2deb resolve {name}`)"
+        ),
+    }
+
+    let notes = scaffold.research_notes();
+    if !notes.is_empty() {
+        println!("\nvalues to research before building (each is a best-effort guess):");
+        for n in &notes {
+            println!("  {:<16} = {:?}\n      {}", n.field, n.value, n.guidance);
+        }
+    }
+
+    // A distro-package kernel pins no commit, so its first `update` needs no ref; a
+    // compiled one does, and omitting it is the error the user would otherwise meet.
+    let compiles_kernel = matches!(root.kernel(&scaffold.kernel), Ok(KernelDef::Compiled(_)));
+    println!(
+        "\n{}",
+        next_steps(
+            &device_path,
+            (out_dir != *root.path()).then_some(out_dir.as_path()),
+            (!args.no_recipe).then_some(&recipe_ref),
+            compiles_kernel.then_some(scaffold.kernel.as_str()),
+        )
+    );
+    Ok(())
+}
+
+/// Refuse a device name that cannot be a slug.
+fn check_name(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     // The slug is a file stem, a TOML value, and — because `hostname` defaults to it —
     // the name the image comes up under. The shape rule is the loader's, called here so
     // a name it would refuse fails before anything is written rather than after.
@@ -39,6 +109,20 @@ pub(crate) fn run(
         )
         .into());
     }
+    Ok(())
+}
+
+/// Settle every choice a board makes: from its flag, else at a prompt, else by its default.
+///
+/// # Errors
+///
+/// A flag whose value the SoC does not support, a config root with no layer to choose, and
+/// a missing `--soc` where there is no terminal to ask at.
+fn choose(
+    root: &ConfigRoot,
+    name: &str,
+    args: &NewDeviceArgs,
+) -> Result<DeviceScaffold, Box<dyn std::error::Error>> {
     let interactive = !args.non_interactive && std::io::IsTerminal::is_terminal(&std::io::stdin());
 
     // SoC: the closed enum, narrowed to those that actually have a `socs/<soc>.toml`
@@ -130,14 +214,14 @@ pub(crate) fn run(
         |l: &Layout| l.as_str().to_string(),
         |s| s.parse(),
     )?;
-    let suite = ask_value("suite", args.suite, "forky", interactive);
+    let suite = ask_value("suite", args.suite.clone(), "forky", interactive);
     // The suite is the recipe's file stem, so it is checked before it becomes a path.
     boot2deb_core::distro::check_suite(&suite)?;
-    let hostname = ask_value("hostname", args.hostname, name, interactive);
-    let image_size = ask_value("image size", args.image_size, "2G", interactive);
+    let hostname = ask_value("hostname", args.hostname.clone(), name, interactive);
+    let image_size = ask_value("image size", args.image_size.clone(), "2G", interactive);
     let description = ask_value(
         "description",
-        args.description,
+        args.description.clone(),
         &format!("{name} ({soc})"),
         interactive,
     );
@@ -169,7 +253,7 @@ pub(crate) fn run(
         Vec::new()
     };
 
-    let scaffold = DeviceScaffold {
+    Ok(DeviceScaffold {
         name: name.to_string(),
         description,
         soc,
@@ -184,71 +268,7 @@ pub(crate) fn run(
         soc_has_tfa: soc_layer.tfa.is_some(),
         features,
         emit_recipe: !args.no_recipe,
-    };
-
-    // Write into the highest-precedence search path: the last `--overlay` if any
-    // (the third-party's own tree), else the primary root.
-    let out_dir = root
-        .search_paths()
-        .last()
-        .expect("a config root always has a primary path")
-        .clone();
-    let device_path = out_dir.join("devices").join(format!("{name}.toml"));
-    write_scaffold_file(&device_path, &scaffold.device_toml(), args.force)?;
-    println!("wrote {}", device_path.display());
-    // Recipes nest under their device folder; the scaffolded starter's leaf is the
-    // suite, so its reference is `<device>/<suite>` (e.g. `my-board/forky`).
-    let recipe_ref = format!("{name}/{}", scaffold.suite);
-    if let Some(recipe) = scaffold.recipe_toml() {
-        let recipe_path = out_dir
-            .join("recipes")
-            .join(name)
-            .join(format!("{}.toml", scaffold.suite));
-        write_scaffold_file(&recipe_path, &recipe, args.force)?;
-        println!("wrote {}", recipe_path.display());
-    }
-
-    // Resolve-check the freshly written device against the same root (which already
-    // includes `out_dir` in its search path). The scaffold's placeholder values are
-    // structurally valid, so this should pass — proving the layer composition — while
-    // the research notes below name what still fails at build time if left as-is.
-    //
-    // Name the tree it actually resolved against: saying "the config root" for a
-    // scaffold that was written into an overlay would credit the wrong tree, and the whole
-    // point of the check is that the composition across the two works.
-    let wrote_into = if out_dir == root.path() {
-        "the config root".to_string()
-    } else {
-        format!("overlay {}", out_dir.display())
-    };
-    match resolve_device(root, name, &Overrides::default()) {
-        Ok(_) => println!("\nresolves cleanly against {wrote_into}."),
-        Err(e) => println!(
-            "\nnote: resolve reported: {e}\n  (fix the flagged values, then re-run `boot2deb resolve {name}`)"
-        ),
-    }
-
-    let notes = scaffold.research_notes();
-    if !notes.is_empty() {
-        println!("\nvalues to research before building (each is a best-effort guess):");
-        for n in &notes {
-            println!("  {:<16} = {:?}\n      {}", n.field, n.value, n.guidance);
-        }
-    }
-
-    // A distro-package kernel pins no commit, so its first `update` needs no ref; a
-    // compiled one does, and omitting it is the error the user would otherwise meet.
-    let compiles_kernel = matches!(root.kernel(&scaffold.kernel), Ok(KernelDef::Compiled(_)));
-    println!(
-        "\n{}",
-        next_steps(
-            &device_path,
-            (out_dir != *root.path()).then_some(out_dir.as_path()),
-            (!args.no_recipe).then_some(&recipe_ref),
-            compiles_kernel.then_some(scaffold.kernel.as_str()),
-        )
-    );
-    Ok(())
+    })
 }
 
 /// The boot methods in `root` whose layer lists `soc`, in [`BootMethod::all`] order.

@@ -1,6 +1,6 @@
-//! Refusing a flag that sets a source the recipe does not have.
+//! Refusing a flag for a source or a stage that the recipe does not have.
 //!
-//! Which sources a build has depends on its board, kernel and features, so the argument
+//! Which ones a build has depends on its board, kernel and features, so the argument
 //! parser cannot know. Such a flag would otherwise do nothing, and the operator would
 //! take the result for one that used it.
 
@@ -38,6 +38,12 @@ pub(crate) fn refuse_unknown<'a>(
         )
         .into()),
     }
+}
+
+/// The refusal of a `--stage` that `recipe` does not have, for the reason `why`
+/// ([`Node::why_absent`](boot2deb_engine::build::Node::why_absent)).
+pub(crate) fn stage_absent(recipe: &str, stage: &str, why: &str) -> String {
+    format!("recipe '{recipe}' has no {stage} stage: {why}")
 }
 
 fn listed(names: &[&str]) -> String {

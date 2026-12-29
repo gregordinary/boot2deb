@@ -24,14 +24,17 @@
 //! so. Its verdict is then about the working tree rather than about the series the
 //! lock pins.
 
-use crate::args::VerifyArgs;
-use crate::config::{fetch_verify_tree, resolve_patches_source};
-use crate::render::{print_event_at, print_event_beside_json, Verbosity};
-use boot2deb_core::model::{Overrides, ResolvedBuild};
+use crate::args::{SourceArgs, VerifyArgs};
+use crate::config::{fetch_verify_tree, resolve_patches_source, PinnedBuild, Staleness};
+use crate::render::{
+    advise, print_event_at, print_event_beside_json, print_json, verdict, warn, Verbosity,
+};
+use boot2deb_core::model::{Overrides, ResolvedBuild, UserspaceTree};
 use boot2deb_core::series::Scope;
-use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
+use boot2deb_core::{BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::git::PinnedTree;
+use boot2deb_engine::patches::PatchFailure;
 use boot2deb_engine::{patches, pins};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -71,13 +74,15 @@ enum Checkout {
 /// failing CI log has to contain.
 pub(crate) fn run(
     root: &ConfigRoot,
-    recipe: &str,
+    point: BuildPoint,
     args: VerifyArgs,
     json_out: bool,
     verbosity: Verbosity,
 ) -> Result<()> {
-    let build = resolve_recipe(root, recipe, &Overrides::default())?;
-    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
+    let pinned = PinnedBuild::load(root, point, &Overrides::default(), Staleness::Warn)?;
+    let (build, lock) = (&pinned.build, &pinned.lock);
+    let recipe = pinned.reference.as_str();
+    refuse_absent_sources(&args.sources, build, recipe)?;
     let sink = move |e: Event| {
         if json_out {
             print_event_beside_json(verbosity, &e)
@@ -99,12 +104,9 @@ pub(crate) fn run(
         if json_out {
             // A recipe with no series is a pass over an empty axis list, not a
             // different document: the same fields, all empty.
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "recipe": recipe, "axes": [], "failures": [], "result": "pass",
-                }))?
-            );
+            print_json(&json!({
+                "recipe": recipe, "axes": [], "failures": [], "result": verdict(true),
+            }))?;
         } else {
             println!(
                 "verify-patches {recipe}: this recipe applies no patch series (nothing to verify)"
@@ -113,8 +115,8 @@ pub(crate) fn run(
         return Ok(());
     };
     let (patches, _dev) = resolve_patches_source(
-        args.patches_path.as_deref(),
-        args.patches_url.as_deref(),
+        args.patches.patches_path.as_deref(),
+        args.patches.patches_url.as_deref(),
         checkout_pin,
         root,
         &sink,
@@ -126,7 +128,9 @@ pub(crate) fn run(
     // one was measured whenever the two can differ. Silent in the ordinary case: an
     // auto-fetched checkout is a detached tree at the pin, so it never drifts.
     if let Some(drift) = pins::patches_drift(patches_root, &checkout_pin.commit)? {
-        eprintln!("warning: {drift} — verifying the working tree's series, not the pinned one");
+        warn(format!(
+            "{drift} — verifying the working tree's series, not the pinned one"
+        ));
     }
 
     // Unreachable entries across every series either axis selects — a warning rather
@@ -146,16 +150,18 @@ pub(crate) fn run(
     }
 
     let mut trees = Vec::new();
-    trees.extend(kernel_axis(&build, &lock, patches_root, &args)?);
-    trees.extend(uboot_axis(&build, &lock, patches_root, &args)?);
-    trees.extend(app_axes(&lock, patches_root)?);
+    trees.extend(kernel_axis(build, lock, patches_root, &args)?);
+    trees.extend(uboot_axis(build, lock, patches_root, &args)?);
+    trees.extend(app_axes(lock, patches_root)?);
 
     let on_failure = if args.keep_going {
         patches::OnFailure::KeepGoing
     } else {
         patches::OnFailure::Stop
     };
-    let (mut report, mut failures) = (Vec::new(), Vec::new());
+    let mut axes: Vec<AxisReport> = Vec::new();
+    // The error of the patch a run without `--keep-going` stopped at.
+    let mut stopped = None;
     for tree in &trees {
         let cached;
         let checkout = match &tree.checkout {
@@ -172,82 +178,138 @@ pub(crate) fn run(
             }
         };
         let series: Vec<&str> = tree.series.iter().map(String::as_str).collect();
-        let (applied, failed) = patches::verify_tree(
+        let (applied, failures) = match patches::verify_tree(
             patches_root,
             &series,
             checkout,
             &tree.label,
             &tree.target,
             on_failure,
-        )?;
-        report.push((tree.label.clone(), applied));
-        failures.extend(failed);
-    }
-    if json_out {
-        let axes: Vec<_> = report
-            .iter()
-            .zip(&trees)
-            .map(|((label, n), tree)| {
-                json!({
-                    "axis": label,
-                    "target": tree.target,
-                    "applied": n,
-                    "failed": failures.iter().filter(|f| &f.tree == label).count(),
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "recipe": recipe,
-                "axes": axes,
-                "failures": failures.iter().map(|f| json!({
-                    "axis": f.tree, "patch": f.patch, "detail": f.detail,
-                })).collect::<Vec<_>>(),
-                "result": if failures.is_empty() { "pass" } else { "fail" },
-            }))?
-        );
-        return if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "{} patch(es) do not apply — each failing patch was skipped, so a rework may \
-                 change the results after it",
-                failures.len()
-            )
-            .into())
+        ) {
+            Ok(result) => result,
+            Err(e) => match e.patch_failure() {
+                Some((applied, failure)) => {
+                    stopped = Some(e);
+                    (applied, vec![failure])
+                }
+                None => return Err(e.into()),
+            },
         };
-    }
-    for ((label, n), tree) in report.iter().zip(&trees) {
-        let failed = failures.iter().filter(|f| &f.tree == label).count();
-        if failed == 0 {
-            println!(
-                "verify-patches {recipe}: {label} series applies ({n} patches) against {}",
-                tree.target
-            );
-        } else {
-            println!(
-                "verify-patches {recipe}: {label} series has {failed} patch(es) that do not apply \
-                 against {} ({n} applied)",
-                tree.target
-            );
+        axes.push(AxisReport {
+            tree,
+            applied,
+            failures,
+        });
+        if stopped.is_some() {
+            break;
         }
     }
-    if !failures.is_empty() {
-        // The whole point of the keep-going pass: every boundary in one report,
-        // rather than one per re-run.
-        println!("\n{} patch(es) did not apply:\n", failures.len());
-        for f in &failures {
-            println!("  [{}] {}\n{}\n", f.tree, f.patch, f.detail);
-        }
-        return Err(format!(
-            "{} patch(es) do not apply — each failing patch was skipped, so a rework may \
-             change the results after it",
-            failures.len()
-        )
-        .into());
+    report(recipe, &axes, stopped, json_out)
+}
+
+/// What verifying one tree found.
+struct AxisReport<'a> {
+    tree: &'a ResolvedTree,
+    applied: usize,
+    failures: Vec<PatchFailure>,
+}
+
+/// Print the verdict, and return the error of a run in which a patch did not apply.
+///
+/// `stopped` is the error of the patch at which a run without `--keep-going` ended. `axes`
+/// then ends with that patch's tree, and the trees after it have no verdict. The JSON
+/// document lists that failure as it lists any other. The human form leaves it to the
+/// error, which contains the same text.
+fn report(
+    recipe: &str,
+    axes: &[AxisReport],
+    stopped: Option<boot2deb_engine::EngineError>,
+    json_out: bool,
+) -> Result<()> {
+    let failures: Vec<&PatchFailure> = axes.iter().flat_map(|a| &a.failures).collect();
+    if json_out {
+        print_json(&json!({
+            "recipe": recipe,
+            "axes": axes.iter().map(|a| json!({
+                "axis": a.tree.label,
+                "target": a.tree.target,
+                "applied": a.applied,
+                "failed": a.failures.len(),
+            })).collect::<Vec<_>>(),
+            "failures": failures.iter().map(|f| json!({
+                "axis": f.tree, "patch": f.patch, "detail": f.detail,
+            })).collect::<Vec<_>>(),
+            "result": verdict(failures.is_empty()),
+        }))?;
     }
-    Ok(())
+    if let Some(e) = stopped {
+        return Err(e.into());
+    }
+    if !json_out {
+        for AxisReport {
+            tree,
+            applied,
+            failures,
+        } in axes
+        {
+            let (label, target) = (&tree.label, &tree.target);
+            if failures.is_empty() {
+                println!(
+                    "verify-patches {recipe}: {label} series applies ({applied} patches) against \
+                     {target}"
+                );
+            } else {
+                println!(
+                    "verify-patches {recipe}: {label} series has {} patch(es) that do not apply \
+                     against {target} ({applied} applied)",
+                    failures.len()
+                );
+            }
+        }
+        if !failures.is_empty() {
+            // The whole point of the keep-going pass: every boundary in one report,
+            // rather than one per re-run.
+            println!("\n{} patch(es) did not apply:\n", failures.len());
+            for f in &failures {
+                println!("  [{}] {}\n{}\n", f.tree, f.patch, f.detail);
+            }
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} patch(es) do not apply — each failing patch was skipped, so a rework may \
+         change the results after it",
+        failures.len()
+    )
+    .into())
+}
+
+/// The userspace tree that the `userspace` scope's patches apply to: the one that declares
+/// `patched`. A SoC with none has no userspace patches either.
+fn patched_userspace(build: &ResolvedBuild) -> Option<&UserspaceTree> {
+    build
+        .image
+        .iter()
+        .flat_map(|i| &i.userspace)
+        .find(|t| t.patched)
+}
+
+/// Refuse a flag that sets the source of a tree this recipe has no patches for, as `build`
+/// refuses one for a source it does not have.
+fn refuse_absent_sources(args: &SourceArgs, build: &ResolvedBuild, recipe: &str) -> Result<()> {
+    let patched: Vec<&str> = patched_userspace(build)
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    crate::sourceflags::refuse_absent(recipe, &args.flags(build, !patched.is_empty()))?;
+    crate::sourceflags::refuse_unknown(
+        recipe,
+        "--userspace-src",
+        args.userspace_srcs.iter().map(|(name, _)| name.as_str()),
+        &patched,
+    )
 }
 
 /// The kernel-family trees (`kernel`, plus `ffmpeg`/`userspace` where the series
@@ -303,7 +365,7 @@ fn kernel_axis(
     // set; a candidate is measured instead — see [`outside_envelope`].
     for (name, declared) in series.outside(Scope::Kernel, reference, mode)? {
         match outside_envelope(candidate.is_some(), reference, name, declared) {
-            Envelope::Measure(note) => eprintln!("{note}"),
+            Envelope::Measure(note) => advise(note),
             Envelope::Refuse(err) => return Err(err.into()),
         }
     }
@@ -326,7 +388,7 @@ fn kernel_axis(
         None => {
             // A `--kernel-src` local checkout/URL overrides the configured upstream
             // for the fetch; the tree is still checked out at exactly the locked commit.
-            let url = match args.kernel_src.clone() {
+            let url = match args.sources.kernel.kernel_src.clone() {
                 Some(s) => s,
                 None => pins::kernel_source_url(&kernel.source)?,
             };
@@ -364,6 +426,7 @@ fn kernel_axis(
             &ffmpeg_series,
             VerifySource {
                 source: args
+                    .sources
                     .ffmpeg_base_src
                     .clone()
                     .unwrap_or_else(|| ff.base.git.clone()),
@@ -380,14 +443,7 @@ fn kernel_axis(
             });
         }
     }
-    // The `userspace` scope's patches apply to whichever tree declares `patched`, so
-    // verification needs that tree specifically — a SoC with no patched tree has none to
-    // verify against, and has no userspace patches either.
-    let patched = build
-        .image
-        .iter()
-        .flat_map(|i| &i.userspace)
-        .find(|t| t.patched);
+    let patched = patched_userspace(build);
     if let (Some(tree), Some(pin)) = (
         patched,
         patched.and_then(|t| lock.userspace.iter().find(|p| p.name == t.name)),
@@ -397,9 +453,11 @@ fn kernel_axis(
             &userspace_series,
             VerifySource {
                 source: args
-                    .userspace_src
-                    .clone()
-                    .unwrap_or_else(|| tree.git.clone()),
+                    .sources
+                    .userspace_srcs
+                    .iter()
+                    .find(|(name, _)| name == &tree.name)
+                    .map_or_else(|| tree.git.clone(), |(_, src)| src.clone()),
                 reference: pin.reference.clone(),
                 commit: pin.commit.clone(),
                 what: format!("userspace {}", tree.name),
@@ -447,6 +505,7 @@ fn uboot_axis(
         Some(p) => Checkout::Given(p),
         None => Checkout::Pinned(VerifySource {
             source: args
+                .sources
                 .uboot_src
                 .clone()
                 .unwrap_or_else(|| boot.uboot_source.clone()),
@@ -533,8 +592,8 @@ fn owned(series: Vec<&str>) -> Vec<String> {
 /// Print a warning for every entry a series can never select.
 fn report_unreachable(name: &str, series: &PatchSeries) -> Result<()> {
     for (scope, entry) in series.unreachable(name)? {
-        eprintln!(
-            "warning: {} entry {} is unreachable — its range {} cannot overlap the {} \
+        warn(format!(
+            "{} entry {} is unreachable — its range {} cannot overlap the {} \
              envelope of series '{}', so no version that series admits can select it; \
              retire the entry and its file",
             scope.as_str(),
@@ -544,7 +603,7 @@ fn report_unreachable(name: &str, series: &PatchSeries) -> Result<()> {
             // must be the one the entry was actually measured against.
             series.envelope(scope).unwrap_or("*"),
             name,
-        );
+        ));
     }
     Ok(())
 }
@@ -613,7 +672,7 @@ enum Envelope {
 fn outside_envelope(candidate: bool, reference: &str, series: &str, declared: &str) -> Envelope {
     if candidate {
         Envelope::Measure(format!(
-            "note: {reference} is outside series '{series}' (declared {declared}) — measuring \
+            "{reference} is outside series '{series}' (declared {declared}) — measuring \
              it anyway; a clean result is the evidence for widening the envelope, not a claim \
              that it already covers this kernel"
         ))
@@ -627,7 +686,9 @@ fn outside_envelope(candidate: bool, reference: &str, series: &str, declared: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::PatchesSourceArgs;
     use crate::testsupport::repo_root;
+    use boot2deb_core::resolve_recipe;
 
     /// A patches checkout holding one series manifest, for the axis tests. The
     /// `TempDir` is returned so the caller keeps it alive.
@@ -647,15 +708,11 @@ mod tests {
     fn args() -> VerifyArgs {
         VerifyArgs {
             kernel_path: None,
-            kernel_src: None,
+            sources: SourceArgs::default(),
             ffmpeg_path: None,
-            ffmpeg_base_src: None,
             uboot_path: None,
-            uboot_src: None,
             userspace_path: None,
-            userspace_src: None,
-            patches_path: None,
-            patches_url: None,
+            patches: PatchesSourceArgs::default(),
             kernel: None,
             keep_going: false,
         }

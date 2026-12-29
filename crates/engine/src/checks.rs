@@ -27,8 +27,8 @@
 //!   root layers a stage's build-dependencies over its base.
 //! - **A build that enters a target-arch root** on a host that cannot execute the
 //!   target's binaries ([`needs_interpreter`](HostInfo::needs_interpreter)): a
-//!   `qemu-<arch>` interpreter and a registered+enabled binfmt handler. That is the
-//!   image path — the OS rootfs runs the target's maintainer scripts, and the media-accel
+//!   registered and enabled binfmt handler, with the `qemu-<arch>` interpreter it runs.
+//!   That is the image path — the OS rootfs runs the target's maintainer scripts, and the media-accel
 //!   `.deb`s compile in a target-arch sandbox. The cross root and the packaging root
 //!   are the *host's* architecture and interpret nothing. A bootloader-only deliverable
 //!   therefore needs no qemu even when it builds for a foreign target.
@@ -43,6 +43,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::hosttool;
 use boot2deb_core::host::HostInfo;
 use boot2deb_core::model::Arch;
 use ferroday_cage::provision::debian::foreign_interpreter;
@@ -195,8 +196,7 @@ enum Pkg {
 /// compiles nothing at all, and is told to install no cross compiler.
 #[derive(Debug, Clone)]
 pub struct ToolNeeds {
-    /// The target architecture, which decides *which* `qemu-<arch>` interpreter and
-    /// binfmt handler are asked for on a host that cannot execute the target's binaries.
+    /// The target architecture, which decides *which* binfmt handler is asked for on a host that cannot execute the target's binaries.
     pub target: Arch,
     /// Where this build's compile roots put their overlay upper layers
     /// ([`build_root_uppers`](crate::sandbox::build_root_uppers)), or `None` for a build
@@ -294,7 +294,6 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
         checks.push(exe(
             pm,
             "git",
-            &["git"],
             "fetch pinned sources + git am the patch series",
             true,
             Pkg::Git,
@@ -314,14 +313,7 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     }
 
     if needs.unpacks_sdk {
-        checks.push(exe(
-            pm,
-            "tar",
-            &["tar"],
-            "unpack the .NET SDK",
-            true,
-            Pkg::Tar,
-        ));
+        checks.push(exe(pm, "tar", "unpack the .NET SDK", true, Pkg::Tar));
     }
 
     // Emulated execution, on the image path alone: the OS rootfs runs the target's
@@ -338,18 +330,7 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     // those binaries natively. Either over-ask would report a blocking requirement for
     // tooling the build never invokes — the exact noise ToolNeeds exists to eliminate.
     if interpreter && needs.assembles_image {
-        let qa = target.qemu_arch();
-        let qnames = [format!("qemu-{qa}-static"), format!("qemu-{qa}")];
-        let qrefs: Vec<&str> = qnames.iter().map(String::as_str).collect();
-        checks.push(exe(
-            pm,
-            &format!("qemu-{qa}-static"),
-            &qrefs,
-            "run target binaries under binfmt",
-            true,
-            Pkg::QemuUser,
-        ));
-        checks.push(binfmt_check(pm, target.debian_arch(), qa));
+        checks.push(binfmt_check(pm, target.debian_arch(), target.qemu_arch()));
     }
 
     // Image assembly is pure Rust (ferrosys): the rootfs ext4 is formatted and scanned
@@ -359,7 +340,6 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     checks.push(exe(
         pm,
         "e2fsck",
-        &["e2fsck"],
         "optional cross-check of the formatted rootfs ext4 image",
         false,
         Pkg::E2fsprogs,
@@ -381,7 +361,6 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
             checks.push(exe(
                 pm,
                 name,
-                &[name],
                 "boot the built image under `boot2deb try` (optional)",
                 false,
                 pkg,
@@ -392,17 +371,9 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
     checks
 }
 
-/// Check for an executable by scanning `PATH` for any of `candidates`, mapping a miss
-/// to `pkg`'s name on this host's package manager.
-fn exe(
-    pm: PkgManager,
-    name: &str,
-    candidates: &[&str],
-    purpose: &'static str,
-    required: bool,
-    pkg: Pkg,
-) -> Check {
-    let status = match candidates.iter().find_map(|c| which(c)) {
+/// Check for the host tool `name` ([`hosttool::find`]), mapping a miss to `pkg`'s name on this host's package manager.
+fn exe(pm: PkgManager, name: &str, purpose: &'static str, required: bool, pkg: Pkg) -> Check {
+    let status = match hosttool::find(name) {
         Some(path) => CheckStatus::Present(path.display().to_string()),
         None => CheckStatus::Missing(pm.remedy(pkg)),
     };
@@ -636,30 +607,6 @@ fn binfmt_check(pm: PkgManager, arch: &str, qemu_arch: &str) -> Check {
     }
 }
 
-/// Resolve an executable name against `PATH` (like `which`), returning the first
-/// hit. Scans `PATH` directly rather than shelling out, so it is fast and needs
-/// no host `which`.
-fn which(name: &str) -> Option<PathBuf> {
-    // An explicit path (contains a separator) is checked as-is.
-    if name.contains('/') {
-        let p = PathBuf::from(name);
-        return is_executable(&p).then_some(p);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
-        let candidate = dir.join(name);
-        is_executable(&candidate).then_some(candidate)
-    })
-}
-
-/// True if `p` is a regular file with any execute bit set.
-fn is_executable(p: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,7 +809,6 @@ mod tests {
                 "seccomp filter",
                 "unprivileged overlay",
                 "tar",
-                "qemu-aarch64-static",
                 "binfmt",
                 "e2fsck",
                 "qemu-system-aarch64",
@@ -1015,7 +961,6 @@ mod tests {
         // the media-accel `.deb`s compile in a target-arch sandbox. The cross root and
         // the packaging root are the host's own architecture.
         let image = check_names(&compiling_build());
-        assert!(image.iter().any(|n| n == "qemu-aarch64-static"));
         assert!(image.iter().any(|n| n == "binfmt"));
 
         // Same host, same foreign target, no image: nothing arm64 is ever executed.
@@ -1069,18 +1014,10 @@ mod tests {
             [
                 "user namespaces",
                 "seccomp filter",
-                "qemu-arm-static",
                 "binfmt",
                 "e2fsck",
                 "qemu-system-arm",
             ]
         );
-    }
-
-    #[test]
-    fn which_finds_a_known_tool_and_misses_a_bogus_one() {
-        // `sh` exists on every unix test host; a random name does not.
-        assert!(which("sh").is_some());
-        assert!(which("boot2deb-definitely-not-a-real-binary").is_none());
     }
 }

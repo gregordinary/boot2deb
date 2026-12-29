@@ -336,10 +336,11 @@ If you've changed a supplied password, the expiry or the config's SSH keys since
 ## A split build
 
 A recipe with the `split` layout makes two images: one to boot from, and one for the disk that
-has the system. Name both files:
+has the system. If you built with `--layout split`, `press` knows it from the build. Name both
+files:
 
 ```sh
-boot2deb press turing-rk1/forky --layout split \
+boot2deb press turing-rk1/forky \
     --boot-out emmc-boot.img --rootfs-out nvme.img
 ```
 

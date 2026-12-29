@@ -164,6 +164,7 @@ fn sh_accepts(checks: &str, func: &str, value: &str) -> bool {
 /// character lengths, C1 controls, Unicode whitespace at an edge. Invalid UTF-8,
 /// which no Rust string can hold, is `base/test-seed.sh`'s to cover.
 #[test]
+#[allow(clippy::too_many_lines)] // Nearly all of it is the table of values.
 fn seed_hook_checks_agree_with_core() {
     if !Path::new("/bin/sh").exists() {
         eprintln!("skipping: /bin/sh is absent");

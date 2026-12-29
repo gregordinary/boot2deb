@@ -2,14 +2,13 @@
 //! hashing what a stage publishes into it, and holding what a consumer reads to it.
 //!
 //! The document and its rules are [`boot2deb_core::inventory`]'s. The side effects are
-//! here: the lock's digest, the atomic write, and the hash of every file on the way in and
+//! here: the atomic write, and the hash of every file on the way in and
 //! out. A consumer never takes a file because of its name. It takes the entry for the
 //! stage that publishes it, and checks the entry against the lock it is acting on. It
 //! then checks the file's bytes against the digest the entry records.
 
 use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{DiskDigest, Inventory, InventoryFile, Stage, StageEntry};
-use boot2deb_core::{BuildPoint, ConfigRoot};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -17,15 +16,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// The lowercase-hex sha256 of `point`'s lock file: the generation every inventory
-/// entry of the point is bound to.
-pub(crate) fn lock_digest(root: &ConfigRoot, point: &BuildPoint) -> Result<String> {
-    let path = root.lock_path(point)?;
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("cannot read {} ({e})", path.display()))?;
-    Ok(boot2deb_engine::blobs::sha256_hex(&bytes))
-}
 
 /// The inventory beside `stem`'s artifacts in `out_dir`; empty when none has been written.
 pub(crate) fn load(out_dir: &Path, stem: &str) -> Result<Inventory> {
@@ -205,6 +195,21 @@ pub(crate) fn current<'a>(
     Ok(entry)
 }
 
+/// The row of `entry` under the role `name`.
+///
+/// # Errors
+///
+/// When the stage published no such file.
+pub(crate) fn listed<'a>(entry: &'a StageEntry, name: &str) -> Result<&'a InventoryFile> {
+    entry.file(name).ok_or_else(|| {
+        format!(
+            "the {} stage's inventory entry lists no {name} — rebuild it",
+            entry.stage.as_str()
+        )
+        .into()
+    })
+}
+
 /// `file`'s path in `out_dir`, once its bytes are the ones the inventory records.
 ///
 /// Hashes the whole file, unless this run has already ([`digest`]). For a multi-gigabyte
@@ -264,7 +269,10 @@ pub(crate) fn present(out_dir: &Path, file: &InventoryFile) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The final component of `path`, as the inventory names files.
+/// The final component of `path`, as the inventory and the provenance record name files.
+///
+/// Both are read back to find the file again, so a name that is not UTF-8 is an error here.
+/// [`publish::file_name`](boot2deb_engine::publish::file_name) is the one for a message.
 pub(crate) fn file_name(path: &Path) -> Result<String> {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -278,16 +286,7 @@ mod tests {
     use boot2deb_core::inventory::role;
 
     fn entry(lock: &str, artifacts: Vec<InventoryFile>) -> StageEntry {
-        StageEntry {
-            stage: Stage::Rootfs,
-            lock_sha256: lock.into(),
-            finished: "2026-11-21T00:00:00Z".into(),
-            layout: None,
-            external_rootfs: false,
-            first_boot_password: None,
-            inputs: Vec::new(),
-            artifacts,
-        }
+        StageEntry::published(Stage::Rootfs, lock, "2026-11-21T00:00:00Z", artifacts)
     }
 
     /// A stage's start drops its entry from disk, its finish writes it back, and the
@@ -386,5 +385,12 @@ mod tests {
         inv.put(entry("old", vec![]));
         assert!(current(&inv, Stage::Rootfs, "new", dir, "b/f").is_err());
         assert!(current(&inv, Stage::Rootfs, "old", dir, "b/f").is_ok());
+    }
+
+    #[test]
+    fn a_file_the_stage_did_not_list_is_named() {
+        let entry = entry("l", vec![]);
+        let err = listed(&entry, role::ROOTFS_TAR).unwrap_err().to_string();
+        assert!(err.contains(role::ROOTFS_TAR), "{err}");
     }
 }

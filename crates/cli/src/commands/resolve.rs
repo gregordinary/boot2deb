@@ -9,10 +9,13 @@
 //! committing it to config. [`unbuildable_note`] closes the gap that opens, by saying
 //! so at the moment a resolution describes a point only config can build.
 
-use crate::config::{kernel_config_sha256, preflight_config, resolve};
-use crate::render::{print_build, Described};
+use crate::build_report::{print_build, Described};
+use crate::config::{preflight_config, resolve};
+use crate::render::print_json;
+use boot2deb_core::assets::BuildAssets;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::ConfigRoot;
+use boot2deb_engine::lockcheck::kernel_config_sha256;
 
 /// Run `resolve <target>`, rendering the resolved build for a human or as one JSON
 /// document under `--json`.
@@ -25,12 +28,13 @@ pub(crate) fn run(
     let advice = unbuildable_note(target, &overrides);
     let build = resolve(root, target, overrides)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&build)?);
+        print_json(&build)?;
     } else {
+        let assets = BuildAssets::resolve(root, &build)?;
         print_build(
             &build,
             &Described::load(root, &build)?,
-            kernel_config_sha256(root, &build)?.as_deref(),
+            kernel_config_sha256(&build, &assets)?.as_deref(),
         );
         // After the printout, like the preflight below: the resolved values are what
         // the advice is about, so they should already be on screen.
@@ -42,25 +46,90 @@ pub(crate) fn run(
     Ok(())
 }
 
-/// The axes `resolve` accepts that no build command can act on, in flag order, with
-/// the recipe key each maps to.
+/// An axis `resolve` accepts that no build command can act on.
+struct RecipeOnlyAxis {
+    /// Its flag here.
+    flag: &'static str,
+    /// The recipe key that sets it.
+    key: &'static str,
+    /// The TOML value of that key which the overrides ask for. `None` when the flag was
+    /// not given.
+    value: fn(&Overrides) -> Option<String>,
+}
+
+/// Every [`RecipeOnlyAxis`], in flag order.
 ///
 /// `--layout`, `--image-size`, and `--feature` are absent because `build` takes them
 /// directly. `--boot-method` is absent because it is not a recipe key at all — it is
 /// handled separately below, since the answer for it is a device rather than a recipe.
-const RECIPE_ONLY_AXES: &[(&str, &str)] = &[
-    ("--kernel", "kernel"),
-    ("--uboot-series", "uboot_series"),
-    ("--suite", "suite"),
-    ("--board", "board"),
-    ("--locale", "locale"),
-    ("--locale-gen", "locales_generate"),
-    ("--timezone", "timezone"),
-    ("--ntp-server", "ntp_servers"),
-    ("--keymap", "keymap"),
-    ("--sudo", "sudo"),
-    ("--password-length", "first_boot_password_length"),
+const RECIPE_ONLY_AXES: &[RecipeOnlyAxis] = &[
+    RecipeOnlyAxis {
+        flag: "--kernel",
+        key: "kernel",
+        value: |ov| ov.kernel.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--uboot-series",
+        key: "uboot_series",
+        value: |ov| ov.uboot_series.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--suite",
+        key: "suite",
+        value: |ov| ov.suite.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--board",
+        key: "board",
+        value: |ov| ov.board.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--locale",
+        key: "locale",
+        value: |ov| ov.locale.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--locale-gen",
+        key: "locales_generate",
+        value: |ov| ov.locales_generate.as_deref().map(array),
+    },
+    RecipeOnlyAxis {
+        flag: "--timezone",
+        key: "timezone",
+        value: |ov| ov.timezone.as_deref().map(quoted),
+    },
+    RecipeOnlyAxis {
+        flag: "--ntp-server",
+        key: "ntp_servers",
+        value: |ov| ov.ntp_servers.as_deref().map(array),
+    },
+    RecipeOnlyAxis {
+        flag: "--keymap",
+        key: "keymap",
+        value: |ov| ov.keymap.as_ref().map(|k| quoted(&k.layout)),
+    },
+    RecipeOnlyAxis {
+        flag: "--sudo",
+        key: "sudo",
+        value: |ov| ov.sudo.map(|s| quoted(s.as_str())),
+    },
+    RecipeOnlyAxis {
+        flag: "--password-length",
+        key: "first_boot_password_length",
+        value: |ov| ov.first_boot_password_length.map(|n| n.to_string()),
+    },
 ];
+
+/// `value` as a TOML string.
+fn quoted(value: &str) -> String {
+    format!("{value:?}")
+}
+
+/// `values` as a TOML array of strings.
+fn array(values: &[String]) -> String {
+    let values: Vec<String> = values.iter().map(|v| quoted(v)).collect();
+    format!("[{}]", values.join(", "))
+}
 
 /// Build the advisory for a resolution whose overrides name a point `build` cannot
 /// reach, or `None` when every override in play is one `build` also takes.
@@ -90,77 +159,28 @@ fn unbuildable_note(target: &str, ov: &Overrides) -> Option<String> {
         ));
     }
 
-    let mut keys: Vec<(&str, String)> = Vec::new();
-    let mut flags: Vec<&str> = Vec::new();
-    let mut push = |flag: &'static str, key: &'static str, value: Option<String>| {
-        if let Some(v) = value {
-            flags.push(flag);
-            keys.push((key, v));
-        }
-    };
-    for (flag, key) in RECIPE_ONLY_AXES {
-        let value = match *flag {
-            "--kernel" => ov.kernel.clone(),
-            "--uboot-series" => ov.uboot_series.clone(),
-            "--suite" => ov.suite.clone(),
-            "--board" => ov.board.clone(),
-            "--locale" => ov.locale.clone(),
-            "--locale-gen" => ov.locales_generate.as_ref().map(|l| {
-                format!(
-                    "[{}]",
-                    l.iter()
-                        .map(|s| format!("{s:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }),
-            "--timezone" => ov.timezone.clone(),
-            // An array like `locales_generate`, so it renders as TOML array syntax
-            // rather than being quoted as one string by the fallback below.
-            "--ntp-server" => ov.ntp_servers.as_ref().map(|s| {
-                format!(
-                    "[{}]",
-                    s.iter()
-                        .map(|s| format!("{s:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }),
-            "--keymap" => ov.keymap.as_ref().map(|k| k.layout.clone()),
-            "--sudo" => ov.sudo.map(|s| s.as_str().to_string()),
-            "--password-length" => ov.first_boot_password_length.map(|n| n.to_string()),
-            _ => None,
-        };
-        push(flag, key, value);
-    }
-    if keys.is_empty() {
+    let asked: Vec<(&RecipeOnlyAxis, String)> = RECIPE_ONLY_AXES
+        .iter()
+        .filter_map(|axis| Some((axis, (axis.value)(ov)?)))
+        .collect();
+    if asked.is_empty() {
         return None;
     }
 
     // `device` is emitted alongside them, so it joins the alignment: the note is a
     // TOML fragment to paste, and a misaligned `=` reads as two separate blocks.
-    let width = keys
+    let width = asked
         .iter()
-        .map(|(k, _)| k.len())
+        .map(|(axis, _)| axis.key.len())
         .chain(std::iter::once(DEVICE_KEY.len()))
         .max()
         .unwrap_or(0);
-    let body = keys
+    let body = asked
         .iter()
-        .map(|(k, v)| {
-            // The fragment is pasted into a recipe, so each value has to be the TOML
-            // its field deserializes from: `locales_generate` is already an array,
-            // `first_boot_password_length` is an integer, and a quoted form of either
-            // would fail to load. Everything else is a string.
-            let rendered = if v.starts_with('[') || v.parse::<u64>().is_ok() {
-                v.clone()
-            } else {
-                format!("{v:?}")
-            };
-            format!("    {k:<width$} = {rendered}")
-        })
+        .map(|(axis, value)| format!("    {:<width$} = {value}", axis.key))
         .collect::<Vec<_>>()
         .join("\n");
+    let flags: Vec<&str> = asked.iter().map(|(axis, _)| axis.flag).collect();
     let (verb, subject) = if flags.len() == 1 {
         ("is", "that axis")
     } else {

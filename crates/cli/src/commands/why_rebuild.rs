@@ -11,165 +11,180 @@
 //! directory listing. It runs no build, and touches no network or hardware.
 
 use crate::args::WhyRebuildArgs;
-use crate::config::{device_dts_paths, fragment_paths, kmod_local_patches};
-use crate::workdir::work_dir_for;
-use boot2deb_core::lock::Lock;
-use boot2deb_core::model::{Overrides, ResolvedBuild};
-use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
+use crate::config::{PinnedBuild, Staleness};
+use crate::render::{print_columns, print_json};
+use crate::sandboxes;
+use crate::workdir::WorkDir;
+use boot2deb_core::assets::BuildAssets;
+use boot2deb_core::lock::{Lock, SnapshotMode};
+use boot2deb_core::model::{Overrides, ResolvedBuild, UserspaceTree};
+use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::build::BuildEnv;
 use boot2deb_engine::plan::{self, ArtifactStatus, NodePlan, NodeStatus};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The build a prediction is about: the choices a `build` run makes that move the
 /// compile nodes' keys, beyond what the lock and the resolution already fix.
-pub(crate) struct PredictOptions {
+pub(crate) struct PredictOptions<'a> {
     /// The work dir whose stamped trees the Tier-1 verdict reads.
-    pub(crate) work_dir: PathBuf,
-    /// The optional userspace trees the build asks for (`--userspace`).
-    pub(crate) userspace: Vec<String>,
+    pub(crate) work_dir: &'a WorkDir,
+    /// The userspace trees the build compiles, from [`PinnedBuild::userspace`].
+    pub(crate) userspace: &'a [UserspaceTree],
     /// The co-dev `--patches-path` checkout, when the build uses one.
-    pub(crate) patches_path: Option<PathBuf>,
+    pub(crate) patches_path: Option<&'a Path>,
     /// The artifact store the build restores from, or `None` under
     /// `--no-artifact-cache`.
     pub(crate) artifact_store: Option<PathBuf>,
 }
 
-/// Predict both cache decisions for every compile node of one build of `lock`.
+/// Predicts both cache decisions for the compile nodes of one lock's builds.
 ///
 /// The one place a prediction is assembled. `why-rebuild` explains its answer, and
 /// `clean --artifacts` reads the store keys off it to decide which entries some lock
 /// still uses. Both therefore ask exactly the question a `build` asks, under the
 /// same environment it composes.
 ///
-/// # Errors
-///
-/// A build input the prediction reads that cannot be resolved: a missing fragment,
-/// `device_dts` source or kmod local patch, an `--userspace` name the SoC does not
-/// declare, or a snapshot pin the lock records in a form no mirror list derives from.
-pub(crate) fn predict(
-    root: &ConfigRoot,
-    lock: &Lock,
-    build: &ResolvedBuild,
-    opts: &PredictOptions,
-) -> Result<Vec<NodePlan>> {
-    predict_in(root, lock, build, opts, &build_env(lock, build)?)
+/// What every build of the lock shares is found once, in [`new`](Self::new): the files of
+/// the config tree, and the host. A caller that asks about several builds of one lock pays
+/// for it once.
+pub(crate) struct Predictor<'a> {
+    lock: &'a Lock,
+    build: &'a ResolvedBuild,
+    /// The signatures fold the contents of the kconfig fragments, the board's device-tree
+    /// sources and the modules' local patches, so an edit to any of them is reported as a
+    /// rebuild and not a reuse.
+    assets: BuildAssets,
+    preflight: boot2deb_engine::Preflight,
+    toolchain: boot2deb_engine::toolchain::HostToolchain,
 }
 
-/// [`predict`] under an environment the caller has: a running build's own, which its
-/// `--snapshot` can make a different one.
-pub(crate) fn predict_in(
-    root: &ConfigRoot,
-    lock: &Lock,
-    build: &ResolvedBuild,
-    opts: &PredictOptions,
-    env: &BuildEnv,
-) -> Result<Vec<NodePlan>> {
-    // The kernel's *output* signature folds the board's device-tree sources, so an edited
-    // board `.dts` is an artifact-cache miss.
-    let device_dts = device_dts_paths(root, build)?;
-    // The kernel's *output* signature folds each kconfig fragment's content, so an
-    // edited fragment is an artifact-cache miss even with the tree untouched.
-    let fragments = fragment_paths(root, build)?;
-    // The kmod tree signatures fold the board's local compat patches, so resolve them
-    // too — an edited shim must be reported as a rebuild, not a reuse.
-    let kmod_local_patches = kmod_local_patches(root, build)?;
-    let pf = boot2deb_engine::preflight(build.arch);
-    let host_deb_arch = pf.host.debian_arch();
+impl<'a> Predictor<'a> {
+    /// Predict builds of `pinned`.
+    ///
+    /// # Errors
+    ///
+    /// A file that a layer names and no config root has: a fragment, a device-tree source
+    /// or a module's local patch.
+    pub(crate) fn new(root: &ConfigRoot, pinned: &'a PinnedBuild) -> Result<Self> {
+        let preflight = boot2deb_engine::preflight(pinned.build.arch);
+        Ok(Self {
+            lock: &pinned.lock,
+            build: &pinned.build,
+            assets: BuildAssets::resolve(root, &pinned.build)?,
+            toolchain: sandboxes::host_toolchain(&pinned.build, &preflight),
+            preflight,
+        })
+    }
 
-    // The same narrowing `build` applies: an optional tree changes what the whole
-    // userspace stage layers, so a prediction under a different set answers a question
-    // about nodes that build would not run.
-    let userspace = crate::config::enabled_userspace(
-        build
-            .image
-            .as_ref()
-            .map(|i| i.userspace.as_slice())
-            .unwrap_or(&[]),
-        &opts.userspace,
-    )?;
-    Ok(plan::plan_nodes(&plan::PlanInputs {
-        lock,
-        work_dir: &opts.work_dir,
-        patches_dev: opts.patches_path.as_deref(),
-        userspace: &userspace,
-        device_dts: &device_dts,
-        kmod_local_patches: &kmod_local_patches,
-        build,
-        env,
-        fragments: &fragments,
-        artifact_store: opts.artifact_store.as_deref(),
-        // An app's key folds the SDK tarball this host runs. A host with no Debian
-        // name has no tarball either, and no app node matches then, as for a build.
-        host_arch: host_deb_arch.unwrap_or_default(),
-    })?)
-}
+    /// The [`BuildEnv`] a build with `--snapshot` set to `snapshot` assembles, because the
+    /// output signatures fold it.
+    ///
+    /// Every root's identity is *derived* from the arch, suite and mirror list rather
+    /// than probed, so the prediction needs nothing provisioned and stays offline. The
+    /// only probe left is the `qemu-user` interpreter, which is a read of the kernel's
+    /// binfmt registration and a digest of the file it points to — no network.
+    ///
+    /// # Errors
+    ///
+    /// A mode that needs a snapshot, for a lock that captured none.
+    pub(crate) fn env(&self, snapshot: Option<SnapshotMode>) -> Result<BuildEnv> {
+        let archive = sandboxes::archive_for(self.build, Some(self.lock), snapshot)?;
+        Ok(sandboxes::build_env(
+            self.build,
+            // An unmodelled host arch has no root, so it derives no identity; the
+            // prediction then reports rebuilds it cannot rule out, which is the fail-safe
+            // direction, and the build itself refuses such a host outright.
+            self.preflight.host.debian_arch(),
+            &archive,
+            &sandboxes::host_archive(self.build, &archive)?,
+            &self.toolchain,
+            // Not folded into any signature (a build whose output depends on its job
+            // count has a bug), so the prediction need not know the build's `--jobs`.
+            None,
+        ))
+    }
 
-/// The [`BuildEnv`] a build of `lock` assembles, because the output signatures fold it.
-///
-/// Every root's identity is *derived* from the arch, suite and mirror list rather
-/// than probed, so the prediction needs nothing provisioned and stays offline. The
-/// only probe left is the `qemu-user` interpreter, which is a read of the kernel's
-/// binfmt registration and a digest of the file it points to — no network.
-fn build_env(lock: &Lock, build: &ResolvedBuild) -> Result<BuildEnv> {
-    let pf = boot2deb_engine::preflight(build.arch);
-    // The archive keys the sandbox identity.
-    let archive = crate::sandboxes::locked_archive(lock, build)?;
-    Ok(crate::sandboxes::build_env(
-        build,
-        // An unmodelled host arch has no root, so it derives no identity; the
-        // prediction then reports rebuilds it cannot rule out, which is the fail-safe
-        // direction, and the build itself refuses such a host outright.
-        pf.host.debian_arch(),
-        &archive,
-        &crate::sandboxes::host_archive(build, &archive)?,
-        &crate::sandboxes::host_toolchain(build, &pf),
-        // Not folded into any signature (a build whose output depends on its job
-        // count has a bug), so the prediction need not know the build's `--jobs`.
-        None,
-    ))
+    /// Both cache decisions for every compile node of the build `opts` describes, under
+    /// `env` from [`env`](Self::env).
+    ///
+    /// # Errors
+    ///
+    /// An input of a stage's key that cannot be read, such as a fragment.
+    pub(crate) fn nodes(&self, env: &BuildEnv, opts: &PredictOptions) -> Result<Vec<NodePlan>> {
+        Ok(plan::plan_nodes(&plan::PlanInputs {
+            lock: self.lock,
+            work_dir: opts.work_dir,
+            patches_dev: opts.patches_path,
+            userspace: opts.userspace,
+            device_dts: &self.assets.device_dts,
+            kmod_local_patches: &self.assets.kmod_local_patches,
+            build: self.build,
+            env,
+            fragments: &self.assets.fragments,
+            artifact_store: opts.artifact_store.as_deref(),
+            // An app's key folds the SDK tarball this host runs. A host with no Debian
+            // name has no tarball either, and no app node matches then, as for a build.
+            host_arch: self.preflight.host.debian_arch().unwrap_or_default(),
+        })?)
+    }
 }
 
 /// Run `why-rebuild <recipe>`.
 pub(crate) fn run(
     root: &ConfigRoot,
-    recipe: &str,
+    point: BuildPoint,
     args: WhyRebuildArgs,
     json_out: bool,
 ) -> Result<()> {
-    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
-    let build = resolve_recipe(root, recipe, &Overrides::default())?;
     // A build of a stale lock redoes nothing: it stops here, and so does the answer.
-    crate::config::check_lock(root, &lock, &build)?;
-    let work_dir = work_dir_for(root, recipe, args.work_dir);
-    let nodes = predict(
-        root,
-        &lock,
-        &build,
+    let pinned = PinnedBuild::load(root, point, &Overrides::default(), Staleness::Enforce)?;
+    let recipe = pinned.reference.as_str();
+    let work_dir = WorkDir::of(root, recipe, args.work.work_dir);
+    let cache_disabled = args.artifact_cache.no_artifact_cache;
+    let predictor = Predictor::new(root, &pinned)?;
+    let nodes = predictor.nodes(
+        &predictor.env(args.snapshot.snapshot)?,
         &PredictOptions {
-            work_dir: work_dir.clone(),
-            userspace: args.userspace,
-            patches_path: args.patches_path,
-            artifact_store: (!args.no_artifact_cache).then(|| crate::config::artifact_cache(root)),
+            work_dir: &work_dir,
+            userspace: &pinned.userspace(&args.userspace.userspace)?,
+            patches_path: args.patches_path.as_deref(),
+            artifact_store: (!cache_disabled).then(|| crate::config::artifact_cache(root)),
         },
     )?;
+    let freshness = crate::builder::freshness(root);
     if json_out {
-        return print_json(root, recipe, &work_dir, &nodes);
+        let builder = freshness.note().map(|note| {
+            json!({
+                "verdict": builder_verb(&freshness),
+                "note": note,
+            })
+        });
+        // An empty `nodes` array is the answer for a recipe that compiles nothing.
+        return print_json(&json!({
+            "recipe": recipe,
+            "work_dir": &*work_dir,
+            "builder": builder,
+            "nodes": nodes.iter().map(node_json).collect::<Vec<_>>(),
+        }));
     }
 
     println!("why-rebuild {recipe} (work {})", work_dir.display());
     // The builder leads, because it is the one input that governs every node at once
     // and the only one a build will refuse to proceed on. It is not a compile node —
     // nothing here is cached or restored — so it sits above the list rather than in it.
-    if let Some(row) = builder_row(root) {
-        println!("{row}");
+    // An installed binary run against a config tree raises no question, and has no row.
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(note) = freshness.note() {
+        rows.push(row("builder", builder_verb(&freshness), &note, ""));
     }
     // A recipe can legitimately have no compile nodes at all — a board that installs
     // Debian's kernel and boots its own firmware compiles nothing, so there is nothing
     // to rebuild. Say that, rather than printing an empty list that reads as a bug.
     if nodes.is_empty() {
+        print_columns(&rows);
         println!(
             "  this recipe compiles nothing from source (the kernel is a distro package \
              and the boot method builds no bootloader), so it has no compile nodes to \
@@ -194,18 +209,37 @@ pub(crate) fn run(
         // everything else about the node: the tree decision costs a clone, the compile
         // it skips costs tens of minutes.
         let tier2 = match node.artifact {
-            ArtifactStatus::Hit => "  [artifact cache hit — compile skipped]",
-            ArtifactStatus::Miss => "",
-            ArtifactStatus::Disabled => "",
+            ArtifactStatus::Hit => "[artifact cache hit — compile skipped]",
+            ArtifactStatus::Miss | ArtifactStatus::Disabled => "",
         };
-        if reason.is_empty() {
-            println!("  {:<18} {verb}{tier2}", node.node);
-        } else {
-            println!("  {:<18} {verb}  ({reason}){tier2}", node.node);
-        }
+        rows.push(row(&node.node, verb, &reason, tier2));
     }
-    println!("{}", scope_note(&nodes, args.no_artifact_cache));
+    print_columns(&rows);
+    println!("{}", scope_note(&nodes, cache_disabled));
     Ok(())
+}
+
+/// One line of the listing: what it is about, the verdict, then why and what the artifact
+/// cache does, where there is something to say.
+fn row(name: &str, verb: &str, reason: &str, tier2: &str) -> Vec<String> {
+    let mut detail = Vec::new();
+    if !reason.is_empty() {
+        detail.push(format!("({reason})"));
+    }
+    if !tier2.is_empty() {
+        detail.push(tier2.to_string());
+    }
+    vec![format!("  {name}"), verb.to_string(), detail.join("  ")]
+}
+
+/// What the builder's state does to the next build. A stale one *blocks* it, where a node
+/// only rebuilds: "rebuild" here would read as "compiles the kernel again".
+fn builder_verb(freshness: &crate::builder::Freshness) -> &'static str {
+    if freshness.is_stale() {
+        "blocks"
+    } else {
+        "warns"
+    }
 }
 
 /// The verb a node's tree verdict reads as: what the next `build` does with the tree.
@@ -248,51 +282,6 @@ fn node_json(node: &NodePlan) -> serde_json::Value {
             .map(|k| json!({"node": k.node, "signature": k.signature}))
             .collect::<Vec<_>>(),
     })
-}
-
-/// The `--json` document: the builder verdict, then every node in build order. An
-/// empty `nodes` array is the answer for a recipe that compiles nothing.
-fn print_json(
-    root: &ConfigRoot,
-    recipe: &str,
-    work_dir: &std::path::Path,
-    nodes: &[NodePlan],
-) -> Result<()> {
-    let freshness = crate::builder::freshness(root);
-    let builder = freshness.note().map(|note| {
-        json!({
-            "verdict": if freshness.is_stale() { "blocks" } else { "warns" },
-            "note": note,
-        })
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "recipe": recipe,
-            "work_dir": work_dir,
-            "builder": builder,
-            "nodes": nodes.iter().map(node_json).collect::<Vec<_>>(),
-        }))?
-    );
-    Ok(())
-}
-
-/// The `builder` row, or `None` where there is no comparison to report — an installed
-/// binary run against a config tree raises no question, and a row saying so on every
-/// invocation would be noise in a listing whose job is to name what changed.
-///
-/// Phrased in this command's own vocabulary: a stale builder *blocks*, where a node
-/// merely rebuilds. Saying "rebuild" here would read as "recompiles the kernel", which
-/// is the one thing it does not mean.
-fn builder_row(root: &ConfigRoot) -> Option<String> {
-    let freshness = crate::builder::freshness(root);
-    let note = freshness.note()?;
-    let verb = if freshness.is_stale() {
-        "blocks"
-    } else {
-        "warns"
-    };
-    Some(format!("  {:<18} {verb}  ({note})", "builder"))
 }
 
 /// The closing scope note: what each verdict above does and does not cover.
@@ -346,45 +335,6 @@ mod tests {
             status: NodeStatus::Reuse,
             artifact,
             keys: Vec::new(),
-        }
-    }
-
-    /// `why-rebuild` answers what `build` does, and `build` stops at a stale lock. A
-    /// kernel configuration, a u-boot configuration and a series list that moved since
-    /// the lock was written each stop both.
-    #[test]
-    fn a_stale_lock_is_refused_as_a_build_refuses_it() {
-        let recipe = "turing-rk1/forky";
-        type Edit = fn(&mut Lock);
-        let edits: [(Edit, &str); 3] = [
-            (
-                |l| l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64),
-                "kernel configuration",
-            ),
-            (
-                |l| l.uboot.as_mut().unwrap().config_sha256 = "0".repeat(64),
-                "u-boot configuration",
-            ),
-            (|l| l.patches.as_mut().unwrap().series.clear(), "patch"),
-        ];
-        let (_tmp, root) = crate::testsupport::editable_recipes();
-        let shipped = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
-        let ask = || {
-            use clap::Parser;
-            let cli = crate::args::Cli::try_parse_from(["boot2deb", "why-rebuild", recipe]);
-            let crate::args::Command::WhyRebuild { args, .. } = cli.unwrap().command else {
-                panic!("a why-rebuild command");
-            };
-            run(&root, recipe, args, true)
-        };
-        ask().unwrap();
-        for (edit, axis) in edits {
-            let mut lock = shipped.clone();
-            edit(&mut lock);
-            let path = root.lock_path(&BuildPoint::parse(recipe).unwrap()).unwrap();
-            boot2deb_engine::pins::write_lock(&path, &lock).unwrap();
-            let err = ask().unwrap_err().to_string();
-            assert!(err.contains(axis), "{axis}: {err}");
         }
     }
 

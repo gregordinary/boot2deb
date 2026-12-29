@@ -217,7 +217,9 @@ pub(crate) fn test_snapshot_archive(suite: &str, timestamp: &str, mode: Snapshot
 /// keyring it is configured with and refuses one holding no usable key.
 #[cfg(test)]
 pub(crate) fn test_keyring() -> std::path::PathBuf {
-    test_root().join("blobs/keyrings/debian-archive-keyring.gpg")
+    test_root()
+        .join(boot2deb_core::assets::KEYRING_DIR)
+        .join("debian-archive-keyring.gpg")
 }
 
 /// [`test_archive`] with every pocket on an `https://` mirror that refuses the connection,

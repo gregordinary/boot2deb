@@ -921,13 +921,11 @@ mod tests {
     }
 
     fn file(name: &str, content: &[u8]) -> FileEntry {
-        use std::fmt::Write;
         // A stand-in digest: the tests need a well-formed, content-dependent hex string,
         // and not SHA-256 itself.
-        let mut hex = String::new();
-        for i in 0..32 {
-            let _ = write!(hex, "{:02x}", content.get(i).copied().unwrap_or(i as u8));
-        }
+        let hex = crate::hex::encode(&std::array::from_fn::<u8, 32, _>(|i| {
+            content.get(i).copied().unwrap_or(i as u8)
+        }));
         FileEntry {
             file_type: FileType::Reg,
             mode: 0o644,

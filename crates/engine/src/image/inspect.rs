@@ -430,10 +430,10 @@ pub struct RootedImage {
 ///
 /// - The table validates, both copies of a GPT included, and has the root PARTUUID.
 /// - That partition contains an ext4 filesystem with the identity's UUID.
-/// - The `/etc/fstab` in it mounts root, and the boot volume where there is one, by an
-///   identifier this disk has. An entry in another form, such as a label or a device
-///   name, states no identifier to compare. Neither does an entry for any other mount
-///   point, which can be on another disk.
+/// - The `/etc/fstab` in it mounts this disk's own partitions ([`check_fstab`]).
+///
+/// [`check_rootfs_uuid`] and [`check_fstab`] are the last two on their own, for a gate that
+/// reports each fact.
 ///
 /// # Errors
 ///
@@ -453,31 +453,66 @@ pub fn rooted_image(
         });
     }
     let rootfs = table.by_partuuid(image, &ids.rootfs)?;
-    let mut reader = open_ext4(image, &rootfs)?;
-    let uuid = Uuid::from_bytes(reader.superblock().uuid);
+    check_rootfs_uuid(image, &rootfs, identity)?;
+    check_fstab(image, &rootfs, ib, identity)?;
+    Ok(RootedImage { table, rootfs })
+}
+
+/// Check that the filesystem in `rootfs` has the UUID `identity` gives it, and say so.
+///
+/// # Errors
+///
+/// [`EngineError::ImageFileInvalid`] when it does not, or is not ext4.
+pub fn check_rootfs_uuid(
+    image: &RawImage,
+    rootfs: &Partition,
+    identity: &ImageIdentity,
+) -> Result<String, EngineError> {
+    let uuid = Uuid::from_bytes(open_ext4(image, rootfs)?.superblock().uuid);
     if uuid != identity.ext4_uuid {
         return Err(image.invalid(format!(
             "partition {} contains the filesystem {uuid}, and the image was assembled with {}",
             rootfs.index, identity.ext4_uuid
         )));
     }
+    Ok(format!("the filesystem is {uuid}, the image's own"))
+}
+
+/// Check that the `/etc/fstab` in `rootfs` mounts this disk's partitions, and say so.
+///
+/// It mounts root, and the boot volume where there is one, by an identifier that
+/// `identity` gives this disk. An entry in another form, such as a label or a device name,
+/// states no identifier to compare. Neither does an entry for any other mount point, which
+/// can be on another disk.
+///
+/// # Errors
+///
+/// [`EngineError::ImageFileInvalid`] naming the entry that mounts something else, and for
+/// an `/etc/fstab` that cannot be read.
+pub fn check_fstab(
+    image: &RawImage,
+    rootfs: &Partition,
+    ib: ImageBuild,
+    identity: &ImageIdentity,
+) -> Result<String, EngineError> {
     let unreadable =
         |e: ext::ReadError| image.invalid(format!("its /etc/fstab cannot be read: {e}"));
+    let mut reader = open_ext4(image, rootfs)?;
     let (_, inode) = reader.lookup(b"/etc/fstab").map_err(unreadable)?;
     let fstab = reader.read_data(&inode).map_err(unreadable)?;
-    check_fstab(
+    fstab_mounts(
         &String::from_utf8_lossy(&fstab),
-        &ids,
-        uuid,
+        &super::part_uuids(ib, identity)?,
+        identity.ext4_uuid,
         ib.boot_volume().map(|(kind, _)| kind.mount_point()),
     )
     .map_err(|why| image.invalid(why))?;
-    Ok(RootedImage { table, rootfs })
+    Ok("/etc/fstab mounts this disk's own partitions".into())
 }
 
 /// Check that `fstab` mounts `/`, and the boot volume at `volume_mount` where there is one,
 /// from the partitions in `ids`. `ext4_uuid` is the rootfs filesystem's.
-fn check_fstab(
+fn fstab_mounts(
     fstab: &str,
     ids: &PartUuids,
     ext4_uuid: Uuid,
@@ -883,7 +918,7 @@ mod tests {
             rootfs: mbr(3),
         };
         let fs = Uuid::from_bytes([0xab; 16]);
-        let check = |text: &str| check_fstab(text, &ids, fs, Some("/boot/firmware"));
+        let check = |text: &str| fstab_mounts(text, &ids, fs, Some("/boot/firmware"));
         for good in [
             "# PARTUUID=0-1 / ext4\n\nPARTUUID=FEEDBEEF-03\t/\text4 defaults 0 1\n\
              PARTUUID=feedbeef-01 /boot/firmware vfat nofail 0 2\n\

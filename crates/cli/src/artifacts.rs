@@ -268,16 +268,12 @@ mod tests {
         inventory::publish(
             out,
             "p",
-            boot2deb_core::inventory::StageEntry {
+            boot2deb_core::inventory::StageEntry::published(
                 stage,
-                lock_sha256: lock.into(),
-                finished: "2026-12-09T00:00:00Z".into(),
-                layout: None,
-                external_rootfs: false,
-                first_boot_password: None,
-                inputs: Vec::new(),
-                artifacts: rows,
-            },
+                lock,
+                "2026-12-09T00:00:00Z",
+                rows,
+            ),
         )
         .unwrap();
     }

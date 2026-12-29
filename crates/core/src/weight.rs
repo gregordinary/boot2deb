@@ -228,14 +228,24 @@ pub fn source_index(weights: &[PlannedWeight]) -> BTreeMap<String, String> {
 /// assert_eq!(format_kib(2 * 1024 * 1024), "2.0 GiB");
 /// ```
 pub fn format_kib(kib: u64) -> String {
-    if kib == 0 {
-        // Not "0.0 KiB": a package that states a size of zero and one that states none
-        // are different facts, and the report distinguishes them elsewhere. This is
-        // simply the honest rendering of a zero.
-        return "0 B".to_string();
-    }
+    format_bytes(kib.saturating_mul(1024))
+}
+
+/// Render a byte count in the largest binary unit at or below it, with one decimal place,
+/// as [`format_kib`] renders kibibytes. A count under one KiB is a whole number.
+///
+/// ```
+/// use boot2deb_core::weight::format_bytes;
+/// assert_eq!(format_bytes(512), "512 B");
+/// assert_eq!(format_bytes(4096), "4.0 KiB");
+/// assert_eq!(format_bytes(1_610_612_736), "1.5 GiB");
+/// ```
+pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    let mut value = kib as f64;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;

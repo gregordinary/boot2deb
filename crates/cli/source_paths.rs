@@ -34,6 +34,19 @@ pub(crate) enum SourceState {
     Unknown,
 }
 
+/// Whether a tree differs from `HEAD`, from the answers of two `git` reads of it.
+///
+/// A read that found a change decides it, whatever became of the other. Two reads that
+/// found none make the tree unchanged. Anything else is `None`, because a read that
+/// failed proves nothing.
+pub(crate) fn any_changed(tracked: Option<bool>, untracked: Option<bool>) -> Option<bool> {
+    match (tracked, untracked) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
 impl SourceState {
     /// Combine the two `git` reads into one state.
     ///
@@ -48,18 +61,17 @@ impl SourceState {
     /// does not reach the rule, because `target/` sits at the workspace root, outside the
     /// source paths.
     ///
-    /// A read that proves the tree dirty decides the answer even when the other read
-    /// failed. Otherwise any failed read leaves the state `Unknown`.
+    /// The two answers combine by [`any_changed`].
     pub(crate) fn of(tracked: Option<bool>, untracked: Option<&[String]>) -> Self {
         let untracked = untracked.map(|files| {
             files
                 .iter()
                 .any(|f| !NOT_COMPILED.iter().any(|suffix| f.ends_with(suffix)))
         });
-        match (tracked, untracked) {
-            (Some(true), _) | (_, Some(true)) => Self::Dirty,
-            (Some(false), Some(false)) => Self::Clean,
-            _ => Self::Unknown,
+        match any_changed(tracked, untracked) {
+            Some(true) => Self::Dirty,
+            Some(false) => Self::Clean,
+            None => Self::Unknown,
         }
     }
 

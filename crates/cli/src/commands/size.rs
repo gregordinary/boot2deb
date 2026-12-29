@@ -9,10 +9,13 @@
 //! [`weight::WeightReport`](boot2deb_core::weight::WeightReport). This module finds the
 //! file, reads it, and prints the table.
 
+use crate::args::{DirArgs, FeatureArgs};
+use crate::published::{locate, Located, PLAN};
+use crate::render::print_json;
 use boot2deb_core::weight::{format_kib, Grouping, WeightReport};
 use boot2deb_core::ConfigRoot;
 use clap::ValueEnum;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -47,10 +50,11 @@ pub(crate) fn run(
     target: &str,
     by: ByArg,
     top: Option<usize>,
-    features: Vec<String>,
+    features: &FeatureArgs,
+    dirs: &DirArgs,
     json: bool,
 ) -> Result<()> {
-    let path = locate(root, target, features)?;
+    let Located { path, _reading } = locate(root, target, &PLAN, features, dirs)?;
     let plan = boot2deb_engine::rootfs::read_plan(&path)?;
     // A repository is shown as the mirror that served it. The build's own pool has no
     // URL in the record — it is a per-run path on the build host — so it is shown as
@@ -70,8 +74,7 @@ pub(crate) fn run(
     if json {
         // The whole report, not the truncated view: `--top` is a reading aid for a
         // terminal, and a consumer that asked for structure can slice it itself.
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return print_json(&report);
     }
     print_report(&report, top, &path);
     Ok(())
@@ -148,39 +151,4 @@ fn print_report(report: &WeightReport, top: Option<usize>, path: &Path) {
          gains after dpkg (the initramfs, the /boot artifacts an install hook produces), so the \
          total is smaller than the image and is for comparing rows against each other."
     );
-}
-
-/// Resolve `target` to a published plan document.
-///
-/// A path is taken as given. A recipe resolves to the plan in its own output directory —
-/// where a build on this machine published it — and a missing one is an error naming the
-/// build that would write it, since there is nothing to weigh yet.
-fn locate(root: &ConfigRoot, target: &str, features: Vec<String>) -> Result<PathBuf> {
-    let as_path = Path::new(target);
-    if target.ends_with(".plan") || as_path.is_file() {
-        if !as_path.is_file() {
-            return Err(format!("no plan document at {target}").into());
-        }
-        return Ok(as_path.to_path_buf());
-    }
-    // The same point resolution `build`, `reproduce` and `sbom` perform: a feature
-    // variant's artifacts are named for the variant, so its weight must not be read
-    // from the base recipe's document.
-    let point = crate::config::build_point(target, features)?;
-    let stem = point.artifact_stem();
-    let path = crate::fsutil::absolutize(
-        crate::workdir::work_dir_for(root, point.reference().as_str(), None)
-            .join("artifacts")
-            .join(format!("{stem}.plan")),
-    );
-    if !path.is_file() {
-        return Err(format!(
-            "no plan document at {} — a size report describes an image that exists, so build \
-             one first (`boot2deb build {target}`) or pass the path to a `.plan` shipped with \
-             an image.",
-            path.display()
-        )
-        .into());
-    }
-    Ok(path)
 }

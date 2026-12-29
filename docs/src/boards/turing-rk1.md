@@ -308,7 +308,7 @@ boot2deb build turing-rk1/forky --layout split
 To press both, give each one a name. Settings such as the hostname go into the second:
 
 ```sh
-boot2deb press turing-rk1/forky --layout split \
+boot2deb press turing-rk1/forky \
     --boot-out emmc.img --rootfs-out nvme.img --hostname rk1-03
 ```
 

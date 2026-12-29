@@ -1,53 +1,46 @@
 //! Fetch the sources a build is going to compile before its first stage, all at once.
 //!
 //! The stages run one after another, and each would wait for its own source. Which nodes
-//! compile is the prediction `why-rebuild` prints ([`predict_in`]), made under the build's
+//! compile is the prediction `why-rebuild` prints ([`Predictor`]), made under the build's
 //! own environment.
 //!
 //! This only fills the [source cache](sources_cache). A stage that finds its source missing
 //! there fetches it, so a node this leaves out costs time and nothing else.
 
 use crate::args::{BuildArgs, StageArg};
-use crate::commands::why_rebuild::{predict_in, PredictOptions};
-use crate::config::sources_cache;
-use boot2deb_core::lock::Lock;
-use boot2deb_core::model::ResolvedBuild;
+use crate::commands::why_rebuild::{PredictOptions, Predictor};
+use crate::config::{git_pins, sources_cache, PinnedBuild};
 use boot2deb_core::pins::PinKind;
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::build::{BuildEnv, NodeKind};
 use boot2deb_engine::git::PinnedTree;
 use boot2deb_engine::plan::{ArtifactStatus, NodePlan, NodeStatus};
 use boot2deb_engine::{srcfetch, EventSink};
-use std::path::{Path, PathBuf};
 
-/// Fetch what the stages `args` selects will compile from and the source cache lacks.
+/// Fetch what the stages `args` selects will compile from and the source cache lacks. The
+/// build is the one of `pinned` that `opts` describes, under `env`.
 ///
 /// # Errors
 ///
 /// A source that cannot be fetched, which the stage that needs it would stop at too.
 pub(crate) fn run(
     root: &ConfigRoot,
-    (lock, build): (&Lock, &ResolvedBuild),
+    pinned: &PinnedBuild,
     args: &BuildArgs,
-    (work_dir, artifact_store): (&Path, Option<PathBuf>),
+    opts: &PredictOptions,
     env: &BuildEnv,
     sink: &dyn EventSink,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if matches!(args.stage, StageArg::Rootfs | StageArg::Image) {
         return Ok(());
     }
-    let opts = PredictOptions {
-        work_dir: work_dir.to_path_buf(),
-        userspace: args.userspace.clone(),
-        patches_path: args.patches_path.clone(),
-        artifact_store,
-    };
     // The prediction reads the inputs of every node, and this run can be of one stage. A
     // file that another stage lacks is no reason to stop, and a stage reports its own.
-    let Ok(plan) = predict_in(root, lock, build, &opts, env) else {
+    let predictor = Predictor::new(root, pinned);
+    let Ok(plan) = predictor.and_then(|predictor| predictor.nodes(env, opts)) else {
         return Ok(());
     };
-    let rows = lock.source_pins();
+    let rows = git_pins(&pinned.lock);
     let mut sources = Vec::new();
     for node in needing_source(&plan, args.stage) {
         for row in rows.iter().filter(|row| node.sources.contains(&row.kind)) {
@@ -118,12 +111,12 @@ fn override_of<'a>(args: &'a BuildArgs, kind: &PinKind) -> Option<&'a str> {
         Some(source)
     }
     match kind {
-        PinKind::Kernel => args.kernel_src.as_deref(),
-        PinKind::Uboot => args.uboot_src.as_deref(),
+        PinKind::Kernel => args.sources.kernel.kernel_src.as_deref(),
+        PinKind::Uboot => args.sources.uboot_src.as_deref(),
         PinKind::Tfa => args.tfa_src.as_deref(),
-        PinKind::FfmpegBase => args.ffmpeg_base_src.as_deref(),
+        PinKind::FfmpegBase => args.sources.ffmpeg_base_src.as_deref(),
         PinKind::Kmod(name) => named(&args.kmod_srcs, name),
-        PinKind::Userspace(name) => named(&args.userspace_srcs, name),
+        PinKind::Userspace(name) => named(&args.sources.userspace_srcs, name),
         _ => None,
     }
 }
@@ -145,6 +138,11 @@ fn what(kind: &PinKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Staleness;
+    use crate::workdir::WorkDir;
+    use boot2deb_core::model::Overrides;
+    use boot2deb_core::BuildPoint;
+    use std::path::PathBuf;
 
     /// A plan of one node per kind, `(kind, restored)`, none of them with a tree.
     fn plan(nodes: &[(NodeKind, bool)]) -> Vec<NodePlan> {
@@ -198,23 +196,25 @@ mod tests {
     /// Every source of a node is a row of the lock, for a recipe with each kind of node.
     #[test]
     fn a_planned_nodes_sources_are_rows_of_its_lock() {
-        use boot2deb_core::model::Overrides;
-        use boot2deb_core::{resolve_recipe, BuildPoint};
         let root = crate::testsupport::repo_root();
         for recipe in [
             "h96-max-m9/media-accel",
             "turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode",
         ] {
-            let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
-            let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+            let point = BuildPoint::parse(recipe).unwrap();
+            let pinned =
+                PinnedBuild::load(&root, point, &Overrides::default(), Staleness::Enforce).unwrap();
+            let predictor = Predictor::new(&root, &pinned).unwrap();
             let opts = PredictOptions {
-                work_dir: "/nonexistent".into(),
-                userspace: Vec::new(),
+                work_dir: &WorkDir::at("/nonexistent".into()),
+                userspace: &pinned.userspace(&[]).unwrap(),
                 patches_path: None,
                 artifact_store: None,
             };
-            let rows = lock.source_pins();
-            let plan = crate::commands::why_rebuild::predict(&root, &lock, &build, &opts).unwrap();
+            let rows = git_pins(&pinned.lock);
+            let plan = predictor
+                .nodes(&predictor.env(None).unwrap(), &opts)
+                .unwrap();
             assert!(!plan.is_empty());
             for source in plan.iter().flat_map(|node| &node.sources) {
                 assert!(

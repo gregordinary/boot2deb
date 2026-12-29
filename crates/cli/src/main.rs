@@ -38,7 +38,9 @@ mod output;
 
 mod args;
 mod artifacts;
+mod build_report;
 mod builder;
+mod clock;
 mod commands;
 mod config;
 mod fsutil;
@@ -46,6 +48,7 @@ mod inventory;
 mod nextstep;
 mod prefetch;
 mod prompt;
+mod published;
 mod recipelock;
 mod render;
 mod sandboxes;
@@ -57,7 +60,7 @@ mod workdir;
 
 use args::{Cli, Command, PatchAction};
 use boot2deb_core::ConfigRoot;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use config::ensure_config_root;
 use render::Verbosity;
 use std::process::ExitCode;
@@ -67,10 +70,17 @@ fn main() -> ExitCode {
     // one build-host setting that affects the image through no environment variable at
     // all. Declared here rather than inherited.
     boot2deb_engine::build::declare_umask();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let name = command_name(&matches);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Every overlay must name an existing directory; a bad `--overlay` fails here
     // rather than silently composing a search path the operator did not intend.
-    let root = match ConfigRoot::with_overlays(cli.root, cli.overlay) {
+    //
+    // Made absolute once, here, so every path joined onto the search path is absolute
+    // too: a sandbox binds a config file at its host path, where a relative one names
+    // something else, and a message that shows a path can be acted on from anywhere.
+    let overlays = cli.overlay.into_iter().map(fsutil::absolutize);
+    let root = match ConfigRoot::with_overlays(fsutil::absolutize(cli.root), overlays) {
         Ok(root) => root,
         Err(e) => {
             eprintln!("error: {e}");
@@ -78,7 +88,7 @@ fn main() -> ExitCode {
         }
     };
     let verbosity = Verbosity::from_flags(cli.quiet, cli.verbose);
-    match run(&root, cli.command, cli.json, verbosity) {
+    match run(&root, &name, cli.command, cli.json, verbosity) {
         Ok(()) => ExitCode::SUCCESS,
         // `shell` is the one command whose result is a *command's* exit status rather
         // than a verdict of its own, so its status is adopted as the process's and is
@@ -96,11 +106,12 @@ fn main() -> ExitCode {
 
 /// Dispatch one parsed command against the composed config root.
 ///
-/// `json` and `verbosity` reach only the commands whose output they change: `json`
-/// the ones with a machine form ([`supports_json`]), `verbosity` the ones that stream
-/// build events.
+/// `name` is the command as typed ([`command_name`]). `json` and `verbosity` reach only the
+/// commands whose output they change: `json` the ones with a machine form
+/// ([`JSON_COMMANDS`]), `verbosity` the ones that stream build events.
 fn run(
     root: &ConfigRoot,
+    name: &str,
     command: Command,
     json: bool,
     verbosity: Verbosity,
@@ -109,27 +120,27 @@ fn run(
     // something where a command has a machine form. A flag that silently does nothing
     // is a trap for the scripted caller it exists for, so an unsupported pairing is an
     // error naming what to parse instead.
-    if json && !supports_json(&command) {
+    if json && !JSON_COMMANDS.contains(&name) {
         return Err(format!(
-            "--json is not supported by `{}`: it has no machine-readable form. \
-             The commands that do are list-*, resolve, doctor, verify-*, build, \
-             reproduce, diff, size, outdated, affected and why-rebuild.{}",
-            command_name(&command),
-            json_alternative(&command),
+            "--json is not supported by `{name}`: it has no machine-readable form. \
+             The commands that do are {}.{}",
+            JSON_COMMANDS.join(", "),
+            json_alternative(name),
         )
         .into());
     }
-    // `--root` defaults to `.`, so running from any other directory used to
-    // cascade per-layer "not found" errors that never named the real cause. One
-    // structural check up front replaces that cascade. `patch import` is exempt
-    // because it does not read the config root: it operates on the patches repo, and
-    // its recipe hint degrades gracefully, and `cli-reference`/`completions`/`man`
-    // render the command tree, which is compiled in. A bare `doctor` is *not* exempt — it
+    // `--root` defaults to `.`, so a run from any other directory has no config tree. One
+    // structural check up front says so, where each layer's own "not found" error would
+    // not name the cause. `patch import` is exempt because it does not read the config
+    // root: it operates on the patches repo, and its recipe hint degrades gracefully.
+    // `seed` edits an image it is given. `cli-reference`/`completions`/`man` render the
+    // command tree, which is compiled in. A bare `doctor` is *not* exempt — it
     // verifies the vendored trust anchors, so a missing root is a real answer it cannot
     // give rather than a check it can skip.
     if !matches!(
         command,
         Command::Patch { .. }
+            | Command::Seed { .. }
             | Command::CliReference { .. }
             | Command::Completions { .. }
             | Command::Man
@@ -152,20 +163,26 @@ fn run(
         }
         Command::Doctor {
             target,
-            work_dir,
+            work,
             overrides,
-        } => commands::doctor::run(root, target, work_dir, overrides.into(), json),
-        Command::Update { recipe, args } => commands::update::run(root, &recipe, args, verbosity),
-        Command::VerifyPatches { recipe, args } => {
-            commands::verify_patches::run(root, &recipe, args, json, verbosity)
+        } => commands::doctor::run(root, target, work.work_dir, overrides.into(), json),
+        Command::Update { point, args } => {
+            commands::update::run(root, &point.point()?, args, verbosity)
         }
-        Command::VerifyConfig { recipe, args } => {
-            commands::verify_config::run(root, &recipe, args, json, verbosity)
+        Command::VerifyPatches { point, args } => {
+            commands::verify_patches::run(root, point.point()?, args, json, verbosity)
         }
-        Command::VerifyPackages { recipe } => commands::verify_packages::run(root, &recipe, json),
-        Command::VerifyImage { recipes, out_dir } => {
-            commands::verify_image::run(root, &recipes, out_dir, json)
+        Command::VerifyConfig { point, args } => {
+            commands::verify_config::run(root, point.point()?, args, json, verbosity)
         }
+        Command::VerifyPackages { point, args } => {
+            commands::verify_packages::run(root, point.point()?, args, json)
+        }
+        Command::VerifyImage {
+            recipes,
+            features,
+            dirs,
+        } => commands::verify_image::run(root, &recipes, &features, &dirs, json),
         Command::VerifySources { recipes } => commands::verify_sources::run(root, &recipes, json),
         Command::Patch { action } => match action {
             PatchAction::Import { source, args } => commands::patch::import(root, &source, args),
@@ -199,12 +216,14 @@ fn run(
             format,
             out,
             features,
-        } => commands::sbom::run(root, &target, format, out, features),
+            dirs,
+        } => commands::sbom::run(root, &target, format, out, &features, &dirs),
         Command::Size {
             target,
             by,
             top,
             features,
+            dirs,
         } => commands::size::run(
             root,
             &target,
@@ -212,129 +231,109 @@ fn run(
             // `--top 0` is "every row", which is what a `0` limit means to a reader;
             // passing it through as a limit of zero would print a header and nothing.
             (top > 0).then_some(top),
-            features,
+            &features,
+            &dirs,
             json,
         ),
         Command::Outdated { recipes } => commands::outdated::run(root, &recipes, json),
-        Command::Affected { since, claims } => {
-            commands::affected::run(root, since.as_deref(), claims, json)
+        Command::Affected { since, claims: _ } => {
+            commands::affected::run(root, since.as_deref(), json)
         }
-        Command::WhyRebuild { recipe, args } => {
-            commands::why_rebuild::run(root, &recipe, args, json)
+        Command::WhyRebuild { point, args } => {
+            commands::why_rebuild::run(root, point.point()?, args, json)
         }
-        Command::Shell { recipe, args } => commands::shell::run(root, &recipe, args, verbosity),
+        Command::Shell { point, args } => {
+            commands::shell::run(root, point.point()?, args, verbosity)
+        }
         Command::Clean { recipe, args } => commands::clean::run(root, recipe.as_deref(), args),
         Command::Press {
-            recipe,
+            point,
             output,
             args,
-        } => commands::press::run(root, &recipe, output, args, verbosity),
+        } => commands::press::run(root, point.point()?, output, args, verbosity),
         Command::Seed { image, args } => commands::seed::run(&image, args, verbosity),
-        Command::Try { recipe, args } => commands::try_boot::run(root, &recipe, args, verbosity),
+        Command::Try { point, args } => {
+            commands::try_boot::run(root, point.point()?, args, verbosity)
+        }
     }
 }
 
-/// Whether `--json` changes this command's output.
+/// The commands with a machine-readable form, as typed.
 ///
 /// The set is deliberately the commands a *script* consumes: the inventories, the
-/// resolution, the two gates a CI job asserts on, and the build stream. The rest
+/// resolution, the gates a CI job asserts on, and the build stream. The rest
 /// either produce a file (`support-matrix --markdown`, `new-device`) or are read by a
 /// person deciding what to do next, and giving those a machine form would be inventing
-/// a schema nothing asked for.
-///
-/// Exhaustive, like [`command_name`], so a new subcommand is a compile error here
-/// rather than a silent `false` — which the `--json` guard would then reject, with
-/// nothing to say the omission was an oversight.
-fn supports_json(command: &Command) -> bool {
-    match command {
-        Command::ListDevices
-        | Command::ListRecipes
-        | Command::ListKernels
-        | Command::ListFeatures
-        | Command::ListKmods
-        | Command::Resolve { .. }
-        | Command::Doctor { .. }
-        | Command::VerifyPatches { .. }
-        | Command::VerifyConfig { .. }
-        | Command::VerifyImage { .. }
-        | Command::VerifyPackages { .. }
-        | Command::VerifySources { .. }
-        | Command::Build { .. }
-        | Command::Reproduce { .. }
-        | Command::Diff { .. }
-        | Command::Size { .. }
-        | Command::Outdated { .. }
-        | Command::Affected { .. }
-        | Command::WhyRebuild { .. } => true,
-        Command::SupportMatrix { .. }
-        | Command::CliReference { .. }
-        | Command::Completions { .. }
-        | Command::Man
-        | Command::NewDevice { .. }
-        | Command::Update { .. }
-        | Command::Patch { .. }
-        | Command::Sbom { .. }
-        | Command::Shell { .. }
-        | Command::Clean { .. }
-        | Command::Press { .. }
-        | Command::Seed { .. }
-        | Command::Try { .. } => false,
+/// a schema nothing asked for. A command that is not here refuses `--json`.
+const JSON_COMMANDS: &[&str] = &[
+    "list-devices",
+    "list-recipes",
+    "list-kernels",
+    "list-features",
+    "list-kmods",
+    "resolve",
+    "doctor",
+    "verify-patches",
+    "verify-config",
+    "verify-packages",
+    "verify-image",
+    "verify-sources",
+    "build",
+    "reproduce",
+    "diff",
+    "size",
+    "outdated",
+    "affected",
+    "why-rebuild",
+];
+
+/// The subcommand as typed, with the actions of a command that has some: `patch import`.
+fn command_name(matches: &clap::ArgMatches) -> String {
+    let mut words = Vec::new();
+    let mut at = matches;
+    while let Some((name, inner)) = at.subcommand() {
+        words.push(name);
+        at = inner;
     }
+    words.join(" ")
 }
 
-/// The subcommand's name as typed, for the `--json` rejection message.
-fn command_name(command: &Command) -> &'static str {
-    match command {
-        Command::ListDevices => "list-devices",
-        Command::ListRecipes => "list-recipes",
-        Command::ListKernels => "list-kernels",
-        Command::ListFeatures => "list-features",
-        Command::ListKmods => "list-kmods",
-        Command::SupportMatrix { .. } => "support-matrix",
-        Command::CliReference { .. } => "cli-reference",
-        Command::Completions { .. } => "completions",
-        Command::Man => "man",
-        Command::NewDevice { .. } => "new-device",
-        Command::Resolve { .. } => "resolve",
-        Command::Doctor { .. } => "doctor",
-        Command::Update { .. } => "update",
-        Command::VerifyPatches { .. } => "verify-patches",
-        Command::VerifyConfig { .. } => "verify-config",
-        Command::VerifyImage { .. } => "verify-image",
-        Command::VerifyPackages { .. } => "verify-packages",
-        Command::VerifySources { .. } => "verify-sources",
-        Command::Patch { .. } => "patch import",
-        Command::Build { .. } => "build",
-        Command::Reproduce { .. } => "reproduce",
-        Command::Diff { .. } => "diff",
-        Command::Sbom { .. } => "sbom",
-        Command::Size { .. } => "size",
-        Command::Outdated { .. } => "outdated",
-        Command::Affected { .. } => "affected",
-        Command::WhyRebuild { .. } => "why-rebuild",
-        Command::Shell { .. } => "shell",
-        Command::Clean { .. } => "clean",
-        Command::Press { .. } => "press",
-        Command::Seed { .. } => "seed",
-        Command::Try { .. } => "try",
-    }
-}
-
-/// The structured route to the same information, where one exists — so the rejection
-/// above redirects instead of merely refusing.
-fn json_alternative(command: &Command) -> &'static str {
-    match command {
-        Command::SupportMatrix { .. } => {
-            " For the matrix as a document, use `support-matrix --markdown`."
-        }
-        Command::CliReference { .. } => {
-            " For the flag reference as a document, use `cli-reference --markdown`."
-        }
-        Command::Update { .. } => {
-            " The lock `update` writes is the machine-readable result; read that."
-        }
-        Command::Sbom { .. } => " `sbom` writes JSON already; select the schema with --format.",
-        Command::Clean { .. } => " For what would be removed, use `clean --dry-run`.",
+/// The structured route to the same information, where one exists — so the `--json`
+/// rejection redirects instead of merely refusing.
+fn json_alternative(name: &str) -> &'static str {
+    match name {
+        "support-matrix" => " For the matrix as a document, use `support-matrix --markdown`.",
+        "cli-reference" => " For the flag reference as a document, use `cli-reference --markdown`.",
+        "update" => " The lock `update` writes is the machine-readable result; read that.",
+        "sbom" => " `sbom` writes JSON already; select the schema with --format.",
+        "clean" => " For what would be removed, use `clean --dry-run`.",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name in a message is the command as typed, whatever flags are around it, and
+    /// every command listed as having a machine form exists.
+    #[test]
+    fn the_json_commands_are_named_as_they_are_typed() {
+        let name = |args: &[&str]| {
+            command_name(
+                &Cli::command()
+                    .try_get_matches_from([&["boot2deb"], args].concat())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(name(&["--json", "clean", "b/f", "--dry-run"]), "clean");
+        assert_eq!(
+            name(&["patch", "import", "x.patch", "--series", "s", "--scope", "kernel"]),
+            "patch import"
+        );
+        let cli = Cli::command();
+        for name in JSON_COMMANDS {
+            assert!(cli.find_subcommand(name).is_some(), "{name}");
+        }
     }
 }

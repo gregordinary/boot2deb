@@ -60,7 +60,7 @@ pub(crate) fn run(
             ));
         }
     }
-    seed::rewrite_seed(image, &keys, super::press::now_secs())?;
+    seed::rewrite_seed(image, &keys, i64::try_from(crate::clock::now_secs()?)?)?;
     step.log(format!(
         "rewrote the seed partition of {}: {}",
         image.display(),

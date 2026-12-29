@@ -8,7 +8,7 @@ use crate::lock::*;
 use crate::model::{ImageBuild, ResolvedBuild, ResolvedImage};
 use crate::provenance::*;
 use crate::ConfigRoot;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The directory of the shipped config tree, two levels above this crate.
@@ -23,6 +23,38 @@ pub fn repo_dir() -> PathBuf {
 /// The shipped config tree.
 pub fn repo_root() -> ConfigRoot {
     ConfigRoot::new(repo_dir())
+}
+
+/// Make `dest` a config root whose recipes a test can edit. It has a copy of the shipped
+/// `recipes/` and a symlink to each other entry of the shipped tree.
+///
+/// What a build, cargo or git writes in the tree is left out, so a test neither reads the
+/// developer's nor touches it.
+pub fn link_config_tree(dest: &Path) -> ConfigRoot {
+    let entries = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).expect("the tree is readable");
+        entries.map(|e| e.expect("the entry is readable").path())
+    };
+    let name = |path: &Path| path.file_name().expect("an entry has a name").to_owned();
+    for shipped in entries(&repo_dir()) {
+        let own = ["build", "cache", "target", ".git"];
+        if own.iter().any(|n| name(&shipped) == *n) {
+            continue;
+        }
+        let link = dest.join(name(&shipped));
+        if name(&shipped) != "recipes" {
+            std::os::unix::fs::symlink(&shipped, link).expect("the root is writable");
+            continue;
+        }
+        for device in entries(&shipped).filter(|d| d.is_dir()) {
+            let dir = link.join(name(&device));
+            std::fs::create_dir_all(&dir).expect("the root is writable");
+            for file in entries(&device) {
+                std::fs::copy(&file, dir.join(name(&file))).expect("the root is writable");
+            }
+        }
+    }
+    ConfigRoot::new(dest)
 }
 
 /// The image half of a fixture build.

@@ -6,7 +6,5 @@
 # when the open is refused, it dereferences the context it never built and the
 # calling process dies on SIGSEGV.
 #
-# The rule lives with the feature because the device only exists when the
-# feature's out-of-tree driver is installed; the DMA-BUF heaps an RGA client
-# also needs are the base overlay's, since every accelerated path wants them.
+# The driver is out of tree, and a board without it has no such device.
 KERNEL=="rga", GROUP="video", MODE="0660"

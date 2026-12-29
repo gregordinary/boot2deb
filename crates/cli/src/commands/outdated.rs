@@ -30,8 +30,8 @@
 //! [`boot2deb_core::outdated`], which is pure — all the deciding is there, and this
 //! module fetches and prints.
 
-use crate::config::git_pins;
-use crate::render::print_columns;
+use crate::config::{git_pins, PinnedBuild, Staleness};
+use crate::render::{print_columns, print_json, warn};
 use boot2deb_core::hex::short;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::outdated::{
@@ -39,7 +39,7 @@ use boot2deb_core::outdated::{
     index_names, Upgrade,
 };
 use boot2deb_core::pins::{BlobRole, PinKind};
-use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::blobrepo::RemoteTree;
 use boot2deb_engine::sources::{at_once, LsRef, RemoteRefs};
 use serde_json::json;
@@ -292,14 +292,16 @@ struct Row {
 
 /// Run `outdated [<recipe>...]`.
 ///
-/// With no recipe named, every recipe in the config tree is surveyed; a recipe whose
-/// lock is missing or unreadable is reported and skipped rather than ending the run,
-/// since a survey of nine recipes should not be lost to one. A recipe named
-/// explicitly is a hard error if it cannot be read — the caller asked about that one.
+/// With no build point named, every lock in the config tree is surveyed; one that is
+/// unreadable is reported and skipped rather than ending the run, since a survey of nine
+/// locks should not be lost to one. A point named explicitly is a hard error if it cannot
+/// be read — the caller asked about that one.
 pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Result<()> {
-    let (named, targets) = match recipes.is_empty() {
-        false => (true, recipes.to_vec()),
-        true => (false, root.list_recipes()?),
+    let named = !recipes.is_empty();
+    let targets = if named {
+        recipes.to_vec()
+    } else {
+        every_point(root)?
     };
     // Every pin to probe, gathered before any network call, so the header can state
     // the real cost and each listing can be fetched once.
@@ -339,11 +341,17 @@ pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Resu
         .collect();
 
     if json_out {
-        return print_json(&rows, &unreadable);
+        return print_json(&document(&rows, &unreadable)?);
     }
     print_table(&rows, targets.len() == 1);
     print_summary(&rows, &unreadable);
     Ok(())
+}
+
+/// Every build point with pins to survey: each lock in the config tree. The list is of
+/// locks and not of recipes, because a feature variant has a lock and no recipe file.
+fn every_point(root: &ConfigRoot) -> Result<Vec<String>> {
+    Ok(root.list_locks()?)
 }
 
 /// One recipe's pins, every kind.
@@ -352,8 +360,12 @@ pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Resu
 /// is its own, with no extra packages — contributes none, and so is silently absent
 /// from the report: there is nothing upstream that could move.
 fn collect(root: &ConfigRoot, recipe: &str) -> Result<Vec<Pin>> {
-    let build = resolve_recipe(root, recipe, &Overrides::default())?;
-    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
+    let PinnedBuild { build, lock, .. } = PinnedBuild::load(
+        root,
+        BuildPoint::parse(recipe)?,
+        &Overrides::default(),
+        Staleness::Skip,
+    )?;
     let pin = |axis: String, source: Source| Pin {
         recipe: recipe.to_string(),
         axis,
@@ -516,7 +528,7 @@ fn detail(row: &Row) -> String {
 /// config that sets them, which `update` then pins.
 fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
     for (recipe, why) in unreadable {
-        eprintln!("  skipped {recipe}: {why}");
+        warn(format!("skipped {recipe}: {why}"));
     }
     let behind = rows.iter().filter(|r| r.upgrade.is_behind()).count();
     let unknown = rows
@@ -583,7 +595,7 @@ fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
 ///
 /// Each pin object is the pin's identity with the verdict flattened into it, so
 /// `status` is a top-level field and a consumer switches on one key.
-fn print_json(rows: &[Row], unreadable: &[(String, String)]) -> Result<()> {
+fn document(rows: &[Row], unreadable: &[(String, String)]) -> Result<serde_json::Value> {
     let mut by_recipe: BTreeMap<&str, Vec<serde_json::Value>> = BTreeMap::new();
     for row in rows {
         let mut pin = serde_json::to_value(&row.upgrade)?;
@@ -601,9 +613,7 @@ fn print_json(rows: &[Row], unreadable: &[(String, String)]) -> Result<()> {
         .into_iter()
         .map(|(recipe, pins)| json!({"recipe": recipe, "pins": pins}))
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
+    Ok(json!({
             "recipes": recipes,
             "behind": rows.iter().filter(|r| r.upgrade.is_behind()).count(),
             "unknown": rows
@@ -615,9 +625,7 @@ fn print_json(rows: &[Row], unreadable: &[(String, String)]) -> Result<()> {
                 .iter()
                 .map(|(recipe, why)| json!({"recipe": recipe, "error": why}))
                 .collect::<Vec<_>>(),
-        }))?
-    );
-    Ok(())
+    }))
 }
 
 #[cfg(test)]
@@ -625,6 +633,19 @@ mod tests {
     use super::*;
     use boot2deb_core::outdated::Newer;
     use boot2deb_engine::testrepo::TestRepo;
+
+    #[test]
+    fn a_bare_survey_covers_the_variants_that_have_a_lock_and_no_recipe_file() {
+        let root = crate::testsupport::repo_root();
+        let recipes = root.list_recipes().unwrap();
+        let points = every_point(&root).unwrap();
+        assert!(
+            points
+                .iter()
+                .any(|p| p.contains('+') && !recipes.contains(p)),
+            "{points:?}"
+        );
+    }
 
     /// A row containing `upgrade`, for the rendering tests.
     fn row(reference: &str, upgrade: Upgrade) -> Row {

@@ -16,8 +16,10 @@
 //! degrades to a note rather than failing, since a comparison missing one section is
 //! worth more than no comparison.
 
-use crate::config::{default_patches_checkout, fragment_paths};
-use crate::render::print_columns;
+use crate::config::{default_patches_checkout, PinnedBuild, Staleness};
+use crate::published::read_provenance;
+use crate::render::{advise, print_columns, print_json};
+use boot2deb_core::assets::fragment_paths;
 use boot2deb_core::diff::{
     compare, ArchiveChange, BlobChange, BuilderChanges, Change, ExtraDebChange, KernelChanges,
     PackageChanges, PinChange, Report, RootfsChanges, Section, Side, Unstated,
@@ -26,8 +28,8 @@ use boot2deb_core::hex::short;
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::pins::PinKind;
-use boot2deb_core::provenance::ProvenanceManifest;
-use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_core::published::PROVENANCE_SUFFIX;
+use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::patchdelta::{series_delta, SeriesDelta};
 use clap::ValueEnum;
 use std::path::Path;
@@ -110,8 +112,7 @@ pub(crate) fn run(
 
     if json_out {
         let doc = json_report(&report, &deltas, wanted)?;
-        println!("{}", serde_json::to_string_pretty(&doc)?);
-        return Ok(());
+        return print_json(&doc);
     }
 
     println!("{}  ->  {}\n", report.left, report.right);
@@ -248,12 +249,10 @@ fn read_side(root: &ConfigRoot, spec: &str) -> Result<Side> {
 /// delta. That is what the recipe form is for: a fragment set is a property of the
 /// config tree, not of anything a build writes out.
 fn read_document(path: &Path) -> Result<Side> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let label = path.display().to_string();
     let dir = path.parent().unwrap_or(Path::new("."));
     if let Some(published) = published_manifest(path) {
-        let prov = ProvenanceManifest::from_toml_str(&text, &label)?;
+        let prov = read_provenance(path)?;
         let mut side = Side::from_provenance(&label, &prov);
         side.packages = read_manifest(&published, Some(&prov.rootfs.manifest_sha256));
         // Best-effort like the packages above: a listing that is not beside the record,
@@ -261,7 +260,7 @@ fn read_document(path: &Path) -> Result<Side> {
         side.files = crate::artifacts::files_manifest(&prov, dir).ok().flatten();
         return Ok(side);
     }
-    let lock = boot2deb_core::lock::Lock::from_toml_str(&text, &label)?;
+    let lock = boot2deb_core::read_lock(path)?;
     let mut side = Side::from_lock(&label, &lock);
     side.packages = lock
         .rootfs
@@ -273,9 +272,14 @@ fn read_document(path: &Path) -> Result<Side> {
 /// Read a side from a recipe name: its lock, the manifest committed beside it, and
 /// the fragments its resolved kernel merges.
 fn read_recipe(root: &ConfigRoot, recipe: &str) -> Result<Side> {
-    let point = BuildPoint::parse(recipe)?;
-    let lock = root.lock(&point)?;
-    let build = resolve_recipe(root, recipe, &Overrides::default())?;
+    let PinnedBuild {
+        point, build, lock, ..
+    } = PinnedBuild::load(
+        root,
+        BuildPoint::parse(recipe)?,
+        &Overrides::default(),
+        Staleness::Skip,
+    )?;
     // The resolve supplies the kernel's identity, which a lock cannot state for a
     // distro-package kernel: it pins no commit, so it writes no `[kernel]` table, and
     // two boards' kernels would otherwise compare as absent on both sides.
@@ -333,7 +337,7 @@ fn published_manifest(path: &Path) -> Option<std::path::PathBuf> {
     let stem = path
         .file_name()?
         .to_str()?
-        .strip_suffix(".provenance.toml")?;
+        .strip_suffix(PROVENANCE_SUFFIX)?;
     Some(path.with_file_name(boot2deb_core::manifest::manifest_name(stem)))
 }
 
@@ -356,7 +360,7 @@ fn read_manifest(
         }
         None => Err(format!("no digest is recorded of {}", path.display())),
     };
-    read.map_err(|e| eprintln!("note: its packages are not compared: {e}"))
+    read.map_err(|e| advise(format!("its packages are not compared: {e}")))
         .ok()
 }
 
@@ -467,16 +471,28 @@ fn print_files(c: &boot2deb_core::files::FilesDiff) {
     }
 }
 
-/// A [`Change`]'s two sides, with `-` for a side that does not state the value.
-fn arrow(change: &Change) -> String {
-    let side = |v: &Option<String>| v.as_deref().unwrap_or("-").to_string();
+/// A [`Change`]'s two sides as `show` prints each, with `-` for one that does not state the
+/// value.
+fn arrow_of(change: &Change, show: impl Fn(&str) -> String) -> String {
+    let side = |v: &Option<String>| v.as_deref().map_or_else(|| "-".to_string(), &show);
     format!("{} -> {}", side(&change.from), side(&change.to))
 }
 
-/// A [`Change`] over commit ids, shortened for display.
-fn commit_arrow(change: &Change) -> String {
-    let side = |v: &Option<String>| v.as_deref().map(short).unwrap_or("-").to_string();
-    format!("{} -> {}", side(&change.from), side(&change.to))
+/// A [`Change`]'s two sides as they are recorded.
+fn arrow(change: &Change) -> String {
+    arrow_of(change, str::to_string)
+}
+
+/// A [`Change`] over commits or digests, each shortened for display. A side can be several
+/// comma-separated digests, each with its name before it: `name:hex`.
+fn hex_arrow(change: &Change) -> String {
+    arrow_of(change, |side| {
+        let shown = side.split(',').map(|digest| match digest.split_once(':') {
+            Some((name, hex)) => format!("{name}:{}", short(hex)),
+            None => short(digest).to_string(),
+        });
+        shown.collect::<Vec<_>>().join(",")
+    })
 }
 
 fn print_packages(c: &PackageChanges) {
@@ -519,30 +535,13 @@ fn print_packages(c: &PackageChanges) {
     );
 }
 
-/// A [`Change`] over digests that can each be several comma-separated `name:hex` pairs,
-/// with every hex shortened for display.
-fn digest_arrow(change: &Change) -> String {
-    let side = |v: &Option<String>| match v.as_deref() {
-        None => "-".to_string(),
-        Some(digests) => digests
-            .split(',')
-            .map(|d| match d.split_once(':') {
-                Some((name, hex)) => format!("{name}:{}", short(hex)),
-                None => short(d).to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-    };
-    format!("{} -> {}", side(&change.from), side(&change.to))
-}
-
 fn print_rootfs(c: &RootfsChanges) {
     let mut rows = Vec::new();
     for (label, change) in [
         ("distro", c.distro.as_ref().map(arrow)),
         ("suite", c.suite.as_ref().map(arrow)),
         ("timestamp", c.source_date_epoch.as_ref().map(arrow)),
-        ("package list", c.manifest_sha256.as_ref().map(commit_arrow)),
+        ("package list", c.manifest_sha256.as_ref().map(hex_arrow)),
         ("snapshot", c.snapshot.as_ref().map(arrow)),
     ] {
         if let Some(change) = change {
@@ -572,7 +571,7 @@ fn print_kernel(c: &KernelChanges) {
             rows.push(vec![
                 label.to_string(),
                 if is_commit {
-                    commit_arrow(change)
+                    hex_arrow(change)
                 } else {
                     arrow(change)
                 },
@@ -632,7 +631,7 @@ fn print_patches(changes: &[PinChange], deltas: &[(PinKind, SeriesDelta)]) {
             rows.push(vec!["    ref".into(), arrow(r)]);
         }
         if let Some(c) = &axis.commit {
-            rows.push(vec!["    commit".into(), commit_arrow(c)]);
+            rows.push(vec!["    commit".into(), hex_arrow(c)]);
         }
         print_columns(&rows);
         for (_, delta) in deltas.iter().filter(|(a, _)| *a == axis.axis) {
@@ -688,7 +687,7 @@ fn source_rows(changes: &[PinChange]) -> Vec<Vec<String>> {
     type Cell = fn(&PinChange) -> Option<String>;
     let optional: [(&str, Cell); 3] = [
         ("revision", |c| c.revision.as_ref().map(arrow)),
-        ("digest", |c| c.digest.as_ref().map(digest_arrow)),
+        ("digest", |c| c.digest.as_ref().map(hex_arrow)),
         ("source", |c| c.source.as_ref().map(arrow)),
     ];
     let shown: Vec<_> = optional
@@ -702,7 +701,7 @@ fn source_rows(changes: &[PinChange]) -> Vec<Vec<String>> {
         let mut row = vec![
             c.axis.label(),
             c.reference.as_ref().map(arrow).unwrap_or_default(),
-            c.commit.as_ref().map(commit_arrow).unwrap_or_default(),
+            c.commit.as_ref().map(hex_arrow).unwrap_or_default(),
         ];
         row.extend(shown.iter().map(|(_, cell)| cell(c).unwrap_or_default()));
         row
@@ -731,7 +730,7 @@ fn print_extra_debs(changes: &[ExtraDebChange]) {
     rows.extend(changes.iter().map(|c| {
         vec![
             c.location.clone(),
-            c.sha256.as_ref().map(commit_arrow).unwrap_or_default(),
+            c.sha256.as_ref().map(hex_arrow).unwrap_or_default(),
             c.targets.as_ref().map(arrow).unwrap_or_default(),
         ]
     }));
@@ -763,7 +762,7 @@ fn print_builder(c: &BuilderChanges) {
     {
         rows.push(vec![
             format!("archive {mirror} {suite}"),
-            commit_arrow(release_sha256),
+            hex_arrow(release_sha256),
         ]);
     }
     print_columns(&rows);
@@ -946,7 +945,7 @@ mod tests {
     fn commit_ids_are_shortened_on_both_sides() {
         let long = |c: char| c.to_string().repeat(40);
         assert_eq!(
-            commit_arrow(&Change {
+            hex_arrow(&Change {
                 from: Some(long('a')),
                 to: Some(long('b'))
             }),

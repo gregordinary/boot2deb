@@ -7,10 +7,12 @@
 //! Each lock is checked against its recipe the way a build checks it. A recipe whose lock
 //! does not match has no row, and the command then exits non-zero.
 
+use boot2deb_core::assets::BuildAssets;
 use boot2deb_core::support::{self, Matrix, Mismatch};
 use boot2deb_core::ConfigRoot;
+use boot2deb_engine::lockcheck::check_lock;
 
-use crate::render::print_columns;
+use crate::render::{advise, print_columns};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -31,11 +33,11 @@ pub(crate) fn run(root: &ConfigRoot, markdown: bool) -> Result {
     // authored locally and wrong for one about to ship. Naming them on stderr keeps
     // the artifact clean while making the omission visible to whoever can judge it.
     if !matrix.unclaimed.is_empty() {
-        eprintln!(
-            "note: {} recipe(s) declare no [support] claim and are not in the matrix: {}",
+        advise(format!(
+            "{} recipe(s) declare no [support] claim and are not in the matrix: {}",
             matrix.unclaimed.len(),
             matrix.unclaimed.join(", ")
-        );
+        ));
     }
     if !matrix.mismatched.is_empty() {
         return Err(mismatch_error(&matrix.mismatched).into());
@@ -46,7 +48,9 @@ pub(crate) fn run(root: &ConfigRoot, markdown: bool) -> Result {
 /// The matrix of the recipes under `root`, each lock held to the check `build` makes.
 fn shipped(root: &ConfigRoot) -> std::result::Result<Matrix, boot2deb_core::ConfigError> {
     support::matrix(root, |build, lock| {
-        crate::config::check_lock(root, lock, build).map_err(|e| e.to_string())
+        BuildAssets::resolve(root, build)
+            .map_err(|e| e.to_string())
+            .and_then(|assets| check_lock(lock, build, &assets).map_err(|e| e.to_string()))
     })
 }
 

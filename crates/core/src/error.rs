@@ -153,6 +153,41 @@ pub enum ConfigError {
         asset: String,
     },
 
+    /// A file that a layer uses is on no root of the config search path.
+    #[error("{what} not found: {path} (searched the config path)")]
+    AssetNotFound {
+        /// What the file is, as a message names it.
+        what: String,
+        /// The path looked for, relative to a config root.
+        path: String,
+    },
+
+    /// A third-party apt source is signed by a keyring that is not in the config tree.
+    #[error(
+        "apt source '{apt_source}' requires signing keyring '{keyring}', but it is not \
+         vendored — add it under {dir}/ (see {dir}/README.md)",
+        dir = crate::assets::KEYRING_DIR
+    )]
+    AptKeyringNotVendored {
+        /// The apt source's name.
+        apt_source: String,
+        /// The keyring's file name.
+        keyring: String,
+    },
+
+    /// A signing keyring in the config tree is a link to a file outside the tree.
+    #[error(
+        "keyring '{keyring}' resolves to {resolved}, outside {dir}/ — a trust anchor must \
+         be a file vendored in the config tree, not a link out of it",
+        dir = crate::assets::KEYRING_DIR
+    )]
+    KeyringOutsideTree {
+        /// The keyring's file name.
+        keyring: String,
+        /// The file it resolves to.
+        resolved: String,
+    },
+
     /// A config file exists but could not be read (permissions, etc.).
     #[error("failed to read {path}: {source}")]
     Io {

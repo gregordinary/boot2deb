@@ -17,19 +17,41 @@
 //! Read-only and network-only: no build, no sandbox, no hardware. A missing package
 //! exits non-zero, so CI can gate a board's recipes on it.
 
-use crate::config::apt_source_keyrings;
-use boot2deb_core::model::{Overrides, ResolvedBuild};
+use crate::args::VerifyPackagesArgs;
+use crate::config::{apt_repos, preflight_config, PinnedBuild, Staleness};
+use crate::render::{print_json, verdict};
+use crate::sandboxes;
+use boot2deb_core::model::{Overrides, ResolvedBuild, ResolvedImage};
+use boot2deb_core::resolve::UnreachableSuite;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_engine::archive::{
+    AvailabilityReport, ClosureReport, Conflict, PackageSetReport, Refusal,
+};
+use boot2deb_engine::Archive;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
 /// Run `verify-packages <recipe>`.
+///
+/// A recipe with no lock is asked about too, against the live archive: a new board's
+/// package list is wrong or right before anything pins its sources. A lock that the config
+/// has moved away from is refused, because its captured snapshot can be another suite's.
 pub(crate) fn run(
     root: &ConfigRoot,
-    recipe: &str,
+    point: BuildPoint,
+    args: VerifyPackagesArgs,
     json_out: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let build = resolve_recipe(root, recipe, &Overrides::default())?;
+) -> Result<()> {
+    let reference = point.reference();
+    let recipe = reference.as_str();
+    let (build, lock) = if root.lock_path(&point)?.exists() {
+        let pinned = PinnedBuild::load(root, point, &Overrides::default(), Staleness::Enforce)?;
+        (pinned.build, Some(pinned.lock))
+    } else {
+        (resolve_recipe(root, recipe, &Overrides::default())?, None)
+    };
     // A package set is an image's; a u-boot deliverable installs nothing from an
     // archive, so there is nothing here to hold one to.
     let ib = build.as_image().ok_or_else(|| {
@@ -54,20 +76,11 @@ pub(crate) fn run(
         .cloned()
         .collect();
 
-    // The archives a build would resolve against: the lock's captured snapshot where it
-    // has one, else the live mirror. Verifying against a different archive than the
-    // build resolves from would not be a verification.
-    let lock = crate::recipelock::read(root, &BuildPoint::parse(recipe)?)?;
-    let archive = boot2deb_engine::Archive::resolve(
-        &build.distro,
-        lock.as_ref().and_then(|l| l.snapshot.as_ref()),
-        lock.as_ref()
-            .and_then(|l| l.snapshot.as_ref())
-            .map(|s| s.mode)
-            .unwrap_or(boot2deb_core::lock::SnapshotMode::Off),
-    )?;
-    let keyring = crate::sandboxes::keyring(root, &build.distro, None, false)?;
-    let apt_repos = apt_source_keyrings(root, &image.apt_sources)?;
+    // The archives a build would resolve against. Verifying against a different archive
+    // than the build resolves from would not be a verification.
+    let archive = sandboxes::archive_for(&build, lock.as_ref(), args.snapshot.snapshot)?;
+    let keyring = sandboxes::keyring(root, &build.distro, &args.keyring)?;
+    let apt_repos = apt_repos(image, &preflight_config(root, &build)?);
 
     if !json_out {
         println!(
@@ -79,18 +92,10 @@ pub(crate) fn run(
     }
     // Both questions in one call: whether every name is there, and then whether what they
     // depend on can be installed. The second is not asked when a name is missing.
-    let boot2deb_engine::archive::PackageSetReport {
+    let PackageSetReport {
         availability: report,
         closure,
     } = boot2deb_engine::archive::check(ib, &archive, &keyring, &apt_repos, &query)?;
-
-    // A conditional package entry naming a suite this tree never builds. Reported here
-    // because this is the command about whether a recipe's package set is right, and it
-    // is the one failure enumerating suites can hide: the entry simply never applies, so
-    // the package goes missing with nothing said. Advice rather than a verdict — a tree
-    // may legitimately contain a layer ahead of the recipe that will use it — so it does
-    // not change the exit code.
-    let unreachable = boot2deb_core::resolve::unreachable_suites(root).unwrap_or_default();
 
     // Every name this build puts in its own local pool rather than taking from an
     // archive. The resolve above cannot see any of it — the pool does not exist until a
@@ -102,98 +107,177 @@ pub(crate) fn run(
         .iter()
         .flat_map(|c| &c.refusals)
         .partition(|refusal| satisfiable_by(&refusal.requirement, &supplied_locally));
-    // Two archive packages that clash. Neither is missing, so nothing this build supplies
-    // itself can answer one, and every conflict fails the recipe.
-    let conflicts: Vec<_> = closure.iter().flat_map(|c| &c.conflicts).collect();
-    let closes =
-        report.is_complete() && closure.is_some() && unexplained.is_empty() && conflicts.is_empty();
-
+    let findings = Findings {
+        recipe,
+        build: &build,
+        image,
+        built_here: &built_here,
+        asked: query.len(),
+        report: &report,
+        closure: closure.as_ref(),
+        explained,
+        unexplained,
+        conflicts: closure.iter().flat_map(|c| &c.conflicts).collect(),
+        unreachable: boot2deb_core::resolve::unreachable_suites(root).unwrap_or_default(),
+    };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "recipe": recipe,
-                "distro": &build.distro.name,
-                "suite": &image.suite,
-                "architecture": build.arch.debian_arch(),
-                "pockets": archive.pockets.iter().map(|p| json!({
-                    "suite": p.suite, "mirrors": p.mirrors(),
-                })).collect::<Vec<_>>(),
-                "present": report.present,
-                "provided": report.provided.iter().map(|(name, providers)| json!({
-                    "name": name, "providers": providers,
-                })).collect::<Vec<_>>(),
-                "missing": report.missing,
-                "built_here": built_here,
-                "unreachable_suites": unreachable.iter().map(|u| json!({
-                    "layer": u.layer, "package": u.package, "suite": u.suite,
-                })).collect::<Vec<_>>(),
-                // Absent, not empty, when the name check failed: no closure was
-                // resolved, which is a different statement than one that refused nothing.
-                "closure": closure.as_ref().map(|c| json!({
-                    // Null where the resolution did not finish, so a consumer can tell
-                    // "closed at nothing" from "never closed".
-                    "installed": c.installed,
-                    // Split the way the verdict splits: `refusals` is what the recipe
-                    // has to correct, `supplied_locally` is what this check cannot see.
-                    "refusals": unexplained.iter().map(|r| json!({
-                        "requirement": r.requirement,
-                        "required_by": r.required_by,
-                        "reason": r.reason,
-                    })).collect::<Vec<_>>(),
-                    "supplied_locally": explained.iter().map(|r| json!({
-                        "requirement": r.requirement,
-                        "required_by": r.required_by,
-                    })).collect::<Vec<_>>(),
-                    "conflicts": conflicts.iter().map(|c| json!({
-                        "stated_by": c.stated_by,
-                        "relation": c.relation,
-                        "against": c.against,
-                    })).collect::<Vec<_>>(),
-                })),
-                "result": if closes { "pass" } else { "fail" },
-            }))?
-        );
+        findings.print_json(&archive)?;
     } else {
+        findings.print();
+    }
+    findings.verdict()
+}
+
+/// What the archives said about one recipe's package set.
+struct Findings<'a> {
+    recipe: &'a str,
+    build: &'a ResolvedBuild,
+    image: &'a ResolvedImage,
+    /// The names the build produces itself, which no archive was asked for.
+    built_here: &'a BTreeSet<String>,
+    /// How many names the archives were asked for.
+    asked: usize,
+    report: &'a AvailabilityReport,
+    /// `None` when a name is missing, since no closure was resolved then.
+    closure: Option<&'a ClosureReport>,
+    /// The refused dependencies that this build supplies itself.
+    explained: Vec<&'a Refusal>,
+    /// The refused dependencies that nothing supplies, which fail the recipe.
+    unexplained: Vec<&'a Refusal>,
+    /// Two archive packages that clash. Neither is missing, so nothing this build supplies
+    /// itself can answer one, and every conflict fails the recipe.
+    conflicts: Vec<&'a Conflict>,
+    /// The conditional package entries naming a suite this tree never builds. Reported here
+    /// because this is the command about whether a recipe's package set is right, and it
+    /// is the one failure enumerating suites can hide: the entry simply never applies, so
+    /// the package goes missing with nothing said. Advice rather than a verdict — a tree
+    /// may legitimately contain a layer ahead of the recipe that will use it — so it does
+    /// not change the exit code.
+    unreachable: Vec<UnreachableSuite>,
+}
+
+impl Findings<'_> {
+    /// Whether every name is there and everything they depend on can be installed.
+    fn closes(&self) -> bool {
+        self.report.is_complete()
+            && self.closure.is_some()
+            && self.unexplained.is_empty()
+            && self.conflicts.is_empty()
+    }
+
+    /// The `--json` document. `archive` is what was asked.
+    fn print_json(&self, archive: &Archive) -> Result<()> {
+        let Self {
+            recipe,
+            build,
+            image,
+            built_here,
+            report,
+            closure,
+            explained,
+            unexplained,
+            conflicts,
+            unreachable,
+            ..
+        } = self;
+        print_json(&json!({
+            "recipe": recipe,
+            "distro": &build.distro.name,
+            "suite": &image.suite,
+            "architecture": build.arch.debian_arch(),
+            "pockets": archive.pockets.iter().map(|p| json!({
+                "suite": p.suite, "mirrors": p.mirrors(),
+            })).collect::<Vec<_>>(),
+            "present": report.present,
+            "provided": report.provided.iter().map(|(name, providers)| json!({
+                "name": name, "providers": providers,
+            })).collect::<Vec<_>>(),
+            "missing": report.missing,
+            "built_here": built_here,
+            "unreachable_suites": unreachable.iter().map(|u| json!({
+                "layer": u.layer, "package": u.package, "suite": u.suite,
+            })).collect::<Vec<_>>(),
+            // Absent, not empty, when the name check failed: no closure was
+            // resolved, which is a different statement than one that refused nothing.
+            "closure": closure.map(|c| json!({
+                // Null where the resolution did not finish, so a consumer can tell
+                // "closed at nothing" from "never closed".
+                "installed": c.installed,
+                // Split the way the verdict splits: `refusals` is what the recipe
+                // has to correct, `supplied_locally` is what this check cannot see.
+                "refusals": unexplained.iter().map(|r| json!({
+                    "requirement": r.requirement,
+                    "required_by": r.required_by,
+                    "reason": r.reason,
+                })).collect::<Vec<_>>(),
+                "supplied_locally": explained.iter().map(|r| json!({
+                    "requirement": r.requirement,
+                    "required_by": r.required_by,
+                })).collect::<Vec<_>>(),
+                "conflicts": conflicts.iter().map(|c| json!({
+                    "stated_by": c.stated_by,
+                    "relation": c.relation,
+                    "against": c.against,
+                })).collect::<Vec<_>>(),
+            })),
+            "result": verdict(self.closes()),
+        }))
+    }
+
+    /// The findings, one line each, then what they add up to.
+    fn print(&self) {
+        let Self {
+            recipe,
+            build,
+            image,
+            built_here,
+            report,
+            closure,
+            explained,
+            unexplained,
+            conflicts,
+            unreachable,
+            ..
+        } = self;
         for (name, providers) in &report.provided {
             println!(
                 "provided : {name} — also satisfiable by {}",
                 providers.join(", ")
             );
         }
-        for name in &built_here {
+        for name in *built_here {
             println!("built    : {name} (this build produces it; not asked of the archive)");
         }
         for name in &report.missing {
             println!("MISSING  : {name}");
         }
-        for u in &unreachable {
+        for u in unreachable {
             println!(
                 "note     : {} in {} names suite '{}', which no recipe in this tree builds \
                  — check the spelling",
                 u.package, u.layer, u.suite,
             );
         }
-        for refusal in &explained {
+        for refusal in explained {
             println!(
                 "local    : {} requires {} — supplied by this build, not by an archive",
                 refusal.required_by, refusal.requirement,
             );
         }
-        for refusal in &unexplained {
+        for refusal in unexplained {
             println!(
                 "UNSATISFIED: {} requires {}, and {}",
                 refusal.required_by, refusal.requirement, refusal.reason,
             );
         }
-        for conflict in &conflicts {
+        for conflict in conflicts {
             println!(
                 "CONFLICT : {} states {}, which names {}",
                 conflict.stated_by, conflict.relation, conflict.against,
             );
         }
         println!();
-        if closes {
+        if self.closes() {
             print!(
                 "OK: every package {recipe} names is available ({} from the archives, {} of them \
                  with alternative providers, {} built by this build)",
@@ -204,7 +288,7 @@ pub(crate) fn run(
             // A size only where the resolution actually finished. Where a locally
             // supplied dependency stopped it, there is no closure to have counted — and
             // saying so beats a number that would read as a set closing at nothing.
-            match closure.as_ref().and_then(|c| c.installed) {
+            match closure.and_then(|c| c.installed) {
                 Some(installed) => println!(", and the set closes at {installed} package(s)."),
                 None => println!(
                     ". The closure was not counted: it stops at the {} requirement(s) above that \
@@ -235,7 +319,7 @@ pub(crate) fn run(
             println!(
                 "{} of {} package name(s) are not in {} {}.",
                 report.missing.len(),
-                query.len(),
+                self.asked,
                 build.arch,
                 image.suite,
             );
@@ -251,45 +335,57 @@ pub(crate) fn run(
         }
     }
 
-    if !report.is_complete() {
-        return Err(format!(
-            "{} package name(s) named by {recipe} are not available in {} {}: {}",
-            report.missing.len(),
+    /// The error of a set that cannot be installed.
+    fn verdict(&self) -> Result<()> {
+        let Self {
+            recipe,
+            build,
+            image,
+            report,
+            unexplained,
+            conflicts,
+            ..
+        } = self;
+        if !report.is_complete() {
+            return Err(format!(
+                "{} package name(s) named by {recipe} are not available in {} {}: {}",
+                report.missing.len(),
+                build.arch,
+                image.suite,
+                report.missing.join(", "),
+            )
+            .into());
+        }
+        if unexplained.is_empty() && !conflicts.is_empty() {
+            return Err(format!(
+                "{} pair(s) of {recipe}'s package set conflict in {} {}: {}",
+                conflicts.len(),
+                build.arch,
+                image.suite,
+                conflicts
+                    .iter()
+                    .map(|c| format!("{} and {}", c.stated_by, c.against))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+            .into());
+        }
+        if unexplained.is_empty() && conflicts.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{} dependency requirement(s) of {recipe}'s package set cannot be satisfied in {} {}: {}",
+            unexplained.len(),
             build.arch,
             image.suite,
-            report.missing.join(", "),
-        )
-        .into());
-    }
-    if unexplained.is_empty() && !conflicts.is_empty() {
-        return Err(format!(
-            "{} pair(s) of {recipe}'s package set conflict in {} {}: {}",
-            conflicts.len(),
-            build.arch,
-            image.suite,
-            conflicts
+            unexplained
                 .iter()
-                .map(|c| format!("{} and {}", c.stated_by, c.against))
+                .map(|r| r.requirement.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
         )
-        .into());
+        .into())
     }
-    if unexplained.is_empty() && conflicts.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{} dependency requirement(s) of {recipe}'s package set cannot be satisfied in {} {}: {}",
-        unexplained.len(),
-        build.arch,
-        image.suite,
-        unexplained
-            .iter()
-            .map(|r| r.requirement.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
-    .into())
 }
 
 /// The package names this build compiles rather than installs: those contributed by a
@@ -300,10 +396,7 @@ pub(crate) fn run(
 /// the one place this can be read from rather than guessed. An app declares its deb by
 /// name. A build that selects neither returns an empty set and every name it lists is
 /// asked of the archives.
-fn locally_built(
-    root: &ConfigRoot,
-    build: &ResolvedBuild,
-) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+fn locally_built(root: &ConfigRoot, build: &ResolvedBuild) -> Result<BTreeSet<String>> {
     let mut built = BTreeSet::new();
     // Filtered to the suite being built, like the merged set itself: a conditional entry
     // that does not apply here contributes no package, so naming it as "built by this

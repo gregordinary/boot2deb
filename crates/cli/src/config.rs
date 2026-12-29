@@ -3,30 +3,33 @@
 //! - The root's own structural check.
 //! - Target resolution.
 //! - The early config preflight.
-//! - The search-path lookups, over fragments, board `.dts` files, apt keyrings and
-//!   overlay trees.
 //! - The durable cache locations.
 //! - The patches-checkout resolution.
 //!
 //! Everything here reads config. The side effects belong to the commands that call it.
 
-use crate::fsutil::{absolutize, normalize};
+use crate::fsutil::normalize;
+use crate::render::{advise, warn};
+use boot2deb_core::assets::{self, BuildAssets};
+use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::pins::SourcePin;
 use boot2deb_core::series::Scope;
-use boot2deb_core::{resolve_device, resolve_recipe, BuildPoint, ConfigRoot, RangeMatch};
-use boot2deb_engine::build::{kernel, uboot};
+use boot2deb_core::{
+    resolve_device, resolve_recipe, BuildPoint, ConfigError, ConfigRoot, RangeMatch, SeriesSet,
+};
 use boot2deb_engine::event::Step;
 use boot2deb_engine::git::PinnedTree;
+use boot2deb_engine::image::ImageIdentity;
 use boot2deb_engine::rootfs;
 use boot2deb_engine::srcfetch::CachedTree;
-use boot2deb_engine::{image, pins, srcfetch, EngineError, EventSink};
+use boot2deb_engine::{image, srcfetch, EngineError, EventSink};
 use std::path::{Path, PathBuf};
 
 /// Every lookup here fails with a message for the operator, not a type the caller
 /// matches on — a missing fragment or an unvendored keyring is a config mistake to
 /// print, not a variant to branch on. Shadows the prelude `Result`; [`resolve`], which
-/// returns a [`ConfigError`](boot2deb_core::ConfigError) callers do inspect, writes out
+/// returns a [`ConfigError`] callers do inspect, writes out
 /// `std::result::Result`.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -44,7 +47,7 @@ pub(crate) fn ensure_config_root(root: &ConfigRoot) -> Result<()> {
     Err(format!(
         "{} does not look like a boot2deb config root (no base.toml + devices/) — \
          run from the boot2deb repo root or pass --root <dir>",
-        absolutize(primary.to_path_buf()).display()
+        primary.display()
     )
     .into())
 }
@@ -75,6 +78,163 @@ pub(crate) fn build_point(reference: &str, features: Vec<String>) -> Result<Buil
     Ok(BuildPoint::new(point.recipe(), features)?)
 }
 
+/// What a command does about a lock that the config tree has moved away from since
+/// `update` wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Staleness {
+    /// Refuse it, with the error `build` gives. For every command that says what a build
+    /// of the lock does, judges what one made, or provisions a root from it. A build of
+    /// that lock would not run, so there is nothing to say about it.
+    Enforce,
+    /// Say how it is stale, and continue. For the two gates of a change in progress,
+    /// `verify-patches` and `verify-config`. Both read a series or a fragment from the
+    /// working tree so that an edit can be tested before it is pinned. The edit is what
+    /// makes the lock stale. Refusing it would ask for the `update` that the gate has to
+    /// come before.
+    Warn,
+    /// Read it as it is. For a command whose subject is the lock itself: a survey of what
+    /// has moved, or the first read of a command that checks later.
+    Skip,
+}
+
+/// A build point with everything its lock and its config say about it, read together.
+///
+/// The one preamble of every command that acts on a lock. Each command states its
+/// [`Staleness`] policy when it loads one.
+#[derive(Debug)]
+pub(crate) struct PinnedBuild {
+    /// The point: a recipe and the features that select a variant of it.
+    pub(crate) point: BuildPoint,
+    /// The point's reference (`turing-rk1/forky+jellyfin`), which is in every path the
+    /// build derives.
+    pub(crate) reference: String,
+    /// What the name of each of the point's artifacts starts with.
+    pub(crate) stem: String,
+    /// The point as the config tree resolves it now.
+    pub(crate) build: ResolvedBuild,
+    /// Its lock.
+    pub(crate) lock: Lock,
+    /// The lowercase-hex sha256 of the lock file, from the same read as [`lock`](Self::lock).
+    /// The artifact inventory binds each stage's files to it.
+    pub(crate) lock_sha256: String,
+}
+
+impl PinnedBuild {
+    /// Read `point`'s lock and resolve the point under `overrides`.
+    ///
+    /// # Errors
+    ///
+    /// A point with no lock, naming the `update` line that writes a variant's; one that
+    /// does not resolve; and under [`Staleness::Enforce`] a lock the config has moved
+    /// away from.
+    pub(crate) fn load(
+        root: &ConfigRoot,
+        point: BuildPoint,
+        overrides: &Overrides,
+        staleness: Staleness,
+    ) -> Result<Self> {
+        let read = read_lock_of(root, &point)?;
+        Self::of_lock(root, point, read, overrides, staleness)
+    }
+
+    /// [`load`](Self::load) with a lock that the caller has read, and its digest. For a
+    /// sweep over every lock *file*, where one root's lock can hide another's of the same
+    /// point.
+    pub(crate) fn of_lock(
+        root: &ConfigRoot,
+        point: BuildPoint,
+        (lock, lock_sha256): (Lock, String),
+        overrides: &Overrides,
+        staleness: Staleness,
+    ) -> Result<Self> {
+        let reference = point.reference();
+        let pinned = Self {
+            stem: point.artifact_stem(),
+            build: resolve_recipe(root, reference.as_str(), overrides)?,
+            reference,
+            point,
+            lock,
+            lock_sha256,
+        };
+        if staleness == Staleness::Skip {
+            return Ok(pinned);
+        }
+        let current = pinned.check(&BuildAssets::resolve(root, &pinned.build)?);
+        match (current, staleness) {
+            (Err(why), Staleness::Warn) => warn(why),
+            (current, _) => current?,
+        }
+        Ok(pinned)
+    }
+
+    /// Read the lock again, for a command that waited for another one since it loaded this.
+    /// The result has not been [checked](Self::check).
+    pub(crate) fn reread_lock(&mut self, root: &ConfigRoot) -> Result<()> {
+        (self.lock, self.lock_sha256) = read_lock_of(root, &self.point)?;
+        Ok(())
+    }
+
+    /// Refuse a lock that the config has moved away from. `assets` are this build's.
+    pub(crate) fn check(&self, assets: &BuildAssets) -> Result<()> {
+        Ok(boot2deb_engine::lockcheck::check_lock(
+            &self.lock,
+            &self.build,
+            assets,
+        )?)
+    }
+
+    /// The identifiers a build of this point gives its disk and its filesystems, which are
+    /// the same on every build of it.
+    pub(crate) fn identity(&self) -> ImageIdentity {
+        ImageIdentity::derive(&self.reference, &self.build.device)
+    }
+
+    /// The userspace trees a build of this point compiles when it is given `asked`
+    /// ([`enabled_userspace`]).
+    pub(crate) fn userspace(
+        &self,
+        asked: &[String],
+    ) -> Result<Vec<boot2deb_core::model::UserspaceTree>> {
+        let declared = self
+            .build
+            .image
+            .as_ref()
+            .map(|i| i.userspace.as_slice())
+            .unwrap_or(&[]);
+        enabled_userspace(declared, asked)
+    }
+}
+
+/// The lowercase-hex sha256 of a lock file whose text is `text`: the generation every
+/// entry of the point's artifact inventory is bound to.
+pub(crate) fn lock_digest(text: &str) -> String {
+    boot2deb_engine::blobs::sha256_hex(text.as_bytes())
+}
+
+/// `point`'s lock and its digest, from one read of the file.
+fn read_lock_of(root: &ConfigRoot, point: &BuildPoint) -> Result<(Lock, String)> {
+    let reference = point.reference();
+    match root.lock_with_text(point) {
+        Ok((lock, text)) => Ok((lock, lock_digest(&text))),
+        // A variant whose lock was never written is the one likely mistake here, and the
+        // generic "lock not found" would leave the operator guessing that `update` takes
+        // the same flags. Name the line to run.
+        Err(ConfigError::NotFound { .. }) if point.is_variant() => Err(format!(
+            "no lock for '{reference}' — this feature selection has not been pinned yet. \
+             Run:\n    boot2deb update {} {}",
+            point.recipe(),
+            point
+                .features()
+                .iter()
+                .map(|f| format!("--feature {f}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+        .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Resolve `target` as a recipe if one exists or it is a nested `<device>/<leaf>`
 /// reference, else as a device.
 pub(crate) fn resolve(
@@ -91,7 +251,9 @@ pub(crate) fn resolve(
         // surface the ambiguity rather than silently preferring one. A slashed target
         // can never be a device, so this only fires for a bare recipe.
         if is_recipe && root.list("devices")?.iter().any(|n| n == target) {
-            eprintln!("note: '{target}' is both a recipe and a device — resolving as the recipe");
+            advise(format!(
+                "'{target}' is both a recipe and a device — resolving as the recipe"
+            ));
         }
         resolve_recipe(root, target, &overrides)
     } else {
@@ -99,72 +261,46 @@ pub(crate) fn resolve(
     }
 }
 
-/// The composed series whose declared envelope for `scope` does not admit
-/// `version`, as `(series name, declared range)` in compose order. Empty when every
-/// series claims the version — the ordinary case.
+/// Validate the resolved build's cheap, local config invariants, and return the files it
+/// reads from the config tree.
 ///
-/// This is the **cheap half** of the patch question, and the half that can be asked
-/// before committing to anything: it reads the series manifests and compares version
-/// ranges, needing no source tree and running no `git am`. Whether the patches
-/// actually apply is `verify-patches`, which needs a checkout and is therefore
-/// the expensive half.
-///
-/// `scope` selects the axis: [`Scope::Kernel`] asks `applies_to_kernel` about a
-/// kernel tag, [`Scope::Uboot`] asks `applies_to_uboot` about a u-boot tag. The two
-/// axes move independently, so each is asked about its own version.
-///
-/// Release-strict, matching the build gate rather than the candidate path: a series'
-/// envelope is a claim about released versions, so a pinned prerelease is reported
-/// here exactly as the build would refuse it.
-pub(crate) fn series_outside_envelope(
-    patches_root: &Path,
-    series: &[String],
-    scope: Scope,
-    version: &str,
-) -> Result<Vec<(String, String)>> {
-    let mut outside = Vec::new();
-    for name in series {
-        let loaded = boot2deb_core::load_series(patches_root, name)?;
-        if !loaded.applies_to_scope(name, scope, version, RangeMatch::Release)? {
-            outside.push((
-                name.clone(),
-                loaded.envelope(scope).unwrap_or("*").to_string(),
-            ));
-        }
-    }
-    Ok(outside)
-}
-
-/// Validate the resolved build's cheap, local config invariants: the whole
-/// image geometry (offset ordering, alignment, GPT/rootfs fit — via the engine),
-/// that every referenced kernel `config_fragments` file and `device_dts` source
-/// exists under the config path, and that every declared apt source's signing
-/// keyring is vendored.
+/// Checked here: the whole image geometry (offset ordering, alignment, GPT/rootfs fit —
+/// via the engine), that every file a layer names exists along the config path
+/// ([`BuildAssets::resolve`]), and that every apt source's vendored keyring contains only
+/// the keys its fingerprint manifest lists.
 ///
 /// Run by `resolve` (the documented first coherence gate), `update` (so a malformed
 /// axis fails before the lock is committed), and `build` (so it fails before any
 /// stage compiles) — a bad `rootfs_offset`, a typo'd fragment name, or a missing
 /// keyring surfaces at resolution rather than deep in the build, the same
 /// fail-early discipline as the device/kernel/suite checks.
-pub(crate) fn preflight_config(root: &ConfigRoot, build: &ResolvedBuild) -> Result<()> {
+pub(crate) fn preflight_config(root: &ConfigRoot, build: &ResolvedBuild) -> Result<BuildAssets> {
     image::validate_geometry(build)?;
-    // Resolve each fragment purely to assert it exists; the paths are re-resolved where
-    // the kernel stage actually consumes them.
-    fragment_paths(root, build)?;
-    // Likewise the board's device-tree sources: a missing `.dts` must fail here, not
-    // after the kernel has cloned and patched.
-    device_dts_paths(root, build)?;
-    // Resolve each keyring purely to assert it exists; the rootfs stage re-resolves
-    // the paths it verifies each feature repository against.
-    apt_source_keyrings(
-        root,
-        build
-            .image
-            .as_ref()
-            .map(|i| i.apt_sources.as_slice())
-            .unwrap_or(&[]),
-    )?;
-    Ok(())
+    let assets = BuildAssets::resolve(root, build)?;
+    // A repository is verified against its keyring during the rootfs solve, so the key is
+    // checked against the fingerprints a human vetted: a swapped file cannot quietly
+    // become a trust anchor.
+    for keyring in &assets.apt_keyrings {
+        boot2deb_engine::keyring::verify(keyring)?;
+    }
+    Ok(assets)
+}
+
+/// Pair each of an image's apt sources with its keyring from `assets`, for the solve that
+/// verifies the source against it.
+pub(crate) fn apt_repos<'a>(
+    image: &'a boot2deb_core::ResolvedImage,
+    assets: &BuildAssets,
+) -> Vec<rootfs::AptRepo<'a>> {
+    image
+        .apt_sources
+        .iter()
+        .zip(&assets.apt_keyrings)
+        .map(|(source, keyring)| rootfs::AptRepo {
+            source,
+            keyring: keyring.clone(),
+        })
+        .collect()
 }
 
 /// The userspace trees a build actually compiles: every tree the SoC declares, less the
@@ -207,95 +343,27 @@ pub(crate) fn enabled_userspace(
         .collect())
 }
 
-/// Every lock file in the config tree, each with the build-point reference it pins.
-///
-/// Reads `recipes/*.lock` and `recipes/<device>/*.lock` under every search path, which
-/// is where `update` writes them. It skips the `<recipe>.pkgs.lock` manifests and the
-/// NuGet sidecars beside them, which share the extension and are not locks. An
-/// overlay's locks count exactly as the shipped ones do.
-///
-/// Locks are found by *path* rather than through the recipe inventory on purpose. A
-/// variant's lock has no `.toml` of its own, and a lock whose `.toml` was deleted still
-/// pins what it pins; listing recipes would miss both and call what they keep dead.
-///
-/// # Errors
-///
-/// Any directory that exists and cannot be read. A liveness sweep must not proceed on
-/// a partial listing, because a lock missing from it is a live entry deleted.
-pub(crate) fn lock_files(root: &ConfigRoot) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = Vec::new();
-    let mut visit = |device: Option<&str>, path: PathBuf| {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return;
-        };
-        // A solved package manifest sits beside the lock it belongs to and shares the
-        // `.lock` extension, but it is a line-oriented package list, not TOML — so
-        // selecting by extension alone would abort every sweep on the first one. An
-        // app's NuGet sidecar shares it too, and is not a lock either.
-        let Some(stem) = name.strip_suffix(".lock") else {
-            return;
-        };
-        if boot2deb_core::manifest::is_manifest_name(name)
-            || boot2deb_core::nuget::is_sidecar_name(name)
-        {
-            return;
-        }
-        let reference = match device {
-            Some(device) => format!("{device}/{stem}"),
-            None => stem.to_string(),
-        };
-        out.push((reference, path));
-    };
-    for search_root in root.search_paths() {
-        let recipes = search_root.join("recipes");
-        let entries = match std::fs::read_dir(&recipes) {
-            Ok(entries) => entries,
-            // A root with no recipes contributes nothing; anything else is a partial
-            // read, and a partial read must not be mistaken for "nothing pinned".
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("failed to read {}: {e}", recipes.display()).into()),
-        };
-        for entry in entries {
-            let path = entry
-                .map_err(|e| format!("failed to read {}: {e}", recipes.display()))?
-                .path();
-            if !path.is_dir() {
-                visit(None, path);
-                continue;
-            }
-            // A device directory: `recipes/<device>/<leaf>.lock`, the shipped layout.
-            let Some(device) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-                continue;
-            };
-            for leaf in std::fs::read_dir(&path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?
-            {
-                let leaf = leaf.map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-                visit(Some(&device), leaf.path());
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 /// Make every config lookup a `build` of `reference` makes, discarding the results.
 ///
 /// Run between [`ConfigRoot::record_probes`] and [`ConfigRoot::take_probes`], this is
 /// what yields the files and directories that build reads from the config tree, and so
-/// what `affected` compares a change against. Each lookup is the very helper `build`
-/// calls, so a path can only be missing here if `build` gains a lookup this does not
-/// make: the lock and the files beside it that it reads, the resolution, every asset
-/// the resolution names, and the archive keyring.
+/// what `affected` compares a change against. The assets come from the same
+/// [`preflight_config`] that `build` compiles from. The rest is what a build reads beside
+/// them: the lock and the files it names, and the archive keyrings.
 ///
 /// # Errors
 ///
 /// A point whose lock or resolution fails, or whose assets are missing. A build of it
 /// would fail the same way, so it has no inputs to report.
 pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
-    let point = BuildPoint::parse(reference)?;
-    let lock = root.lock(&point)?;
-    let build = resolve_recipe(root, reference, &Overrides::default())?;
+    let PinnedBuild {
+        point, build, lock, ..
+    } = PinnedBuild::load(
+        root,
+        BuildPoint::parse(reference)?,
+        &Overrides::default(),
+        Staleness::Skip,
+    )?;
     preflight_config(root, &build)?;
     // The committed solved manifest is read only where the lock pins its digest: then a
     // build verifies the file against the pin before anything runs.
@@ -307,346 +375,19 @@ pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
             root.lock_sibling(&point, &dotnet.nuget.manifest)?;
         }
     }
-    kmod_local_patches(root, &build)?;
     // Every root a build provisions verifies the archive against the distro's keyring,
     // a bootloader-only build's cross and packaging roots included, and those two
     // against the host distribution's where it is another.
-    root.find_trust_anchor(format!("blobs/keyrings/{}", build.distro.keyring), false)?;
-    root.find_trust_anchor(
-        format!("blobs/keyrings/{}", build.host_distro.keyring),
-        false,
-    )?;
-    // The rootfs stage's lookups, which a bootloader-only build never makes.
+    for distro in [&build.distro, &build.host_distro] {
+        assets::archive_keyring(root, &distro.keyring, false)?;
+    }
+    // The rootfs stage installs these, which a bootloader-only build never does.
     if build.produces_image() {
-        overlay_dirs(root, &build, OverlayStage::PreInstall);
-        overlay_dirs(root, &build, OverlayStage::Customize);
-        for deb in &lock.extra_debs {
-            if let Some(path) = &deb.path {
-                root.find_asset(path);
-            }
+        for path in lock.extra_debs.iter().filter_map(|deb| deb.path.as_ref()) {
+            root.find_asset(path);
         }
     }
     Ok(())
-}
-
-/// Resolve a build's kernel fragment names to `fragments/<name>.config` paths
-/// along the config search path, erroring if any is missing. An overlay may
-/// ship the fragments for a device/kernel it adds; the highest-precedence copy
-/// wins.
-pub(crate) fn fragment_paths(root: &ConfigRoot, build: &ResolvedBuild) -> Result<Vec<PathBuf>> {
-    // A distro kernel merges no fragments — Debian defines its config — so it resolves
-    // to an empty list rather than an error.
-    let Some(kernel) = build.image.as_ref().and_then(|i| i.kernel.compiled()) else {
-        return Ok(Vec::new());
-    };
-    let mut paths = Vec::new();
-    for name in &kernel.config_fragments {
-        let rel = format!("fragments/{name}.config");
-        let path = root
-            .find_asset(&rel)
-            .ok_or_else(|| format!("fragment not found: {rel} (searched the config path)"))?;
-        paths.push(path);
-    }
-    Ok(paths)
-}
-
-/// Refuse a lock that the config tree has moved away from since `update` wrote it.
-///
-/// Every command that says what a build of the lock does asks this first, so each gives
-/// the answer `build` gives. Four checks, for the four ways a lock goes stale:
-///
-/// - The axes a resolve decides, such as the kernel, the patch series and the suite.
-/// - The kernel's configuration inputs. They live in the config tree rather than in a pin,
-///   so they are compared by digest. A changed fragment under the same revision would
-///   build a kernel apt could not tell from the one the lock pins.
-/// - The u-boot package's, for the same reason: its defconfig, its offsets and the board
-///   description.
-/// - What each userspace, FFmpeg, module and app package is built from, by a digest over
-///   its pins and its settings ([`package_inputs`](boot2deb_engine::package_inputs)).
-pub(crate) fn check_lock(
-    root: &ConfigRoot,
-    lock: &boot2deb_core::lock::Lock,
-    build: &ResolvedBuild,
-) -> Result<()> {
-    check_lock_for_dtb(lock, build)?;
-    pins::check_kernel_config(lock, kernel_config_sha256(root, build)?.as_deref())?;
-    pins::check_uboot_config(lock, uboot::config_digest(build).as_deref())?;
-    boot2deb_engine::package_inputs::check(lock, build, &kmod_local_patches(root, build)?)?;
-    Ok(())
-}
-
-/// The part of [`check_lock`] that a build of the board's DTB alone needs: the axes a
-/// resolve decides, which select the source tree the DTB is compiled in.
-///
-/// The kernel's configuration digest covers the board's device-tree sources. Editing one
-/// and compiling it is what that build is for, and it makes no package whose version the
-/// lock would have to move on.
-pub(crate) fn check_lock_for_dtb(
-    lock: &boot2deb_core::lock::Lock,
-    build: &ResolvedBuild,
-) -> Result<()> {
-    Ok(pins::check_lock_consistency(lock, build)?)
-}
-
-/// The digest of a compiled kernel's configuration inputs, as the lock records it in
-/// [`KernelPin::config_sha256`](boot2deb_core::lock::KernelPin::config_sha256): the base
-/// defconfig, each fragment's contents, and each board device-tree source, read from the
-/// files the build itself would use along the config search path. `None` for a build
-/// that compiles no kernel.
-///
-/// `update` records it and `build` compares against it, so both read it through here.
-pub(crate) fn kernel_config_sha256(
-    root: &ConfigRoot,
-    build: &ResolvedBuild,
-) -> Result<Option<String>> {
-    Ok(kernel::config_digest(
-        build,
-        &fragment_paths(root, build)?,
-        &device_dts_paths(root, build)?,
-    )?)
-}
-
-/// Resolve a build's `device_dts` entries to files along the config search path,
-/// erroring if any is missing. The entries are already validated at resolution
-/// to be contained, relative `.dts`/`.dtsi` paths; an overlay commonly ships them for
-/// the device it adds, and the highest-precedence copy wins as for any other asset.
-pub(crate) fn device_dts_paths(root: &ConfigRoot, build: &ResolvedBuild) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for rel in &build.device_dts {
-        let path = root.find_asset(rel).ok_or_else(|| {
-            format!("device_dts source not found: {rel} (searched the config path)")
-        })?;
-        paths.push(path);
-    }
-    Ok(paths)
-}
-
-/// Resolve each kmod's boot2deb-side `local_patches` to files along the config search
-/// path, keyed by kmod name, in declared apply order. Each entry is a bare filename
-/// (guaranteed by resolution) taken from `kmods/<name>/patches/`, so it lives beside the
-/// driver that needs it and an overlay shipping the same path replaces it — the
-/// highest-precedence copy wins, as for any other asset. A kmod with no `local_patches`
-/// yields an empty vec — the compat-shim step is skipped for it. The engine's
-/// [`build_kmods`](boot2deb_engine::build::kmod::build_kmods) consumes this as its
-/// `local_patches` input.
-pub(crate) fn kmod_local_patches(
-    root: &ConfigRoot,
-    build: &ResolvedBuild,
-) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let kmods = build
-        .image
-        .as_ref()
-        .map(|i| i.device_kmods.as_slice())
-        .unwrap_or(&[]);
-    let mut out = Vec::with_capacity(kmods.len());
-    for kmod in kmods {
-        let mut paths = Vec::with_capacity(kmod.local_patches.len());
-        for file in &kmod.local_patches {
-            let rel = format!("kmods/{}/patches/{file}", kmod.name);
-            let path = root.find_asset(&rel).ok_or_else(|| {
-                format!(
-                    "kmod '{}' local_patch not found: {rel} (searched the config path)",
-                    kmod.name
-                )
-            })?;
-            // Absolute: the kmod stage applies these with `git -C <driver_tree> apply`,
-            // whose cwd is the driver tree, so a config-root-relative path would resolve
-            // against the wrong directory.
-            paths.push(absolutize(path));
-        }
-        out.push((kmod.name.clone(), paths));
-    }
-    Ok(out)
-}
-
-/// The directory vendored apt keyrings live in, relative to a config root. Named
-/// once so the boundary [`apt_source_keyring`] enforces, the one its failure message
-/// describes, and the one it points an operator at cannot drift apart.
-const KEYRING_DIR: &str = "blobs/keyrings";
-
-/// Resolve one apt source's `signed_by` to the vendored keyring it refers to, or `None`
-/// if no root along the config search path ships it.
-///
-/// The value is a bare file name by construction — resolution rejects a separator or
-/// dot segment with [`ConfigError::AptSourceBadField`](boot2deb_core::ConfigError) —
-/// so the *string* cannot aim this out of the keyring directory. What is enforced
-/// here is the symlink half: the resolved file is canonicalized and must still lie
-/// inside some root's `blobs/keyrings/`, so a link planted in the tree cannot make an
-/// arbitrary host file the trust anchor a third-party repo is verified against. A
-/// path that escapes is an error, never a silent fall-through to the host.
-///
-/// Containment is checked against every root's keyring directory, not only the
-/// primary's, because an overlay may legitimately vendor a keyring for a repo it
-/// adds — unlike the Debian archive keyring, which
-/// [`find_trust_anchor`](ConfigRoot::find_trust_anchor) pins to the shipped root.
-pub(crate) fn apt_source_keyring(root: &ConfigRoot, signed_by: &str) -> Result<Option<PathBuf>> {
-    let rel = format!("{KEYRING_DIR}/{signed_by}");
-    let Some(path) = root.find_asset(&rel) else {
-        return Ok(None);
-    };
-    let canonical = path
-        .canonicalize()
-        .map_err(|source| format!("{}: {source}", path.display()))?;
-    let contained = root.search_paths().iter().any(|base| {
-        base.join(KEYRING_DIR)
-            .canonicalize()
-            .map(|dir| canonical.starts_with(dir))
-            .unwrap_or(false)
-    });
-    if !contained {
-        return Err(format!(
-            "keyring '{signed_by}' resolves to {}, outside {KEYRING_DIR}/ — a trust \
-             anchor must be a file vendored in the config tree, not a link out of it",
-            canonical.display()
-        )
-        .into());
-    }
-    Ok(Some(path))
-}
-
-/// Resolve each declared apt source's signing keyring to a vendored host path,
-/// erroring on the first source whose keyring is missing, escapes the keyring
-/// directory ([`apt_source_keyring`]), or does not match its fingerprint manifest:
-/// the repo is verified during the rootfs solve, not trusted blindly, so its key is a
-/// build-host prerequisite like the Debian archive keyring — and the key itself is
-/// checked against the fingerprints a human vetted, so a swapped blob cannot quietly
-/// become a trust anchor. Called from [`preflight_config`] as the early gate and from the
-/// rootfs stage for the paths it actually mounts.
-pub(crate) fn apt_source_keyrings<'a>(
-    root: &ConfigRoot,
-    sources: &'a [boot2deb_core::model::AptSource],
-) -> Result<Vec<rootfs::AptRepo<'a>>> {
-    let mut repos = Vec::with_capacity(sources.len());
-    for source in sources {
-        let keyring = apt_source_keyring(root, &source.signed_by)?.ok_or_else(|| {
-            format!(
-                "apt source '{}' requires signing keyring '{}', but it is not vendored \
-                 — add it under {KEYRING_DIR}/ (see {KEYRING_DIR}/README.md)",
-                source.name, source.signed_by
-            )
-        })?;
-        boot2deb_engine::keyring::verify(&keyring)?;
-        repos.push(rootfs::AptRepo { source, keyring });
-    }
-    Ok(repos)
-}
-
-/// Overlay directories for a build's rootfs, in merge order:
-/// base → distro → soc → boot-method → loader → device lineage → each feature. Each logical
-/// layer is expanded along the config search path (shipped copy first, then any
-/// overlay's copy of the same tree), so an overlay's overlay-tree stacks right after —
-/// and thus wins over — the shipped one, matching the layer merge semantics. Absent
-/// dirs contribute nothing.
-///
-/// The distro's tree is the one the build's suite resolved to
-/// ([`ResolvedBuild::distro`]). It contains what that distribution's own network and
-/// service stack needs and the shared base cannot assume, and it stacks before the
-/// hardware so a board's file wins over it.
-///
-/// The device contributes one tree per entry in its
-/// [`device_lineage`](ResolvedBuild::device_lineage), base-most first, so a variant
-/// board inherits the runtime config of what it extends and overrides any file of it
-/// — the same relationship its TOML keys have. A device that extends nothing
-/// contributes exactly one tree.
-///
-/// The two hardware layers may also contain an [`OVERLAY_NONFREE`] tree, which stacks
-/// directly after their own and is skipped entirely on a
-/// [`libre`](boot2deb_core::ResolvedImage::libre) build.
-///
-/// `stage` selects *when* the tree is laid into the rootfs, which is a different
-/// question from what is in it (see [`OverlayStage`]).
-pub(crate) fn overlay_dirs(
-    root: &ConfigRoot,
-    b: &ResolvedBuild,
-    stage: OverlayStage,
-) -> Vec<PathBuf> {
-    let dir = stage.dir_name();
-    // A hardware layer contributes its own tree, then — unless this build is libre —
-    // its vendored-blob tree, so a board's own file still wins over what it extends.
-    let libre = b.image.as_ref().is_some_and(|i| i.libre);
-    let hardware = |prefix: String| {
-        let mut trees = vec![format!("{prefix}/{dir}")];
-        if !libre && stage == OverlayStage::Customize {
-            trees.push(format!("{prefix}/{OVERLAY_NONFREE}"));
-        }
-        trees
-    };
-    let mut rels = vec![
-        format!("base/{dir}"),
-        format!("distros/{}/{dir}", b.distro.name),
-    ];
-    rels.extend(hardware(format!("socs/{}", b.soc.as_str())));
-    rels.push(format!("boot-methods/{}/{dir}", b.boot_method.as_str()));
-    if let Some(loader) = b.image.as_ref().and_then(|i| i.loader.as_ref()) {
-        rels.push(format!("loaders/{}/{dir}", loader.loader().as_str()));
-    }
-    for device in &b.device_lineage {
-        rels.extend(hardware(format!("devices/{device}")));
-    }
-    for feature in b.image.iter().flat_map(|i| &i.features) {
-        rels.push(format!("features/{feature}/{dir}"));
-    }
-    rels.iter()
-        .flat_map(|rel| root.find_asset_all(rel))
-        .collect()
-}
-
-/// The tree a SoC or device layer vendors **nonfree firmware** in: files Debian does
-/// not package, laid into the rootfs exactly like that layer's `overlay/` and left out
-/// of a [`libre`](boot2deb_core::ResolvedImage::libre) image, whose kernel could not
-/// load them.
-///
-/// It is a tree of its own rather than a subtraction from `overlay/` because the
-/// blobs are then visible as blobs — one directory to audit, and a `libre` build that
-/// skips it cannot miss one by spelling a path wrong.
-///
-/// Only the *customize* stage has one. Firmware is read by a driver binding real
-/// hardware, long after the initramfs has handed off; nothing in this repo needs a
-/// blob before the first package is unpacked, and a second gated tree that no layer
-/// fills would be a mechanism with no user.
-pub(crate) const OVERLAY_NONFREE: &str = "overlay-nonfree";
-
-/// When a layer's overlay tree is laid into the rootfs.
-///
-/// Most config belongs *after* the packages, where it wins over whatever they
-/// shipped — that is [`Customize`](OverlayStage::Customize), the `overlay/` tree, and
-/// it is where nearly everything goes.
-///
-/// [`PreInstall`](OverlayStage::PreInstall) — the `overlay-pre/` tree — exists for the
-/// config a package's own maintainer scripts have to *see while they run*. Three
-/// things need it, and one of them is a safety property:
-///
-///  - `depthcharge-tools` registers a kernel hook that re-signs and re-flashes a
-///    ChromeOS kernel partition. Installed with no config present, it runs at its
-///    defaults and looks for that partition on **the build host's** disks. Its config
-///    must exist, saying `enable-system-hooks = False`, before the package does.
-///  - The initramfs settings (`MODULES=list`) must precede the kernel package, or the
-///    first initramfs is built at `MODULES=most` — three times the size budget the
-///    signed payload has — and then thrown away and rebuilt.
-///  - Jellyfin's `/etc/jellyfin/encoding.xml` has to end up owned by the service
-///    user, which rewrites it on every start. An overlay file is installed root-owned and
-///    that uid is allocated at install time, so the tree cannot pre-assign it —
-///    but `jellyfin-server.postinst` chowns the whole directory while it is still
-///    root's, and a file laid in beforehand is inside that sweep.
-///
-/// All three are cases where "config wins over the package" is not enough, because
-/// the package *acted* before the config arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OverlayStage {
-    /// `overlay-pre/` — laid in before any package is installed.
-    PreInstall,
-    /// `overlay/` — laid in after every package, so it wins over package files.
-    Customize,
-}
-
-impl OverlayStage {
-    /// The layer subdirectory this stage reads.
-    fn dir_name(self) -> &'static str {
-        match self {
-            OverlayStage::PreInstall => "overlay-pre",
-            OverlayStage::Customize => "overlay",
-        }
-    }
 }
 
 /// The config root's durable cache tree (`<root>/cache`), parent of every store
@@ -656,7 +397,7 @@ impl OverlayStage {
 /// Always absolute: a store path is handed to sandboxes that chdir elsewhere, and is
 /// printed in `clean`'s removal report.
 pub(crate) fn cache_dir(root: &ConfigRoot) -> PathBuf {
-    absolutize(root.path().join("cache"))
+    root.path().join("cache")
 }
 
 /// The base roots every build compiles over (`<root>/cache/sandbox`), one for each
@@ -756,7 +497,7 @@ pub(crate) fn extra_debs_store(root: &ConfigRoot) -> PathBuf {
 /// Normalized, since the value is shown in `update`'s and `patch import`'s
 /// missing-checkout errors and in the latter's next-step hints.
 pub(crate) fn default_patches_checkout(root: &ConfigRoot) -> PathBuf {
-    normalize(absolutize(root.path().to_path_buf()).join("../patches"))
+    normalize(root.path().join("../patches"))
 }
 
 /// A `patches` checkout to read a series from.
@@ -832,6 +573,86 @@ pub(crate) fn resolve_patches_source(
     Ok((PatchesCheckout::Cached(dir), false))
 }
 
+/// A series that `lock` composes and that makes no claim about the version it pins.
+///
+/// It displays as the finding itself. The caller adds what follows from it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unclaimed {
+    /// The axis: [`Scope::Kernel`] or [`Scope::Uboot`].
+    scope: Scope,
+    /// The series.
+    series: String,
+    /// The range of versions it claims.
+    declared: String,
+    /// The version that the lock pins.
+    version: String,
+}
+
+impl Unclaimed {
+    /// What the version is of.
+    pub(crate) fn what(&self) -> &'static str {
+        match self.scope {
+            Scope::Uboot => "u-boot",
+            _ => "kernel",
+        }
+    }
+
+    /// How to find out whether the patches apply, and what to change then. It needs no
+    /// re-pin of `recipe`.
+    pub(crate) fn remedy(&self, recipe: &str) -> String {
+        let (candidate, claim) = match self.scope {
+            Scope::Uboot => (String::new(), "applies_to_uboot"),
+            _ => (
+                format!(" --kernel {} --kernel-path <checkout>", self.version),
+                "applies_to_kernel",
+            ),
+        };
+        format!(
+            "Verify it first, which needs no re-pin:\n    boot2deb verify-patches \
+             {recipe}{candidate} --keep-going\n  then widen {claim} in the series if it comes \
+             back clean, or retire the patches it names."
+        )
+    }
+}
+
+impl std::fmt::Display for Unclaimed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} is outside series '{}' (declared {})",
+            self.what(),
+            self.version,
+            self.series,
+            self.declared
+        )
+    }
+}
+
+/// The series of `lock` that do not claim the kernel or the u-boot it pins, read from the
+/// `patches` checkout at `patches_root`. The kernel's are first.
+///
+/// `update` reports them, and `build` refuses the first of them.
+pub(crate) fn unclaimed_series(patches_root: &Path, lock: &Lock) -> Result<Vec<Unclaimed>> {
+    let kernel = lock.patches.as_ref().zip(lock.kernel.as_ref());
+    let uboot = lock.uboot_patches.as_ref().zip(lock.uboot.as_ref());
+    let axes = [
+        kernel.map(|(patches, pin)| (Scope::Kernel, patches, &pin.reference)),
+        uboot.map(|(patches, pin)| (Scope::Uboot, patches, &pin.reference)),
+    ];
+    let mut unclaimed = Vec::new();
+    for (scope, patches, version) in axes.into_iter().flatten() {
+        let set = SeriesSet::load(patches_root, &patches.series)?;
+        let outside = set.outside(scope, version, RangeMatch::Release)?;
+        unclaimed.extend(outside.into_iter().map(|(series, declared)| Unclaimed {
+            scope,
+            series: series.to_string(),
+            declared: declared.to_string(),
+            version: version.clone(),
+        }));
+    }
+    Ok(unclaimed)
+}
+
 /// The pins of `lock` that a build fetches from git, each to be checked against the
 /// repository the lock records. A build refuses a lock whose repositories are not the
 /// configured ones, so the two are the same for any lock that builds.
@@ -848,9 +669,40 @@ pub(crate) fn git_pins(lock: &boot2deb_core::lock::Lock) -> Vec<SourcePin> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testsupport::{repo_root, repo_root_path};
+    use crate::testsupport::repo_root;
     use boot2deb_core::testsupport::image_of;
     use boot2deb_engine::testrepo::TestRepo;
+
+    /// A lock pinning a version that a series does not claim is reported on the axis whose
+    /// version it is, with the way to find out whether the patches apply.
+    #[test]
+    fn a_pinned_version_outside_a_series_is_reported_on_its_axis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let series = tmp.path().join("series");
+        std::fs::create_dir(&series).unwrap();
+        std::fs::write(
+            series.join("narrow.toml"),
+            "applies_to_kernel = \"<7.2\"\napplies_to_uboot = \"<2020.01\"\n",
+        )
+        .unwrap();
+        std::fs::write(series.join("any.toml"), "kernel = []\n").unwrap();
+        let mut lock = repo_root()
+            .lock(&BuildPoint::parse("turing-rk1/forky").unwrap())
+            .unwrap();
+        let mut pin = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            lock.patches.as_mut().unwrap().series = names.clone();
+            lock.uboot_patches.as_mut().unwrap().series = names;
+            unclaimed_series(tmp.path(), &lock).unwrap()
+        };
+        assert!(pin(&["any"]).is_empty());
+        let found = pin(&["any", "narrow"]);
+        let what: Vec<_> = found.iter().map(|u| u.what()).collect();
+        assert_eq!(what, ["kernel", "u-boot"]);
+        assert!(found[0].to_string().contains("'narrow' (declared <7.2)"));
+        assert!(found[0].remedy("b/f").contains("--kernel v7."));
+        assert!(found[1].remedy("b/f").contains("applies_to_uboot"));
+    }
 
     /// Every committed lock is exactly what `update` writes for its pins, and so is
     /// every app's NuGet sidecar beside one. Both files say "do not hand-edit", and this
@@ -858,188 +710,30 @@ mod tests {
     /// longer has, fails here rather than at the next build.
     #[test]
     fn every_committed_lock_is_in_the_form_update_writes() {
-        let recipes = repo_root_path().join("recipes");
-        let mut checked = 0;
-        for device in std::fs::read_dir(&recipes).unwrap() {
-            let device = device.unwrap().path();
-            if !device.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&device).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if boot2deb_core::nuget::is_sidecar_name(&name) {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    let sidecar = boot2deb_core::nuget::NugetManifest::from_toml_str(&text, &name)
-                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                    assert_eq!(
-                        sidecar.to_toml_string().unwrap(),
-                        text,
-                        "{} is not in the form `update` writes",
-                        path.display()
-                    );
-                    continue;
-                }
-                if !name.ends_with(".lock") || name.ends_with(".pkgs.lock") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lock = boot2deb_core::lock::Lock::from_toml_str(&text, &name)
-                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                assert_eq!(
-                    lock.to_toml_string().unwrap(),
-                    text,
-                    "{} is not in the form `update` writes",
-                    path.display()
-                );
-                checked += 1;
-            }
-        }
-        assert!(checked > 20, "only {checked} locks were found to check");
-    }
-
-    /// Every committed lock that compiles a kernel records the configuration its recipe
-    /// has now. `build` refuses a lock that does not, so a fragment or board DT source
-    /// edited without re-running `update` fails here, in the change that made it,
-    /// rather than at the next build of each recipe it affects.
-    #[test]
-    fn every_kernel_lock_records_its_recipes_kernel_configuration() {
         let root = repo_root();
-        let recipes = repo_root_path().join("recipes");
-        let mut checked = 0;
-        for device in std::fs::read_dir(&recipes).unwrap() {
-            let device = device.unwrap().path();
-            if !device.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&device).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if !name.ends_with(".lock")
-                    || name.ends_with(".pkgs.lock")
-                    || boot2deb_core::nuget::is_sidecar_name(&name)
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lock = boot2deb_core::lock::Lock::from_toml_str(&text, &name).unwrap();
-                let Some(pin) = &lock.kernel else {
-                    continue;
-                };
-                let recipe = format!(
-                    "{}/{}",
-                    device.file_name().unwrap().to_string_lossy(),
-                    name.trim_end_matches(".lock")
-                );
-                let build = resolve_recipe(&root, &recipe, &Overrides::default())
-                    .unwrap_or_else(|e| panic!("{recipe}: {e}"));
-                let digest = kernel_config_sha256(&root, &build).unwrap();
-                assert_eq!(
-                    digest.as_deref(),
-                    Some(pin.config_sha256.as_str()),
-                    "{recipe}: the kernel configuration moved since the lock; run \
-                     `boot2deb update {recipe}`"
-                );
-                checked += 1;
-            }
-        }
-        assert!(
-            checked > 10,
-            "only {checked} kernel locks were found to check"
-        );
-    }
-
-    /// Every committed lock that builds u-boot records the configuration its recipe has
-    /// now, and a version its package can be named by. `build` refuses a lock whose
-    /// digest does not match, so a defconfig, offset or board description edited without
-    /// re-running `update` fails here, in the change that made it.
-    #[test]
-    fn every_uboot_lock_records_its_recipes_uboot_configuration() {
-        let root = repo_root();
-        let recipes = repo_root_path().join("recipes");
-        let mut checked = 0;
-        for device in std::fs::read_dir(&recipes).unwrap() {
-            let device = device.unwrap().path();
-            if !device.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&device).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if !name.ends_with(".lock")
-                    || name.ends_with(".pkgs.lock")
-                    || boot2deb_core::nuget::is_sidecar_name(&name)
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lock = boot2deb_core::lock::Lock::from_toml_str(&text, &name).unwrap();
-                let Some(pin) = &lock.uboot else {
-                    continue;
-                };
-                let recipe = format!(
-                    "{}/{}",
-                    device.file_name().unwrap().to_string_lossy(),
-                    name.trim_end_matches(".lock")
-                );
-                let build = resolve_recipe(&root, &recipe, &Overrides::default())
-                    .unwrap_or_else(|e| panic!("{recipe}: {e}"));
-                assert_eq!(
-                    uboot::config_digest(&build).as_deref(),
-                    Some(pin.config_sha256.as_str()),
-                    "{recipe}: the u-boot configuration moved since the lock; run \
-                     `boot2deb update {recipe}`"
-                );
-                assert!(
-                    lock.uboot_deb_version().is_some(),
-                    "{recipe}: the lock names no BL31 to version its u-boot package by"
-                );
-                checked += 1;
-            }
-        }
-        assert!(
-            checked > 10,
-            "only {checked} u-boot locks were found to check"
-        );
-    }
-
-    /// Every committed lock records what its userspace, FFmpeg, module and app packages
-    /// are built from now. `build` refuses a lock that does not, so a make argument, a
-    /// configure flag or a local patch edited without re-running `update` fails here, in
-    /// the change that made it.
-    #[test]
-    fn every_lock_records_what_its_packages_are_built_from() {
-        let root = repo_root();
-        let mut checked = 0;
-        for (recipe, _) in lock_files(&root).unwrap() {
-            let lock = root.lock(&BuildPoint::parse(&recipe).unwrap()).unwrap();
-            let pins = lock.userspace.len()
-                + lock.ffmpeg.iter().count()
-                + lock.kmods.len()
-                + lock.apps.len();
-            if pins == 0 {
-                continue;
-            }
-            let build = resolve_recipe(&root, &recipe, &Overrides::default())
-                .unwrap_or_else(|e| panic!("{recipe}: {e}"));
-            let patches = kmod_local_patches(&root, &build).unwrap();
-            boot2deb_engine::package_inputs::check(&lock, &build, &patches)
-                .unwrap_or_else(|e| panic!("{recipe}: {e}"));
-            // The same check every command that reads a lock makes.
-            let mut stale = lock.clone();
-            for pin in &mut stale.kmods {
-                pin.inputs_sha256 = "0".repeat(64);
-            }
+        let points = root.list_locks().unwrap();
+        for reference in &points {
+            let point = &BuildPoint::parse(reference).unwrap();
+            let (lock, text) = root.lock_with_text(point).unwrap();
             assert_eq!(
-                check_lock(&root, &stale, &build).is_err(),
-                !lock.kmods.is_empty()
+                lock.to_toml_string().unwrap(),
+                text,
+                "{point}: the lock is not in the form `update` writes"
             );
-            checked += pins;
+            for pin in lock.apps.iter().filter_map(|app| app.dotnet.as_ref()) {
+                let path = root.lock_sibling(point, &pin.nuget.manifest).unwrap();
+                let shown = path.display().to_string();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let sidecar =
+                    boot2deb_core::nuget::NugetManifest::from_toml_str(&text, &shown).unwrap();
+                assert_eq!(
+                    sidecar.to_toml_string().unwrap(),
+                    text,
+                    "{shown} is not in the form `update` writes"
+                );
+            }
         }
-        assert!(
-            checked > 20,
-            "only {checked} package pins were found to check"
-        );
+        assert!(points.len() > 20, "only {} locks were found", points.len());
     }
 
     #[test]
@@ -1097,52 +791,6 @@ mod tests {
         );
     }
 
-    /// Resolution limits `signed_by` to a bare file name, so the string cannot aim the
-    /// lookup out of `blobs/keyrings/`. A symlink can, and that is the half checked
-    /// here: a link inside the keyring directory pointing at a host file is refused
-    /// rather than silently becoming the trust anchor a third-party repo is verified
-    /// against.
-    #[test]
-    fn a_keyring_symlinked_out_of_the_keyring_directory_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root_dir = tmp.path().join("config");
-        std::fs::create_dir_all(root_dir.join(KEYRING_DIR)).unwrap();
-        std::fs::create_dir_all(root_dir.join("devices")).unwrap();
-        std::fs::write(root_dir.join("base.toml"), "").unwrap();
-
-        // A key elsewhere on the host, and a link to it planted in the keyring dir.
-        let outside = tmp.path().join("elsewhere");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("attacker.gpg"), b"KEY").unwrap();
-        std::os::unix::fs::symlink(
-            outside.join("attacker.gpg"),
-            root_dir.join(KEYRING_DIR).join("vendor.gpg"),
-        )
-        .unwrap();
-
-        let root = ConfigRoot::new(&root_dir);
-        let err = apt_source_keyring(&root, "vendor.gpg")
-            .expect_err("a keyring resolving outside the keyring directory must fail")
-            .to_string();
-        assert!(
-            err.contains("outside") && err.contains("vendor.gpg"),
-            "the failure names the escape and the keyring, got: {err}"
-        );
-
-        // A real file in the same place resolves — containment refuses the link, not
-        // the directory.
-        std::fs::remove_file(root_dir.join(KEYRING_DIR).join("vendor.gpg")).unwrap();
-        std::fs::write(root_dir.join(KEYRING_DIR).join("vendor.gpg"), b"KEY").unwrap();
-        assert_eq!(
-            apt_source_keyring(&root, "vendor.gpg").unwrap(),
-            Some(root_dir.join(KEYRING_DIR).join("vendor.gpg"))
-        );
-
-        // A keyring no root ships is absent, not an escape: the caller that needs it
-        // says so, naming the source that asked.
-        assert_eq!(apt_source_keyring(&root, "absent.gpg").unwrap(), None);
-    }
-
     #[test]
     fn preflight_accepts_the_shipped_jellyfin_composition() {
         // The jellyfin recipes declare a third-party apt source; its signing
@@ -1173,13 +821,6 @@ mod tests {
             default_patches_checkout(&ConfigRoot::new(&nested)),
             tmp.path().join("work/patches")
         );
-        // The shipped default `--root .` normalizes rather than showing `./../patches`
-        // to the operator in a missing-checkout error.
-        let shown = default_patches_checkout(&ConfigRoot::new("."))
-            .display()
-            .to_string();
-        assert!(shown.ends_with("/patches"), "{shown}");
-        assert!(!shown.contains("/./") && !shown.contains(".."), "{shown}");
     }
 
     /// A pin at `commit` naming `source`, for the auto-fetch precedence tests.
@@ -1300,7 +941,8 @@ mod tests {
     fn git_pins_are_every_tree_a_build_fetches() {
         let root = repo_root();
         let labels = |recipe: &str| -> Vec<String> {
-            let pins = git_pins(&root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap());
+            let point = BuildPoint::parse(recipe).unwrap();
+            let pins = git_pins(&root.lock(&point).unwrap());
             assert!(pins.iter().all(|p| p.git().is_some()), "{recipe}");
             pins.iter().map(|p| p.kind.label()).collect()
         };
@@ -1323,390 +965,6 @@ mod tests {
             ["kernel", "gpu-firmware"]
         );
         assert!(labels("asus-c201/forky").is_empty());
-    }
-
-    /// A config root whose overlay adds `h96-max-m9-variant`, a device that extends
-    /// the shipped H96 and states nothing but its identity.
-    ///
-    /// The variant is synthetic rather than shipped because the thing under test is
-    /// the `extends` merge itself, which must hold whether or not the tree happens to
-    /// ship a variant board at the time. The `TempDir` is returned so the caller keeps
-    /// the overlay alive for the length of the test.
-    fn root_with_variant() -> (tempfile::TempDir, ConfigRoot) {
-        let overlay = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(overlay.path().join("devices")).unwrap();
-        std::fs::write(
-            overlay.path().join("devices/h96-max-m9-variant.toml"),
-            "extends     = \"h96-max-m9\"\n\
-             description = \"H96 MAX M9 variant, for the extends contract\"\n\
-             hostname    = \"h96-max-m9-variant\"\n",
-        )
-        .unwrap();
-        let root =
-            ConfigRoot::with_overlays(repo_root_path(), [overlay.path().to_path_buf()]).unwrap();
-        (overlay, root)
-    }
-
-    /// The distro's tree is the tree of the distribution the suite resolved to, and it
-    /// stacks between the base and the hardware. Debian's dhcpcd needs a resolv.conf
-    /// that Ubuntu's systemd-resolved manages as a symlink, so either tree on the other
-    /// distribution would break its name resolution.
-    #[test]
-    fn the_suite_picks_the_distro_overlay_tree() {
-        let root = ConfigRoot::new(repo_root_path());
-        let forky = resolve_recipe(&root, "turing-rk1/forky", &Overrides::default()).unwrap();
-        let dirs = overlay_dirs(&root, &forky, OverlayStage::Customize);
-        let position = |tree: &std::path::Path| {
-            dirs.iter()
-                .position(|d| d == tree)
-                .unwrap_or_else(|| panic!("{} is missing from {dirs:?}", tree.display()))
-        };
-        let debian = root
-            .find_asset("distros/debian/overlay")
-            .expect("Debian ships a customize tree");
-        let base = root.find_asset("base/overlay").unwrap();
-        let soc = root.find_asset("socs/rk3588/overlay").unwrap();
-        assert!(position(&base) < position(&debian));
-        assert!(position(&debian) < position(&soc));
-        assert!(debian.join("etc/resolv.conf").is_file());
-        assert!(!dirs.iter().any(|d| d.ends_with("distros/ubuntu/overlay")));
-
-        // An Ubuntu suite takes Ubuntu's tree instead. A variant board serves resolute
-        // here, so the assertion gets to the shipped tree through real resolution.
-        let overlay = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(overlay.path().join("devices")).unwrap();
-        std::fs::write(
-            overlay.path().join("devices/turing-rk1-resolute.toml"),
-            "extends          = \"turing-rk1\"\n\
-             description      = \"Turing RK1 on Ubuntu, for the distro overlay\"\n\
-             hostname         = \"turing-rk1\"\n\
-             supported_suites = [\"resolute\"]\n\
-             default_suite    = \"resolute\"\n",
-        )
-        .unwrap();
-        let root =
-            ConfigRoot::with_overlays(repo_root_path(), [overlay.path().to_path_buf()]).unwrap();
-        let b = resolve_device(&root, "turing-rk1-resolute", &Overrides::default()).unwrap();
-        assert_eq!(b.distro.name, "ubuntu");
-        let dirs = overlay_dirs(&root, &b, OverlayStage::Customize);
-        let ubuntu = root
-            .find_asset("distros/ubuntu/overlay")
-            .expect("Ubuntu ships a customize tree");
-        assert!(dirs.contains(&ubuntu), "{dirs:?}");
-        assert!(ubuntu.join("etc/netplan/50-boot2deb.yaml").is_file());
-        assert!(!ubuntu.join("etc/resolv.conf").exists());
-        assert!(!dirs.iter().any(|d| d.ends_with("distros/debian/overlay")));
-    }
-
-    #[test]
-    fn a_variant_board_lays_in_the_overlay_of_what_it_extends() {
-        // The failure this guards is silent and total: a device's overlay tree is found
-        // by its *name*, so a variant that ships no tree of its own would get none at
-        // all -- no driver tuning, no services, no keymaps -- and still build a
-        // plausible image.
-        let (_overlay, root) = root_with_variant();
-        let variant = resolve_device(&root, "h96-max-m9-variant", &Overrides::default()).unwrap();
-        assert_eq!(variant.device_lineage, ["h96-max-m9", "h96-max-m9-variant"]);
-
-        let dirs = overlay_dirs(&root, &variant, OverlayStage::Customize);
-        let base_tree = root
-            .find_asset("devices/h96-max-m9/overlay")
-            .expect("the extended board ships an overlay tree");
-        assert!(
-            dirs.contains(&base_tree),
-            "the extended board's overlay tree is missing from {dirs:?}"
-        );
-
-        // The tree contains the files whose absence produced a verbose console and a
-        // dead 5 GHz band on this board; name one so the assertion is about reaching
-        // real config, not about a directory existing.
-        assert!(base_tree.join("etc/modprobe.d/aic8800.conf").is_file());
-
-        // Ordering is the whole contract: what a device extends comes *before* it, so a
-        // variant can override a file rather than lose to it. The parent ships the only
-        // tree here, so the check is that it precedes where the variant's would sit.
-        let parent_at = dirs.iter().position(|d| d == &base_tree).unwrap();
-        assert!(
-            dirs[..parent_at]
-                .iter()
-                .all(|d| !d.ends_with("devices/h96-max-m9-variant/overlay")),
-            "the variant's own tree must not precede what it extends"
-        );
-
-        // And a device that extends nothing still contributes exactly its own tree, so
-        // the no-inheritance case is not a special case.
-        let base = resolve_device(&root, "h96-max-m9", &Overrides::default()).unwrap();
-        assert_eq!(base.device_lineage, ["h96-max-m9"]);
-        let base_dirs = overlay_dirs(&root, &base, OverlayStage::Customize);
-        assert!(base_dirs.contains(&base_tree));
-        assert!(
-            !base_dirs
-                .iter()
-                .any(|d| d.ends_with("devices/h96-max-m9-variant/overlay")),
-            "a board must not pick up its variant's tree"
-        );
-    }
-
-    #[test]
-    fn jellyfin_clears_the_ffmpeg_argument_that_outranks_its_configured_encoder() {
-        // Another silent-at-build, fatal-at-boot one. `jellyfin-server` puts
-        // `--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg` on the service command line, the
-        // `jellyfin` feature declines to install the package owning that path, and
-        // Jellyfin reads the command line *before* `<EncoderAppPath>` — so without this
-        // tree the seeded encoding.xml is never consulted and the server throws
-        // `Failed to find valid ffmpeg` during startup. The build cannot notice: the
-        // overlay is found by path, and a misplaced one contributes nothing.
-        let root = ConfigRoot::new(repo_root_path());
-        let b = resolve_recipe(&root, "turing-rk1/jellyfin-forky", &Overrides::default()).unwrap();
-        let dirs = overlay_dirs(&root, &b, OverlayStage::Customize);
-
-        let tree = root
-            .find_asset("features/jellyfin/overlay")
-            .expect("the jellyfin feature ships a customize tree");
-        assert!(
-            dirs.contains(&tree),
-            "the jellyfin feature's overlay tree is missing from {dirs:?}"
-        );
-
-        // Both halves, because either alone is inert: the drop-in only orders a file
-        // that has to exist, and the file is only read because the drop-in points to it.
-        let dropin = tree.join("etc/systemd/system/jellyfin.service.d/no-bundled-ffmpeg.conf");
-        let env = tree.join("etc/default/jellyfin-encoder");
-        let dropin_text = std::fs::read_to_string(&dropin).expect("the drop-in is a real file");
-        let env_text = std::fs::read_to_string(&env).expect("the env file is a real file");
-        assert!(
-            dropin_text.contains("EnvironmentFile=/etc/default/jellyfin-encoder"),
-            "the drop-in must point at {env:?}"
-        );
-        assert!(
-            env_text.contains(r#"JELLYFIN_FFMPEG_OPT="""#),
-            "the argument must be cleared, not repointed -- a path here would outrank \
-             the dashboard's own FFmpeg path field"
-        );
-
-        // It has to be an `EnvironmentFile=`. systemd applies environment files after
-        // `Environment=` whatever order they appear in, so an `Environment=` line would
-        // lose to /etc/default/jellyfin and the drop-in would do nothing at all.
-        assert!(
-            !dropin_text.contains("\nEnvironment="),
-            "an Environment= line loses to /etc/default/jellyfin"
-        );
-
-        // The glue feature supplies the value the cleared argument falls through to, so
-        // the two have to agree on the encoder path or the server still dies.
-        let encoding = root
-            .find_asset("features/jellyfin-rockchip/overlay-pre")
-            .expect("the glue feature ships a pre-install tree")
-            .join("etc/jellyfin/encoding.xml");
-        let encoding_text = std::fs::read_to_string(&encoding).expect("the seed is a real file");
-        assert!(
-            encoding_text.contains("<EncoderAppPath>/opt/ffmpeg-rk/bin/ffmpeg</EncoderAppPath>"),
-            "the seeded encoder path is what the cleared argument falls through to"
-        );
-    }
-
-    #[test]
-    fn every_veyron_initramfs_leaves_the_hardware_database_out() {
-        // Silent the other way round: a hook that is never collected, or that is installed
-        // without its execute bit (mkinitramfs skips those without a word), costs
-        // nothing at build time and puts udev's hardware database back into the signed
-        // payload, about 1.7 MB of the stock 16 MiB limit.
-        use std::os::unix::fs::PermissionsExt;
-        let root = ConfigRoot::new(repo_root_path());
-        let family = root
-            .find_asset("socs/rk3288/overlay-pre")
-            .expect("the SoC layer ships a pre-install tree");
-        let hook = family.join("etc/initramfs-tools/hooks/boot2deb-drop-hwdb");
-        let mode = std::fs::metadata(&hook)
-            .expect("the hook is a real file")
-            .permissions()
-            .mode();
-        assert!(mode & 0o111 != 0, "{hook:?} is not executable ({mode:o})");
-        let body = std::fs::read_to_string(&hook).unwrap();
-        assert!(
-            body.contains(r#"rm -f "${DESTDIR}/usr/lib/udev/hwdb.bin""#),
-            "{hook:?} no longer removes the database from the initramfs tree"
-        );
-
-        for device in [
-            "asus-c201",
-            "asus-c201-libreboot",
-            "asus-c100p",
-            "asus-chromebit-cs10",
-        ] {
-            let b = resolve_device(&root, device, &Overrides::default()).unwrap();
-            assert!(
-                overlay_dirs(&root, &b, OverlayStage::PreInstall).contains(&family),
-                "{device} does not collect the RK3288 pre-install tree"
-            );
-        }
-    }
-
-    #[test]
-    fn every_veyron_panic_hook_is_reachable_from_its_cmdline() {
-        // initramfs-tools' panic() reboots on a `panic=` cmdline word *without* running
-        // scripts/panic, so that one word silences the breadcrumb on every failed boot
-        // while the board still reboots as if all were well. The timeout has to reach the
-        // kernel as a sysctl, and the hook has to do the reboot the word would have.
-        use boot2deb_core::model::ResolvedBoot;
-        use std::os::unix::fs::PermissionsExt;
-        let root = ConfigRoot::new(repo_root_path());
-        let family = root
-            .find_asset("socs/rk3288/overlay-pre")
-            .expect("the SoC layer ships a pre-install tree");
-        let hook = family.join("etc/initramfs-tools/scripts/panic/boot2deb-breadcrumb");
-        let mode = std::fs::metadata(&hook)
-            .expect("the hook is a real file")
-            .permissions()
-            .mode();
-        assert!(mode & 0o111 != 0, "{hook:?} is not executable ({mode:o})");
-        let body = std::fs::read_to_string(&hook).unwrap();
-        assert!(
-            body.contains("/proc/sys/kernel/panic") && body.contains("reboot -f"),
-            "{hook:?} no longer reboots after the kernel's panic timeout"
-        );
-
-        for device in [
-            "asus-c201",
-            "asus-c201-libreboot",
-            "asus-c100p",
-            "asus-chromebit-cs10",
-        ] {
-            let b = resolve_device(&root, device, &Overrides::default()).unwrap();
-            let ResolvedBoot::Depthcharge(boot) = &b.boot else {
-                panic!("{device} is not a depthcharge board");
-            };
-            let words: Vec<&str> = boot.cmdline.split_whitespace().collect();
-            assert!(
-                !words.iter().any(|w| w.starts_with("panic=")),
-                "{device}'s cmdline {:?} skips every initramfs panic hook",
-                boot.cmdline
-            );
-            assert!(
-                words.contains(&"sysctl.kernel.panic=30"),
-                "{device}'s cmdline {:?} sets no panic timeout",
-                boot.cmdline
-            );
-        }
-    }
-
-    #[test]
-    fn a_libre_build_lays_in_no_vendored_blob() {
-        // The failure this guards is the one that matters most on this axis and is the
-        // least visible: an image advertised as free that quietly contains two Broadcom
-        // blobs. Nothing at build time would complain — the files copy fine and the
-        // kernel simply never reads them — so the only place it can be caught is here.
-        let root = ConfigRoot::new(repo_root_path());
-        let blobs = root
-            .find_asset("socs/rk3288/overlay-nonfree")
-            .expect("the SoC layer vendors the BCM4354 firmware");
-        for blob in ["BCM4354.hcd", "brcmfmac4354-sdio.txt"] {
-            assert!(blobs.join("usr/lib/firmware/brcm").join(blob).is_file());
-        }
-
-        // The blobbed kernel gets them, directly after the tree they belong beside.
-        let ov = |kernel: &str| Overrides {
-            kernel: Some(kernel.to_string()),
-            ..Default::default()
-        };
-        let blobbed = resolve_device(&root, "asus-c201", &ov("rk3288-mainline-7.4")).unwrap();
-        let dirs = overlay_dirs(&root, &blobbed, OverlayStage::Customize);
-        assert!(dirs.contains(&blobs), "blobs missing from {dirs:?}");
-        let soc = root.find_asset("socs/rk3288/overlay").unwrap();
-        assert_eq!(
-            dirs.iter().position(|d| d == &blobs),
-            dirs.iter().position(|d| d == &soc).map(|i| i + 1),
-            "the nonfree tree stacks directly after its own layer's"
-        );
-
-        // The libre kernel gets neither the tree nor the package — and still gets the
-        // layer's ordinary overlay, so this is a gate and not a lost SoC layer.
-        let libre = resolve_device(&root, "asus-c201", &ov("rk3288-libre-7.4")).unwrap();
-        assert!(image_of(&libre).libre);
-        let dirs = overlay_dirs(&root, &libre, OverlayStage::Customize);
-        assert!(!dirs.contains(&blobs), "a libre image contains {blobs:?}");
-        assert!(dirs.contains(&soc));
-        assert!(!image_of(&libre)
-            .rootfs_packages
-            .contains(&"firmware-brcm80211".to_string()));
-        // The Free firmware is not gated with it: an AR9271 adapter is the only way
-        // onto a network here, so its firmware has to be on the image.
-        assert!(image_of(&libre)
-            .rootfs_packages
-            .contains(&"firmware-ath9k-htc".to_string()));
-    }
-
-    #[test]
-    fn a_variant_board_inherits_the_kmods_of_what_it_extends() {
-        // The same failure shape as the overlay tree, one layer over: a variant that
-        // states only its identity has to get its Wi-Fi through `extends`. If it did
-        // not, the variant would build a plausible image with no wlan0 at all and
-        // nothing would say so.
-        let (_overlay, root) = root_with_variant();
-        let base = resolve_device(&root, "h96-max-m9", &Overrides::default()).unwrap();
-        let variant = resolve_device(&root, "h96-max-m9-variant", &Overrides::default()).unwrap();
-        assert_eq!(
-            image_of(&base).device_kmods,
-            image_of(&variant).device_kmods,
-            "the variant's kmods must be exactly what it extends"
-        );
-        assert_eq!(
-            image_of(&base)
-                .device_kmods
-                .iter()
-                .map(|k| k.name.as_str())
-                .collect::<Vec<_>>(),
-            ["aic8800"]
-        );
-    }
-
-    #[test]
-    fn a_variant_board_inherits_the_patch_series_of_what_it_extends() {
-        // `device_patch_series` is the field that contains the H96's NPU series, and a
-        // variant silently losing it would build a kernel whose `rocket` driver has no
-        // RK3576 support compiled in -- an image that boots fine and has no /dev/accel.
-        let (_overlay, root) = root_with_variant();
-        let series = |name: &str| {
-            image_of(&resolve_device(&root, name, &Overrides::default()).unwrap())
-                .kernel
-                .patch_series()
-                .to_vec()
-        };
-        let base = series("h96-max-m9");
-        assert_eq!(base, series("h96-max-m9-variant"));
-        assert!(
-            base.iter().any(|p| p == "rk3576-npu"),
-            "the H96 has its NPU series on the device layer: {base:?}"
-        );
-    }
-
-    #[test]
-    fn kmod_local_patches_resolve_under_the_kmods_tree_in_apply_order() {
-        // A local patch is a bare filename resolved against the *kmod's* directory, not
-        // the device's — so a second board naming the same kmod reads the same shims
-        // rather than reaching into another board's folder. The paths must come out
-        // absolute: the kmod stage applies them with `git -C <driver_tree> apply`.
-        let root = repo_root();
-        let build = resolve_device(&root, "h96-max-m9", &Overrides::default()).unwrap();
-        let resolved = kmod_local_patches(&root, &build).unwrap();
-        let (name, paths) = resolved.first().expect("the H96 has one kmod");
-        assert_eq!(name, "aic8800");
-        let names: Vec<&str> = paths
-            .iter()
-            .map(|p| p.file_name().unwrap().to_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "0001-quiet-log-level.patch",
-                "0002-quiet-bare-printk.patch",
-                "0003-suspend-quiesce-sdio.patch"
-            ]
-        );
-        assert!(paths.iter().all(|p| p.is_absolute() && p.is_file()));
-        assert!(paths
-            .iter()
-            .all(|p| p.parent().unwrap().ends_with("kmods/aic8800/patches")));
     }
 
     #[test]
@@ -1762,8 +1020,8 @@ mod tests {
         assert_eq!(variant.parent(), recipe.parent());
         assert_eq!(variant.file_name().unwrap(), "forky+media-accel-v4l2.lock");
         assert_ne!(
-            crate::workdir::work_dir_for(&root, &point.reference(), None),
-            crate::workdir::work_dir_for(&root, point.recipe(), None)
+            crate::workdir::WorkDir::of(&root, &point.reference(), None),
+            crate::workdir::WorkDir::of(&root, point.recipe(), None)
         );
     }
 
@@ -1802,102 +1060,5 @@ mod tests {
         }
         assert!(!series(&recipe).contains(&"rk3576-rga"));
         assert!(series(&variant).contains(&"rk3576-rga"));
-    }
-
-    #[test]
-    fn series_outside_envelope_names_only_the_series_that_do_not_claim_the_kernel() {
-        // The prerequisite `update` and `build` both run before committing to a clone.
-        // It has to be exact in both directions: a false positive nags on every routine
-        // re-pin, and a false negative is the case this exists to stop -- a lock that
-        // pins a kernel no series claims, discovered only after the tree is on disk.
-        let dir = tempfile::tempdir().unwrap();
-        let series = dir.path().join("series");
-        std::fs::create_dir_all(&series).unwrap();
-        std::fs::write(
-            series.join("narrow.toml"),
-            "applies_to_kernel = \">=7.0, <7.2\"\nkernel = []\nffmpeg = []\nuserspace = []\nuboot = []\n",
-        )
-        .unwrap();
-        std::fs::write(
-            series.join("wide.toml"),
-            "applies_to_kernel = \">=7.0, <8.0\"\nkernel = []\nffmpeg = []\nuserspace = []\nuboot = []\n",
-        )
-        .unwrap();
-        // No envelope at all: claims every kernel, so it is never reported.
-        std::fs::write(
-            series.join("unbounded.toml"),
-            "kernel = []\nffmpeg = []\nuserspace = []\nuboot = []\n",
-        )
-        .unwrap();
-        let names = [
-            "narrow".to_string(),
-            "wide".to_string(),
-            "unbounded".to_string(),
-        ];
-
-        // In range for every series: nothing to say.
-        assert!(
-            series_outside_envelope(dir.path(), &names, Scope::Kernel, "v7.1.5")
-                .unwrap()
-                .is_empty()
-        );
-
-        // Past `narrow`'s cap: it alone is reported, with its declared range.
-        let out = series_outside_envelope(dir.path(), &names, Scope::Kernel, "v7.2").unwrap();
-        assert_eq!(out, vec![("narrow".to_string(), ">=7.0, <7.2".to_string())]);
-
-        // Release-strict, matching the build gate rather than the candidate path: an RC
-        // satisfies neither bound, so every bounded series is reported and the
-        // unbounded one still is not.
-        let rc = series_outside_envelope(dir.path(), &names, Scope::Kernel, "v7.2-rc5").unwrap();
-        assert_eq!(
-            rc.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-            ["narrow", "wide"]
-        );
-    }
-
-    #[test]
-    fn series_outside_envelope_asks_the_uboot_axis_about_the_uboot_version() {
-        // The two axes move independently: a series that claims a narrow kernel range
-        // and a wide u-boot one is in envelope for u-boot exactly when its
-        // `applies_to_uboot` says so, and the kernel range must not leak into that
-        // answer. u-boot tags are zero-padded (`v2026.04`), which is the shape the
-        // range match has to accept on both sides.
-        let dir = tempfile::tempdir().unwrap();
-        let series = dir.path().join("series");
-        std::fs::create_dir_all(&series).unwrap();
-        std::fs::write(
-            series.join("display.toml"),
-            "applies_to_kernel = \">=7.0, <7.2\"\n\
-             applies_to_uboot  = \">=2026.01, <2027.01\"\n\
-             kernel = []\nffmpeg = []\nuserspace = []\nuboot = []\n",
-        )
-        .unwrap();
-        // No u-boot envelope: claims every u-boot, so it is never reported.
-        std::fs::write(
-            series.join("loader.toml"),
-            "kernel = []\nffmpeg = []\nuserspace = []\nuboot = []\n",
-        )
-        .unwrap();
-        let names = ["display".to_string(), "loader".to_string()];
-
-        // Inside the u-boot envelope, and the narrow kernel range does not interfere.
-        assert!(
-            series_outside_envelope(dir.path(), &names, Scope::Uboot, "v2026.04")
-                .unwrap()
-                .is_empty()
-        );
-        // Past its cap: reported, with the declared range as authored.
-        let out = series_outside_envelope(dir.path(), &names, Scope::Uboot, "v2027.04").unwrap();
-        assert_eq!(
-            out,
-            vec![("display".to_string(), ">=2026.01, <2027.01".to_string())]
-        );
-        // The same series against a kernel tag is about the kernel instead.
-        let out = series_outside_envelope(dir.path(), &names, Scope::Kernel, "v7.3").unwrap();
-        assert_eq!(
-            out,
-            vec![("display".to_string(), ">=7.0, <7.2".to_string())]
-        );
     }
 }

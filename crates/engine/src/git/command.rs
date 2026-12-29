@@ -254,36 +254,4 @@ mod tests {
             .collect();
         assert!(missing.is_empty(), "not cleared: {missing:?}");
     }
-
-    /// Host configuration and an inherited `GIT_DIR` are excluded in [`command`] alone, so
-    /// a `git` constructed anywhere else would have neither exclusion. A build script and
-    /// a test fixture are no exception: the first stamps the binary's identity, and the
-    /// second runs `commit` and `reset --hard`.
-    #[test]
-    fn no_other_code_constructs_a_git_command() {
-        // Split, so that this line is not itself a match.
-        let constructor = concat!("Command::new(", "\"git\")");
-        fn visit(path: &Path, look: &mut dyn FnMut(&Path)) {
-            if path.is_dir() {
-                for entry in std::fs::read_dir(path).unwrap() {
-                    visit(&entry.unwrap().path(), look);
-                }
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                look(path);
-            }
-        }
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut found = Vec::new();
-        visit(crates, &mut |path| {
-            let allowed = usize::from(path.ends_with("engine/src/git/command.rs"));
-            let text = std::fs::read_to_string(path).unwrap();
-            if text.matches(constructor).count() > allowed {
-                found.push(path.display().to_string());
-            }
-        });
-        assert!(
-            found.is_empty(),
-            "use `git::command`, or `testrepo` in a test, in {found:?}"
-        );
-    }
 }

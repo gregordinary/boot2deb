@@ -647,9 +647,21 @@ impl ConfigRoot {
     /// An overlay that wants different pins overlays the recipe and its lock as a
     /// unit. An overlay retuning a shipped recipe is automatically the root of both.
     pub fn lock(&self, point: &BuildPoint) -> Result<crate::lock::Lock, ConfigError> {
+        self.lock_with_text(point).map(|(lock, _)| lock)
+    }
+
+    /// [`lock`](Self::lock) with the text it was parsed from, for a caller that also takes
+    /// the digest of the file. Another run can replace the lock between two reads.
+    pub fn lock_with_text(
+        &self,
+        point: &BuildPoint,
+    ) -> Result<(crate::lock::Lock, String), ConfigError> {
         let path = self.lock_path(point)?;
         match Self::read_file(&path)? {
-            Some(text) => crate::lock::Lock::from_toml_str(&text, &path.display().to_string()),
+            Some(text) => {
+                let lock = crate::lock::Lock::from_toml_str(&text, &path.display().to_string())?;
+                Ok((lock, text))
+            }
             None => Err(ConfigError::NotFound {
                 kind: "lock",
                 name: point.reference(),
@@ -755,54 +767,128 @@ impl ConfigRoot {
 
     /// Recipe references across the search path, as `<device>/<leaf>` strings, sorted
     /// and de-duplicated. [`list`](Self::list) is a flat single-level scan for the
-    /// strictly-flat layers (devices, socs, kernels, features). Recipes nest one
-    /// level under their device's folder (`recipes/<device>/<leaf>.toml`), so this
-    /// descends exactly one level. Each `recipes/<device>/` directory contributes
-    /// its `*.toml` stems as `<device>/<stem>`.
+    /// strictly-flat layers (devices, socs, kernels, features), and recipes nest one
+    /// level under their device's folder.
     ///
-    /// Non-`.toml` siblings (`.lock`, `.pkgs.lock`) and any deeper sidecar
-    /// subdirectory are ignored. A stray top-level `recipes/*.toml` is listed by its
-    /// bare stem for robustness, though the shipped layout nests every recipe. An
-    /// overlay's recipes union with the shipped ones, and a reference present in both
-    /// appears once. An absent `recipes/` contributes nothing, while any other read
-    /// failure is [`ConfigError::Io`].
+    /// Non-`.toml` siblings (`.lock`, `.pkgs.lock`) are ignored. A stray top-level
+    /// `recipes/*.toml` is listed by its bare stem for robustness, though the shipped
+    /// layout nests every recipe. An overlay's recipes union with the shipped ones, and
+    /// a reference present in both appears once.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] for a directory that exists and cannot be read.
     pub fn list_recipes(&self) -> Result<Vec<String>, ConfigError> {
-        let mut names = std::collections::BTreeSet::new();
+        self.references(|name| name.strip_suffix(".toml"))
+    }
+
+    /// Every build point with a lock, as references in the form
+    /// [`lock`](Self::lock) takes, sorted and de-duplicated across the search path.
+    ///
+    /// This is the list of what the tree builds. [`list_recipes`](Self::list_recipes) is
+    /// not, because a feature variant has a lock and no `.toml` of its own. A recipe has no
+    /// lock until `update` writes one.
+    ///
+    /// # Errors
+    ///
+    /// As [`lock_files`](Self::lock_files).
+    pub fn list_locks(&self) -> Result<Vec<String>, ConfigError> {
+        self.references(lock_stem)
+    }
+
+    /// Every lock file across the search path, with the reference it pins, sorted.
+    ///
+    /// A reference that two roots have a lock for appears twice, once for each file. A
+    /// sweep that deletes what no lock pins needs both.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] for a directory that exists and cannot be read. A sweep must
+    /// not continue on a partial listing, because it would delete what the missing lock
+    /// pins.
+    pub fn lock_files(&self) -> Result<Vec<(String, PathBuf)>, ConfigError> {
+        self.recipe_files(lock_stem)
+    }
+
+    /// The references of [`recipe_files`](Self::recipe_files), each once.
+    fn references(&self, stem: impl Fn(&str) -> Option<&str>) -> Result<Vec<String>, ConfigError> {
+        let mut names: Vec<String> = self
+            .recipe_files(stem)?
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Every file under `recipes/` that `stem` recognizes by its name, with its
+    /// reference, sorted. `stem` returns the file's leaf name without its suffix, or
+    /// `None` for a file of another kind.
+    ///
+    /// A file is `recipes/<device>/<leaf>` or, outside the shipped layout,
+    /// `recipes/<leaf>`. Nothing below a device's own directory is read. An absent
+    /// `recipes/` contributes nothing.
+    fn recipe_files(
+        &self,
+        stem: impl Fn(&str) -> Option<&str>,
+    ) -> Result<Vec<(String, PathBuf)>, ConfigError> {
+        let mut out = Vec::new();
         for root in &self.roots {
             let base = root.join("recipes");
-            let entries = match std::fs::read_dir(&base) {
-                Ok(entries) => entries,
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => return Err(ConfigError::io(base.display(), source)),
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    // A device directory: emit `<device>/<leaf>` for each recipe toml.
-                    let Some(device) = path.file_name().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    let leaves = match std::fs::read_dir(&path) {
-                        Ok(leaves) => leaves,
-                        Err(source) => return Err(ConfigError::io(path.display(), source)),
-                    };
-                    for leaf in leaves.flatten() {
-                        let lp = leaf.path();
-                        if lp.extension().and_then(|e| e.to_str()) == Some("toml") {
-                            if let Some(stem) = lp.file_stem().and_then(|s| s.to_str()) {
-                                names.insert(format!("{device}/{stem}"));
-                            }
-                        }
+            if !base.exists() {
+                continue;
+            }
+            for path in dir_entries(&base)? {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !path.is_dir() {
+                    if let Some(stem) = stem(name) {
+                        out.push((stem.to_string(), path.clone()));
                     }
-                } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        names.insert(stem.to_string());
+                    continue;
+                }
+                for leaf in dir_entries(&path)? {
+                    if let Some(stem) = leaf.file_name().and_then(|n| n.to_str()).and_then(&stem) {
+                        out.push((format!("{name}/{stem}"), leaf.clone()));
                     }
                 }
             }
         }
-        Ok(names.into_iter().collect())
+        out.sort();
+        Ok(out)
     }
+}
+
+/// The leaf a recipe's lock is named for, or `None` for any other file name.
+///
+/// A solved package manifest and an app's NuGet sidecar sit beside a lock and share its
+/// extension. Neither is a lock.
+fn lock_stem(name: &str) -> Option<&str> {
+    let other = crate::manifest::is_manifest_name(name) || crate::nuget::is_sidecar_name(name);
+    name.strip_suffix(".lock").filter(|_| !other)
+}
+
+/// The paths in the directory `dir`, in no particular order.
+fn dir_entries(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    let failed = |e| ConfigError::io(dir.display(), e);
+    std::fs::read_dir(dir)
+        .map_err(failed)?
+        .map(|entry| entry.map(|e| e.path()).map_err(failed))
+        .collect()
+}
+
+/// Read and parse the lock file at `path`, for a caller that found it by its path rather
+/// than by a recipe's name.
+///
+/// # Errors
+///
+/// [`ConfigError::Io`] when it cannot be read, an absent file included, and
+/// [`ConfigError::Parse`] when it is not a lock.
+pub fn read_lock(path: &Path) -> Result<crate::lock::Lock, ConfigError> {
+    let shown = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::io(&shown, e))?;
+    crate::lock::Lock::from_toml_str(&text, &shown)
 }
 
 /// Deserialize a merged config value into its strict struct, attributing any
@@ -1262,6 +1348,70 @@ mod tests {
         let shipped = root.recipe("d/shipped").unwrap();
         assert_eq!(shipped.device, "d");
         assert_eq!(shipped.suite.as_deref(), Some("sid"));
+    }
+
+    /// A variant's lock has no recipe file, and three other files beside a lock share its
+    /// extension or its stem.
+    #[test]
+    fn locks_are_listed_by_their_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shipped, overlay) = (tmp.path().join("a"), tmp.path().join("b"));
+        for (root, files) in [
+            (
+                &shipped,
+                &[
+                    "forky.toml",
+                    "forky.lock",
+                    "forky+jellyfin.lock",
+                    "forky.pkgs.lock",
+                ][..],
+            ),
+            (&overlay, &["forky.lock", "forky.server.nuget.lock"]),
+        ] {
+            std::fs::create_dir_all(root.join("recipes/rk1")).unwrap();
+            for file in files {
+                std::fs::write(root.join("recipes/rk1").join(file), "").unwrap();
+            }
+        }
+        assert!(crate::nuget::is_sidecar_name("forky.server.nuget.lock"));
+        let root = ConfigRoot::with_overlays(&shipped, [overlay.clone()]).unwrap();
+        assert_eq!(root.list_recipes().unwrap(), ["rk1/forky"]);
+        assert_eq!(
+            root.list_locks().unwrap(),
+            ["rk1/forky", "rk1/forky+jellyfin"]
+        );
+        let files: Vec<PathBuf> = root
+            .lock_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.1)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                shipped.join("recipes/rk1/forky.lock"),
+                overlay.join("recipes/rk1/forky.lock"),
+                shipped.join("recipes/rk1/forky+jellyfin.lock"),
+            ]
+        );
+    }
+
+    /// A build records the digest of the lock it read, so both have to come from one read.
+    #[test]
+    fn a_lock_comes_with_the_text_it_was_parsed_from() {
+        let root = ConfigRoot::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let (lock, text) = root
+            .lock_with_text(&BuildPoint::parse("turing-rk1/forky").unwrap())
+            .unwrap();
+        let path = root
+            .lock_path(&BuildPoint::parse("turing-rk1/forky").unwrap())
+            .unwrap();
+        assert_eq!(text, std::fs::read_to_string(&path).unwrap());
+        assert_eq!(lock, read_lock(&path).unwrap());
+        assert!(matches!(
+            read_lock(&path.with_extension("absent")),
+            Err(ConfigError::Io { .. })
+        ));
     }
 
     #[test]
