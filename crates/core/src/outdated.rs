@@ -32,7 +32,7 @@
 //! the only scheme a candidate is compared under.
 
 use crate::sources::PinForm;
-use crate::version::{parse_tag, TagShape};
+use crate::version::{file_version, parse_tag, TagShape};
 use semver::Version;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -175,7 +175,7 @@ pub fn compare(reference: &str, commit: &str, refs: &[RemoteRef]) -> Upgrade {
 ///
 /// The pinned tag is known present in `tags`; a tag whose own version does not parse
 /// is [`Unknown`](Upgrade::Unknown), since there is no ordering to place it in.
-fn compare_tag(reference: &str, tags: &BTreeMap<String, String>) -> Upgrade {
+fn compare_tag(reference: &str, tags: &BTreeMap<&str, &str>) -> Upgrade {
     let pinned = match parse_tag(reference) {
         Ok(v) => v,
         Err(_) => {
@@ -199,8 +199,8 @@ fn compare_tag(reference: &str, tags: &BTreeMap<String, String>) -> Upgrade {
         .filter(|(v, _, _)| *v > pinned)
         .map(|(key, tag, commit)| Candidate {
             key,
-            name: tag.clone(),
-            commit: Some(commit.clone()),
+            name: tag.to_string(),
+            commit: Some(commit.to_string()),
         })
         .collect();
     // The pin's own line: same major.minor, which for a kernel is its stable series.
@@ -250,41 +250,6 @@ fn verdict<K: Ord>(mut newer: Vec<Candidate<K>>, in_line: impl Fn(&K) -> bool) -
     Upgrade::Behind { line, latest }
 }
 
-/// A versioned file name split around its version: `rk3588_bl31_v1.51.elf` is
-/// `rk3588_bl31_v`, `[1, 51]` and `.elf`.
-///
-/// The version is the last run of dot-separated numbers that follows a `v`, which is
-/// how the Rockchip firmware files spell theirs. A name with no such run has no version.
-fn split_file_version(name: &str) -> Option<(&str, Vec<u64>, &str)> {
-    let bytes = name.as_bytes();
-    let mut found = None;
-    for (i, _) in name.match_indices('v') {
-        let mut end = i + 1;
-        let mut parts = Vec::new();
-        loop {
-            let start = end;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end == start {
-                break;
-            }
-            parts.push(name[start..end].parse::<u64>().ok()?);
-            // A dot continues the version only when a digit follows it, so the `.elf`
-            // after `1.51` stays in the suffix.
-            if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        if !parts.is_empty() {
-            found = Some((&name[..=i], parts, &name[end..]));
-        }
-    }
-    found
-}
-
 /// Compare a pinned file against the files an upstream directory lists.
 ///
 /// The pinned file name shows its own scheme, as a pinned tag does: only files with the
@@ -293,7 +258,7 @@ fn split_file_version(name: &str) -> Option<(&str, Vec<u64>, &str)> {
 /// different file that happens to share a family. A file's line is its major version.
 /// `listed_at` is the commit the listing was read at, recorded on every candidate.
 pub fn compare_file(pinned: &str, listing: &[&str], listed_at: Option<&str>) -> Upgrade {
-    let Some((prefix, version, suffix)) = split_file_version(pinned) else {
+    let Some(pin) = file_version(pinned) else {
         return Upgrade::Unknown {
             why: format!(
                 "the pinned file '{pinned}' contains no version, so nothing orders against it"
@@ -303,15 +268,16 @@ pub fn compare_file(pinned: &str, listing: &[&str], listed_at: Option<&str>) -> 
     let newer = listing
         .iter()
         .filter_map(|name| {
-            let (p, v, s) = split_file_version(name)?;
-            (p == prefix && s == suffix && v > version).then(|| Candidate {
-                key: v,
+            let found = file_version(name)?;
+            let same_file = found.prefix == pin.prefix && found.suffix == pin.suffix;
+            (same_file && found.parts > pin.parts).then(|| Candidate {
+                key: found.parts,
                 name: (*name).to_string(),
                 commit: listed_at.map(str::to_owned),
             })
         })
         .collect();
-    verdict(newer, |v| v.first() == version.first())
+    verdict(newer, |v| v.first() == pin.parts.first())
 }
 
 /// A Debian version, ordered the way dpkg orders them.
@@ -482,24 +448,22 @@ fn percent_decode(s: &str) -> String {
 /// An annotated tag advertises twice — the tag object, then the peeled `^{}` line
 /// containing the commit — and the peeled line is the one an `update` would pin, so it
 /// wins wherever both are present.
-fn tag_targets<'a>(refs: &[RemoteRef<'a>]) -> BTreeMap<String, String> {
-    let mut peeled: BTreeMap<String, String> = BTreeMap::new();
-    let mut plain: BTreeMap<String, String> = BTreeMap::new();
+fn tag_targets<'a>(refs: &[RemoteRef<'a>]) -> BTreeMap<&'a str, &'a str> {
+    let mut targets = BTreeMap::new();
     for r in refs {
         let Some(tag) = r.name.strip_prefix("refs/tags/") else {
             continue;
         };
         match tag.strip_suffix("^{}") {
             Some(base) => {
-                peeled.insert(base.to_string(), r.commit.to_string());
+                targets.insert(base, r.commit);
             }
             None => {
-                plain.insert(tag.to_string(), r.commit.to_string());
+                targets.entry(tag).or_insert(r.commit);
             }
         }
     }
-    plain.extend(peeled);
-    plain
+    targets
 }
 
 /// The current tip of the branch named `reference`, if the remote advertises one.

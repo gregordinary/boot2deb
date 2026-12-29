@@ -63,7 +63,7 @@ pub(crate) fn run(
         eprintln!("warning: {line}");
     }
 
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&point)?;
     let resolved = resolve_recipe(root, recipe, &Overrides::default())?;
     let stage = ShellStage::from(args.stage);
     ensure_build_has(&resolved, stage, recipe)?;
@@ -145,7 +145,7 @@ pub(crate) fn run(
             &out_dir,
             &point.artifact_stem(),
             recipe,
-            &crate::inventory::lock_digest(root, recipe)?,
+            &crate::inventory::lock_digest(root, &point)?,
             &[Stage::Userspace],
         )?
         .into_iter()

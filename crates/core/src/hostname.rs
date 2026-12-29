@@ -138,10 +138,7 @@ mod tests {
     fn a_valid_host_name_is_always_a_bare_identifier() {
         for ok in ["turing-rk1", "board.lan", "a", "b0ard-1.example.com"] {
             check(ok).unwrap();
-            assert!(!ok.is_empty() && !ok.starts_with('.'));
-            assert!(ok
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
+            crate::names::bare_token(ok).unwrap();
         }
     }
 }

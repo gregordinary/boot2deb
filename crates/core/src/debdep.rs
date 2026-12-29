@@ -73,36 +73,34 @@ pub fn unsatisfied(packages: &[Package]) -> Vec<Unsatisfied> {
 
     // Virtual name -> the versions it is provided at. An empty version means the
     // provider declared a bare `Provides`, which satisfies only unversioned depends.
-    let mut provides: HashMap<String, Vec<String>> = HashMap::new();
+    let mut provides: HashMap<&str, Vec<&str>> = HashMap::new();
     for p in packages {
-        for item in split_top(&p.provides, ',') {
-            let (name, version) = parse_atom(item);
+        for atom in groups(&p.provides).flat_map(|g| g.alternatives) {
+            let version = atom.constraint.map(|(_, version)| version);
             provides
-                .entry(name)
+                .entry(atom.name)
                 .or_default()
-                .push(version.map(|(_, v)| v).unwrap_or_default());
+                .push(version.unwrap_or_default());
         }
     }
 
     let mut out = Vec::new();
     for p in packages {
-        for group in split_top(&p.depends, ',') {
-            if group.trim().is_empty() {
-                continue;
-            }
-            let alternatives: Vec<&str> = split_top(group, '|').collect();
-            if alternatives
+        for group in groups(&p.depends) {
+            if group
+                .alternatives
                 .iter()
                 .any(|alt| satisfied(alt, &installed, &provides))
             {
                 continue;
             }
-            let first = parse_atom(alternatives.first().copied().unwrap_or(""));
             out.push(Unsatisfied {
                 package: p.name.clone(),
                 package_version: p.version.clone(),
-                required: group.trim().to_string(),
-                installed: installed.get(first.0.as_str()).map(|v| (*v).to_string()),
+                required: group.text.to_string(),
+                installed: installed
+                    .get(group.alternatives[0].name)
+                    .map(|v| (*v).to_string()),
             });
         }
     }
@@ -112,22 +110,19 @@ pub fn unsatisfied(packages: &[Package]) -> Vec<Unsatisfied> {
 
 /// Whether one alternative of a dependency group is met by the installed set.
 fn satisfied(
-    atom: &str,
+    atom: &Atom,
     installed: &HashMap<&str, &str>,
-    provides: &HashMap<String, Vec<String>>,
+    provides: &HashMap<&str, Vec<&str>>,
 ) -> bool {
-    let (name, constraint) = parse_atom(atom);
-    if name.is_empty() {
-        return true;
-    }
-    if let Some(have) = installed.get(name.as_str()) {
-        match &constraint {
+    let &Atom { name, constraint } = atom;
+    if let Some(have) = installed.get(name) {
+        match constraint {
             None => return true,
             Some((rel, want)) if relation_holds(have, rel, want) => return true,
             Some(_) => {}
         }
     }
-    match (provides.get(&name), &constraint) {
+    match (provides.get(name), constraint) {
         // A bare `Provides` satisfies only an unversioned dependency.
         (Some(_), None) => true,
         (Some(versions), Some((rel, want))) => versions
@@ -156,129 +151,107 @@ fn relation_holds(have: &str, rel: &str, want: &str) -> bool {
     }
 }
 
+/// One comma-separated entry of a relationship field: the alternatives any one of which
+/// satisfies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group<'a> {
+    /// The entry as written, trimmed.
+    pub text: &'a str,
+    /// The alternatives (`a | b`), in order. Never empty.
+    pub alternatives: Vec<Atom<'a>>,
+}
+
+/// One package a relationship field names, with the version it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Atom<'a> {
+    /// The package name, without an architecture qualifier.
+    pub name: &'a str,
+    /// The relation and the version it compares with, `(">=", "1.2")`.
+    pub constraint: Option<(&'a str, &'a str)>,
+}
+
+/// The entries of a relationship field, such as `Depends` or `Provides`.
+///
+/// An architecture qualifier (`libc6:arm64`, `python3:any`) is dropped. The roots this
+/// reads are single-architecture, so it never selects between two candidates. A bracket
+/// after the name (`[!armhf]`) says when an entry applies rather than what satisfies it,
+/// and is dropped too.
+///
+/// ```
+/// use boot2deb_core::debdep::groups;
+/// let field = "librga2 (>= 2.2), libdrm2:any | libdrm-stub";
+/// let first: Vec<&str> = groups(field).map(|g| g.alternatives[0].name).collect();
+/// assert_eq!(first, ["librga2", "libdrm2"]);
+/// ```
+pub fn groups(field: &str) -> impl Iterator<Item = Group<'_>> {
+    split_top(field, ',').filter_map(|text| {
+        let alternatives: Vec<Atom> = split_top(text, '|')
+            .map(parse_atom)
+            .filter(|atom| !atom.name.is_empty())
+            .collect();
+        (!alternatives.is_empty()).then_some(Group { text, alternatives })
+    })
+}
+
 /// Split `s` on `sep`, ignoring separators inside parentheses or brackets, and
 /// yielding trimmed non-empty pieces.
 fn split_top(s: &str, sep: char) -> impl Iterator<Item = &str> {
-    let mut pieces = Vec::new();
-    let (mut depth, mut start) = (0i32, 0usize);
-    for (i, c) in s.char_indices() {
+    let mut depth = 0i32;
+    s.split(move |c| {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
-            _ if c == sep && depth <= 0 => {
-                pieces.push(s[start..i].trim());
-                start = i + c.len_utf8();
-            }
             _ => {}
         }
-    }
-    pieces.push(s[start..].trim());
-    pieces.into_iter().filter(|p| !p.is_empty())
+        c == sep && depth <= 0
+    })
+    .map(str::trim)
+    .filter(|piece| !piece.is_empty())
 }
 
-/// Split one dependency atom into its package name and optional version constraint.
-///
-/// Handles the architecture qualifier (`libc6:arm64`, `python3:any`) by dropping it —
-/// these roots are single-architecture, so the qualifier never selects between two
-/// installed candidates — and the build-profile/architecture bracket (`[!armhf]`),
-/// which constrains when a dependency applies rather than what satisfies it.
-fn parse_atom(atom: &str) -> (String, Option<(String, String)>) {
-    let atom = atom.trim();
-    let without_brackets = match atom.find('[') {
-        Some(i) => &atom[..i],
-        None => atom,
-    };
-    let (head, constraint) = match without_brackets.find('(') {
-        Some(i) => {
-            let close = without_brackets.find(')').unwrap_or(without_brackets.len());
-            let inner = without_brackets[i + 1..close.max(i + 1)].trim();
-            let split = inner
-                .find(|c: char| c.is_ascii_digit() || c.is_ascii_alphabetic())
+/// Split one alternative into its package name and version constraint.
+fn parse_atom(atom: &str) -> Atom<'_> {
+    let atom = atom.split('[').next().unwrap_or(atom);
+    let (head, constraint) = match atom.split_once('(') {
+        Some((head, rest)) => {
+            let inner = rest.split(')').next().unwrap_or(rest).trim();
+            let version = inner
+                .find(|c: char| c.is_ascii_alphanumeric())
                 .unwrap_or(inner.len());
-            let (rel, ver) = inner.split_at(split);
-            (
-                &without_brackets[..i],
-                Some((rel.trim().to_string(), ver.trim().to_string())),
-            )
+            let (relation, version) = inner.split_at(version);
+            (head, Some((relation.trim(), version.trim())))
         }
-        None => (without_brackets, None),
+        None => (atom, None),
     };
-    let name = head.trim();
-    let name = name.split(':').next().unwrap_or(name).trim().to_string();
-    (name, constraint)
+    Atom {
+        name: head.split(':').next().unwrap_or(head).trim(),
+        constraint,
+    }
 }
 
 /// Parse a `dpkg` status database into the packages that are actually installed.
 ///
-/// Only stanzas whose `Status` field ends in `installed` are returned. A removed or
-/// half-configured package contributes no files and must not be treated as satisfying
+/// Only stanzas whose `Status` is `<want> <flag> installed` are returned. A removed or
+/// half-installed package contributes no files and must not be treated as satisfying
 /// anything. `Depends` and `Pre-Depends` are joined, since both are hard requirements.
-///
-/// The format is RFC822-like stanzas separated by blank lines, with continuation lines
-/// indented. Unknown fields are ignored rather than rejected — a status database
-/// contains many, and this reads the four that bear on satisfaction.
 pub fn parse_status(text: &str) -> Vec<Package> {
     let mut out = Vec::new();
-    for stanza in text.split("\n\n") {
-        let (mut name, mut version, mut status) = (String::new(), String::new(), String::new());
-        let (mut depends, mut predepends, mut provides) =
-            (String::new(), String::new(), String::new());
-        let mut field: Option<&mut String> = None;
-        for line in stanza.lines() {
-            if let Some(rest) = line.strip_prefix(' ') {
-                // A continuation of the field above it.
-                if let Some(f) = field.as_deref_mut() {
-                    f.push(' ');
-                    f.push_str(rest.trim());
-                }
-                continue;
-            }
-            let Some((key, value)) = line.split_once(':') else {
-                field = None;
-                continue;
-            };
-            let value = value.trim().to_string();
-            field = match key.trim().to_ascii_lowercase().as_str() {
-                "package" => {
-                    name = value;
-                    Some(&mut name)
-                }
-                "version" => {
-                    version = value;
-                    Some(&mut version)
-                }
-                "status" => {
-                    status = value;
-                    Some(&mut status)
-                }
-                "depends" => {
-                    depends = value;
-                    Some(&mut depends)
-                }
-                "pre-depends" => {
-                    predepends = value;
-                    Some(&mut predepends)
-                }
-                "provides" => {
-                    provides = value;
-                    Some(&mut provides)
-                }
-                _ => None,
-            };
-        }
-        if name.is_empty() || !status.trim_end().ends_with("installed") {
+    for stanza in crate::deb822::stanzas(text) {
+        let field = |name| stanza.get(name).unwrap_or_default();
+        let name = field("Package");
+        if name.is_empty() || field("Status").split_whitespace().last() != Some("installed") {
             continue;
         }
-        let depends = match (depends.is_empty(), predepends.is_empty()) {
-            (_, true) => depends,
-            (true, false) => predepends,
-            (false, false) => format!("{depends}, {predepends}"),
-        };
+        let depends = [field("Depends"), field("Pre-Depends")];
         out.push(Package {
-            name,
-            version,
-            depends,
-            provides,
+            name: name.into_owned(),
+            version: field("Version").into_owned(),
+            depends: depends
+                .into_iter()
+                .filter(|d| !d.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
+            provides: field("Provides").into_owned(),
         });
     }
     out
@@ -438,6 +411,30 @@ Version: 1
             pkgs[0].depends
         );
         assert_eq!(pkgs[0].provides, "virtual");
+    }
+
+    /// A dependency on a line that a tab continues is a dependency, so one that nothing
+    /// installs is reported.
+    #[test]
+    fn a_dependency_continued_with_a_tab_is_checked() {
+        let text = "Package: a\nStatus: install ok installed\nVersion: 1\n\
+                    Depends: a,\n\tmissing (>= 2)\n";
+        let unmet = unsatisfied(&parse_status(text));
+        assert_eq!(unmet.len(), 1);
+        assert_eq!(unmet[0].required, "missing (>= 2)");
+    }
+
+    /// `not-installed` and `half-installed` end in the same letters as `installed`.
+    #[test]
+    fn only_the_installed_state_is_installed() {
+        for (state, expected) in [
+            ("installed", 1),
+            ("not-installed", 0),
+            ("half-installed", 0),
+        ] {
+            let text = format!("Package: a\nStatus: install ok {state}\nVersion: 1\n");
+            assert_eq!(parse_status(&text).len(), expected, "{state}");
+        }
     }
 
     #[test]

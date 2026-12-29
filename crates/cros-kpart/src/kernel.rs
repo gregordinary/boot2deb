@@ -127,7 +127,6 @@ fn sha256_modulus_bits(algorithm: u64) -> Option<usize> {
 /// with that key. It does not prove that a given board's firmware trusts the key. The
 /// keyblock's own signature is not checked, because the key that made it is not in the
 /// partition.
-#[derive(Clone)]
 pub struct KernelPartition {
     // Every range is an absolute byte range of the partition, checked to lie inside it, so
     // nothing after `parse` indexes out of bounds.
@@ -344,22 +343,42 @@ impl KernelPartition {
             });
         }
 
-        let mut bytes = self.bytes.clone();
-        let area = &mut bytes[self.config.clone()];
+        self.replace_cmdline(cmdline, key)
+    }
+
+    /// Write `cmdline` and both signatures in place, or put back every byte they replace.
+    ///
+    /// Those are the only bytes written. A partition is several megabytes, nearly all of
+    /// it the kernel, so what is kept to undo the change is these three regions.
+    fn replace_cmdline(&mut self, cmdline: &str, key: &SigningKey) -> Result<(), Error> {
+        let kept = [
+            self.config.clone(),
+            self.body_signature.clone(),
+            self.preamble_signature.clone(),
+        ]
+        .map(|region| (region.clone(), self.bytes[region].to_vec()));
+        let done = self.write_cmdline(cmdline, key);
+        if done.is_err() {
+            for (region, bytes) in kept {
+                self.bytes[region].copy_from_slice(&bytes);
+            }
+        }
+        done
+    }
+
+    /// Write `cmdline`, then sign the body and the preamble, checking each signature
+    /// against the data key before it is stored.
+    fn write_cmdline(&mut self, cmdline: &str, key: &SigningKey) -> Result<(), Error> {
+        let area = &mut self.bytes[self.config.clone()];
         area.fill(0);
         area[..cmdline.len()].copy_from_slice(cmdline.as_bytes());
-        let body_signature = key.sign(&bytes[self.body.clone()])?;
-        bytes[self.body_signature.clone()].copy_from_slice(&body_signature);
-        // Signed second, because the bytes it covers include the body signature.
-        let preamble_signature = key.sign(&bytes[self.preamble_signed.clone()])?;
-        bytes[self.preamble_signature.clone()].copy_from_slice(&preamble_signature);
-
-        let resigned = KernelPartition {
-            bytes,
-            ..self.clone()
-        };
-        resigned.verify()?;
-        *self = resigned;
+        // The preamble second, because the bytes it covers include the body signature.
+        for (signed, stored, region) in self.signatures() {
+            let digest = Sha256::digest(&self.bytes[signed]);
+            let signature = key.sign(&digest)?;
+            self.check(&digest, &signature, region)?;
+            self.bytes[stored].copy_from_slice(&signature);
+        }
         Ok(())
     }
 
@@ -369,23 +388,33 @@ impl KernelPartition {
         self.bytes
     }
 
+    /// The two signatures in the order they are made: the bytes each covers, where it is
+    /// stored, and what it signs.
+    fn signatures(&self) -> [(Range<usize>, Range<usize>, Region); 2] {
+        [
+            (self.body.clone(), self.body_signature.clone(), Region::Body),
+            (
+                self.preamble_signed.clone(),
+                self.preamble_signature.clone(),
+                Region::Preamble,
+            ),
+        ]
+    }
+
     /// Verify the body signature, then the preamble signature, against the data key.
     fn verify(&self) -> Result<(), Error> {
-        let check = |data: &Range<usize>, signature: &Range<usize>, region: Region| {
-            self.data_key
-                .verify(
-                    pkcs1v15_sha256(),
-                    &Sha256::digest(&self.bytes[data.clone()]),
-                    &self.bytes[signature.clone()],
-                )
-                .map_err(|_| Error::BadSignature(region))
-        };
-        check(&self.body, &self.body_signature, Region::Body)?;
-        check(
-            &self.preamble_signed,
-            &self.preamble_signature,
-            Region::Preamble,
-        )
+        for (signed, stored, region) in self.signatures() {
+            let digest = Sha256::digest(&self.bytes[signed]);
+            self.check(&digest, &self.bytes[stored], region)?;
+        }
+        Ok(())
+    }
+
+    /// Check one signature over a SHA-256 `digest` against the data key.
+    fn check(&self, digest: &[u8], signature: &[u8], region: Region) -> Result<(), Error> {
+        self.data_key
+            .verify(pkcs1v15_sha256(), digest, signature)
+            .map_err(|_| Error::BadSignature(region))
     }
 }
 
@@ -427,10 +456,11 @@ impl SigningKey {
         Ok(SigningKey { algorithm, key })
     }
 
-    /// Sign `data`: RSASSA-PKCS1-v1_5 over its SHA-256 digest, as long as the modulus.
-    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Sign a SHA-256 `digest` with RSASSA-PKCS1-v1_5. The signature is as long as the
+    /// modulus.
+    fn sign(&self, digest: &[u8]) -> Result<Vec<u8>, Error> {
         self.key
-            .sign(pkcs1v15_sha256(), &Sha256::digest(data))
+            .sign(pkcs1v15_sha256(), digest)
             .map_err(|e| Error::Key {
                 detail: format!("signing failed: {e}"),
             })
@@ -659,6 +689,20 @@ mod tests {
         assert!(part.into_bytes() == SIGNED);
     }
 
+    /// A signature the data key does not verify is not stored, and the command line that
+    /// was written before it is put back.
+    #[test]
+    fn a_signature_that_does_not_verify_changes_nothing() {
+        let mut part = KernelPartition::parse(SIGNED.to_vec()).unwrap();
+        let other = SigningKey::from_vbprivk(OTHER_KEY).unwrap();
+        // Past the check of the key, which refuses this first.
+        assert!(matches!(
+            part.replace_cmdline(RESIGNED_CMDLINE, &other),
+            Err(Error::BadSignature(Region::Body) | Error::Key { .. })
+        ));
+        assert!(part.into_bytes() == SIGNED);
+    }
+
     #[test]
     fn a_whole_slot_parses_and_keeps_what_follows_the_kernel() {
         let mut slot = SIGNED.to_vec();
@@ -752,7 +796,9 @@ mod tests {
             let mut bytes = SIGNED.to_vec();
             bytes[preamble + PRE_SIGNATURE + 16..][..8]
                 .copy_from_slice(&(covered as u64).to_le_bytes());
-            let signature = key().sign(&bytes[preamble..preamble + covered]).unwrap();
+            let signature = key()
+                .sign(&Sha256::digest(&bytes[preamble..preamble + covered]))
+                .unwrap();
             let start = preamble + PRE_SIGNATURE + usize_at(SIGNED, preamble + 8).unwrap();
             bytes[start..start + signature.len()].copy_from_slice(&signature);
             KernelPartition::parse(bytes)

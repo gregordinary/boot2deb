@@ -9,15 +9,15 @@
 
 use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{DiskDigest, Inventory, InventoryFile, Stage, StageEntry};
-use boot2deb_core::ConfigRoot;
+use boot2deb_core::{BuildPoint, ConfigRoot};
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The lowercase-hex sha256 of `recipe`'s lock file: the generation every inventory
+/// The lowercase-hex sha256 of `point`'s lock file: the generation every inventory
 /// entry of the point is bound to.
-pub(crate) fn lock_digest(root: &ConfigRoot, recipe: &str) -> Result<String> {
-    let path = root.lock_path(recipe)?;
+pub(crate) fn lock_digest(root: &ConfigRoot, point: &BuildPoint) -> Result<String> {
+    let path = root.lock_path(point)?;
     let bytes =
         std::fs::read(&path).map_err(|e| format!("cannot read {} ({e})", path.display()))?;
     Ok(boot2deb_engine::blobs::sha256_hex(&bytes))

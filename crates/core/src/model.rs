@@ -1913,19 +1913,17 @@ impl ExtraDeb {
     /// build, and re-checked in the engine since a lock is hand-editable.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let ExtraDebLocator::Path(rel) = self.locator()? {
-            reject_unsafe_path(rel)?;
+            crate::names::plain_relative(rel).map_err(|why| ConfigError::ExtraDebUnsafePath {
+                value: rel.to_string(),
+                why,
+            })?;
         }
         if self.targets.is_empty() {
             return Err(ConfigError::ExtraDebNoTarget {
                 locator: self.locator_label(),
             });
         }
-        let ok = self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if ok {
+        if crate::sources::is_sha256_hex(&self.sha256) {
             Ok(())
         } else {
             Err(ConfigError::ExtraDebBadHash {
@@ -1941,27 +1939,6 @@ impl ExtraDeb {
             (_, Some(p)) => p.clone(),
             _ => format!("extra_deb {}", self.sha256),
         }
-    }
-}
-
-/// Reject a `path` locator that would escape the config root: an absolute path (or
-/// one with a drive/root prefix) or one containing a `..` component. With neither,
-/// `root.join(rel)` provably stays under `root`, so the deb is read from within a
-/// config root as intended rather than an arbitrary host location.
-fn reject_unsafe_path(rel: &str) -> Result<(), ConfigError> {
-    use std::path::{Component, Path};
-    let unsafe_component = Path::new(rel).components().any(|c| {
-        matches!(
-            c,
-            Component::RootDir | Component::Prefix(_) | Component::ParentDir
-        )
-    });
-    if unsafe_component {
-        Err(ConfigError::ExtraDebUnsafePath {
-            value: rel.to_string(),
-        })
-    } else {
-        Ok(())
     }
 }
 
@@ -2619,7 +2596,7 @@ pub struct BaseLayer {
     ///
     /// Each name must exist on the target, and a name that does not fails the build rather
     /// than being created. Naming a group no package provides is a typo, not a request.
-    /// Validated by [`check_group_name`](crate::resolve::check_group_name).
+    /// Each is an [`account_name`](crate::names::account_name).
     #[serde(default = "default_groups")]
     pub groups: Vec<String>,
 }
@@ -4701,8 +4678,6 @@ mod tests {
         }
         // A plain nested relative path is contained and validates.
         assert!(unsafe_deb("vendor/sub/a.deb").validate().is_ok());
-        // A `.` segment does not escape and is allowed.
-        assert!(unsafe_deb("./vendor/a.deb").validate().is_ok());
     }
 
     #[test]

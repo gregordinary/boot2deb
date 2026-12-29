@@ -9,7 +9,7 @@ use crate::config::{source_axes, SourceAxis};
 use boot2deb_core::hex::short;
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::sources;
 use serde_json::json;
 
@@ -39,7 +39,7 @@ pub(crate) fn run(
     json_out: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
     let mut axes = source_axes(&build, &lock)?;
     axes.extend(rkbin_axis(&build, &lock));
     // A recipe can pin nothing from git: a distro kernel comes from the mirror and a
@@ -165,7 +165,7 @@ mod tests {
     fn rkbin_of(recipe: &str) -> Option<(String, String, String, String)> {
         let root = repo_root();
         let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
-        let lock = root.lock(recipe).unwrap();
+        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
         rkbin_axis(&build, &lock).map(|a| {
             (
                 a.name.into_owned(),
@@ -180,7 +180,9 @@ mod tests {
     /// and a board whose boot method fetches no rkbin contributes no rkbin axis.
     #[test]
     fn the_rkbin_axis_is_probed_where_the_boot_method_fetches_it() {
-        let lock = repo_root().lock("turing-rk1/forky").unwrap();
+        let lock = repo_root()
+            .lock(&BuildPoint::parse("turing-rk1/forky").unwrap())
+            .unwrap();
         let blobs = lock.blobs.as_ref().unwrap();
         let (name, url, reference, commit) = rkbin_of("turing-rk1/forky").unwrap();
         assert_eq!(name, "rkbin");

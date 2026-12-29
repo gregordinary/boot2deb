@@ -29,7 +29,7 @@ use crate::config::{fetch_verify_tree, resolve_patches_source, verify_trees_cach
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;
-use boot2deb_core::{load_series, resolve_recipe, ConfigRoot, PatchSeries, RangeMatch};
+use boot2deb_core::{load_series, resolve_recipe, BuildPoint, ConfigRoot, PatchSeries, RangeMatch};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::patches::VerifyTree;
 use boot2deb_engine::{patches, pins};
@@ -77,7 +77,7 @@ pub(crate) fn run(
     verbosity: Verbosity,
 ) -> Result<()> {
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
     let sink = move |e: Event| {
         if json_out {
             print_event_beside_json(verbosity, &e)
@@ -707,7 +707,9 @@ mod tests {
         // other verification path at all.
         let root = repo_root();
         let build = resolve_recipe(&root, "rk3576-generic/loader", &Overrides::default()).unwrap();
-        let lock = root.lock("rk3576-generic/loader").unwrap();
+        let lock = root
+            .lock(&BuildPoint::parse("rk3576-generic/loader").unwrap())
+            .unwrap();
         assert!(lock.patches.is_none(), "the fixture recipe has no kernel");
         let patches = patches_with(
             "rk3576-loader",
@@ -742,7 +744,9 @@ mod tests {
         // deliberately declares no envelope.
         let root = repo_root();
         let build = resolve_recipe(&root, "rk3576-generic/loader", &Overrides::default()).unwrap();
-        let lock = root.lock("rk3576-generic/loader").unwrap();
+        let lock = root
+            .lock(&BuildPoint::parse("rk3576-generic/loader").unwrap())
+            .unwrap();
         let patches = patches_with(
             "rk3576-loader",
             "applies_to_uboot = \">=2025.01, <2026.01\"\nuboot = []\n",
@@ -764,7 +768,9 @@ mod tests {
         // report a green about a different question.
         let root = repo_root();
         let build = resolve_recipe(&root, "rk3576-generic/loader", &Overrides::default()).unwrap();
-        let lock = root.lock("rk3576-generic/loader").unwrap();
+        let lock = root
+            .lock(&BuildPoint::parse("rk3576-generic/loader").unwrap())
+            .unwrap();
         let patches = patches_with("rk3576-loader", "uboot = []\n");
         let mut with_candidate = args();
         with_candidate.kernel = Some("v7.2".to_string());

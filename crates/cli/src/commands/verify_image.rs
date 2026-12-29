@@ -249,7 +249,7 @@ fn verify_point(
     // the layout that stage laid out, and the artifact for the role that contains the
     // rootfs.
     let inventory = crate::inventory::load(&dir, &stem)?;
-    let lock_sha256 = crate::inventory::lock_digest(root, reference.as_str())?;
+    let lock_sha256 = crate::inventory::lock_digest(root, &point)?;
     let entry = crate::inventory::current(
         &inventory,
         boot2deb_core::inventory::Stage::Image,
@@ -745,7 +745,7 @@ fn verify_point(
     drop(raw);
 
     // 15. The bytes a build of this lock wrote before, where the recipe records them.
-    let committed_path = root.outputs_path(reference.as_str())?;
+    let committed_path = root.outputs_path(&point)?;
     if committed_path.is_file() {
         let committed = boot2deb_core::outputs::CommittedOutputs::from_toml_str(
             &std::fs::read_to_string(&committed_path)?,

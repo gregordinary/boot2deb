@@ -23,6 +23,7 @@
 
 use crate::error::ConfigError;
 use crate::model::{Arch, PackageEntry};
+use crate::names;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -372,7 +373,7 @@ impl DistroLayer {
             }
         }
         if let Some(host) = &self.host_distro {
-            if !is_file_stem(host) || host == name {
+            if names::bare_token(host).is_err() || host == name {
                 return bad(
                     "host_distro",
                     host,
@@ -387,7 +388,7 @@ impl DistroLayer {
         let mut suffixes = std::collections::BTreeSet::new();
         for pocket in &self.pockets {
             let rest = pocket.suffix.strip_prefix('-').unwrap_or_default();
-            if rest.is_empty() || !rest.chars().all(is_suite_char) {
+            if names::bare_token(rest).is_err() {
                 return bad(
                     "pockets.suffix",
                     &pocket.suffix,
@@ -408,7 +409,7 @@ impl DistroLayer {
             return bad("components", "[]", "lists no component");
         }
         for component in &self.components {
-            if !is_archive_token(component) {
+            if names::apt_token(component).is_err() {
                 return bad("components", component, "is not a bare archive token");
             }
         }
@@ -426,18 +427,25 @@ impl DistroLayer {
                 }
             }
         }
-        if !is_file_stem(&self.keyring) {
+        if names::bare_token(&self.keyring).is_err() {
             return bad("keyring", &self.keyring, "must be a bare file name");
         }
-        if !self.image_keyring.starts_with('/') || !is_archive_token(&self.image_keyring) {
+        if !self.image_keyring.starts_with('/') || names::apt_token(&self.image_keyring).is_err() {
             return bad(
                 "image_keyring",
                 &self.image_keyring,
                 "must be an absolute path with no whitespace",
             );
         }
-        check_user_name(&self.default_user)
+        names::account_name(&self.default_user)
             .or_else(|why| bad("default_user", &self.default_user, why))?;
+        if self.default_user == "root" {
+            return bad(
+                "default_user",
+                &self.default_user,
+                "is the superuser, and the image's account is a second, unprivileged one",
+            );
+        }
         for entry in &self.packages {
             entry.validate(&format!("distro '{name}'"))?;
         }
@@ -449,7 +457,7 @@ impl DistroLayer {
                     "is not the Debian name of an architecture boot2deb builds for",
                 );
             }
-            if !is_package_name(package) {
+            if names::package_name(package).is_err() {
                 return bad("virt_kernels", package, "is not a Debian package name");
             }
         }
@@ -457,68 +465,25 @@ impl DistroLayer {
     }
 }
 
-/// Whether `name` is a Debian package name: lower-case letters, digits, `+`, `-` and
-/// `.`, at least two characters, starting with a letter or digit.
-fn is_package_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
-        && name.len() >= 2
-        && chars
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
-}
-
-/// Reject a suite that is not a bare archive token. The suite becomes an apt sources
-/// entry and the path a bootstrap fetches under. It must therefore start with an
-/// alphanumeric and be drawn from `[A-Za-z0-9._-]`. That shape also keeps a leading `-`
-/// from ever reaching a command line as an option.
+/// Reject a suite that is not a [`bare_token`](names::bare_token). The suite becomes an
+/// apt sources entry, the path a bootstrap fetches under and a command-line argument.
 ///
 /// Shape only. Whether any distro layer serves the suite is
 /// [`ConfigRoot::distro_for_suite`](crate::loader::ConfigRoot::distro_for_suite)'s
 /// question.
 pub fn check_suite(suite: &str) -> Result<(), ConfigError> {
-    let mut chars = suite.chars();
-    let ok =
-        matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric()) && chars.all(is_suite_char);
-    if ok {
-        Ok(())
-    } else {
-        Err(ConfigError::InvalidField {
-            what: "suite",
-            value: suite.to_string(),
-            why: "expected a suite codename: a bare token in [A-Za-z0-9._-] starting with \
-                  an alphanumeric",
-        })
-    }
-}
-
-/// Whether `c` may appear in a suite name.
-fn is_suite_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
-}
-
-/// One field of an apt sources entry: non-empty printable ASCII with no whitespace and
-/// no `[` or `]`, which a one-line entry would read as its option block.
-fn is_archive_token(v: &str) -> bool {
-    !v.is_empty()
-        && v.chars()
-            .all(|c| c.is_ascii_graphic() && c != '[' && c != ']')
-}
-
-/// A portable file name: non-empty, drawn from `[A-Za-z0-9._-]`, and not `.` or `..`.
-/// It cannot name a file outside the directory it is joined onto.
-fn is_file_stem(v: &str) -> bool {
-    !v.is_empty()
-        && v != "."
-        && v != ".."
-        && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    names::bare_token(suite).map_err(|why| ConfigError::InvalidField {
+        what: "suite",
+        value: suite.to_string(),
+        why,
+    })
 }
 
 /// Refuse a URL a bootstrap and an apt sources file could not both hold.
 fn check_url(distro: &str, field: &'static str, url: &str) -> Result<(), ConfigError> {
     let why = if !(url.starts_with("http://") || url.starts_with("https://")) {
         Some("must be an http or https URL")
-    } else if !is_archive_token(url) {
+    } else if names::apt_token(url).is_err() {
         Some("must contain no whitespace or brackets")
     } else if url.ends_with('/') {
         Some("must not end in `/`, which the build appends itself")
@@ -533,22 +498,6 @@ fn check_url(distro: &str, field: &'static str, url: &str) -> Result<(), ConfigE
             value: url.to_string(),
             why,
         }),
-    }
-}
-
-/// Whether `name` is a login `useradd` creates without `--badname`: a lowercase letter
-/// or `_`, then lowercase letters, digits, `_` and `-`, 32 characters at most. `root`
-/// is refused, since the image's account is a second, unprivileged one.
-fn check_user_name(name: &str) -> Result<(), &'static str> {
-    let mut chars = name.chars();
-    let shape = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
-    if !shape || name.len() > 32 {
-        Err("must be a lowercase login of at most 32 characters")
-    } else if name == "root" {
-        Err("must not be root")
-    } else {
-        Ok(())
     }
 }
 

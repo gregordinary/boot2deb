@@ -33,6 +33,7 @@ use crate::event::{EventSink, Step};
 use crate::git;
 use crate::repo::LocalDistsRepo;
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
+use boot2deb_core::debdep::groups;
 use boot2deb_core::lock::{FfmpegPins, Lock, UserspacePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
 use std::path::{Path, PathBuf};
@@ -302,13 +303,9 @@ fn assert_userspace_depends(
     trees: &[UserspaceTree],
     libs: &[FfmpegLib],
 ) -> Result<(), EngineError> {
-    // Field-split rather than substring-match: `librga2` must not be satisfied by
-    // `librga2-dev`, and a version relation (`librga2 (>= 1.2)`) is the package plus a
-    // constraint, so the name is the first token of a comma-separated field.
-    let named: Vec<&str> = depends
-        .split(',')
-        .filter_map(|d| d.split_whitespace().next())
-        .collect();
+    // Each entry's first alternative: that is the package apt installs, and a later one
+    // is no promise that the library is there.
+    let named: Vec<&str> = groups(depends).map(|g| g.alternatives[0].name).collect();
     let missing: Vec<&str> = required_runtime_depends(trees, libs)
         .into_iter()
         .filter(|want| !named.contains(want))

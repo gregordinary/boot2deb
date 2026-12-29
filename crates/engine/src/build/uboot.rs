@@ -20,6 +20,7 @@ use crate::build::{
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
+use boot2deb_core::kconfig::{KernelConfig, Value};
 use boot2deb_core::lock::{Lock, TfaPin};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
 use boot2deb_core::size::parse_size;
@@ -366,7 +367,10 @@ pub fn build_uboot(
         binds: &binds,
     };
     configure(boot, env, &cr, &tree, &blobs, reused, &step)?;
-    check_ddr_init(&tree, boot)?;
+    // Read once, here: the checks below and the maskrom loader's chip code are all
+    // about the configuration the compile is given.
+    let config = KernelConfig::parse(&crate::kconfig::read_config(&tree.join(".config"))?);
+    check_ddr_init(&config, boot)?;
     // Under the efi loader u-boot hands the kernel the DTB it finds on the EFI system
     // partition under its own `fdtfile`, so the name the image places it under has to
     // be that one. Said rather than refused: a board's code can set `fdtfile` at boot
@@ -377,7 +381,7 @@ pub fn build_uboot(
         .and_then(|i| i.loader.as_ref())
         .and_then(|l| l.efi())
     {
-        if let Some(line) = fdtfile_mismatch(&tree, &efi.dtb) {
+        if let Some(line) = fdtfile_mismatch(&config, &efi.dtb) {
             step.log(line);
         }
     }
@@ -389,7 +393,7 @@ pub fn build_uboot(
     compile(env, &cr, &tree, &blobs, epoch, &step)?;
 
     let (idbloader, uboot_itb) = collect(opts, &tree, &step)?;
-    let maskrom = collect_maskrom(opts, &tree, &step)?;
+    let maskrom = collect_maskrom(opts, &tree, &config, &step)?;
     step.progress(90);
 
     let deb = package_deb(
@@ -689,10 +693,8 @@ fn blob_summary(rkbin_bl31: bool, rkbin_tpl: bool, bl32: bool) -> String {
 /// The defconfig decides it: `CONFIG_ROCKCHIP_EXTERNAL_TPL` packs the `ROCKCHIP_TPL=`
 /// blob, and `CONFIG_TPL` builds one. u-boot reads neither choice from the blob
 /// variables, so a disagreement would otherwise build without a word.
-fn check_ddr_init(tree: &Path, boot: &ResolvedRkbinBoot) -> Result<(), EngineError> {
-    let path = tree.join(".config");
-    let config = std::fs::read_to_string(&path).map_err(|s| EngineError::io(&path, s))?;
-    match ddr_init_conflict(&config, boot.ddr_init()) {
+fn check_ddr_init(config: &KernelConfig, boot: &ResolvedRkbinBoot) -> Result<(), EngineError> {
+    match ddr_init_conflict(config, boot.ddr_init()) {
         None => Ok(()),
         Some(builds) => Err(EngineError::DdrInitMismatch {
             ddr_init: boot.ddr_init().as_str(),
@@ -702,16 +704,15 @@ fn check_ddr_init(tree: &Path, boot: &ResolvedRkbinBoot) -> Result<(), EngineErr
     }
 }
 
-/// What the u-boot `.config` text does with the DDR init TPL when that is not `ddr_init`,
-/// or `None` when the two agree.
-fn ddr_init_conflict(config: &str, ddr_init: DdrInit) -> Option<&'static str> {
-    let set = |symbol: &str| config.lines().any(|l| l.strip_suffix("=y") == Some(symbol));
-    let external = set("CONFIG_ROCKCHIP_EXTERNAL_TPL");
+/// What the u-boot `config` does with the DDR init TPL when that is not `ddr_init`, or
+/// `None` when the two agree.
+fn ddr_init_conflict(config: &KernelConfig, ddr_init: DdrInit) -> Option<&'static str> {
+    let external = config.is_yes("CONFIG_ROCKCHIP_EXTERNAL_TPL");
     match ddr_init {
         DdrInit::Rkbin if external => None,
         DdrInit::Rkbin => Some("does not pack an external TPL"),
         DdrInit::UBoot if external => Some("packs an external TPL"),
-        DdrInit::UBoot if !set("CONFIG_TPL") => Some("builds no TPL"),
+        DdrInit::UBoot if !config.is_yes("CONFIG_TPL") => Some("builds no TPL"),
         DdrInit::UBoot => None,
     }
 }
@@ -792,6 +793,7 @@ fn collect(
 fn collect_maskrom(
     opts: &UbootOptions,
     tree: &Path,
+    config: &KernelConfig,
     step: &Step,
 ) -> Result<Option<MaskromImages>, EngineError> {
     let src471 = tree.join(MASKROM_USB471);
@@ -802,7 +804,7 @@ fn collect_maskrom(
             // The merged loader is packed into the tree beside the two payloads it is
             // made of, so all three reach the artifact cache under canonical names and
             // publish through the same [`publish`] rename.
-            let src_loader = pack_maskrom_loader(tree, &src471, &src472)?;
+            let src_loader = pack_maskrom_loader(tree, config, &src471, &src472)?;
             let usb471 = publish(opts, &src471)?;
             let usb472 = publish(opts, &src472)?;
             let loader = publish(opts, &src_loader)?;
@@ -827,10 +829,15 @@ fn collect_maskrom(
 
 /// Pack the two payloads into the merged RKBOOT loader
 /// ([`crate::build::rkboot`]) and write it into `tree`, beside them. The SoC's
-/// four-digit code (for the container `chipType`) is read from the built u-boot
-/// `.config` (`CONFIG_ROCKCHIP_RK<code>=y`), so the packer stays chip-agnostic.
-fn pack_maskrom_loader(tree: &Path, usb471: &Path, usb472: &Path) -> Result<PathBuf, EngineError> {
-    let chip = rk_chip_code(tree).ok_or_else(|| EngineError::ArtifactMissing {
+/// four-digit code (for the container `chipType`) is read from the u-boot `config`
+/// (`CONFIG_ROCKCHIP_RK<code>=y`), so the packer stays chip-agnostic.
+fn pack_maskrom_loader(
+    tree: &Path,
+    config: &KernelConfig,
+    usb471: &Path,
+    usb472: &Path,
+) -> Result<PathBuf, EngineError> {
+    let chip = rk_chip_code(config).ok_or_else(|| EngineError::ArtifactMissing {
         what: "CONFIG_ROCKCHIP_RK<code> in .config".into(),
         location: tree.display().to_string(),
     })?;
@@ -852,13 +859,12 @@ fn pack_maskrom_loader(tree: &Path, usb471: &Path, usb472: &Path) -> Result<Path
 
 /// The warning to log when the configured u-boot's default `fdtfile` is not `esp_dtb`,
 /// the name the image places the kernel's DTB under on the EFI system partition.
-/// `None` when they agree, or when the `.config` sets no default.
-fn fdtfile_mismatch(tree: &Path, esp_dtb: &str) -> Option<String> {
-    let config = std::fs::read_to_string(tree.join(".config")).ok()?;
-    let fdtfile = config.lines().find_map(|line| {
-        line.strip_prefix("CONFIG_DEFAULT_FDT_FILE=\"")?
-            .strip_suffix('"')
-    })?;
+/// `None` when they agree, or when the `config` sets no default.
+fn fdtfile_mismatch(config: &KernelConfig, esp_dtb: &str) -> Option<String> {
+    let Value::Set(quoted) = config.get("CONFIG_DEFAULT_FDT_FILE") else {
+        return None;
+    };
+    let fdtfile = quoted.trim_matches('"');
     (fdtfile != esp_dtb).then(|| {
         format!(
             "warning: u-boot's default fdtfile is {fdtfile}, and the image places the \
@@ -869,17 +875,16 @@ fn fdtfile_mismatch(tree: &Path, esp_dtb: &str) -> Option<String> {
     })
 }
 
-/// The SoC's four-character code from the built u-boot `.config`, e.g. `b"3576"`
-/// from `CONFIG_ROCKCHIP_RK3576=y`. `None` if no such symbol is set.
-fn rk_chip_code(tree: &Path) -> Option<[u8; 4]> {
-    let config = std::fs::read_to_string(tree.join(".config")).ok()?;
-    config.lines().find_map(|line| {
-        let code = line
+/// The SoC's four-digit code from the u-boot `config`, e.g. `b"3576"` from
+/// `CONFIG_ROCKCHIP_RK3576=y`. `None` if no such symbol is set.
+fn rk_chip_code(config: &KernelConfig) -> Option<[u8; 4]> {
+    config.iter().find_map(|(symbol, _)| {
+        let code: [u8; 4] = symbol
             .strip_prefix("CONFIG_ROCKCHIP_RK")?
-            .strip_suffix("=y")?;
-        let bytes = code.as_bytes();
-        (bytes.len() == 4 && bytes.iter().all(u8::is_ascii_digit))
-            .then(|| bytes.try_into().unwrap())
+            .as_bytes()
+            .try_into()
+            .ok()?;
+        (code.iter().all(u8::is_ascii_digit) && config.is_yes(symbol)).then_some(code)
     })
 }
 
@@ -1791,14 +1796,14 @@ mod tests {
 
     #[test]
     fn a_ddr_init_that_disagrees_with_the_uboot_config_is_named() {
-        let external = "CONFIG_TPL=y\nCONFIG_ROCKCHIP_EXTERNAL_TPL=y\n";
-        let own = "CONFIG_TPL=y\n# CONFIG_ROCKCHIP_EXTERNAL_TPL is not set\n";
-        let none = "# CONFIG_TPL is not set\n";
-        assert_eq!(ddr_init_conflict(external, DdrInit::Rkbin), None);
-        assert_eq!(ddr_init_conflict(own, DdrInit::UBoot), None);
-        let conflict = |config, init| ddr_init_conflict(config, init).unwrap();
+        let external = KernelConfig::parse("CONFIG_TPL=y\nCONFIG_ROCKCHIP_EXTERNAL_TPL=y\n");
+        let own = KernelConfig::parse("CONFIG_TPL=y\n# CONFIG_ROCKCHIP_EXTERNAL_TPL is not set\n");
+        let none = KernelConfig::parse("# CONFIG_TPL is not set\n");
+        assert_eq!(ddr_init_conflict(&external, DdrInit::Rkbin), None);
+        assert_eq!(ddr_init_conflict(&own, DdrInit::UBoot), None);
+        let conflict = |config, init| ddr_init_conflict(&config, init).unwrap();
         assert_eq!(
-            conflict(own, DdrInit::Rkbin),
+            conflict(own.clone(), DdrInit::Rkbin),
             "does not pack an external TPL"
         );
         assert_eq!(conflict(external, DdrInit::UBoot), "packs an external TPL");
@@ -2081,22 +2086,24 @@ mod tests {
 
         // A board without CONFIG_ROCKCHIP_MASKROM_IMAGE emits neither file: no images,
         // no error, and nothing staged.
-        assert_eq!(collect_maskrom(&opts, &tree, &step).unwrap(), None);
+        let config = KernelConfig::parse("CONFIG_ROCKCHIP_RK3576=y\n");
+        assert_eq!(collect_maskrom(&opts, &tree, &config, &step).unwrap(), None);
         assert_eq!(maskrom_in(&out), None);
 
         // A lone file is a binman contract break, reported rather than half-staged.
         std::fs::write(tree.join(MASKROM_USB471), b"471").unwrap();
         assert!(matches!(
-            collect_maskrom(&opts, &tree, &step),
+            collect_maskrom(&opts, &tree, &config, &step),
             Err(EngineError::ArtifactMissing { what, .. }) if what == MASKROM_USB472
         ));
 
-        // Both present (plus a .config naming the SoC): the pair is staged and the
+        // Both present (with a configuration that names the SoC): the pair is staged and the
         // merged RKBOOT loader is packed from them. Published under the build point's
         // stem, so a second recipe on this board does not overwrite them...
         std::fs::write(tree.join(MASKROM_USB472), b"472").unwrap();
-        std::fs::write(tree.join(".config"), "CONFIG_ROCKCHIP_RK3576=y\n").unwrap();
-        let m = collect_maskrom(&opts, &tree, &step).unwrap().unwrap();
+        let m = collect_maskrom(&opts, &tree, &config, &step)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             m.usb471,
             out.join(format!("turing-rk1-forky-{MASKROM_USB471}"))
@@ -2123,12 +2130,12 @@ mod tests {
             })
         );
 
-        // Without a chip code in .config, the payloads exist but the loader cannot
+        // Without a chip code in the configuration, the payloads exist but the loader cannot
         // be packed — surfaced rather than silently skipped.
-        std::fs::write(tree.join(".config"), "CONFIG_FOO=y\n").unwrap();
+        let config = KernelConfig::parse("CONFIG_FOO=y\n");
         std::fs::remove_file(tree.join(MASKROM_LOADER)).unwrap();
         assert!(matches!(
-            collect_maskrom(&opts, &tree, &step),
+            collect_maskrom(&opts, &tree, &config, &step),
             Err(EngineError::ArtifactMissing { .. })
         ));
     }
@@ -2137,17 +2144,14 @@ mod tests {
     /// DTB name the efi image uses, and says nothing when they agree.
     #[test]
     fn a_default_fdtfile_other_than_the_esp_dtb_is_named() {
-        let tree = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tree.path().join(".config"),
+        let config = KernelConfig::parse(
             "CONFIG_FOO=y\nCONFIG_DEFAULT_FDT_FILE=\"rockchip/rk3576-generic.dtb\"\n",
-        )
-        .unwrap();
-        let line = fdtfile_mismatch(tree.path(), "rockchip/rk3576-h96-max-m9-npu.dtb").unwrap();
+        );
+        let line = fdtfile_mismatch(&config, "rockchip/rk3576-h96-max-m9-npu.dtb").unwrap();
         assert!(line.contains("rockchip/rk3576-generic.dtb"), "{line}");
         assert!(line.contains("uboot_fdtfile"), "{line}");
         assert_eq!(
-            fdtfile_mismatch(tree.path(), "rockchip/rk3576-generic.dtb"),
+            fdtfile_mismatch(&config, "rockchip/rk3576-generic.dtb"),
             None
         );
     }

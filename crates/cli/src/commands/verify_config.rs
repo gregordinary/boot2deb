@@ -13,7 +13,7 @@ use crate::config::{
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::Overrides;
-use boot2deb_core::{load_series, resolve_recipe, ConfigRoot};
+use boot2deb_core::{load_series, resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::sandbox::{BuildSandbox, RootlessSandbox, SandboxRole};
 use boot2deb_engine::srcfetch::CachedTree;
@@ -74,7 +74,7 @@ pub(crate) fn run(
     // The same archive a build would resolve the root from: the lock's captured
     // snapshot mode where it has one, else the live mirror. A gate that generated its
     // config with a different toolchain than the build would use is not a gate.
-    let gate_lock = crate::recipelock::read(root, recipe)?;
+    let gate_lock = crate::recipelock::read(root, &BuildPoint::parse(recipe)?)?;
     let archive = boot2deb_engine::Archive::resolve(
         &build.distro,
         gate_lock.as_ref().and_then(|l| l.snapshot.as_ref()),
@@ -110,7 +110,7 @@ pub(crate) fn run(
     let (tree, cached): (PathBuf, Option<(CachedTree, String)>) = match args.kernel_path {
         Some(p) => (p, None),
         None => {
-            let lock = root.lock(recipe)?;
+            let lock = root.lock(&BuildPoint::parse(recipe)?)?;
             let kernel_pin = lock.kernel.as_ref().ok_or_else(|| {
                 format!("the lock for '{recipe}' pins no kernel — re-run `boot2deb update`")
             })?;

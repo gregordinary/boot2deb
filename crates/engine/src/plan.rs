@@ -986,7 +986,9 @@ mod tests {
         let build =
             boot2deb_core::resolve_recipe(&root, RECIPE, &boot2deb_core::Overrides::default())
                 .unwrap();
-        let lock = root.lock(RECIPE).unwrap();
+        let lock = root
+            .lock(&boot2deb_core::BuildPoint::parse(RECIPE).unwrap())
+            .unwrap();
         let image = build.image.as_ref().unwrap();
         let env = env_fixture();
         let tmp = tempfile::tempdir().unwrap();

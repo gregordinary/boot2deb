@@ -37,9 +37,10 @@
 //!   what this field follows. File capabilities (`security.capability`) ship in an image,
 //!   and a comparison has to see them.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 /// The draft revision this module implements.
 pub const DRAFT: &str = "UAPI.16 version 0.1, uapi-group/specifications#213 at 8c732b1";
@@ -82,7 +83,7 @@ pub const PER_IMAGE_FIELDS: &[&str] = &["mtime", "size", "sha256"];
 const RS: u8 = 0x1e;
 
 /// An inode's type, written the way the draft's `type` field writes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileType {
     /// A regular file (`reg`).
@@ -128,21 +129,6 @@ impl FileType {
             0o140000 => FileType::Sock,
             _ => return None,
         })
-    }
-
-    /// The type a `type` field names, or `None` for any other string.
-    fn parse(s: &str) -> Option<Self> {
-        [
-            FileType::Reg,
-            FileType::Dir,
-            FileType::Lnk,
-            FileType::Fifo,
-            FileType::Chr,
-            FileType::Blk,
-            FileType::Sock,
-        ]
-        .into_iter()
-        .find(|t| t.as_str() == s)
     }
 }
 
@@ -366,16 +352,14 @@ impl FileManifest {
     /// RFC 7464 record. One manifest always writes the same bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut record = |body: String| {
+        for entry in self.all() {
             out.push(RS);
-            out.extend_from_slice(body.as_bytes());
+            write_entry(&mut out, entry, std::ptr::eq(entry, &self.root));
             out.push(b'\n');
-        };
-        record(object(&self.root, true));
-        for entry in &self.entries {
-            record(object(entry, false));
         }
-        record(trailer());
+        out.push(RS);
+        write_trailer(&mut out);
+        out.push(b'\n');
         out
     }
 
@@ -412,15 +396,17 @@ impl FileManifest {
         let (last, middle) = tail
             .split_last()
             .ok_or_else(|| FilesError::Format("the manifest has no trailer".into()))?;
-        if *last != trailer().as_bytes() {
+        let mut written = Vec::new();
+        write_trailer(&mut written);
+        if *last != written {
             return Err(FilesError::Format(
                 "the last record is not the trailer, or contains more than its media type".into(),
             ));
         }
-        let root = read_canonical(first, true)?;
+        let root = read_canonical(first, true, &mut written)?;
         let entries = middle
             .iter()
-            .map(|r| read_canonical(r, false))
+            .map(|r| read_canonical(r, false, &mut written))
             .collect::<Result<Vec<_>, _>>()?;
         let manifest = FileManifest { root, entries };
         manifest.validate()?;
@@ -437,16 +423,7 @@ impl FileManifest {
 /// directory therefore sorts directly before everything under it, which a plain byte sort
 /// does not do when a sibling's name contains a byte below `/`.
 fn order(a: &str, b: &str) -> std::cmp::Ordering {
-    components(a).cmp(&components(b))
-}
-
-/// A name's path components as bytes, none for the root's empty name.
-fn components(name: &str) -> Vec<&[u8]> {
-    if name.is_empty() {
-        Vec::new()
-    } else {
-        name.split('/').map(str::as_bytes).collect()
-    }
+    a.split('/').cmp(b.split('/'))
 }
 
 /// Refuse a name the draft cannot encode.
@@ -463,13 +440,11 @@ fn check_name(name: &str) -> Result<(), FilesError> {
     if name.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
         return bad("it holds a control character");
     }
-    if name
-        .split('/')
-        .any(|c| c.is_empty() || c == "." || c == "..")
-    {
+    if crate::names::plain_relative(name).is_err() {
         return bad("it has an empty, `.` or `..` component, or a leading or trailing slash");
     }
-    if name == RESERVED_NAME || name.starts_with(&format!("{RESERVED_NAME}.")) {
+    let reserved = |rest: &str| rest.is_empty() || rest.starts_with('.');
+    if name.strip_prefix(RESERVED_NAME).is_some_and(reserved) {
         return bad("the draft reserves it for the manifest file");
     }
     Ok(())
@@ -498,7 +473,7 @@ fn check_entry(e: &FileEntry, is_root: bool) -> Result<(), FilesError> {
     }
     match (&e.sha256, e.file_type, e.size) {
         (Some(h), FileType::Reg, s) if s > 0 => {
-            if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if !crate::sources::is_sha256_hex(h) {
                 return bad(format!("sha256 {h:?} is not 64 lowercase hex characters"));
             }
         }
@@ -565,277 +540,249 @@ fn same_inode(a: &FileEntry, b: &FileEntry) -> bool {
     )
 }
 
-/// One compact JSON object with its keys in byte order, built field by field. Keys are
-/// held sorted, so the order fields are added in does not reach the output.
-#[derive(Default)]
-struct Json {
-    fields: BTreeMap<&'static str, String>,
+/// One compact JSON object, written field by field into `out`.
+///
+/// The caller writes the fields in the byte order of their keys, which is the order the
+/// manifest has them in.
+struct Json<'a> {
+    out: &'a mut Vec<u8>,
+    /// The key written last, or empty before the first.
+    last: &'static str,
 }
 
-impl Json {
-    fn number(&mut self, key: &'static str, value: u64) {
-        self.fields.insert(key, value.to_string());
+impl<'a> Json<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        out.push(b'{');
+        Json { out, last: "" }
+    }
+
+    /// Write `key` and its colon, and return where its value goes.
+    fn key(&mut self, key: &'static str) -> &mut Vec<u8> {
+        debug_assert!(self.last < key, "{key} written after {}", self.last);
+        if !self.last.is_empty() {
+            self.out.push(b',');
+        }
+        self.last = key;
+        quote(self.out, key);
+        self.out.push(b':');
+        self.out
+    }
+
+    fn number(&mut self, key: &'static str, value: impl Into<u64>) {
+        let out = self.key(key);
+        write!(out, "{}", value.into()).expect("a write to a Vec does not fail");
     }
 
     fn string(&mut self, key: &'static str, value: &str) {
-        self.fields.insert(key, quote(value));
+        quote(self.key(key), value);
     }
 
-    fn raw(&mut self, key: &'static str, value: String) {
-        self.fields.insert(key, value);
-    }
-
-    fn finish(self) -> String {
-        let mut out = String::from("{");
-        for (i, (key, value)) in self.fields.into_iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&quote(key));
-            out.push(':');
-            out.push_str(&value);
-        }
-        out.push('}');
-        out
+    fn finish(self) {
+        self.out.push(b'}');
     }
 }
 
-/// A JSON string literal for `s`: quoted, with `"`, `\` and every control character
+/// Write a JSON string literal for `s`: quoted, with `"`, `\` and every control character
 /// escaped as RFC 8259 requires, and everything else as UTF-8.
-fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+fn quote(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' => out.extend([b'\\', b]),
+            0..0x20 => write!(out, "\\u{b:04x}").expect("a write to a Vec does not fail"),
+            _ => out.push(b),
         }
     }
-    out.push('"');
-    out
+    out.push(b'"');
 }
 
-/// The JSON object for one entry, with the fields its type allows.
-fn object(e: &FileEntry, is_root: bool) -> String {
-    let mut o = Json::default();
+/// Write the JSON object for one entry, with the fields its type allows.
+fn write_entry(out: &mut Vec<u8>, e: &FileEntry, is_root: bool) {
+    let mut o = Json::new(out);
+    if let Some(target) = &e.target {
+        let value = o.key("contents");
+        value.extend(b"[{\"literal\":");
+        quote(value, &crate::base64::encode(target));
+        value.extend(b"}]");
+    }
+    o.number("gid", e.gid);
+    if e.inode_token != 0 {
+        o.number("inodeToken", e.inode_token);
+    }
+    o.number("mTimeNSec", e.mtime_nsec);
+    if let Some((major, _)) = e.device {
+        o.number("major", major);
+    }
     if is_root {
         o.string("mediaType", MEDIA_TYPE);
-    } else {
-        o.string("name", &e.name);
     }
-    o.string("type", e.file_type.as_str());
+    if let Some((_, minor)) = e.device {
+        o.number("minor", minor);
+    }
     if e.file_type != FileType::Lnk {
-        o.number("mode", u64::from(e.mode));
+        o.number("mode", e.mode);
     }
-    o.number("uid", u64::from(e.uid));
-    o.number("gid", u64::from(e.gid));
-    o.number("mTimeNSec", e.mtime_nsec);
-    if matches!(e.file_type, FileType::Reg | FileType::Lnk) {
-        o.number("size", e.size);
+    if !is_root {
+        o.string("name", &e.name);
     }
     if let Some(hash) = &e.sha256 {
         o.string("sha256", hash);
     }
-    if let Some(target) = &e.target {
-        o.raw(
-            "contents",
-            format!(
-                "[{{\"literal\":{}}}]",
-                quote(&crate::base64::encode(target))
-            ),
-        );
+    if matches!(e.file_type, FileType::Reg | FileType::Lnk) {
+        o.number("size", e.size);
     }
-    if let Some((major, minor)) = e.device {
-        o.number("major", u64::from(major));
-        o.number("minor", u64::from(minor));
-    }
-    if e.inode_token != 0 {
-        o.number("inodeToken", e.inode_token);
-    }
+    o.string("type", e.file_type.as_str());
+    o.number("uid", e.uid);
     if !e.xattrs.is_empty() {
-        let mut attrs = String::from("{");
-        for (i, (name, value)) in e.xattrs.iter().enumerate() {
-            if i > 0 {
-                attrs.push(',');
-            }
-            let _ = write!(
-                attrs,
-                "{}:{}",
-                quote(name),
-                quote(&crate::base64::encode(value))
-            );
+        let value = o.key(XATTRS_FIELD);
+        for (i, (name, bytes)) in e.xattrs.iter().enumerate() {
+            value.push(if i == 0 { b'{' } else { b',' });
+            quote(value, name);
+            value.push(b':');
+            quote(value, &crate::base64::encode(bytes));
         }
-        attrs.push('}');
-        o.raw(XATTRS_FIELD, attrs);
+        value.push(b'}');
     }
-    o.finish()
+    o.finish();
 }
 
-/// The closing record.
-fn trailer() -> String {
-    let mut trailer = Json::default();
+/// Write the closing record.
+fn write_trailer(out: &mut Vec<u8>) {
+    let mut trailer = Json::new(out);
     trailer.string("mediaType", TRAILER_MEDIA_TYPE);
-    trailer.finish()
+    trailer.finish();
 }
 
-/// Read one entry record, and hold it to the bytes the writer emits for that entry.
-fn read_canonical(record: &[u8], is_root: bool) -> Result<FileEntry, FilesError> {
-    let entry = read_entry(&json_object(record)?, is_root)?;
-    if object(&entry, is_root).as_bytes() != record {
+/// Read one entry record, and hold it to the bytes the writer emits for that entry, which
+/// are written into `scratch`.
+fn read_canonical(
+    record: &[u8],
+    is_root: bool,
+    scratch: &mut Vec<u8>,
+) -> Result<FileEntry, FilesError> {
+    let entry = serde_json::from_slice::<Record>(record)
+        .map_err(|e| unreadable(record, &e))?
+        .entry(is_root)?;
+    scratch.clear();
+    write_entry(scratch, &entry, is_root);
+    if scratch != record {
         return Err(FilesError::InvalidEntry {
             name: entry.path(),
-            why: "the record is not in the form the writer emits (a key out of order, a \
-                  duplicate key, extra spacing, or a default written out)"
+            why: "the record is not in the form the writer emits (a key out of order, extra \
+                  spacing, a default written out, or a field its type does not have)"
                 .into(),
         });
     }
     Ok(entry)
 }
 
-/// Parse one record's JSON text into an object.
-fn json_object(record: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, FilesError> {
+/// Why `record` is not an entry, naming the entry where it is at least an object with a
+/// name.
+fn unreadable(record: &[u8], error: &serde_json::Error) -> FilesError {
     match serde_json::from_slice::<serde_json::Value>(record) {
-        Ok(serde_json::Value::Object(map)) => Ok(map),
-        Ok(_) => Err(FilesError::Format("a record is not a JSON object".into())),
-        Err(e) => Err(FilesError::Format(format!("a record is not JSON: {e}"))),
+        Ok(serde_json::Value::Object(map)) => FilesError::InvalidEntry {
+            name: format!(
+                "/{}",
+                map.get("name").and_then(|n| n.as_str()).unwrap_or("")
+            ),
+            why: error.to_string(),
+        },
+        Ok(_) => FilesError::Format("a record is not a JSON object".into()),
+        Err(e) => FilesError::Format(format!("a record is not JSON: {e}")),
     }
 }
 
-/// Read one entry object back, refusing any field boot2deb does not write.
-fn read_entry(
-    map: &serde_json::Map<String, serde_json::Value>,
-    is_root: bool,
-) -> Result<FileEntry, FilesError> {
-    let label = map
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map_or_else(|| "/".to_string(), |n| format!("/{n}"));
-    let bad = |why: String| FilesError::InvalidEntry {
-        name: label.clone(),
-        why,
-    };
-    const KNOWN: &[&str] = &[
-        "contents",
-        "gid",
-        "inodeToken",
-        "major",
-        "mediaType",
-        "minor",
-        "mode",
-        "mTimeNSec",
-        "name",
-        "sha256",
-        "size",
-        "type",
-        "uid",
-        XATTRS_FIELD,
-    ];
-    if let Some(key) = map.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-        return Err(bad(format!("unknown field {key:?}")));
-    }
-    let number = |key: &str| -> Result<Option<u64>, FilesError> {
-        match map.get(key) {
-            None => Ok(None),
-            Some(v) => v
-                .as_u64()
-                .map(Some)
-                .ok_or_else(|| bad(format!("{key} is not an unsigned integer"))),
-        }
-    };
-    let small = |key: &str| -> Result<Option<u32>, FilesError> {
-        number(key)?
-            .map(|n| u32::try_from(n).map_err(|_| bad(format!("{key} {n} is past 32 bits"))))
-            .transpose()
-    };
-    let string = |key: &str| -> Result<Option<&str>, FilesError> {
-        match map.get(key) {
-            None => Ok(None),
-            Some(v) => v
-                .as_str()
-                .map(Some)
-                .ok_or_else(|| bad(format!("{key} is not a string"))),
-        }
-    };
-    let media = string("mediaType")?;
-    let name = string("name")?;
-    match (is_root, media, name) {
-        (true, Some(MEDIA_TYPE), None) | (false, None, Some(_)) => {}
-        (true, _, _) => {
-            return Err(FilesError::Format(format!(
-                "the first record is not a root object with mediaType {MEDIA_TYPE}"
-            )))
-        }
-        (false, _, _) => return Err(bad("an entry must contain a name and no mediaType".into())),
-    }
-    let file_type = string("type")?
-        .and_then(FileType::parse)
-        .ok_or_else(|| bad("type is missing or not one the draft names".into()))?;
-    let required = |key: &str, v: Option<u64>| v.ok_or_else(|| bad(format!("{key} is missing")));
-    let target = match map.get("contents") {
-        None => None,
-        Some(serde_json::Value::Array(items)) if items.len() == 1 => {
-            let literal = items[0]
-                .as_object()
-                .filter(|o| o.len() == 1)
-                .and_then(|o| o.get("literal"))
-                .and_then(|l| l.as_str())
-                .ok_or_else(|| bad("contents is not one literal entry".into()))?;
-            Some(
-                crate::base64::decode(literal)
-                    .ok_or_else(|| bad("a contents literal is not base64".into()))?,
-            )
-        }
-        Some(_) => return Err(bad("contents is not one literal entry".into())),
-    };
-    let mut xattrs = BTreeMap::new();
-    if let Some(value) = map.get(XATTRS_FIELD) {
-        let attrs = value
-            .as_object()
-            .ok_or_else(|| bad(format!("{XATTRS_FIELD} is not an object")))?;
-        for (k, v) in attrs {
-            let bytes = v
-                .as_str()
-                .and_then(crate::base64::decode)
-                .ok_or_else(|| bad(format!("extended attribute {k:?} is not base64")))?;
-            xattrs.insert(k.clone(), bytes);
-        }
-    }
-    let device = match (small("major")?, small("minor")?) {
-        (Some(major), Some(minor)) => Some((major, minor)),
-        (None, None) => None,
-        _ => return Err(bad("major and minor come together".into())),
-    };
-    Ok(FileEntry {
-        name: name.unwrap_or_default().to_string(),
-        file_type,
-        mode: if file_type == FileType::Lnk {
-            if map.contains_key("mode") {
-                return Err(bad("a symbolic link contains no mode".into()));
+/// One record's fields as they are written. A field boot2deb does not write is refused.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Record<'a> {
+    #[serde(borrow)]
+    contents: Option<[Literal<'a>; 1]>,
+    gid: u32,
+    inode_token: Option<u64>,
+    #[serde(rename = "mTimeNSec")]
+    mtime_nsec: u64,
+    major: Option<u32>,
+    media_type: Option<Cow<'a, str>>,
+    minor: Option<u32>,
+    mode: Option<u32>,
+    name: Option<String>,
+    sha256: Option<String>,
+    size: Option<u64>,
+    #[serde(rename = "type")]
+    file_type: FileType,
+    uid: u32,
+    /// [`XATTRS_FIELD`].
+    #[serde(rename = "xBoot2debXattrs", default)]
+    xattrs: BTreeMap<String, Cow<'a, str>>,
+}
+
+/// The one `contents` entry boot2deb writes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Literal<'a> {
+    #[serde(borrow)]
+    literal: Cow<'a, str>,
+}
+
+impl Record<'_> {
+    /// The entry this record describes. What the entry's type does not allow is left to
+    /// [`check_entry`] and to the comparison with the written form.
+    fn entry(self, is_root: bool) -> Result<FileEntry, FilesError> {
+        let label = format!("/{}", self.name.as_deref().unwrap_or(""));
+        let bad = |why: String| FilesError::InvalidEntry {
+            name: label.clone(),
+            why,
+        };
+        match (is_root, self.media_type.as_deref(), &self.name) {
+            (true, Some(MEDIA_TYPE), None) | (false, None, Some(_)) => {}
+            (true, _, _) => {
+                return Err(FilesError::Format(format!(
+                    "the first record is not a root object with mediaType {MEDIA_TYPE}"
+                )))
             }
-            0
-        } else {
-            required("mode", small("mode")?.map(u64::from))? as u32
-        },
-        uid: required("uid", small("uid")?.map(u64::from))? as u32,
-        gid: required("gid", small("gid")?.map(u64::from))? as u32,
-        mtime_nsec: required("mTimeNSec", number("mTimeNSec")?)?,
-        size: match file_type {
-            FileType::Reg | FileType::Lnk => required("size", number("size")?)?,
-            _ if map.contains_key("size") => {
-                return Err(bad(format!("a {} contains no size", file_type.as_str())))
+            (false, _, _) => {
+                return Err(bad("an entry must contain a name and no mediaType".into()))
             }
-            _ => 0,
-        },
-        sha256: string("sha256")?.map(str::to_string),
-        target,
-        device,
-        inode_token: number("inodeToken")?.unwrap_or(0),
-        xattrs,
-    })
+        }
+        let required = |key: &str| bad(format!("{key} is missing"));
+        let decoded = |what: &str, text: &str| {
+            crate::base64::decode(text).ok_or_else(|| bad(format!("{what} is not base64")))
+        };
+        let target = match &self.contents {
+            Some([entry]) => Some(decoded("a contents literal", &entry.literal)?),
+            None => None,
+        };
+        let mut xattrs = BTreeMap::new();
+        for (name, value) in &self.xattrs {
+            let what = format!("extended attribute {name:?}");
+            xattrs.insert(name.clone(), decoded(&what, value)?);
+        }
+        Ok(FileEntry {
+            mode: match self.file_type {
+                FileType::Lnk => 0,
+                _ => self.mode.ok_or_else(|| required("mode"))?,
+            },
+            size: match self.file_type {
+                FileType::Reg | FileType::Lnk => self.size.ok_or_else(|| required("size"))?,
+                _ => 0,
+            },
+            device: match (self.major, self.minor) {
+                (Some(major), Some(minor)) => Some((major, minor)),
+                (None, None) => None,
+                _ => return Err(bad("major and minor come together".into())),
+            },
+            name: self.name.unwrap_or_default(),
+            file_type: self.file_type,
+            uid: self.uid,
+            gid: self.gid,
+            mtime_nsec: self.mtime_nsec,
+            sha256: self.sha256,
+            target,
+            inode_token: self.inode_token.unwrap_or(0),
+            xattrs,
+        })
+    }
 }
 
 /// How two manifests differ, path by path.
@@ -1156,11 +1103,26 @@ mod tests {
                 good.replacen("\"uid\":0}", "\"uid\": 0}", 1),
                 "the form the writer emits",
             ),
-            // A duplicate key, which a JSON parser keeps the last of.
+            // A duplicate key.
             (
                 good.replacen("\"uid\":0}", "\"uid\":0,\"uid\":0}", 1),
+                "duplicate field `uid`",
+            ),
+            // A field the entry's type does not have.
+            (
+                good.replacen("\"type\":\"dir\"", "\"size\":0,\"type\":\"dir\"", 1),
                 "the form the writer emits",
             ),
+            // A value of the wrong type, in an entry the error names.
+            (
+                good.replace(
+                    "\"name\":\"usr-local\"",
+                    "\"name\":\"usr-local\",\"size\":\"1\"",
+                ),
+                "/usr-local",
+            ),
+            // A record that is no object.
+            (good.replacen('{', "[", 1).replacen('}', "]", 1), "not JSON"),
         ];
         for (text, why) in cases {
             let err = FileManifest::parse(text.as_bytes())

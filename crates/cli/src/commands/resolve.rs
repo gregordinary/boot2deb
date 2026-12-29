@@ -10,7 +10,7 @@
 //! so at the moment a resolution describes a point only config can build.
 
 use crate::config::{kernel_config_sha256, preflight_config, resolve};
-use crate::render::print_build;
+use crate::render::{print_build, Described};
 use boot2deb_core::model::Overrides;
 use boot2deb_core::ConfigRoot;
 
@@ -27,7 +27,11 @@ pub(crate) fn run(
     if json {
         println!("{}", serde_json::to_string_pretty(&build)?);
     } else {
-        print_build(&build, kernel_config_sha256(root, &build)?.as_deref());
+        print_build(
+            &build,
+            &Described::load(root, &build)?,
+            kernel_config_sha256(root, &build)?.as_deref(),
+        );
         // After the printout, like the preflight below: the resolved values are what
         // the advice is about, so they should already be on screen.
         if let Some(advice) = advice {

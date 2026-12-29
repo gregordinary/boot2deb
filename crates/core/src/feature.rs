@@ -383,11 +383,14 @@ pub fn ensure_no_conflicts(selected: &[(String, Feature)]) -> Result<(), ConfigE
 /// [`provides`](Feature::provides). It lists the providers the shipped tree does
 /// contain, so the message says what to add rather than only what is missing.
 ///
+/// `known_providers` returns each feature of the tree with what it provides. Reading
+/// every manifest is only worth it for the message, so it is called only on a failure.
+///
 /// A feature can satisfy its own requirement. That is a provider that also consumes
 /// what it supplies, and it needs no special case.
 pub fn ensure_capabilities_satisfied(
     selected: &[(String, Feature)],
-    known_providers: &[(String, Vec<String>)],
+    known_providers: impl FnOnce() -> Vec<(String, Vec<String>)>,
 ) -> Result<(), ConfigError> {
     for (name, f) in selected {
         for capability in &f.requires_capability {
@@ -399,10 +402,10 @@ pub fn ensure_capabilities_satisfied(
             }
             // Every feature in the tree that would satisfy this, so the error can
             // name the fix. Sorted for a stable message.
-            let mut providers: Vec<String> = known_providers
-                .iter()
+            let mut providers: Vec<String> = known_providers()
+                .into_iter()
                 .filter(|(_, provides)| provides.contains(capability))
-                .map(|(n, _)| n.clone())
+                .map(|(n, _)| n)
                 .collect();
             providers.sort();
             return Err(ConfigError::MissingCapability {
@@ -520,6 +523,12 @@ mod tests {
         (name.to_string(), f)
     }
 
+    /// The provider scan of a selection that needs none: a satisfied one reads no
+    /// other feature's manifest.
+    fn unread() -> Vec<(String, Vec<String>)> {
+        panic!("the providers were read for a selection that is satisfied")
+    }
+
     #[test]
     fn a_required_capability_is_satisfied_by_any_provider() {
         // The point of naming a capability rather than a provider: the consumer is
@@ -537,17 +546,17 @@ mod tests {
         ];
 
         assert!(
-            ensure_capabilities_satisfied(&[jellyfin.clone(), rockchip], &known).is_ok(),
+            ensure_capabilities_satisfied(&[jellyfin.clone(), rockchip], unread).is_ok(),
             "the RK3588 provider satisfies it"
         );
         assert!(
-            ensure_capabilities_satisfied(&[jellyfin.clone(), v4l2], &known).is_ok(),
+            ensure_capabilities_satisfied(&[jellyfin.clone(), v4l2], unread).is_ok(),
             "so does the RK3576 one, with no change to the consumer"
         );
 
         // Alone it fails, and the message has to name the fix — a user who has not
         // read the feature tree cannot know which features provide the capability.
-        let err = ensure_capabilities_satisfied(&[jellyfin], &known).unwrap_err();
+        let err = ensure_capabilities_satisfied(&[jellyfin], || known).unwrap_err();
         let ConfigError::MissingCapability {
             ref feature,
             ref capability,
@@ -571,7 +580,7 @@ mod tests {
         // Distinct from a forgotten provider: this is a misspelled requirement or one
         // whose provider was never authored, so there is nothing to suggest adding.
         let consumer = cap("consumer", &[], &["ffmpgе"]);
-        let err = ensure_capabilities_satisfied(&[consumer], &[]).unwrap_err();
+        let err = ensure_capabilities_satisfied(&[consumer], Vec::new).unwrap_err();
         let rendered = err.to_string();
         assert!(
             rendered.contains("no feature in this config tree provides it"),
@@ -586,7 +595,7 @@ mod tests {
         // an implementation scanning "the others" rather than the whole selection
         // would reject this.
         let both = cap("self-sufficient", &["ffmpeg"], &["ffmpeg"]);
-        assert!(ensure_capabilities_satisfied(&[both], &[]).is_ok());
+        assert!(ensure_capabilities_satisfied(&[both], unread).is_ok());
     }
 
     #[test]
@@ -596,7 +605,7 @@ mod tests {
         let f: Feature = toml::from_str("description = \"x\"\n").unwrap();
         assert!(f.provides.is_empty());
         assert!(f.requires_capability.is_empty());
-        assert!(ensure_capabilities_satisfied(&[("x".into(), f)], &[]).is_ok());
+        assert!(ensure_capabilities_satisfied(&[("x".into(), f)], unread).is_ok());
     }
 
     #[test]

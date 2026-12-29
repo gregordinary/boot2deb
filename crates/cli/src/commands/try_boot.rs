@@ -61,7 +61,7 @@ pub(crate) fn run(
     let entry = crate::inventory::current(
         &inventory,
         boot2deb_core::inventory::Stage::Image,
-        &crate::inventory::lock_digest(root, recipe)?,
+        &crate::inventory::lock_digest(root, &point)?,
         &out_dir,
         recipe,
     )?;

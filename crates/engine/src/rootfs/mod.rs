@@ -1264,6 +1264,7 @@ pub fn validate_tar(tarball: &Path) -> Result<(), EngineError> {
 /// each returns the exact file content — so the config is unit-testable.
 mod config {
     use boot2deb_core::distro::{InitramfsGenerator, ResolvedDistro, TimeClient};
+    use boot2deb_core::expect::{DerivedCheck, Expectation};
     use boot2deb_core::model::{
         ImageBuild, InitramfsCompress, Keymap, Loader, ResolvedBoot, ResolvedLoader,
         CONSOLE_LOGLEVEL_ARG,
@@ -1434,56 +1435,39 @@ mod config {
             "# Checks derived from this image's identity (etc/boot2deb/image.toml).\n\
              # Run by boot2deb-selftest; see the boot2deb manual (reference/self-test).\n",
         );
+        let mut line = |check: String| {
+            let _ = writeln!(out, "{check}");
+        };
         if let Some(release) = identity
             .kernel
             .reference
             .as_deref()
             .and_then(kernel_release_from_ref)
         {
-            let _ = writeln!(
-                out,
-                "{}",
-                boot2deb_core::expect::render_line("kernel-release", &release)
-            );
+            line(DerivedCheck::KernelRelease(&release).render());
         }
         if let Some(flavor) = kernel_flavor(identity) {
-            let _ = writeln!(
-                out,
-                "{}",
-                boot2deb_core::expect::render_line("kernel-flavor", &flavor)
-            );
+            line(DerivedCheck::KernelFlavor(&flavor).render());
         }
         match &image.loader {
             Some(ResolvedLoader::Extlinux) => {
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    boot2deb_core::expect::render_line("dtb", &build.kernel_dtb)
-                );
+                let path = build.kernel_dtb.clone();
+                line(Expectation::Dtb { path }.render());
             }
             Some(ResolvedLoader::Efi(efi)) => {
                 for path in [
                     format!("/EFI/BOOT/{}", efi.arch.removable_file),
                     format!("/dtb/{}", efi.dtb),
                 ] {
-                    let _ = writeln!(
-                        out,
-                        "{}",
-                        boot2deb_core::expect::render_line("esp-file", &path)
-                    );
+                    line(Expectation::EspFile { path }.render());
                 }
             }
             None => {}
         }
-        for kind in ["single-kernel", "unique-partuuid"] {
-            let _ = writeln!(out, "{}", boot2deb_core::expect::render_line(kind, ""));
-        }
+        line(DerivedCheck::SingleKernel.render());
+        line(DerivedCheck::UniquePartuuid.render());
         for module in &image.initramfs_modules {
-            let _ = writeln!(
-                out,
-                "{}",
-                boot2deb_core::expect::render_line("initramfs-module", module)
-            );
+            line(DerivedCheck::InitramfsModule(module).render());
         }
         out
     }

@@ -24,12 +24,13 @@
 //!   either mode.
 //! - [`Rule::UsrLocal`]: nothing under `/usr/local`, which Debian Policy reserves for
 //!   the administrator.
-//! - [`Rule::MemberPath`]: every member is a relative `./` path with no `..` step.
+//! - [`Rule::MemberPath`]: every member is `./` and then a path of plain components.
 //! - [`Rule::Empty`]: the package installs at least one non-directory.
 //!
 //! Pure: the rules read a [`DebContents`] the engine's reader produced, and decide
 //! nothing about files on disk.
 
+use crate::deb822::Stanza;
 use crate::model::Arch;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -133,8 +134,7 @@ pub struct DebEntry {
 /// What the rules read of one `.deb`: its control fields and its data members.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DebContents {
-    /// The control file's fields, by name. A continuation line is folded into the
-    /// field it continues.
+    /// The control file's fields by lowercase name, each folded onto one line.
     pub control: BTreeMap<String, String>,
     /// Every data member, in archive order.
     pub entries: Vec<DebEntry>,
@@ -161,7 +161,8 @@ pub enum Rule {
     WorldWritable,
     /// A member lies under `/usr/local`.
     UsrLocal,
-    /// A member path is not relative to `./`, or steps through `..`.
+    /// A member path is not `./` and then a
+    /// [plain relative path](crate::names::plain_relative).
     MemberPath,
     /// The package installs no file, link or node, only directories.
     Empty,
@@ -205,7 +206,7 @@ pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
     for field in REQUIRED_FIELDS {
         if contents
             .control
-            .get(*field)
+            .get(&field.to_ascii_lowercase())
             .is_none_or(|v| v.trim().is_empty())
         {
             out.push(Finding {
@@ -217,7 +218,7 @@ pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
     }
     let package_arch = contents
         .control
-        .get("Architecture")
+        .get("architecture")
         .map(|a| a.trim())
         .unwrap_or("");
     let arch_all = package_arch == "all";
@@ -235,13 +236,16 @@ pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
     for entry in &contents.entries {
         let path = || Some(entry.path.clone());
         if entry.path != "./" && entry.path != "." {
-            let relative = entry.path.starts_with("./");
-            let climbs = entry.path.split('/').any(|step| step == "..");
-            if !relative || climbs {
+            // A directory's member path ends in `/`.
+            let path_in_root = entry.path.strip_prefix("./").unwrap_or_default();
+            let path_in_root = path_in_root.strip_suffix('/').unwrap_or(path_in_root);
+            if crate::names::plain_relative(path_in_root).is_err() {
                 out.push(Finding {
                     rule: Rule::MemberPath,
                     path: path(),
-                    detail: "a member path must start with ./ and never step through ..".into(),
+                    detail: "a member path must be ./ and then plain components, with no \
+                             empty, `.` or `..` one"
+                        .into(),
                 });
             }
         }
@@ -311,27 +315,9 @@ pub fn check(contents: &DebContents, arch: Arch) -> Vec<Finding> {
     out
 }
 
-/// Parse a control file into its fields. A line that starts with whitespace continues
-/// the field before it, joined with a newline as deb822 reads it. A line with no `:`
-/// that does not continue a field is skipped, since the rules ask only about fields.
+/// A control file's fields, as [`DebContents::control`] has them.
 pub fn parse_control(text: &str) -> BTreeMap<String, String> {
-    let mut fields: BTreeMap<String, String> = BTreeMap::new();
-    let mut last: Option<String> = None;
-    for line in text.lines() {
-        if line.starts_with([' ', '\t']) {
-            if let Some(value) = last.as_ref().and_then(|k| fields.get_mut(k)) {
-                value.push('\n');
-                value.push_str(line.trim());
-            }
-            continue;
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim().to_string();
-            fields.insert(key.clone(), value.trim().to_string());
-            last = Some(key);
-        }
-    }
-    fields
+    Stanza::parse(text).to_map()
 }
 
 #[cfg(test)]
@@ -530,8 +516,8 @@ mod tests {
     #[test]
     fn parse_control_folds_continuation_lines() {
         let c = control("arm64");
-        assert_eq!(c["Description"], "RGA\nmore text");
-        assert_eq!(c["Architecture"], "arm64");
+        assert_eq!(c["description"], "RGA more text");
+        assert_eq!(c["architecture"], "arm64");
     }
 
     #[test]

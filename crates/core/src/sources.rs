@@ -54,13 +54,6 @@ impl PinForm {
             PinForm::BareCommit => "bare-commit",
         }
     }
-
-    /// Whether this form is *definitely* undurable offline. A bare commit is. A
-    /// named ref is only conditionally durable (tag yes, branch no), so it is not
-    /// flagged here. `verify-sources` makes that call.
-    pub fn is_undurable(self) -> bool {
-        matches!(self, PinForm::BareCommit)
-    }
 }
 
 /// True for a full 40-character hex sha1 commit id, in either case. It is the one
@@ -117,7 +110,6 @@ mod tests {
     fn bare_commit_when_reference_equals_full_sha() {
         let sha = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3";
         assert_eq!(PinForm::classify(sha, sha), PinForm::BareCommit);
-        assert!(PinForm::classify(sha, sha).is_undurable());
         assert_eq!(PinForm::classify(sha, sha).as_str(), "bare-commit");
     }
 
@@ -126,7 +118,6 @@ mod tests {
         // A tag pin: ref differs from the commit it peels to.
         let form = PinForm::classify("v7.1.1", "c9acdc466e9aa96352f658b9276aa8a45b8e817d");
         assert_eq!(form, PinForm::NamedRef);
-        assert!(!form.is_undurable());
         assert_eq!(form.as_str(), "named-ref");
         // A branch pin: same shape (a name, not the commit).
         assert_eq!(

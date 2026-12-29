@@ -9,7 +9,11 @@
 //! sizing every `list-*` table from its own data.
 
 use boot2deb_core::hex::short;
-use boot2deb_core::model::{Bl31, ResolvedBoot, ResolvedBuild, ResolvedKernel, ResolvedLoader};
+use boot2deb_core::model::{
+    Bl31, BootMethodLayer, LoaderLayer, ResolvedBoot, ResolvedBuild, ResolvedKernel,
+    ResolvedLoader, SocLayer,
+};
+use boot2deb_core::{ConfigError, ConfigRoot};
 use boot2deb_engine::event::{Event, LogOrigin, Stream};
 use boot2deb_engine::EventSink;
 use std::path::Path;
@@ -377,6 +381,27 @@ fn describe_first_boot_password(password: &boot2deb_core::model::FirstBootPasswo
     )
 }
 
+/// The layers [`print_build`] describes a build's hardware with. A resolved build names
+/// each, and only the layer has its description.
+pub(crate) struct Described {
+    soc: SocLayer,
+    boot_method: BootMethodLayer,
+    /// `None` where the build has no loader.
+    loader: Option<LoaderLayer>,
+}
+
+impl Described {
+    /// The layers `build` was resolved from.
+    pub(crate) fn load(root: &ConfigRoot, build: &ResolvedBuild) -> Result<Self, ConfigError> {
+        let loader = build.image.as_ref().and_then(|i| i.loader.as_ref());
+        Ok(Described {
+            soc: root.soc(build.soc)?,
+            boot_method: root.boot_method(build.boot_method)?,
+            loader: loader.map(|l| root.loader(l.loader())).transpose()?,
+        })
+    }
+}
+
 /// Render a [`ResolvedBuild`] as the `resolve` command's human report: every axis
 /// of the build point, in the order a reader checks them (device, hardware, kernel,
 /// rootfs, image, sources).
@@ -387,15 +412,23 @@ fn describe_first_boot_password(password: &boot2deb_core::model::FirstBootPasswo
 /// for an artifact that has neither — and a blank locale line reads as a bug rather
 /// than as an axis that does not exist here.
 ///
+/// `layers` gives the SoC, the boot method and the loader their descriptions.
 /// `kernel_config` is the digest of a compiled kernel's configuration inputs, which the
 /// caller reads from the config tree, printed beside the fragments it covers. The u-boot
 /// package's digest is computed here from the build alone, and printed after the boot
 /// method's lines.
-pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
+pub(crate) fn print_build(b: &ResolvedBuild, layers: &Described, kernel_config: Option<&str>) {
     let image = b.image.as_ref();
     println!("device       : {} — {}", b.device, b.description);
-    println!("arch / soc   : {} / {}", b.arch, b.soc);
-    println!("boot method  : {}", b.boot_method);
+    println!(
+        "arch / soc   : {} / {} — {}",
+        b.arch, b.soc, layers.soc.description
+    );
+    println!(
+        "boot method  : {} — {}",
+        b.boot_method,
+        layers.boot_method.description()
+    );
     if image.is_none() {
         println!("deliverable  : u-boot only — no kernel, suite, rootfs, or image");
     }
@@ -499,16 +532,18 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
     println!("layout       : {}", b.layout);
     if let Some(i) = image {
         // A board whose firmware loads the kernel itself has no loader, and prints none.
-        match &i.loader {
-            Some(ResolvedLoader::Extlinux) => {
-                println!("loader       : extlinux (/boot/extlinux/extlinux.conf)");
-            }
-            Some(ResolvedLoader::Efi(efi)) => println!(
-                "loader       : efi (a {} EFI system partition: GRUB at /EFI/BOOT/{}, \
-                 the DTB at /dtb/{})",
+        if let Some(layer) = &layers.loader {
+            println!(
+                "loader       : {} — {}",
+                layer.loader(),
+                layer.description()
+            );
+        }
+        if let Some(ResolvedLoader::Efi(efi)) = &i.loader {
+            println!(
+                "  esp        : {}, with GRUB at /EFI/BOOT/{} and the DTB at /dtb/{}",
                 efi.esp_size, efi.arch.removable_file, efi.dtb
-            ),
-            None => {}
+            );
         }
         println!("image size   : {}", i.image_size);
         // Printed only when the build declares one: a line reading "none" on every

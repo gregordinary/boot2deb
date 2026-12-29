@@ -244,11 +244,7 @@ impl PatchSeries {
     /// unreachable-entry lint would reject a range the gate accepts.
     ///
     /// `series` is the owner to report in the error message, and has no other use.
-    pub fn version_req(
-        &self,
-        series: &str,
-        scope: Scope,
-    ) -> Result<Option<VersionReq>, ConfigError> {
+    fn version_req(&self, series: &str, scope: Scope) -> Result<Option<VersionReq>, ConfigError> {
         self.envelope(scope)
             .map(|req| parse_req(series, req))
             .transpose()
@@ -260,12 +256,13 @@ impl PatchSeries {
     ///
     /// `kernel_version` can be `v`-prefixed (`v7.1.1`) and can omit the patch
     /// component (`7.1` is read as `7.1.0`).
-    pub fn applies_to(&self, series: &str, kernel_version: &str) -> Result<bool, ConfigError> {
+    fn applies_to(&self, series: &str, kernel_version: &str) -> Result<bool, ConfigError> {
         self.applies_to_under(series, kernel_version, RangeMatch::Release)
     }
 
-    /// [`applies_to`](Self::applies_to) under an explicit [`RangeMatch`], so
-    /// candidate verification can ask about an `-rc` kernel that the release-strict
+    /// True when `kernel_version` falls in this series' kernel envelope under `mode`.
+    ///
+    /// Candidate verification uses it to ask about an `-rc` kernel that the release-strict
     /// build path would refuse.
     pub fn applies_to_under(
         &self,
@@ -362,7 +359,7 @@ impl PatchSeries {
         Ok(dead)
     }
 
-    /// [`applies_to`](PatchSeries::applies_to) as a hard gate on the kernel-family
+    /// The kernel envelope as a hard gate on the kernel-family
     /// scopes. It returns [`ConfigError::KernelOutsideSeriesRange`] when the kernel is
     /// out of range, so a mismatched `(kernel, series)` fails before any patch is
     /// fetched. A no-op when the series declares no kernel envelope.
@@ -496,7 +493,7 @@ impl FromStr for Scope {
 /// The leading numeric prefix of a patch label's filename, e.g.
 /// `"media-accel/kernel/045-fix-foo.patch"` → `Some(45)`. `None` when the basename
 /// does not begin with digits.
-pub fn patch_prefix(label: &str) -> Option<u32> {
+fn patch_prefix(label: &str) -> Option<u32> {
     let base = label.rsplit('/').next().unwrap_or(label);
     let digits: String = base.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -583,8 +580,14 @@ fn next_suffix(list: &[&str], value: u32) -> char {
 ///
 /// `patches_root` is a checkout of the `patches` repo (fetched at the
 /// lock-pinned commit, or a `--patches-path` dev override). A missing file is
-/// [`ConfigError::NotFound`] with `kind = "series"`.
+/// [`ConfigError::NotFound`] with `kind = "series"`, and a name that is not a
+/// [bare token](crate::names::bare_token) is [`ConfigError::InvalidName`], since a command
+/// line can give one.
 pub fn load_series(patches_root: &Path, name: &str) -> Result<PatchSeries, ConfigError> {
+    crate::names::bare_token(name).map_err(|_| ConfigError::InvalidName {
+        kind: "series",
+        name: name.to_string(),
+    })?;
     let path = patches_root.join("series").join(format!("{name}.toml"));
     let text = std::fs::read_to_string(&path).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
@@ -1326,6 +1329,22 @@ app_packaging = ["jellyfin/packaging/0001-c.patch"]
         assert_eq!(p.scope(Scope::Kernel).len(), 2);
         assert!(p.scope(Scope::Ffmpeg).is_empty());
         assert_eq!(Scope::Userspace.as_str(), "userspace");
+    }
+
+    #[test]
+    fn a_series_name_cannot_leave_the_series_directory() {
+        let patches = tempfile::tempdir().unwrap();
+        std::fs::create_dir(patches.path().join("series")).unwrap();
+        std::fs::write(patches.path().join("other.toml"), "kernel = []\n").unwrap();
+        for name in ["../other", "/etc/other", "a/b", ""] {
+            assert!(
+                matches!(
+                    load_series(patches.path(), name),
+                    Err(ConfigError::InvalidName { kind: "series", .. })
+                ),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

@@ -64,11 +64,11 @@ impl BuildPoint {
         features: impl IntoIterator<Item = String>,
     ) -> Result<Self, ConfigError> {
         let recipe = recipe.into();
-        crate::loader::check_recipe_ref(&recipe)?;
+        crate::loader::validate_recipe_ref(&recipe)?;
         let features: Vec<String> = features.into_iter().collect();
         let mut seen = std::collections::HashSet::new();
         for feature in &features {
-            crate::loader::check_feature_name(feature)?;
+            crate::loader::validate_name("feature", feature)?;
             if !seen.insert(feature.as_str()) {
                 return Err(ConfigError::DuplicateFeature {
                     feature: feature.clone(),
@@ -101,6 +101,15 @@ impl BuildPoint {
     /// `features` list stands unreplaced.
     pub fn features(&self) -> &[String] {
         &self.features
+    }
+
+    /// The recipe this point starts from as a point of its own, with no features
+    /// replaced. A variant's first `update` starts from the lock of that point.
+    pub fn authored(&self) -> Self {
+        Self {
+            recipe: self.recipe.clone(),
+            features: Vec::new(),
+        }
     }
 
     /// Whether this point replaces the recipe's feature list.
@@ -191,6 +200,8 @@ mod tests {
         assert_eq!(point.reference(), "turing-rk1/forky");
         assert!(!point.is_variant());
         assert_eq!(point.feature_override(), None);
+        let variant = BuildPoint::parse("turing-rk1/forky+jellyfin").unwrap();
+        assert_eq!(variant.authored(), point);
     }
 
     #[test]

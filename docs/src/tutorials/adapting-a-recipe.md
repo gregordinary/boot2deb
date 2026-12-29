@@ -178,8 +178,8 @@ boot2deb --overlay ~/my-boards resolve asus-c201/trixie-de
 
 ```
 device       : asus-c201 — ASUS Chromebook C201 (RK3288, google,veyron-speedy)
-arch / soc   : armv7 / rk3288
-boot method  : depthcharge
+arch / soc   : armv7 / rk3288 — Rockchip RK3288 (4x Cortex-A17, Mali-T764)
+boot method  : depthcharge — ChromeOS depthcharge: a vboot-signed kernel FIT in a ChromeOS kernel partition
 kernel       : debian-armmp (distro-package)
   package    : linux-image-armmp (version pinned in the package manifest)
 suite        : trixie (debian)

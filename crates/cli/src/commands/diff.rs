@@ -26,7 +26,7 @@ use boot2deb_core::hex::short;
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::provenance::ProvenanceManifest;
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::patchdelta::{series_delta, SeriesDelta};
 use clap::ValueEnum;
 use std::path::Path;
@@ -272,14 +272,15 @@ fn read_document(path: &Path) -> Result<Side> {
 /// Read a side from a recipe name: its lock, the manifest committed beside it, and
 /// the fragments its resolved kernel merges.
 fn read_recipe(root: &ConfigRoot, recipe: &str) -> Result<Side> {
-    let lock = root.lock(recipe)?;
+    let point = BuildPoint::parse(recipe)?;
+    let lock = root.lock(&point)?;
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
     // The resolve supplies the kernel's identity, which a lock cannot state for a
     // distro-package kernel: it pins no commit, so it writes no `[kernel]` table, and
     // two boards' kernels would otherwise compare as absent on both sides.
     let mut side = Side::from_lock(recipe, &lock).merge(Side::from_resolved(recipe, &build));
     if let Some(rootfs) = &lock.rootfs {
-        side.packages = read_manifest(&root.lock_sibling(recipe, &rootfs.manifest)?);
+        side.packages = read_manifest(&root.lock_sibling(&point, &rootfs.manifest)?);
     }
     side.kconfig = read_fragments(root, &build)?;
     Ok(side)

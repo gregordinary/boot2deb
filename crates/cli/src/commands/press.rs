@@ -141,7 +141,7 @@ pub(crate) fn run(
     let inventory = crate::inventory::load(&out_dir, &stem)?;
     let sources = Sources {
         inventory: &inventory,
-        lock_sha256: crate::inventory::lock_digest(root, recipe)?,
+        lock_sha256: crate::inventory::lock_digest(root, &point)?,
         out_dir: &out_dir,
         stem: &stem,
         recipe,

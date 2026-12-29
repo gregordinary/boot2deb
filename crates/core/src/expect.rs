@@ -21,7 +21,8 @@
 //! skipped. There are no inline comments and no quoting, so a pattern or a card
 //! name is kept verbatim.
 //!
-//! Five check kinds exist only in the generated stream and cannot be authored.
+//! Five check kinds exist only in the generated stream and cannot be authored: the
+//! [`DerivedCheck`]s.
 //! `kernel-release` and `kernel-flavor` are derived from the image identity by
 //! the build (see the rootfs stage). A layer restating the pinned kernel would
 //! drift from the lock that pins it.
@@ -39,16 +40,6 @@
 //! on-image check is that same list, re-checked after an on-device regeneration. A
 //! module a layer needs at early boot therefore goes in its `[initramfs] modules`,
 //! which a hand-written check could only restate.
-
-/// The check kinds only the build emits, in the `.checks` grammar's spelling. An
-/// `[[expect]]` naming one is refused with a pointer to where its value comes from.
-const DERIVED_KINDS: [&str; 5] = [
-    "kernel-release",
-    "kernel-flavor",
-    "single-kernel",
-    "unique-partuuid",
-    "initramfs-module",
-];
 
 use serde::{Deserialize, Serialize};
 
@@ -184,81 +175,144 @@ struct ExpectRaw {
     pattern: Option<String>,
 }
 
+/// The kinds an `[[expect]]` can author, as `check` spells them, each with the fields it
+/// takes.
+const AUTHORED_KINDS: [(&str, &[&str]); 8] = [
+    ("file", &["path"]),
+    ("esp-file", &["path"]),
+    ("dtb", &["path"]),
+    ("firmware", &["path"]),
+    ("driver-bound", &["device", "driver"]),
+    ("devnode", &["path"]),
+    ("sound-card", &["name"]),
+    ("no-dmesg-match", &["pattern"]),
+];
+
 impl TryFrom<ExpectRaw> for Expectation {
     type Error = String;
 
     /// Dispatch on `check` and validate the argument shape, so an `[[expect]]`
     /// typo is a load-time error naming the kind and the field.
     fn try_from(raw: ExpectRaw) -> Result<Self, Self::Error> {
-        // Collect what was authored so the error for a misapplied field can name
-        // it ("check = \"firmware\" does not take `driver`").
-        let provided: Vec<&str> = [
-            raw.path.as_ref().map(|_| "path"),
-            raw.device.as_ref().map(|_| "device"),
-            raw.driver.as_ref().map(|_| "driver"),
-            raw.name.as_ref().map(|_| "name"),
-            raw.pattern.as_ref().map(|_| "pattern"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let takes: &[&str] = match raw.check.as_str() {
-            "file" | "esp-file" | "dtb" | "firmware" | "devnode" => &["path"],
-            "driver-bound" => &["device", "driver"],
-            "sound-card" => &["name"],
-            "no-dmesg-match" => &["pattern"],
-            derived if DERIVED_KINDS.contains(&derived) => {
-                return Err(format!(
-                    "check kind '{derived}' is derived by the build and cannot be authored"
-                ))
-            }
-            other => {
-                return Err(format!(
-                    "unknown check kind '{other}' (known: file, esp-file, dtb, firmware, \
-                     driver-bound, devnode, sound-card, no-dmesg-match)"
-                ))
-            }
-        };
-        if let Some(extra) = provided.iter().find(|f| !takes.contains(f)) {
+        let check = raw.check;
+        if DerivedCheck::KINDS.contains(&check.as_str()) {
             return Err(format!(
-                "check = \"{}\" does not take `{extra}` (it takes {})",
-                raw.check,
+                "check kind '{check}' is derived by the build and cannot be authored"
+            ));
+        }
+        let Some((_, takes)) = AUTHORED_KINDS.iter().find(|(kind, _)| *kind == check) else {
+            let known = AUTHORED_KINDS.map(|(kind, _)| kind).join(", ");
+            return Err(format!("unknown check kind '{check}' (known: {known})"));
+        };
+        let mut fields = [
+            ("path", raw.path),
+            ("device", raw.device),
+            ("driver", raw.driver),
+            ("name", raw.name),
+            ("pattern", raw.pattern),
+        ];
+        let extra = fields
+            .iter()
+            .find(|(field, value)| value.is_some() && !takes.contains(field));
+        if let Some((extra, _)) = extra {
+            return Err(format!(
+                "check = \"{check}\" does not take `{extra}` (it takes {})",
                 takes.join(", ")
             ));
         }
-        let take = |field: &str, value: Option<String>| {
-            value.ok_or_else(|| format!("check = \"{}\" requires `{field}`", raw.check))
+        let mut take = |wanted: &str| {
+            fields
+                .iter_mut()
+                .find(|(field, _)| *field == wanted)
+                .and_then(|(_, value)| value.take())
+                .ok_or_else(|| format!("check = \"{check}\" requires `{wanted}`"))
         };
-        let expect = match raw.check.as_str() {
+        let expect = match check.as_str() {
             "file" => Expectation::File {
-                path: take("path", raw.path)?,
+                path: take("path")?,
             },
             "esp-file" => Expectation::EspFile {
-                path: take("path", raw.path)?,
+                path: take("path")?,
             },
             "dtb" => Expectation::Dtb {
-                path: take("path", raw.path)?,
+                path: take("path")?,
             },
             "firmware" => Expectation::Firmware {
-                path: take("path", raw.path)?,
+                path: take("path")?,
             },
             "driver-bound" => Expectation::DriverBound {
-                device: take("device", raw.device)?,
-                driver: take("driver", raw.driver)?,
+                device: take("device")?,
+                driver: take("driver")?,
             },
             "devnode" => Expectation::Devnode {
-                path: take("path", raw.path)?,
+                path: take("path")?,
             },
             "sound-card" => Expectation::SoundCard {
-                name: take("name", raw.name)?,
+                name: take("name")?,
             },
             "no-dmesg-match" => Expectation::NoDmesgMatch {
-                pattern: take("pattern", raw.pattern)?,
+                pattern: take("pattern")?,
             },
-            _ => unreachable!("kind admitted above"),
+            _ => unreachable!("every kind of AUTHORED_KINDS is matched above"),
         };
         expect.validate()?;
         Ok(expect)
+    }
+}
+
+/// A check the build derives from what it resolved, which no layer can author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedCheck<'a> {
+    /// `kernel-release`: `uname -r` starts with this release.
+    KernelRelease(&'a str),
+    /// `kernel-flavor`: `uname -r` ends with this flavor.
+    KernelFlavor(&'a str),
+    /// `single-kernel`: the image contains one kernel.
+    SingleKernel,
+    /// `unique-partuuid`: every PARTUUID the system mounts by belongs to one attached
+    /// partition.
+    UniquePartuuid,
+    /// `initramfs-module`: the initramfs contains this module.
+    InitramfsModule(&'a str),
+}
+
+impl DerivedCheck<'_> {
+    /// Every derived kind, as [`kind`](Self::kind) returns it.
+    pub const KINDS: [&'static str; 5] = [
+        "kernel-release",
+        "kernel-flavor",
+        "single-kernel",
+        "unique-partuuid",
+        "initramfs-module",
+    ];
+
+    /// The check kind, as the `.checks` grammar writes it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            DerivedCheck::KernelRelease(_) => "kernel-release",
+            DerivedCheck::KernelFlavor(_) => "kernel-flavor",
+            DerivedCheck::SingleKernel => "single-kernel",
+            DerivedCheck::UniquePartuuid => "unique-partuuid",
+            DerivedCheck::InitramfsModule(_) => "initramfs-module",
+        }
+    }
+
+    /// One rendered `.checks` line, in the columns an authored check has.
+    ///
+    /// ```
+    /// use boot2deb_core::expect::DerivedCheck;
+    /// let check = DerivedCheck::KernelFlavor("arm64");
+    /// assert_eq!(check.render(), "kernel-flavor     arm64");
+    /// assert_eq!(DerivedCheck::SingleKernel.render(), "single-kernel");
+    /// ```
+    pub fn render(&self) -> String {
+        let argument = match self {
+            DerivedCheck::KernelRelease(arg)
+            | DerivedCheck::KernelFlavor(arg)
+            | DerivedCheck::InitramfsModule(arg) => arg,
+            DerivedCheck::SingleKernel | DerivedCheck::UniquePartuuid => "",
+        };
+        render_line(self.kind(), argument)
     }
 }
 
@@ -331,45 +385,28 @@ impl Expectation {
     }
 }
 
-/// Format one `.checks` line: the kind padded to a fixed column, then the
-/// argument text. Shared with the engine's generated identity lines
-/// (`kernel-release`, `kernel-flavor`, `single-kernel`, `unique-partuuid`,
-/// `initramfs-module`) so authored and derived checks render identically.
+/// Format one `.checks` line: the kind padded to a fixed column, then the argument text.
 ///
-/// Trailing whitespace is trimmed, so a kind that takes no argument at all
-/// (`single-kernel`, `unique-partuuid`) renders as the bare word. The alternative would be a word
-/// followed by the padding of an argument that is not there.
-pub fn render_line(kind: &str, args: &str) -> String {
+/// Trailing whitespace is trimmed, so a kind that takes no argument at all renders as the
+/// bare word.
+fn render_line(kind: &str, args: &str) -> String {
     format!("{kind:<17} {args}").trim_end().to_string()
 }
 
-/// An absolute single-token path: rooted, one word, no `..` segment. Globs are
+/// An absolute single-token path of plain components. Globs are
 /// accepted — the runner expands them — but whitespace is not, because the
 /// grammar splits on it.
 fn absolute_path(kind: &str, path: &str) -> Result<(), String> {
     if !path.starts_with('/') {
         return Err(format!("{kind} path '{path}' must be absolute"));
     }
-    word(&format!("{kind} path"), path)?;
-    no_parent(kind, path)
+    relative_path(kind, &path[1..])
 }
 
-/// A relative single-token path: not rooted, one word, no `..` segment.
+/// A single-token [plain relative path](crate::names::plain_relative).
 fn relative_path(kind: &str, path: &str) -> Result<(), String> {
-    if path.is_empty() || path.starts_with('/') {
-        return Err(format!(
-            "{kind} path '{path}' must be relative and non-empty"
-        ));
-    }
     word(&format!("{kind} path"), path)?;
-    no_parent(kind, path)
-}
-
-fn no_parent(kind: &str, path: &str) -> Result<(), String> {
-    if path.split('/').any(|seg| seg == "..") {
-        return Err(format!("{kind} path '{path}' must not contain '..'"));
-    }
-    Ok(())
+    crate::names::plain_relative(path).map_err(|why| format!("{kind} path '{path}' {why}"))
 }
 
 /// One whitespace-free word — the shape the space-split grammar fields need.
@@ -539,7 +576,26 @@ pattern = "SError|Synchronous External Abort""#,
         for (toml, line) in cases {
             let expect = parse(toml).expect(toml);
             assert_eq!(expect.render(), line);
+            // The spelling a layer writes is the one the serialized form and the
+            // generated line have.
+            let written = serde_json::to_value(&expect).unwrap();
+            assert_eq!(written["check"], expect.kind());
         }
+        let parsed = cases.map(|(toml, _)| parse(toml).unwrap().kind());
+        assert_eq!(parsed, AUTHORED_KINDS.map(|(kind, _)| kind));
+    }
+
+    #[test]
+    fn every_derived_kind_is_listed() {
+        let all = [
+            DerivedCheck::KernelRelease("7.4.0"),
+            DerivedCheck::KernelFlavor("arm64"),
+            DerivedCheck::SingleKernel,
+            DerivedCheck::UniquePartuuid,
+            DerivedCheck::InitramfsModule("dwc3"),
+        ];
+        assert_eq!(all.map(|check| check.kind()), DerivedCheck::KINDS);
+        assert_eq!(all[0].render(), "kernel-release    7.4.0");
     }
 
     #[test]
@@ -554,7 +610,7 @@ pattern = "SError|Synchronous External Abort""#,
     /// the check exists and where it comes from, instead of suggesting a typo.
     #[test]
     fn a_derived_kind_cannot_be_authored() {
-        for kind in DERIVED_KINDS {
+        for kind in DerivedCheck::KINDS {
             let err = parse(&format!("check = \"{kind}\"")).unwrap_err();
             assert!(err.contains("derived by the build"), "{kind}: {err}");
         }

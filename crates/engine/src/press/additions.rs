@@ -717,22 +717,14 @@ fn normalize_dest(dest: &str) -> Result<String, String> {
     if dest.ends_with('/') {
         return Err("the destination must name a file, not a directory".into());
     }
-    let mut parts = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." => return Err("the destination has an empty or `.` component".into()),
-            ".." => return Err("the destination must not contain `..`".into()),
-            other => parts.push(other),
-        }
-    }
-    let normalized = format!("/{}", parts.join("/"));
-    if normalized == "/dev" || normalized.starts_with("/dev/") {
+    boot2deb_core::names::plain_relative(rest).map_err(|why| format!("the destination {why}"))?;
+    if dest == "/dev" || dest.starts_with("/dev/") {
         return Err("everything under /dev is hidden by devtmpfs at boot".into());
     }
-    if RESERVED_DESTS.contains(&normalized.as_str()) {
+    if RESERVED_DESTS.contains(&dest) {
         return Err("this path is generated per image and cannot be replaced".into());
     }
-    Ok(normalized)
+    Ok(dest.to_string())
 }
 
 /// [`normalize_dest`] for a destination the tree walk derived, whose failure

@@ -312,13 +312,13 @@ fn read_fragments(fragments: &[PathBuf]) -> Result<KernelConfig, EngineError> {
 fn unmet_symbols(requested: &KernelConfig, final_config: &KernelConfig) -> Vec<String> {
     requested
         .iter()
-        .filter(|(sym, val)| final_config.get(sym) != **val)
+        .filter(|(sym, val)| final_config.get(sym) != *val)
         .map(|(sym, _)| sym.to_string())
         .collect()
 }
 
 /// Read a `.config` / fragment file to a string.
-fn read_config(path: &Path) -> Result<String, EngineError> {
+pub(crate) fn read_config(path: &Path) -> Result<String, EngineError> {
     std::fs::read_to_string(path).map_err(|source| EngineError::io(path, source))
 }
 

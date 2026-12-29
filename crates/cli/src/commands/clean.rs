@@ -81,7 +81,7 @@ use crate::render::human_size;
 use crate::workdir::{check_work_dir_removable, lock_for_removal, work_dir_for, Removal};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::Overrides;
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::artstore::{self, StoreEntry, StoreKey};
 use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::sandbox::PublicationLock;
@@ -352,7 +352,7 @@ pub(crate) fn run(
         };
         // Validate the recipe-name shape (reject `..`/absolute/separators) before it is
         // joined into a filesystem path, consistent with the config write paths.
-        root.lock_path(recipe)?;
+        BuildPoint::parse(recipe)?;
         let work_dir = work_dir_for(root, recipe, args.work_dir);
         // Every work-dir target sits inside a path the caller may have chosen, so the
         // ownership stamp gates all of them. The root-scoped stores are exempt: their
@@ -715,7 +715,7 @@ mod tests {
         assert_eq!(locks, lock_files(&root).unwrap().len());
         // The RK1 recipe's kernel key is the one `why-rebuild` predicts for it.
         let recipe = "turing-rk1/forky";
-        let lock = root.lock(recipe).unwrap();
+        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
         let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
         let nodes = predict(
             &root,

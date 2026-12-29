@@ -1648,74 +1648,25 @@ pub(crate) fn normalize_data_tree(root: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Pick the last entry among `names` whose file name starts with `prefix` and ends with
-/// `.deb`, in [`natural_version_cmp`] order. Pure, so the artifact selection is testable
-/// without a build.
+/// The entry among `names` with the highest version, of those whose file name starts with
+/// `prefix` and ends with `.deb`. Pure, so the artifact selection is testable without a
+/// build.
 ///
-/// The names it chooses among have **one** version per prefix: a stage directory, which
-/// [`purge_stage_debs`] clears of the prefix before the compile writes into it, or the
-/// packages one stage published. So the ordering breaks a tie that should not arise
-/// rather than choosing between real candidates. That matters
-/// because the comparison is `sort -V`, not dpkg's: see [`natural_version_cmp`].
+/// The version is the file name's own (`<name>_<version>_<arch>.deb`), ordered as dpkg
+/// orders it. The names it chooses among have **one** version per prefix: a stage
+/// directory, which [`purge_stage_debs`] clears of the prefix before the compile writes
+/// into it, or the packages one stage published. Two packages of one version differ by a
+/// suffix (`linux-image-<release>` and its `-dbg`), and the one without it wins, since
+/// `_` sorts after `-`.
 fn pick_deb(names: &[String], prefix: &str) -> Option<String> {
+    let version = |name: &str| name.split('_').nth(1).unwrap_or_default().to_string();
     names
         .iter()
         .filter(|n| n.starts_with(prefix) && n.ends_with(".deb"))
-        .max_by(|a, b| natural_version_cmp(a, b))
+        .max_by(|a, b| {
+            boot2deb_core::debdep::compare_versions(&version(a), &version(b)).then_with(|| a.cmp(b))
+        })
         .cloned()
-}
-
-/// Compare two `.deb` file names the way `sort -V` does: split into runs of digits and
-/// non-digits and compare digit runs numerically. Enough to order
-/// `linux-image-…-9_…` after `…-10_…` correctly.
-///
-/// **Not dpkg ordering.** It has no `~` rule, so `1.0~rc1` sorts *above* `1.0` where
-/// dpkg puts it below. Nothing here needs the difference — [`pick_deb`] scans a
-/// directory holding one version per prefix — and reaching for dpkg semantics would mean
-/// implementing the epoch/upstream/revision split too. If a caller ever has to choose
-/// between two real versions, this is the wrong function.
-fn natural_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let na = take_number(&mut ai);
-                    let nb = take_number(&mut bi);
-                    match na.cmp(&nb) {
-                        Ordering::Equal => continue,
-                        ord => return ord,
-                    }
-                } else {
-                    match ca.cmp(&cb) {
-                        Ordering::Equal => {
-                            ai.next();
-                            bi.next();
-                        }
-                        ord => return ord,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Consume a leading run of ASCII digits as a `u64` (saturating on overflow).
-fn take_number(it: &mut std::iter::Peekable<std::str::Chars>) -> u64 {
-    let mut n: u64 = 0;
-    while let Some(c) = it.peek().copied() {
-        if let Some(d) = c.to_digit(10) {
-            n = n.saturating_mul(10).saturating_add(d as u64);
-            it.next();
-        } else {
-            break;
-        }
-    }
-    n
 }
 
 /// `.deb` file names directly under `dir` (non-recursive), sorted, for artifact
@@ -2038,6 +1989,17 @@ mod tests {
             Some("linux-headers-7.1.1-1-arm64_7.1.1-10_arm64.deb")
         );
         assert_eq!(pick_deb(&names, "nonexistent-"), None);
+
+        // A release is above its candidate, as dpkg orders them.
+        let names = ["p_1.0-1_arm64.deb", "p_1.0~rc1-9_arm64.deb"].map(String::from);
+        assert_eq!(pick_deb(&names, "p_").as_deref(), Some("p_1.0-1_arm64.deb"));
+        // At one version, the package itself and not its `-dbg`.
+        let names = [
+            "linux-image-7.4.0-2-arm64_7.4.0-2_arm64.deb",
+            "linux-image-7.4.0-2-arm64-dbg_7.4.0-2_arm64.deb",
+        ]
+        .map(String::from);
+        assert_eq!(pick_deb(&names, "linux-image-"), Some(names[0].clone()));
     }
 
     #[test]
@@ -2576,20 +2538,6 @@ mod tests {
             reject_unsafe_make_target("base_defconfig", "CC=/tmp/evil"),
             Err(EngineError::UnsafeMakeTarget { .. })
         ));
-    }
-
-    #[test]
-    fn natural_version_cmp_orders_numeric_runs_and_is_not_dpkg() {
-        use std::cmp::Ordering;
-        assert_eq!(natural_version_cmp("a-9-b", "a-10-b"), Ordering::Less);
-        assert_eq!(natural_version_cmp("a-2-b", "a-2-b"), Ordering::Equal);
-        assert_eq!(natural_version_cmp("b", "a"), Ordering::Greater);
-        // Stated so the name is not read as a promise it does not make: dpkg sorts a
-        // `~` suffix *below* the release it precedes, and this sorts it above.
-        assert_eq!(
-            natural_version_cmp("p_1.0~rc1_a.deb", "p_1.0_a.deb"),
-            Ordering::Greater
-        );
     }
 
     /// The sandbox identity separates what must not share an artifact-cache entry.

@@ -27,8 +27,10 @@
 //! [`device_with_lineage`](ConfigRoot::device_with_lineage) for the asset ordering
 //! that falls out of it.
 
+use crate::buildpoint::BuildPoint;
 use crate::error::ConfigError;
 use crate::model::*;
+use crate::names;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -177,6 +179,13 @@ impl ConfigRoot {
         }
     }
 
+    /// Note a lookup of `rel` that probed it in every root, when recording.
+    fn probe_all(&self, rel: impl AsRef<Path>) {
+        for root in &self.roots {
+            self.probe(&root.join(rel.as_ref()));
+        }
+    }
+
     /// The highest-precedence existing path for a repo-relative asset (a fragment,
     /// blob, or overlay tree that is *not* a merged config layer), or `None` if no
     /// root has it. Searched high→low so an overlay's copy shadows the shipped one.
@@ -184,9 +193,7 @@ impl ConfigRoot {
         let rel = rel.as_ref();
         // Every root is probed, not only up to the first hit: a copy in a lower root
         // is shadowed now, and is what the lookup finds the moment the higher one goes.
-        for r in &self.roots {
-            self.probe(&r.join(rel));
-        }
+        self.probe_all(rel);
         self.roots
             .iter()
             .rev()
@@ -210,9 +217,7 @@ impl ConfigRoot {
         allow_overlay: bool,
     ) -> Result<Option<PathBuf>, ConfigError> {
         let rel = rel.as_ref();
-        for r in &self.roots {
-            self.probe(&r.join(rel));
-        }
+        self.probe_all(rel);
         if allow_overlay {
             // Opted into the overlay explicitly: highest-precedence copy wins.
             return Ok(self.find_asset(rel));
@@ -233,9 +238,7 @@ impl ConfigRoot {
     /// merged shipped-first so the overlay wins the last-writer semantics).
     pub fn find_asset_all(&self, rel: impl AsRef<Path>) -> Vec<PathBuf> {
         let rel = rel.as_ref();
-        for r in &self.roots {
-            self.probe(&r.join(rel));
-        }
+        self.probe_all(rel);
         self.roots
             .iter()
             .map(|r| r.join(rel))
@@ -250,9 +253,7 @@ impl ConfigRoot {
     /// tree.
     fn owning_root(&self, subdir: &str, name: &str) -> &Path {
         let rel = format!("{subdir}/{name}.toml");
-        for r in &self.roots {
-            self.probe(&r.join(&rel));
-        }
+        self.probe_all(&rel);
         self.roots
             .iter()
             .rev()
@@ -568,7 +569,7 @@ impl ConfigRoot {
         arch: Arch,
     ) -> Result<(String, crate::distro::DistroLayer), ConfigError> {
         crate::distro::check_suite(suite)?;
-        let (found, served) = self.unprobed(|| -> Result<_, ConfigError> {
+        let (mut found, served) = self.unprobed(|| -> Result<_, ConfigError> {
             let mut found = Vec::new();
             let mut served = Vec::new();
             for name in self.list("distros")? {
@@ -580,28 +581,36 @@ impl ConfigRoot {
                     layer.suites.join(", ")
                 ));
                 if layer.serves(suite) && layer.builds_for(arch) {
-                    found.push(name);
+                    found.push((name, layer));
                 }
             }
             Ok((found, served))
         })?;
-        match found.as_slice() {
-            [] => Err(ConfigError::UnknownSuite {
-                suite: suite.to_string(),
-                arch: arch.as_str(),
-                served: if served.is_empty() {
-                    "no distros/ layers exist".to_string()
-                } else {
-                    served.join("; ")
-                },
-            }),
-            [name] => Ok((name.clone(), self.distro(name)?)),
-            _ => Err(ConfigError::AmbiguousSuite {
-                suite: suite.to_string(),
-                arch: arch.as_str(),
-                distros: found.join(", "),
-            }),
-        }
+        let (name, layer) = match (found.pop(), found.as_slice()) {
+            (Some(only), []) => only,
+            (None, _) => {
+                return Err(ConfigError::UnknownSuite {
+                    suite: suite.to_string(),
+                    arch: arch.as_str(),
+                    served: if served.is_empty() {
+                        "no distros/ layers exist".to_string()
+                    } else {
+                        served.join("; ")
+                    },
+                })
+            }
+            (Some(last), others) => {
+                let names = others.iter().chain([&last]).map(|(name, _)| name.as_str());
+                return Err(ConfigError::AmbiguousSuite {
+                    suite: suite.to_string(),
+                    arch: arch.as_str(),
+                    distros: names.collect::<Vec<_>>().join(", "),
+                });
+            }
+        };
+        layer.validate(&name)?;
+        self.probe_all(format!("distros/{name}.toml"));
+        Ok((name, layer))
     }
 
     /// The distro layer whose archive provisions the host-architecture roots of a build
@@ -638,7 +647,7 @@ impl ConfigRoot {
         }
     }
 
-    /// Load `recipes/<name>.lock` — the resolved exact pins for a recipe.
+    /// Load `recipes/<reference>.lock` — the resolved exact pins for a build point.
     /// `boot2deb build` reads only this. `boot2deb update` writes it. A lock is an
     /// *atomic* artifact (exact pins), not a mergeable layer. It is read from the
     /// root that **contains the recipe**, the same root [`lock_path`](Self::lock_path)
@@ -647,42 +656,40 @@ impl ConfigRoot {
     ///
     /// An overlay that wants different pins overlays the recipe and its lock as a
     /// unit. An overlay retuning a shipped recipe is automatically the root of both.
-    pub fn lock(&self, name: &str) -> Result<crate::lock::Lock, ConfigError> {
-        let path = self.lock_path(name)?;
+    pub fn lock(&self, point: &BuildPoint) -> Result<crate::lock::Lock, ConfigError> {
+        let path = self.lock_path(point)?;
         match Self::read_file(&path)? {
             Some(text) => crate::lock::Lock::from_toml_str(&text, &path.display().to_string()),
             None => Err(ConfigError::NotFound {
                 kind: "lock",
-                name: name.to_string(),
+                name: point.reference(),
                 path: path.display().to_string(),
                 // Recipes, not locks: a lock is derived from a recipe, so a name that
                 // has no lock is either a typo for a recipe or a recipe awaiting
                 // `update`, and both are reported by the recipe inventory.
                 similar: crate::error::similar_names(
-                    name,
+                    &point.reference(),
                     &self.list_recipes().unwrap_or_default(),
                 ),
             }),
         }
     }
 
-    /// Filesystem path of `recipes/<name>.lock`, whether or not it exists — the
+    /// Filesystem path of `recipes/<reference>.lock`, whether or not it exists — the
     /// target `boot2deb update` writes to. The lock is written to the root that *contains*
     /// the recipe (an overlay recipe's lock goes into that overlay), or the primary
-    /// root if the recipe is not on the path. The name is validated first, since
-    /// this is a *write* target: an unchecked `../` or absolute name would let
-    /// `update` clobber a file outside `recipes/`.
-    pub fn lock_path(&self, name: &str) -> Result<PathBuf, ConfigError> {
-        validate_build_ref(name)?;
+    /// root if the recipe is not on the path. This is a *write* target, and a
+    /// [`BuildPoint`] is checked when it is made, so the path cannot leave `recipes/`.
+    pub fn lock_path(&self, point: &BuildPoint) -> Result<PathBuf, ConfigError> {
         let path = self
-            .owning_root("recipes", recipe_half(name))
+            .owning_root("recipes", point.recipe())
             .join("recipes")
-            .join(format!("{name}.lock"));
+            .join(format!("{}.lock", point.reference()));
         self.probe(&path);
         Ok(path)
     }
 
-    /// Filesystem path of `filename` beside the lock of build point `name`, whether or
+    /// Filesystem path of `filename` beside the lock of `point`, whether or
     /// not it exists. The files a lock pins by name live there: the committed solved
     /// package manifest (`<leaf>.pkgs.lock`) and an app's NuGet sidecar. Both take
     /// their name from the point's leaf, so a variant's sit beside the variant's own
@@ -690,36 +697,24 @@ impl ConfigRoot {
     ///
     /// Anchored to the root that *contains* the recipe, as [`lock_path`](Self::lock_path)
     /// is. An overlay recipe's files therefore go into that overlay, not in the primary
-    /// root. `name` is validated as `lock_path` validates it, which allows a variant's
-    /// feature suffix. `filename` must be a bare filename: no separator, not `.` or `..`,
-    /// and not option-like. A variant's leaf contains `+`, which a bare identifier would
-    /// refuse. This is a *write* target: an unchecked `../` or absolute component would
+    /// root. `filename` must be a [bare file name](names::bare_file_name). This is a *write* target: an unchecked `../` or absolute component would
     /// let `build --save-manifest` write outside `recipes/`.
-    pub fn lock_sibling(&self, name: &str, filename: &str) -> Result<PathBuf, ConfigError> {
-        let bare = !filename.is_empty()
-            && !filename.contains('/')
-            && !filename.contains('\\')
-            && filename != "."
-            && filename != ".."
-            && !filename.starts_with('-');
-        if !bare {
-            return Err(ConfigError::InvalidName {
-                kind: "lock sibling",
-                name: filename.to_string(),
-            });
-        }
-        let path = self.lock_path(name)?.with_file_name(filename);
+    pub fn lock_sibling(&self, point: &BuildPoint, filename: &str) -> Result<PathBuf, ConfigError> {
+        names::bare_file_name(filename).map_err(|_| ConfigError::InvalidName {
+            kind: "lock sibling",
+            name: filename.to_string(),
+        })?;
+        let path = self.lock_path(point)?.with_file_name(filename);
         self.probe(&path);
         Ok(path)
     }
 
-    /// Filesystem path of `recipes/<name>.outputs`, whether or not it exists: the
+    /// Filesystem path of `recipes/<reference>.outputs`, whether or not it exists: the
     /// [committed outputs](crate::outputs::CommittedOutputs) that `build --save-outputs`
     /// writes and `verify-image` reads. It sits beside the lock, in the root that contains
-    /// the recipe, and the name is validated for the same reason
-    /// [`lock_path`](Self::lock_path)'s is.
-    pub fn outputs_path(&self, name: &str) -> Result<PathBuf, ConfigError> {
-        let path = self.lock_path(name)?.with_extension("outputs");
+    /// the recipe.
+    pub fn outputs_path(&self, point: &BuildPoint) -> Result<PathBuf, ConfigError> {
+        let path = self.lock_path(point)?.with_extension("outputs");
         self.probe(&path);
         Ok(path)
     }
@@ -979,33 +974,17 @@ fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
-/// Whether `s` is a bare identifier safe to join into a filesystem path: non-empty,
-/// no leading dot (excludes hidden files, `.`, and `..`), and drawn only from
-/// `[A-Za-z0-9._-]` — which excludes every path separator. This is the atom both
-/// [`validate_name`] (one such atom) and [`validate_recipe_ref`] (two, joined by a
-/// single `/`) are built from.
-fn is_bare_name(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 /// Reject any name that is not a single bare identifier before it joins into a
 /// filesystem path — so a config cross-reference or CLI argument can never traverse
 /// out of the config root. Used for the strictly-flat layers (socs, arches,
 /// boot-methods, kernels, features) and for a manifest *filename*; devices follow
 /// the tighter [`validate_device_name`], and recipe references go through
 /// [`validate_recipe_ref`].
-fn validate_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
-    if is_bare_name(name) {
-        Ok(())
-    } else {
-        Err(ConfigError::InvalidName {
-            kind,
-            name: name.to_string(),
-        })
-    }
+pub(crate) fn validate_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
+    names::bare_token(name).map_err(|_| ConfigError::InvalidName {
+        kind,
+        name: name.to_string(),
+    })
 }
 
 /// Reject a device slug that is not a valid host name.
@@ -1033,16 +1012,18 @@ fn validate_device_name(name: &str) -> Result<(), ConfigError> {
 /// Reject any recipe reference that is not `<device>/<leaf>` (or a bare `<leaf>`)
 /// before it joins into a filesystem path. Recipes are the one config layer that
 /// nests one level under a device folder, so a reference may contain a *single*
-/// interior `/` separating two [bare identifiers](is_bare_name); each half follows
+/// interior `/` separating two [bare tokens](names::bare_token); each half follows
 /// the same rule [`validate_name`] enforces. Because each segment must be bare and
 /// non-empty, this rejects a leading/trailing/absolute/doubled slash, more than one
 /// slash, and any `.` or `..` segment — so the reference can never traverse out of
 /// `recipes/` when joined into `recipes/<ref>.toml`, its `.lock`, or its manifest.
-fn validate_recipe_ref(name: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_recipe_ref(name: &str) -> Result<(), ConfigError> {
     let mut segments = name.split('/');
     let ok = match (segments.next(), segments.next(), segments.next()) {
-        (Some(leaf), None, _) => is_bare_name(leaf),
-        (Some(device), Some(leaf), None) => is_bare_name(device) && is_bare_name(leaf),
+        (Some(leaf), None, _) => names::bare_token(leaf).is_ok(),
+        (Some(device), Some(leaf), None) => {
+            names::bare_token(device).is_ok() && names::bare_token(leaf).is_ok()
+        }
         _ => false,
     };
     if ok {
@@ -1054,203 +1035,13 @@ fn validate_recipe_ref(name: &str) -> Result<(), ConfigError> {
     }
 }
 
-/// [`validate_recipe_ref`] as a crate-visible check, for
-/// [`BuildPoint`](crate::buildpoint::BuildPoint) to hold its recipe half to exactly
-/// the rule the loader enforces rather than restating it.
-pub(crate) fn check_recipe_ref(name: &str) -> Result<(), ConfigError> {
-    validate_recipe_ref(name)
-}
-
-/// [`validate_name`] for a feature, for
-/// [`BuildPoint`](crate::buildpoint::BuildPoint) to hold each feature in a reference
-/// to the same bare-identifier rule — which is what keeps a reference's `+` suffix
-/// from opening a path the recipe half could not.
-pub(crate) fn check_feature_name(name: &str) -> Result<(), ConfigError> {
-    validate_name("feature", name)
-}
-
-/// Validate a *build reference* — a recipe reference optionally containing a
-/// `+`-separated feature suffix, the form
-/// [`BuildPoint::reference`](crate::buildpoint::BuildPoint::reference) produces.
-///
-/// Used by the write targets that a variant build derives ([`ConfigRoot::lock_path`],
-/// [`ConfigRoot::lock`], [`ConfigRoot::lock_sibling`]), because those name the
-/// build point rather than the authored recipe. [`ConfigRoot::recipe`] keeps the
-/// stricter rule: a `.toml` exists for a recipe, never for a variant.
-fn validate_build_ref(name: &str) -> Result<(), ConfigError> {
-    let mut parts = name.split(crate::buildpoint::FEATURE_SEP);
-    validate_recipe_ref(parts.next().unwrap_or_default())?;
-    for feature in parts {
-        validate_name("feature", feature)?;
-    }
-    Ok(())
-}
-
-/// The recipe half of a build reference — everything before the first
-/// [`FEATURE_SEP`](crate::buildpoint::FEATURE_SEP).
-///
-/// A variant's lock and manifest live beside the recipe they derive from, so the
-/// root they *belong to* is the root containing that recipe, not one looked up by a `.toml`
-/// that does not exist.
-fn recipe_half(name: &str) -> &str {
-    name.split(crate::buildpoint::FEATURE_SEP)
-        .next()
-        .unwrap_or(name)
-}
-
-/// One conditional package entry whose `suites` name nothing this config tree builds.
-///
-/// Almost always a typo. Enumerating suites is what makes a conditional entry checkable
-/// against the archive (see [`crate::model::PackageEntry`]). The cost of enumerating
-/// is that a misspelled suite name is silent. The entry simply never applies, so the
-/// package goes missing from every image with nothing said. This is the check that
-/// makes it visible.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreachableSuite {
-    /// The layer or feature the entry was read from.
-    pub layer: String,
-    /// The package in the entry.
-    pub package: String,
-    /// The suite in the entry that no recipe in this tree builds.
-    pub suite: String,
-}
-
-impl ConfigRoot {
-    /// Conditional package entries naming a suite no recipe in this tree builds.
-    ///
-    /// Walks the layers that every recipe uses:
-    ///
-    /// - Base
-    /// - Its SoC
-    /// - Its boot method
-    /// - Its device
-    /// - Its features
-    ///
-    /// Each `suites` name that appears in none of the tree's recipes is reported. A
-    /// layer that no recipe uses is not walked. It contributes to no image, so a suite
-    /// name in it is a different kind of dead config.
-    ///
-    /// A report is advice, not a verdict. A tree that legitimately contains a layer
-    /// ahead of the recipe that will use it produces one. A suite being prepared for
-    /// is such a layer, and a caller says so rather than refusing.
-    pub fn unreachable_suites(&self) -> Result<Vec<UnreachableSuite>, ConfigError> {
-        let recipes = self.list_recipes()?;
-        let mut built: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for name in &recipes {
-            let recipe = self.recipe(name)?;
-            if let Some(suite) = &recipe.suite {
-                built.insert(suite.clone());
-            } else if let Ok(device) = self.device(&recipe.device) {
-                // A recipe that sets no suite takes the device's default, which is the
-                // suite that recipe builds just as much as an explicit one is.
-                built.insert(device.default_suite.clone());
-            }
-        }
-
-        let mut found = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        // Debian's symbolic suite names are permanent fixtures of the archive, so naming
-        // one is never a typo however the tree's recipes are written. `sid` in
-        // particular is the codename of unstable and, alone among codenames, never
-        // becomes a release — a layer that uses it is stating what a future unstable
-        // build should get, which is a correct thing to say before such a recipe exists.
-        const ALWAYS: [&str; 5] = ["sid", "unstable", "testing", "stable", "oldstable"];
-        let mut check = |layer: &str,
-                         entries: &[crate::model::PackageEntry],
-                         out: &mut Vec<UnreachableSuite>| {
-            for entry in entries {
-                for suite in entry.suites().unwrap_or_default() {
-                    if built.contains(suite) || ALWAYS.contains(&suite.as_str()) {
-                        continue;
-                    }
-                    let key = (layer.to_string(), entry.name().to_string(), suite.clone());
-                    if seen.insert(key) {
-                        out.push(UnreachableSuite {
-                            layer: layer.to_string(),
-                            package: entry.name().to_string(),
-                            suite: suite.clone(),
-                        });
-                    }
-                }
-            }
-        };
-
-        if let Ok(base) = self.base() {
-            check("the base layer", &base.packages, &mut found);
-        }
-        for name in &recipes {
-            let Ok(recipe) = self.recipe(name) else {
-                continue;
-            };
-            let Ok(device) = self.device(&recipe.device) else {
-                continue;
-            };
-            let device_layer = format!("device '{}'", recipe.device);
-            check(&device_layer, &device.packages, &mut found);
-            check(&device_layer, &device.nonfree_firmware_packages, &mut found);
-            if let Ok(soc) = self.soc(device.soc) {
-                let soc_layer = format!("soc '{}'", device.soc);
-                check(&soc_layer, &soc.packages, &mut found);
-                check(&soc_layer, &soc.nonfree_firmware_packages, &mut found);
-            }
-            if let Ok(bm) = self.boot_method(device.boot_method) {
-                let bm_layer = format!("boot method '{}'", device.boot_method);
-                check(&bm_layer, bm.packages(), &mut found);
-            }
-            for feature in &recipe.features {
-                if let Ok(f) = self.feature(feature) {
-                    check(&format!("feature '{feature}'"), &f.packages, &mut found);
-                }
-            }
-        }
-        found.sort_by(|a, b| {
-            (&a.layer, &a.package, &a.suite).cmp(&(&b.layer, &b.package, &b.suite))
-        });
-        Ok(found)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    /// A misspelt suite is the one failure enumerating suites can hide: the entry never
-    /// applies, so the package goes missing from every image with nothing said. The
-    /// report is what makes it visible.
-    #[test]
-    fn a_suite_no_recipe_builds_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path();
-        std::fs::create_dir_all(p.join("recipes")).unwrap();
-        std::fs::write(
-            p.join("base.toml"),
-            r#"
-packages = [
-    "bash",
-    { name = "nmtui", suites = ["forkey"] },
-    { name = "future-pkg", suites = ["sid"] },
-    { name = "real-pkg", suites = ["forky"] },
-]
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            p.join("recipes/r.toml"),
-            "device = \"dev\"\nsuite = \"forky\"\n",
-        )
-        .unwrap();
+    use super::*;
 
-        let found = ConfigRoot::new(p)
-            .unreachable_suites()
-            .expect("the walk reads the tree");
-        let reported: Vec<(&str, &str)> = found
-            .iter()
-            .map(|u| (u.package.as_str(), u.suite.as_str()))
-            .collect();
-        assert_eq!(
-            reported,
-            vec![("nmtui", "forkey")],
-            "only the misspelling: 'forky' is built here, and 'sid' is a permanent \
-             archive name that no tree has to have a recipe for",
-        );
+    /// The build point `reference` names.
+    fn point(reference: &str) -> BuildPoint {
+        BuildPoint::parse(reference).unwrap()
     }
 
     /// The names of a package list, for an assertion that is about which packages a
@@ -1258,8 +1049,6 @@ packages = [
     fn names(entries: &[crate::model::PackageEntry]) -> Vec<&str> {
         entries.iter().map(|e| e.name()).collect()
     }
-
-    use super::*;
 
     #[test]
     fn valid_names_pass() {
@@ -1370,19 +1159,13 @@ packages = [
     }
 
     #[test]
-    fn lock_path_rejects_traversal() {
+    fn a_variants_record_sits_beside_its_own_lock() {
         let root = ConfigRoot::new("/cfg");
-        assert!(root.lock_path("turing-rk1/forky").is_ok());
-        assert!(root.outputs_path("../../etc/cron.d/x").is_err());
-        // A feature variant's record sits beside its own lock.
         assert_eq!(
-            root.outputs_path("turing-rk1/forky+jellyfin").unwrap(),
+            root.outputs_path(&point("turing-rk1/forky+jellyfin"))
+                .unwrap(),
             Path::new("/cfg/recipes/turing-rk1/forky+jellyfin.outputs")
         );
-        assert!(matches!(
-            root.lock_path("../../etc/cron.d/x"),
-            Err(ConfigError::InvalidRecipeRef { .. })
-        ));
     }
 
     /// A variant's NuGet sidecar and solved package manifest sit beside the variant's
@@ -1393,19 +1176,19 @@ packages = [
         let root = ConfigRoot::new("/cfg");
         let name = crate::nuget::sidecar_name("forky+jellyfin", "jellyfin");
         assert_eq!(
-            root.lock_sibling("turing-rk1/forky+jellyfin", &name)
+            root.lock_sibling(&point("turing-rk1/forky+jellyfin"), &name)
                 .unwrap(),
             Path::new("/cfg/recipes/turing-rk1/forky+jellyfin.jellyfin.nuget.lock")
         );
         let manifest = format!("forky+jellyfin{}", crate::manifest::MANIFEST_SUFFIX);
         assert_eq!(
-            root.lock_sibling("turing-rk1/forky+jellyfin", &manifest)
+            root.lock_sibling(&point("turing-rk1/forky+jellyfin"), &manifest)
                 .unwrap(),
             Path::new("/cfg/recipes/turing-rk1/forky+jellyfin.pkgs.lock")
         );
         for bad in ["../x.nuget.lock", "a/b", "..", "-x", ""] {
             assert!(
-                root.lock_sibling("turing-rk1/forky", bad).is_err(),
+                root.lock_sibling(&point("turing-rk1/forky"), bad).is_err(),
                 "accepted {bad:?}"
             );
         }
@@ -1524,19 +1307,17 @@ packages = [
 
         let rref = "turing-rk1/media-accel-forky";
         assert_eq!(
-            root.lock_path(rref).unwrap(),
+            root.lock_path(&point(rref)).unwrap(),
             o.path().join("recipes/turing-rk1/media-accel-forky.lock")
         );
         assert_eq!(
-            root.lock_sibling(rref, "media-accel-forky.pkgs.lock")
+            root.lock_sibling(&point(rref), "media-accel-forky.pkgs.lock")
                 .unwrap(),
             o.path()
                 .join("recipes/turing-rk1/media-accel-forky.pkgs.lock")
         );
-        // The manifest filename itself must stay a bare name (no separator)...
-        assert!(root.lock_sibling(rref, "a/b.pkgs.lock").is_err());
-        // ...and a two-slash reference is not a valid recipe reference.
-        assert!(root.lock_path("a/b/c").is_err());
+        // The manifest filename itself must stay a bare name (no separator).
+        assert!(root.lock_sibling(&point(rref), "a/b.pkgs.lock").is_err());
     }
 
     #[test]
@@ -1550,30 +1331,29 @@ packages = [
         let root =
             ConfigRoot::with_overlays(p.path().to_path_buf(), [o.path().to_path_buf()]).unwrap();
 
-        let lp = root.lock_path("ov").unwrap();
+        let lp = root.lock_path(&point("ov")).unwrap();
         assert!(
             lp.starts_with(o.path()),
             "lock should write into the overlay: {lp:?}"
         );
         // A recipe not on the path defaults to the primary root.
-        let lp2 = root.lock_path("nowhere").unwrap();
+        let lp2 = root.lock_path(&point("nowhere")).unwrap();
         assert!(lp2.starts_with(p.path()));
 
         // The manifest sibling anchors to the same owning root as the lock, so an
         // overlay recipe's manifest is placed beside its lock rather than in the primary
         // root (Finding 5). A recipe not on the path defaults to the primary root.
-        let ms = root.lock_sibling("ov", "ov.pkgs.lock").unwrap();
+        let ms = root.lock_sibling(&point("ov"), "ov.pkgs.lock").unwrap();
         assert!(
             ms.starts_with(o.path()),
             "manifest should write into the overlay: {ms:?}"
         );
         assert!(root
-            .lock_sibling("nowhere", "x.pkgs.lock")
+            .lock_sibling(&point("nowhere"), "x.pkgs.lock")
             .unwrap()
             .starts_with(p.path()));
-        // A traversal recipe or filename is rejected as a write target.
-        assert!(root.lock_sibling("../x", "m").is_err());
-        assert!(root.lock_sibling("ov", "../m").is_err());
+        // A filename that traverses is rejected as a write target.
+        assert!(root.lock_sibling(&point("ov"), "../m").is_err());
     }
 
     /// A device file, plus whatever `extra` appends. `image_size` is deliberately not
@@ -1909,12 +1689,12 @@ packages = [
 
         // The primary root contains the recipe, so its lock is the one read...
         assert_eq!(
-            root.lock("r").unwrap().kernel.unwrap().commit,
+            root.lock(&point("r")).unwrap().kernel.unwrap().commit,
             "a".repeat(40)
         );
         // ...and the write target agrees with the read source.
         assert_eq!(
-            root.lock_path("r").unwrap(),
+            root.lock_path(&point("r")).unwrap(),
             p.path().join("recipes/r.lock")
         );
 
@@ -1922,11 +1702,11 @@ packages = [
         // lock read and the lock write — to the overlay.
         std::fs::write(o.path().join("recipes/r.toml"), "device = \"d\"\n").unwrap();
         assert_eq!(
-            root.lock("r").unwrap().kernel.unwrap().commit,
+            root.lock(&point("r")).unwrap().kernel.unwrap().commit,
             "b".repeat(40)
         );
         assert_eq!(
-            root.lock_path("r").unwrap(),
+            root.lock_path(&point("r")).unwrap(),
             o.path().join("recipes/r.lock")
         );
     }

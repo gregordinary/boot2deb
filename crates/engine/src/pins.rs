@@ -1931,7 +1931,9 @@ mod tests {
                     &boot2deb_core::model::Overrides::default(),
                 )
                 .unwrap_or_else(|e| panic!("{reference} does not resolve: {e}"));
-                let lock = root.lock(reference).unwrap();
+                let lock = root
+                    .lock(&boot2deb_core::BuildPoint::parse(reference).unwrap())
+                    .unwrap();
                 check_lock_consistency(&lock, &build)
                     .err()
                     .map(|e| format!("{reference}: {e}"))

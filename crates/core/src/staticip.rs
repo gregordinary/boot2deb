@@ -78,9 +78,10 @@ pub fn check(value: &str) -> Result<(), &'static str> {
 /// Check a `static_ip_interface=` value: the name of the wired port the address is for.
 ///
 /// The kernel limits an interface name to 15 bytes and refuses `/`, `:`, whitespace, `.`
-/// and `..`. This check also keeps the name to `[A-Za-z0-9._-]`, the characters
-/// udev uses in a port's name, which every rendering takes unquoted. It refuses a leading `-`
-/// and the loopback. Whether the board has the port is only known on the board, where
+/// and `..`. This check also keeps the name to a
+/// [`bare_token`](crate::names::bare_token), the characters
+/// udev uses in a port's name, which every rendering takes unquoted. It refuses the
+/// loopback. Whether the board has the port is only known on the board, where
 /// the first-boot hook looks for it.
 ///
 /// # Errors
@@ -88,16 +89,8 @@ pub fn check(value: &str) -> Result<(), &'static str> {
 /// A terse clause naming the offending property, for the caller to wrap with
 /// the flag or key the value was authored under.
 pub fn check_interface(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("empty");
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err("has a character outside [A-Za-z0-9._-]");
-    }
-    if name.starts_with('-') || matches!(name, "." | ".." | "lo") {
+    crate::names::bare_token(name)?;
+    if name == "lo" {
         return Err("is not the name of a network port (use one like eth0 or enP4p65s0)");
     }
     if name.len() > 15 {

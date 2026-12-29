@@ -99,8 +99,13 @@ impl KernelConfig {
     }
 
     /// The value of `symbol`, treating an absent symbol as [`Value::NotSet`].
-    pub fn get(&self, symbol: &str) -> Value {
-        self.entries.get(symbol).cloned().unwrap_or(Value::NotSet)
+    pub fn get(&self, symbol: &str) -> &Value {
+        self.entries.get(symbol).unwrap_or(&Value::NotSet)
+    }
+
+    /// Whether `symbol` is built in (`=y`).
+    pub fn is_yes(&self, symbol: &str) -> bool {
+        matches!(self.get(symbol), Value::Set(v) if v == "y")
     }
 
     /// The explicitly-recorded symbols and their values, sorted by name. Used to
@@ -203,8 +208,8 @@ pub fn diff(left: &KernelConfig, right: &KernelConfig) -> Vec<Diff> {
             let (l, r) = (left.get(sym), right.get(sym));
             (l != r).then(|| Diff {
                 symbol: sym.clone(),
-                left: l,
-                right: r,
+                left: l.clone(),
+                right: r.clone(),
             })
         })
         .collect()
@@ -229,13 +234,19 @@ mod tests {
              \n\
              # Networking options\n",
         );
-        assert_eq!(cfg.get("CONFIG_ARM64"), Value::Set("y".into()));
-        assert_eq!(cfg.get("CONFIG_ROCKCHIP_MULTI_RGA"), Value::Set("m".into()));
-        assert_eq!(cfg.get("CONFIG_VIDEO_ROCKCHIP_RGA"), Value::NotSet);
-        assert_eq!(cfg.get("CONFIG_LOG_BUF_SHIFT"), Value::Set("18".into()));
+        assert_eq!(cfg.get("CONFIG_ARM64"), &Value::Set("y".into()));
+        assert!(cfg.is_yes("CONFIG_ARM64"));
+        assert!(!cfg.is_yes("CONFIG_ROCKCHIP_MULTI_RGA"));
+        assert!(!cfg.is_yes("CONFIG_VIDEO_ROCKCHIP_RGA"));
+        assert_eq!(
+            cfg.get("CONFIG_ROCKCHIP_MULTI_RGA"),
+            &Value::Set("m".into())
+        );
+        assert_eq!(cfg.get("CONFIG_VIDEO_ROCKCHIP_RGA"), &Value::NotSet);
+        assert_eq!(cfg.get("CONFIG_LOG_BUF_SHIFT"), &Value::Set("18".into()));
         assert_eq!(
             cfg.get("CONFIG_LOCALVERSION"),
-            Value::Set("\"-rk1\"".into())
+            &Value::Set("\"-rk1\"".into())
         );
         // Banner and section comments are not symbols.
         assert_eq!(cfg.len(), 5);
@@ -252,18 +263,18 @@ mod tests {
              # CONFIG_ is not set\n\
              CONFIG_ =y\n",
         );
-        assert_eq!(cfg.get("CONFIG_FOO"), Value::Set("m".into()));
-        assert_eq!(cfg.get("CONFIG_BAR"), Value::Set("y".into()));
-        assert_eq!(cfg.get("CONFIG_BAZ"), Value::NotSet);
+        assert_eq!(cfg.get("CONFIG_FOO"), &Value::Set("m".into()));
+        assert_eq!(cfg.get("CONFIG_BAR"), &Value::Set("y".into()));
+        assert_eq!(cfg.get("CONFIG_BAZ"), &Value::NotSet);
         // No trailing-space phantom, and the two empty-name lines are dropped.
         assert_eq!(cfg.len(), 3);
-        assert_eq!(cfg.get("CONFIG_FOO "), Value::NotSet);
+        assert_eq!(cfg.get("CONFIG_FOO "), &Value::NotSet);
     }
 
     #[test]
     fn absent_symbol_reads_as_not_set() {
         let cfg = KernelConfig::parse("CONFIG_ARM64=y\n");
-        assert_eq!(cfg.get("CONFIG_NOT_THERE"), Value::NotSet);
+        assert_eq!(cfg.get("CONFIG_NOT_THERE"), &Value::NotSet);
     }
 
     #[test]
@@ -271,7 +282,7 @@ mod tests {
         let cfg = KernelConfig::parse("CONFIG_CMDLINE=\"root=/dev/mmcblk0p1 rw\"\n");
         assert_eq!(
             cfg.get("CONFIG_CMDLINE"),
-            Value::Set("\"root=/dev/mmcblk0p1 rw\"".into())
+            &Value::Set("\"root=/dev/mmcblk0p1 rw\"".into())
         );
     }
 
@@ -288,8 +299,8 @@ mod tests {
     #[test]
     fn an_n_value_is_not_set() {
         let fragment = KernelConfig::parse("CONFIG_FOO=n\nCONFIG_NAME=\"n\"\n");
-        assert_eq!(fragment.get("CONFIG_FOO"), Value::NotSet);
-        assert_eq!(fragment.get("CONFIG_NAME"), Value::Set("\"n\"".into()));
+        assert_eq!(fragment.get("CONFIG_FOO"), &Value::NotSet);
+        assert_eq!(fragment.get("CONFIG_NAME"), &Value::Set("\"n\"".into()));
         // Recorded, so the clean-merge gate checks it and a later fragment overrides it.
         assert_eq!(fragment.len(), 2);
         let generated = KernelConfig::parse("# CONFIG_FOO is not set\nCONFIG_NAME=\"n\"\n");
@@ -328,9 +339,9 @@ mod tests {
                 "CONFIG_B=y\n# CONFIG_C is not set\n",
             ),
         ]);
-        assert_eq!(set.config().get("CONFIG_A"), Value::Set("y".into()));
-        assert_eq!(set.config().get("CONFIG_B"), Value::Set("y".into()));
-        assert_eq!(set.config().get("CONFIG_C"), Value::NotSet);
+        assert_eq!(set.config().get("CONFIG_A"), &Value::Set("y".into()));
+        assert_eq!(set.config().get("CONFIG_B"), &Value::Set("y".into()));
+        assert_eq!(set.config().get("CONFIG_C"), &Value::NotSet);
 
         assert_eq!(set.origin("CONFIG_A"), Some("fragments/base.config"));
         assert_eq!(

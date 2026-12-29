@@ -349,7 +349,7 @@ mod tests {
         .unwrap();
 
         let contents = read(&path).unwrap();
-        assert_eq!(contents.control["Package"], "x");
+        assert_eq!(contents.control["package"], "x");
         let kinds: Vec<(&str, EntryKind, bool)> = contents
             .entries
             .iter()

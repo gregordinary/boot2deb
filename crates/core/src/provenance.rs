@@ -3237,7 +3237,9 @@ pub(crate) mod tests {
         let root = config_root();
         let recipe = "raspberrypi-zero-w/forky";
         let build = crate::resolve_recipe(&root, recipe, &crate::Overrides::default()).unwrap();
-        let lock = root.lock(recipe).unwrap();
+        let lock = root
+            .lock(&crate::BuildPoint::parse(recipe).unwrap())
+            .unwrap();
         let pin = lock
             .gpu_firmware
             .clone()

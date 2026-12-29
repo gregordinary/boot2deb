@@ -38,7 +38,7 @@ use boot2deb_core::outdated::{
     compare, compare_deb, compare_dotnet_sdk, compare_file, dotnet_channel, dotnet_sdk_versions,
     index_names, Upgrade,
 };
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::sources::{advertised_refs, tree_listing, LsRef};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -346,7 +346,7 @@ pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Resu
 /// from the report: there is nothing upstream that could move.
 fn collect(root: &ConfigRoot, recipe: &str) -> Result<Vec<Pin>> {
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
     let pin = |axis: String, source: Source| Pin {
         recipe: recipe.to_string(),
         axis,
@@ -777,7 +777,7 @@ mod tests {
     fn the_gpu_firmware_is_collected_as_a_release_tag_pin() {
         let root = crate::testsupport::repo_root();
         let recipe = "raspberrypi-zero-w/forky";
-        let lock = root.lock(recipe).unwrap();
+        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
         let gpu = lock.gpu_firmware.as_ref().unwrap();
         let pins = collect(&root, recipe).unwrap();
         let firmware = pins

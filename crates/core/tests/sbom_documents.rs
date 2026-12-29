@@ -24,7 +24,7 @@ use boot2deb_core::provenance::{
     SandboxProvenance, SandboxStreams,
 };
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
-use boot2deb_core::{manifest, resolve_recipe, ConfigRoot};
+use boot2deb_core::{manifest, resolve_recipe, BuildPoint, ConfigRoot};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -137,7 +137,9 @@ fn facts<'a>(
 fn both_formats_render_from_the_shipped_configuration() {
     let root = ConfigRoot::new(repo_root());
     let build = resolve_recipe(&root, RECIPE, &Overrides::default()).expect("the recipe resolves");
-    let lock = root.lock(RECIPE).expect("its lock is committed");
+    let lock = root
+        .lock(&BuildPoint::parse(RECIPE).unwrap())
+        .expect("its lock is committed");
 
     // A solved manifest a build of this recipe published — a real package set of
     // nearly 300, so the documents are exercised against the versions and digests

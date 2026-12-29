@@ -408,7 +408,8 @@ mod tests {
     fn point(recipe: &str) -> (Lock, ResolvedBuild) {
         let root = repo_root();
         (
-            root.lock(recipe).unwrap(),
+            root.lock(&boot2deb_core::BuildPoint::parse(recipe).unwrap())
+                .unwrap(),
             resolve_recipe(&root, recipe, &Overrides::default()).unwrap(),
         )
     }

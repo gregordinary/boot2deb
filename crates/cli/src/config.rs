@@ -290,17 +290,18 @@ pub(crate) fn lock_files(root: &ConfigRoot) -> Result<Vec<(String, PathBuf)>> {
 /// A point whose lock or resolution fails, or whose assets are missing. A build of it
 /// would fail the same way, so it has no inputs to report.
 pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
-    let lock = root.lock(reference)?;
+    let point = BuildPoint::parse(reference)?;
+    let lock = root.lock(&point)?;
     let build = resolve_recipe(root, reference, &Overrides::default())?;
     preflight_config(root, &build)?;
     // The committed solved manifest is read only where the lock pins its digest: then a
     // build verifies the file against the pin before anything runs.
     if let Some(rootfs) = lock.rootfs.as_ref().filter(|r| r.manifest_sha256.is_some()) {
-        root.lock_sibling(reference, &rootfs.manifest)?;
+        root.lock_sibling(&point, &rootfs.manifest)?;
     }
     for app in &lock.apps {
         if let Some(dotnet) = &app.dotnet {
-            root.lock_sibling(reference, &dotnet.nuget.manifest)?;
+            root.lock_sibling(&point, &dotnet.nuget.manifest)?;
         }
     }
     kmod_local_patches(root, &build)?;
@@ -1170,7 +1171,7 @@ mod tests {
         let root = repo_root();
         let mut checked = 0;
         for (recipe, _) in lock_files(&root).unwrap() {
-            let lock = root.lock(&recipe).unwrap();
+            let lock = root.lock(&BuildPoint::parse(&recipe).unwrap()).unwrap();
             let pins = lock.userspace.len()
                 + lock.ffmpeg.iter().count()
                 + lock.kmods.len()
@@ -1475,7 +1476,9 @@ mod tests {
         let root = repo_root();
         let build =
             resolve_recipe(&root, "turing-rk1/media-accel-forky", &Overrides::default()).unwrap();
-        let lock = root.lock("turing-rk1/media-accel-forky").unwrap();
+        let lock = root
+            .lock(&BuildPoint::parse("turing-rk1/media-accel-forky").unwrap())
+            .unwrap();
         let axes = source_axes(&build, &lock).unwrap();
         let names: Vec<&str> = axes.iter().map(|a| a.name.as_ref()).collect();
         assert_eq!(
@@ -1509,7 +1512,7 @@ mod tests {
         let root = repo_root();
         let recipe = "raspberrypi-zero-w/forky";
         let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
-        let lock = root.lock(recipe).unwrap();
+        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
         let axes = source_axes(&build, &lock).unwrap();
         let names: Vec<&str> = axes.iter().map(|a| a.name.as_ref()).collect();
         assert_eq!(names, ["kernel", GPU_FIRMWARE_AXIS]);
@@ -1525,7 +1528,7 @@ mod tests {
 
         let rk1 = "turing-rk1/forky";
         let build = resolve_recipe(&root, rk1, &Overrides::default()).unwrap();
-        let lock = root.lock(rk1).unwrap();
+        let lock = root.lock(&BuildPoint::parse(rk1).unwrap()).unwrap();
         assert!(!source_axes(&build, &lock)
             .unwrap()
             .iter()
@@ -1963,8 +1966,8 @@ mod tests {
         // over each other.
         let root = repo_root();
         let point = build_point("h96-max-m9/forky", vec!["media-accel-v4l2".into()]).unwrap();
-        let variant = root.lock_path(&point.reference()).unwrap();
-        let recipe = root.lock_path(point.recipe()).unwrap();
+        let variant = root.lock_path(&point).unwrap();
+        let recipe = root.lock_path(&point.authored()).unwrap();
         assert_ne!(variant, recipe);
         assert_eq!(variant.parent(), recipe.parent());
         assert_eq!(variant.file_name().unwrap(), "forky+media-accel-v4l2.lock");

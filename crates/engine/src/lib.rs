@@ -250,7 +250,9 @@ pub(crate) mod test_support {
     /// second statement of what a lock looks like, and it drifts by staying valid while
     /// the real ones change.
     pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
-        repo_root().lock(RK1_MEDIA_ACCEL).unwrap()
+        repo_root()
+            .lock(&boot2deb_core::BuildPoint::parse(RK1_MEDIA_ACCEL).unwrap())
+            .unwrap()
     }
 
     /// Make `dir` a git repository with one commit of everything in it, dated

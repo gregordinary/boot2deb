@@ -15,7 +15,7 @@ use crate::config::{device_dts_paths, fragment_paths, kmod_local_patches};
 use crate::workdir::work_dir_for;
 use boot2deb_core::lock::{Lock, SnapshotMode};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::BuildEnv;
 use boot2deb_engine::plan::{self, ArtifactStatus, NodePlan, NodeStatus};
 use serde_json::json;
@@ -145,7 +145,7 @@ pub(crate) fn run(
     args: WhyRebuildArgs,
     json_out: bool,
 ) -> Result<()> {
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
     let build = resolve_recipe(root, recipe, &Overrides::default())?;
     // A build of a stale lock redoes nothing: it stops here, and so does the answer.
     crate::config::check_lock(root, &lock, &build)?;
@@ -373,7 +373,7 @@ mod tests {
             (|l| l.patches.as_mut().unwrap().series.clear(), "patch"),
         ];
         let (_tmp, root) = crate::testsupport::editable_recipes();
-        let shipped = root.lock(recipe).unwrap();
+        let shipped = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
         let ask = || {
             use clap::Parser;
             let cli = crate::args::Cli::try_parse_from(["boot2deb", "why-rebuild", recipe]);
@@ -386,7 +386,7 @@ mod tests {
         for (edit, axis) in edits {
             let mut lock = shipped.clone();
             edit(&mut lock);
-            let path = root.lock_path(recipe).unwrap();
+            let path = root.lock_path(&BuildPoint::parse(recipe).unwrap()).unwrap();
             boot2deb_engine::pins::write_lock(&path, &lock).unwrap();
             let err = ask().unwrap_err().to_string();
             assert!(err.contains(axis), "{axis}: {err}");

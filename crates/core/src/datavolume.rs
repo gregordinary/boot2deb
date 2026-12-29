@@ -77,13 +77,7 @@ fn path_fault(path: &str) -> Option<&'static str> {
              written unquoted into /etc/fstab",
         );
     }
-    if path[1..]
-        .split('/')
-        .any(|segment| matches!(segment, "" | "." | ".."))
-    {
-        return Some("must not contain an empty, '.' or '..' component");
-    }
-    None
+    crate::names::plain_relative(path.strip_prefix('/').unwrap_or(path)).err()
 }
 
 /// One data volume an image mounts, as declared by a recipe.
@@ -158,22 +152,13 @@ pub enum DiskKind {
 }
 
 impl DiskKind {
-    /// The `lsblk -o TRAN` value a disk of this kind reports.
+    /// The config spelling, and the token written into the generated config. It is also
+    /// the `lsblk -o TRAN` value a disk of this kind reports.
     ///
-    /// The hook requires this to match before considering a disk, so a device whose
-    /// transport is unreadable is skipped rather than guessed at.
+    /// The hook requires the transport to match before considering a disk, so a device
+    /// whose transport is unreadable is skipped rather than guessed at.
     /// [`Mmc`](Self::Mmc) is the exception, where the block driver commonly reports
     /// nothing and the `mmcblk<n>` name is already unambiguous.
-    pub fn transport(self) -> &'static str {
-        match self {
-            DiskKind::Nvme => "nvme",
-            DiskKind::Sata => "sata",
-            DiskKind::Usb => "usb",
-            DiskKind::Mmc => "mmc",
-        }
-    }
-
-    /// The config spelling, and the token written into the generated config.
     pub fn as_str(self) -> &'static str {
         match self {
             DiskKind::Nvme => "nvme",
@@ -238,14 +223,12 @@ impl DataVolume {
                 mount: self.mount.clone(),
                 why,
             })?;
-        if self.label.is_empty() {
-            return Err(ConfigError::DataVolumeLabel {
-                label: self.label.clone(),
-                why: "must not be empty — the label is how the next image re-adopts \
-                      the volume instead of refusing it"
-                    .into(),
-            });
-        }
+        // The label is how the next image re-adopts the volume instead of refusing it, and
+        // it is written unquoted into /etc/fstab.
+        crate::names::bare_token(&self.label).map_err(|why| ConfigError::DataVolumeLabel {
+            label: self.label.clone(),
+            why: why.into(),
+        })?;
         if self.label.len() > MAX_LABEL_BYTES {
             return Err(ConfigError::DataVolumeLabel {
                 label: self.label.clone(),
@@ -254,18 +237,6 @@ impl DataVolume {
                      truncated one would not be recognised on the next boot",
                     self.label.len()
                 ),
-            });
-        }
-        if !self
-            .label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return Err(ConfigError::DataVolumeLabel {
-                label: self.label.clone(),
-                why: "may hold only ASCII letters, digits, '-', '_' and '.' — it is \
-                      written unquoted into /etc/fstab"
-                    .into(),
             });
         }
         if let VolumeMatch::Device(dev) = &self.match_ {
@@ -502,10 +473,10 @@ mod tests {
         // They share the /dev/sd* name, so the transport is the only thing that
         // separates an internal disk from one somebody plugged in. If these ever
         // collapsed to one value, a removable drive could stand in for a fixed one.
-        assert_ne!(DiskKind::Sata.transport(), DiskKind::Usb.transport());
-        assert_eq!(DiskKind::Sata.transport(), "sata");
-        assert_eq!(DiskKind::Usb.transport(), "usb");
-        assert_eq!(DiskKind::Nvme.transport(), "nvme");
+        assert_ne!(DiskKind::Sata.as_str(), DiskKind::Usb.as_str());
+        assert_eq!(DiskKind::Sata.as_str(), "sata");
+        assert_eq!(DiskKind::Usb.as_str(), "usb");
+        assert_eq!(DiskKind::Nvme.as_str(), "nvme");
         // The config spelling is what the hook reads back out of the generated file,
         // so it has to round-trip through the same names the TOML uses.
         for (kind, spelling) in [

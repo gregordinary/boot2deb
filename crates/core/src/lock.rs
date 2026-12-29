@@ -26,17 +26,15 @@ where
     }
 }
 
-/// Shape-check one `"<filename>@sha256:<hex64>"` blob pin: a bare
-/// filename (non-empty, no separators, not option-like) and a 64-char
-/// lowercase-hex digest — the exact form `update`'s pin generator emits.
+/// Shape-check one `"<filename>@sha256:<hex64>"` blob pin: a file name that is a
+/// [`bare_token`](crate::names::bare_token), the rule resolution applies to the name in
+/// config, and a 64-char lowercase-hex digest — the exact form `update`'s pin generator emits.
 /// Returns the failure reason for a deserializer to wrap.
 fn check_blob_pin(pin: &str) -> Result<(), String> {
     let Some((file, hex)) = pin.rsplit_once("@sha256:") else {
         return Err("has no '@sha256:' separator".into());
     };
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('-') {
-        return Err("has an invalid filename component".into());
-    }
+    crate::names::bare_token(file).map_err(|why| format!("names a file that {why}"))?;
     if !crate::sources::is_sha256_hex(hex) {
         return Err("digest is not 64 lowercase hex characters".into());
     }
@@ -90,26 +88,20 @@ where
     }
 }
 
-/// Deserialize the manifest filename as a *bare* name: it is joined
-/// into `recipes/<manifest>` paths, so separators or dot-dirs must fail at the
+/// Deserialize the manifest filename as a
+/// [`bare_file_name`](crate::names::bare_file_name): it is joined into `recipes/<manifest>` paths, so separators or dot-dirs must fail at the
 /// parse boundary rather than address a file outside `recipes/`.
 fn de_bare_filename<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(d)?;
-    let bad = s.is_empty()
-        || s.contains('/')
-        || s.contains('\\')
-        || s == "."
-        || s == ".."
-        || s.starts_with('-');
-    if bad {
-        return Err(serde::de::Error::custom(format!(
-            "manifest '{s}' is not a bare filename"
-        )));
+    match crate::names::bare_file_name(&s) {
+        Ok(()) => Ok(s),
+        Err(why) => Err(serde::de::Error::custom(format!(
+            "manifest '{s}' is not a bare filename: it {why}"
+        ))),
     }
-    Ok(s)
 }
 
 /// Deserialize a required digest as 64 lowercase hex.
@@ -440,13 +432,13 @@ impl Lock {
             &self.tfa,
             self.blobs.as_ref().and_then(|b| b.atf.as_deref()),
         ) {
-            (Some(tfa), _) => format!("tfa{}", tag_version(&tfa.reference)),
+            (Some(tfa), _) => format!("tfa{}", crate::version::ref_version(&tfa.reference)),
             (None, Some(atf)) => format!("rkbin{}", rkbin_blob_version(atf)),
             (None, None) => return None,
         };
         Some(crate::version::sanitize_deb_version(&format!(
             "{}+{bl31}",
-            tag_version(&uboot.reference)
+            crate::version::ref_version(&uboot.reference)
         )))
     }
 
@@ -622,25 +614,14 @@ fn uboot_package_inputs(lock: &Lock) -> UbootPackageInputs<'_> {
     )
 }
 
-/// A ref as the version part of a Debian version: without a leading `v`, and with each
-/// `-` written `~`, so a prerelease (`v2026.10-rc1`, `v2.16-rc0`) sorts before its
-/// release.
-fn tag_version(reference: &str) -> String {
-    reference
-        .strip_prefix('v')
-        .unwrap_or(reference)
-        .replace('-', "~")
-}
-
 /// The version an rkbin blob pin's file name states, the `1.56` of
 /// `rk3588_bl31_v1.56.elf@sha256:<hex>`, or the name's stem where it states none.
 fn rkbin_blob_version(pin: &str) -> &str {
     let file = pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file);
-    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    stem.rsplit_once("_v")
-        .map(|(_, v)| v)
-        .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or(stem)
+    match crate::version::file_version(file) {
+        Some(version) => version.text,
+        None => file.rsplit_once('.').map_or(file, |(stem, _)| stem),
+    }
 }
 
 /// Pinned kernel: which definition, from which repo, at which ref, resolved to
@@ -1697,6 +1678,14 @@ mod tests {
             version(&|l| l.blobs.as_mut().unwrap().atf = Some(blob("bl31.elf", '0'))).as_deref(),
             Some("2026.10+rkbinbl31-1")
         );
+        // Text after the version is no part of it.
+        assert_eq!(
+            version(&|l| {
+                l.blobs.as_mut().unwrap().atf = Some(blob("rk3588_bl31_v1.56_fix.elf", '0'))
+            })
+            .as_deref(),
+            Some("2026.10+rkbin1.56-1")
+        );
         let mut tfa = uboot_tfa_lock();
         assert_eq!(
             tfa.uboot_deb_version().as_deref(),
@@ -2417,7 +2406,13 @@ mod tests {
             (
                 atf.clone(),
                 format!("../atf@sha256:{}", "0".repeat(64)),
-                "filename",
+                "names a file that",
+            ),
+            // The rule config names a blob by, so a pin can hold nothing else.
+            (
+                atf.clone(),
+                format!("..@sha256:{}", "0".repeat(64)),
+                "names a file that",
             ),
             // Manifest must be a bare filename.
             (

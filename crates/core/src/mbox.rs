@@ -11,8 +11,8 @@
 //! message wrapping a bare diff. The diff itself is copied byte for byte in every shape.
 //! A carriage return in it is part of the file it patches.
 
+use crate::deb822::Stanza;
 use crate::error::ConfigError;
-use std::collections::BTreeMap;
 
 /// The three shapes a fetched patch can arrive in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +170,7 @@ fn normalize_mbox(text: &str, meta: &ImportMeta) -> Result<Normalized, ConfigErr
         Some((first, rest)) if first.starts_with("From ") => (first.to_string(), rest),
         _ => (synth_separator(&"0".repeat(40)), text),
     };
-    let headers = parse_email_headers(rest);
+    let headers = Stanza::parse(rest).to_map();
     let subject = headers
         .get("subject")
         .map(|s| clean_subject(&decode_encoded_words(s)))
@@ -325,35 +325,6 @@ fn render_mbox(
 /// The `From <sha> Mon Sep 17 00:00:00 2001` mbox separator line.
 fn synth_separator(sha: &str) -> String {
     format!("From {sha} {MBOX_SEPARATOR_DATE}")
-}
-
-/// Parse an email header block (up to the first blank line) into a lowercase-keyed
-/// map, unfolding RFC 5322 continuation lines (a following line that starts with
-/// whitespace continues the previous header's value).
-fn parse_email_headers(text: &str) -> BTreeMap<String, String> {
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut last_key: Option<String> = None;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            break;
-        }
-        if line.starts_with([' ', '\t']) {
-            // Continuation of the previous header.
-            if let Some(key) = &last_key {
-                if let Some(v) = headers.get_mut(key) {
-                    v.push(' ');
-                    v.push_str(line.trim());
-                }
-            }
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            headers.insert(key.clone(), value.trim().to_string());
-            last_key = Some(key);
-        }
-    }
-    headers
 }
 
 /// Strip a leading `[PATCH …]` (or `[… PATCH …]`) bracket from a subject and trim.

@@ -19,7 +19,7 @@
 
 use crate::config::apt_source_keyrings;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -57,7 +57,7 @@ pub(crate) fn run(
     // The archives a build would resolve against: the lock's captured snapshot where it
     // has one, else the live mirror. Verifying against a different archive than the
     // build resolves from would not be a verification.
-    let lock = crate::recipelock::read(root, recipe)?;
+    let lock = crate::recipelock::read(root, &BuildPoint::parse(recipe)?)?;
     let archive = boot2deb_engine::Archive::resolve(
         &build.distro,
         lock.as_ref().and_then(|l| l.snapshot.as_ref()),
@@ -85,7 +85,7 @@ pub(crate) fn run(
     // the package goes missing with nothing said. Advice rather than a verdict — a tree
     // may legitimately contain a layer ahead of the recipe that will use it — so it does
     // not change the exit code.
-    let unreachable = root.unreachable_suites().unwrap_or_default();
+    let unreachable = boot2deb_core::resolve::unreachable_suites(root).unwrap_or_default();
 
     // The second question, asked only when the first passed. A name the archives do not
     // contain at all refuses its own dependency group too, so running the closure over a
@@ -374,22 +374,12 @@ fn extra_deb_names(image: &boot2deb_core::model::ResolvedImage) -> BTreeSet<Stri
 
 /// Whether any name in `supplied` satisfies the dependency group `requirement`.
 ///
-/// The requirement is the archive's own text for the group, so it uses Policy 7.1
-/// syntax: alternatives separated by `|`, each optionally followed by a version
-/// constraint in parentheses and an architecture qualifier after `:`. Only the name is
+/// The requirement is the archive's own text for the group. Only the name is
 /// compared — a local `.deb` is pinned by digest and this cannot know its version, so
 /// claiming a *constraint* is met would be a claim the check cannot support. The version
 /// is the build's own problem, and the build is where it is checked.
 fn satisfiable_by(requirement: &str, supplied: &BTreeSet<String>) -> bool {
-    requirement.split('|').any(|alternative| {
-        let name = alternative
-            .trim()
-            .split(['(', ' ', '\t'])
-            .next()
-            .unwrap_or_default()
-            .split(':')
-            .next()
-            .unwrap_or_default();
-        !name.is_empty() && supplied.contains(name)
-    })
+    boot2deb_core::debdep::groups(requirement)
+        .flat_map(|group| group.alternatives)
+        .any(|alternative| supplied.contains(alternative.name))
 }

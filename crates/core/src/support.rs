@@ -18,7 +18,7 @@ use crate::lock::{
     NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
 };
 use crate::model::{Caveat, CaveatScope, DotnetSdk, ExtraDeb, Support, SupportStatus};
-use crate::{ConfigError, ConfigRoot};
+use crate::{BuildPoint, ConfigError, ConfigRoot};
 
 /// One row: a shipped recipe, the point it builds, and what is claimed about it.
 ///
@@ -180,7 +180,7 @@ pub fn matrix(
             continue;
         };
         let build = crate::resolve_recipe(root, &recipe, &Default::default())?;
-        let lock = root.lock(&recipe)?;
+        let lock = root.lock(&BuildPoint::parse(&recipe)?)?;
         if let Err(why) = check(&build, &lock) {
             out.mismatched.push(Mismatch { recipe, why });
             continue;

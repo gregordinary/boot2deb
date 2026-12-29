@@ -240,10 +240,61 @@ pub fn release_version(reference: &str) -> Option<String> {
         return None;
     }
     let leaf = reference.rsplit('/').next().unwrap_or(reference);
-    let (_, version) = split_prefix(leaf);
+    let version = ref_version(leaf);
     version
         .starts_with(|c: char| c.is_ascii_digit())
-        .then(|| sanitize_deb_version(&version.replace('-', "~")))
+        .then(|| sanitize_deb_version(&version))
+}
+
+/// A ref as the version part of a Debian version: without a release prefix, and with
+/// each `-` written `~`, so a prerelease (`v2026.10-rc1`, `v2.16-rc0`) sorts before its
+/// release. A branch name is kept whole.
+pub(crate) fn ref_version(reference: &str) -> String {
+    split_prefix(reference).1.replace('-', "~")
+}
+
+/// A file name split around the version it states: `rk3588_bl31_v1.51.elf` is
+/// `rk3588_bl31_v`, `1.51` and `.elf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileVersion<'a> {
+    /// The text before the version, its `v` included.
+    pub prefix: &'a str,
+    /// The version as written.
+    pub text: &'a str,
+    /// The version's numbers, for ordering.
+    pub parts: Vec<u64>,
+    /// The text after the version.
+    pub suffix: &'a str,
+}
+
+/// The version `name` states, or `None` where it states none.
+///
+/// It is the last run of dot-separated numbers that follows a `v`, which is how the
+/// Rockchip firmware files spell theirs. A dot continues the version only when a digit
+/// follows it, so the `.elf` after `1.51` stays in the suffix.
+pub(crate) fn file_version(name: &str) -> Option<FileVersion<'_>> {
+    name.rmatch_indices('v').find_map(|(i, _)| {
+        let (prefix, rest) = name.split_at(i + 1);
+        let digits_end = |from: usize| {
+            let run = rest[from..].bytes().take_while(u8::is_ascii_digit).count();
+            (run > 0).then_some(from + run)
+        };
+        let mut end = digits_end(0)?;
+        while rest[end..].starts_with('.') {
+            match digits_end(end + 1) {
+                Some(next) => end = next,
+                None => break,
+            }
+        }
+        let (text, suffix) = rest.split_at(end);
+        let parts = text.split('.').map(|part| part.parse().ok());
+        Some(FileVersion {
+            prefix,
+            text,
+            parts: parts.collect::<Option<_>>()?,
+            suffix,
+        })
+    })
 }
 
 /// The Debian version of a package built from a git pin at the lock's `revision`.
@@ -290,6 +341,32 @@ pub(crate) fn normalize_req(range: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ref_loses_a_release_prefix_and_nothing_else() {
+        assert_eq!(ref_version("v2026.10-rc1"), "2026.10~rc1");
+        assert_eq!(ref_version("n9.1"), "9.1");
+        assert_eq!(ref_version("vendor-x"), "vendor~x");
+    }
+
+    #[test]
+    fn a_file_name_states_its_last_version() {
+        let split = |name| file_version(name).map(|v| (v.prefix, v.text, v.parts, v.suffix));
+        assert_eq!(
+            split("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin"),
+            Some((
+                "rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v",
+                "1.24",
+                vec![1, 24],
+                ".bin"
+            ))
+        );
+        assert_eq!(
+            split("rk3588_v2_ddr_v1.9_eyescan_v.bin"),
+            Some(("rk3588_v2_ddr_v", "1.9", vec![1, 9], "_eyescan_v.bin"))
+        );
+        assert_eq!(split("bl31.elf"), None);
+    }
 
     #[test]
     fn tags_parse_across_every_axis_spelling() {

@@ -10,7 +10,7 @@
 use crate::error::EngineError;
 use crate::publish;
 use boot2deb_core::series::Scope;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Duration;
 
 /// Overall timeout for one patch HTTP fetch.
@@ -49,25 +49,13 @@ fn fetch_url(url: &str) -> Result<Vec<u8>, EngineError> {
     })
 }
 
-/// Reject a repo-relative destination label that escapes the patches repo — an
-/// absolute path or one with a `..` component. A well-formed label joins
-/// safely under the repo root.
+/// Reject a destination label that is not a
+/// [plain relative path](boot2deb_core::names::plain_relative), so joining it onto the
+/// patches repo stays inside the repo.
 pub fn safe_label(label: &str) -> Result<(), EngineError> {
-    let path = Path::new(label);
-    let escapes = path.is_absolute()
-        || path.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        });
-    if escapes {
-        Err(EngineError::PatchImportUnsafeLabel {
-            label: label.to_string(),
-        })
-    } else {
-        Ok(())
-    }
+    boot2deb_core::names::plain_relative(label).map_err(|_| EngineError::PatchImportUnsafeLabel {
+        label: label.to_string(),
+    })
 }
 
 /// Check that `labels`, in order, apply to the checkout at `tree` when `label` reads as

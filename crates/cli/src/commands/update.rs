@@ -18,7 +18,7 @@ use boot2deb_core::hex::short;
 use boot2deb_core::lock::NugetPin;
 use boot2deb_core::model::{App, AppBuild, Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::app;
 use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::dotnet::DotnetCache;
@@ -139,7 +139,9 @@ impl pins::NugetResolver for AppNuget<'_> {
         // inside `recipes/<device>/` the device is already the folder.
         let leaf = self.recipe.rsplit('/').next().unwrap_or(self.recipe);
         let name = boot2deb_core::nuget::sidecar_name(leaf, &app.name);
-        let path = self.root.lock_sibling(self.recipe, &name)?;
+        let path = self
+            .root
+            .lock_sibling(&BuildPoint::parse(self.recipe)?, &name)?;
         let text = manifest.to_toml_string()?;
         self.staged
             .borrow_mut()
@@ -274,9 +276,9 @@ pub(crate) fn run(
     // source axis should start where the recipe already pinned it — otherwise the
     // variant would demand a `--kernel-ref` the operator never chose and could easily
     // answer differently, silently building the "same" image against another kernel.
-    let own = crate::recipelock::read(root, recipe)?;
+    let own = crate::recipelock::read(root, &point)?;
     let prev = match &own {
-        None if point.is_variant() => crate::recipelock::read(root, point.recipe())?,
+        None if point.is_variant() => crate::recipelock::read(root, &point.authored())?,
         own => own.clone(),
     };
     // Constraint bumps this run followed, reported after the lock is written so a
@@ -459,14 +461,14 @@ pub(crate) fn run(
         extradebs::materialize(root, &lock.extra_debs, &store, &step)?;
         step.finish();
     }
-    let path = root.lock_path(recipe)?;
+    let path = root.lock_path(&point)?;
     let staged = app_nuget
         .map(|resolver| resolver.staged.into_inner())
         .unwrap_or_default();
     {
-        let _guard = crate::recipelock::guard(root, recipe)?;
+        let _guard = crate::recipelock::guard(root, &point)?;
         // Everything above was decided from the lock as it was when this run started.
-        if crate::recipelock::read(root, recipe)? != own {
+        if crate::recipelock::read(root, &point)? != own {
             return Err(format!(
                 "{} was changed while this update ran, and writing now would undo that \
                  change — run the update again",

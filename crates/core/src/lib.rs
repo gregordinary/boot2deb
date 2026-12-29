@@ -25,6 +25,7 @@
 //!   [`version`] parses.
 //! - Which archive serves a suite ([`distro`]), `authorized_keys` entry shape
 //!   ([`authkeys`]), and [`host`] detection.
+//! - The shapes a name, a relative path and a git source must have ([`names`]).
 //!
 //! `missing_docs` is a warning here to keep the config surface documented as it
 //! grows.
@@ -40,6 +41,7 @@ pub mod credential;
 pub mod crypthash;
 pub mod datavolume;
 pub mod datetime;
+pub mod deb822;
 pub mod debcheck;
 pub mod debdep;
 pub mod diff;
@@ -59,6 +61,7 @@ pub mod lock;
 pub mod manifest;
 pub mod mbox;
 pub mod model;
+pub mod names;
 pub mod nuget;
 pub mod outdated;
 pub mod outputs;

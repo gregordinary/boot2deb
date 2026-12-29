@@ -26,7 +26,7 @@ use boot2deb_core::model::{
 };
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::series::Scope;
-use boot2deb_core::{resolve_recipe, ConfigRoot};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::{app, ffmpeg, kernel, kmod, uboot, userspace};
 use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::event::{Event, Step};
@@ -419,7 +419,7 @@ struct SaveBack<'a> {
     manifest: Option<(&'a Path, &'a str)>,
 }
 
-/// Write `save` into `recipe`'s committed files, and return a line for each thing saved
+/// Write `save` into `point`'s committed files, and return a line for each thing saved
 /// plus the lock file's new digest when it was rewritten. `built` is the lock this run
 /// built from.
 ///
@@ -428,15 +428,15 @@ struct SaveBack<'a> {
 /// change, and nothing is written when the pins are no longer the ones that were built.
 fn save_back(
     root: &ConfigRoot,
-    recipe: &str,
+    point: &BuildPoint,
     built: &boot2deb_core::lock::Lock,
     save: SaveBack,
 ) -> Result<(Vec<String>, Option<String>), Box<dyn std::error::Error>> {
     use boot2deb_engine::publish;
     let mut saved = Vec::new();
-    let _guard = crate::recipelock::guard(root, recipe)?;
-    let path = root.lock_path(recipe)?;
-    let mut lock = crate::recipelock::read(root, recipe)?
+    let _guard = crate::recipelock::guard(root, point)?;
+    let path = root.lock_path(point)?;
+    let mut lock = crate::recipelock::read(root, point)?
         .filter(|now| crate::recipelock::same_pins(now, built))
         .ok_or_else(|| {
             format!(
@@ -446,7 +446,7 @@ fn save_back(
             )
         })?;
     if let Some((host, outputs)) = save.outputs {
-        let path = root.outputs_path(recipe)?;
+        let path = root.outputs_path(point)?;
         let mut committed = match std::fs::read_to_string(&path) {
             Ok(text) => boot2deb_core::outputs::CommittedOutputs::from_toml_str(
                 &text,
@@ -491,7 +491,7 @@ fn save_back(
             .rootfs
             .as_mut()
             .ok_or("the lock pins no rootfs to save a package manifest for")?;
-        let committed = root.lock_sibling(recipe, &pin.manifest)?;
+        let committed = root.lock_sibling(point, &pin.manifest)?;
         parts.push(publish::Staged::new(&committed, &bytes)?);
         pin.manifest_sha256 = Some(digest.to_string());
         saved.push(format!(
@@ -502,7 +502,7 @@ fn save_back(
     }
     publish::publish_with(&parts, || pins::write_lock(&path, &lock))?;
     saved.push(format!("updated lock  : {}", path.display()));
-    Ok((saved, Some(crate::inventory::lock_digest(root, recipe)?)))
+    Ok((saved, Some(crate::inventory::lock_digest(root, point)?)))
 }
 
 /// Publish the `.deb`s a compile stage produced as `stage`'s inventory entry under the
@@ -578,12 +578,12 @@ fn run_point(
     // board, so several recipes can share one `--out-dir` without folding each
     // other's rootfs or bootloader into an image.
     let stem = point.artifact_stem();
-    root.lock(recipe)
+    root.lock(&point)
         .map_err(|err| -> Box<dyn std::error::Error> {
             // A variant whose lock was never written is the one likely mistake here, and
             // the generic "lock not found" would leave the operator guessing that `update`
             // takes the same flags. Name the line to run.
-            if point.is_variant() && root.lock_path(recipe).is_ok_and(|p| !p.exists()) {
+            if point.is_variant() && root.lock_path(&point).is_ok_and(|p| !p.exists()) {
                 format!(
                     "no lock for '{recipe}' — this feature selection has not been pinned yet. \
                  Run:\n    boot2deb update {} {}",
@@ -637,7 +637,7 @@ fn run_point(
     let pinned_plan = replay.map(|r| r.plan);
     // Read again under the lock: the wait can be as long as another build, and the lock
     // file can have been re-pinned in it.
-    let lock = root.lock(recipe)?;
+    let lock = root.lock(&point)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
@@ -649,7 +649,7 @@ fn run_point(
     // The generation every artifact this run publishes belongs to, read once at
     // admission: the artifact inventory binds each stage's files to it, and a consumer
     // takes them only under the same lock ([`boot2deb_core::inventory`]).
-    let lock_sha256 = crate::inventory::lock_digest(root, recipe)?;
+    let lock_sha256 = crate::inventory::lock_digest(root, &point)?;
     // Checked before any work, because it is the one preflight whose failure is
     // otherwise invisible until the end: a stale binary compiles a perfectly good image
     // and then stamps it with a commit that is not what ran. A few `git` reads now, or a
@@ -703,7 +703,7 @@ fn run_point(
     // the committed artifact never disagree. Skipped when `--save-manifest` re-pins.
     if let (false, Some(rootfs)) = (args.save_manifest, &lock.rootfs) {
         if let Some(pinned) = &rootfs.manifest_sha256 {
-            let committed = root.lock_sibling(recipe, &rootfs.manifest)?;
+            let committed = root.lock_sibling(&point, &rootfs.manifest)?;
             boot2deb_engine::publish::settle(&committed, pinned)?;
             if !committed.exists() {
                 return Err(format!(
@@ -1411,7 +1411,7 @@ fn run_point(
                     // The sidecar beside the lock, checked against the digest the lock
                     // pins before anything is fetched from it, then published beside the
                     // image under its stem, where an SBOM of the image reads it.
-                    let sidecar = root.lock_sibling(recipe, &pins.nuget.manifest)?;
+                    let sidecar = root.lock_sibling(&point, &pins.nuget.manifest)?;
                     let nuget = boot2deb_engine::dotnet::read_pinned_manifest(
                         &a.name,
                         &sidecar,
@@ -1630,7 +1630,7 @@ fn run_point(
             .transpose()?;
         let (saved, rewritten) = save_back(
             root,
-            recipe,
+            &point,
             &lock,
             SaveBack {
                 outputs: outputs.map(|rows| (pf.host.arch, rows)),
@@ -2806,10 +2806,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = ConfigRoot::new(tmp.path());
         let shipped = crate::testsupport::repo_root();
-        let recipe = "turing-rk1/forky";
+        let point = BuildPoint::parse("turing-rk1/forky").unwrap();
         let path = tmp.path().join("recipes/turing-rk1/forky.lock");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let built = shipped.lock(recipe).unwrap();
+        let built = shipped.lock(&point).unwrap();
         // Another build captured a snapshot while this one ran.
         let mut now = built.clone();
         now.snapshot = Some(SnapshotPin {
@@ -2823,7 +2823,7 @@ mod tests {
         let save = |sha: &str| {
             save_back(
                 &root,
-                recipe,
+                &point,
                 &built,
                 SaveBack {
                     outputs: None,
@@ -2835,13 +2835,13 @@ mod tests {
         let (_, rewritten) = save(&digest).unwrap();
         assert_eq!(
             rewritten.unwrap(),
-            crate::inventory::lock_digest(&root, recipe).unwrap()
+            crate::inventory::lock_digest(&root, &point).unwrap()
         );
-        let saved = root.lock(recipe).unwrap();
+        let saved = root.lock(&point).unwrap();
         let rootfs = saved.rootfs.as_ref().unwrap();
         assert_eq!(rootfs.manifest_sha256.as_deref(), Some(digest.as_str()));
         assert_eq!(saved.snapshot, now.snapshot);
-        let committed = root.lock_sibling(recipe, &rootfs.manifest).unwrap();
+        let committed = root.lock_sibling(&point, &rootfs.manifest).unwrap();
         assert_eq!(std::fs::read(&committed).unwrap(), b"a 1\n");
 
         // An update moved a pin: nothing is written.
@@ -2851,7 +2851,7 @@ mod tests {
         std::fs::write(&committed, "theirs").unwrap();
         let err = save(&digest).unwrap_err().to_string();
         assert!(err.contains("was changed while this build ran"), "{err}");
-        assert_eq!(root.lock(recipe).unwrap(), moved);
+        assert_eq!(root.lock(&point).unwrap(), moved);
         assert_eq!(std::fs::read(&committed).unwrap(), b"theirs");
     }
 

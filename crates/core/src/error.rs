@@ -33,12 +33,13 @@ pub enum ConfigError {
 
     /// A flat layer name or manifest filename (from a CLI argument or a config
     /// cross-reference) is not a bare identifier, so it cannot be trusted to join
-    /// into a filesystem path. Names must match `[A-Za-z0-9._-]`, be non-empty, not
-    /// start with a dot, and contain no path separators or `..`. This stops a `../`
+    /// into a filesystem path. Names follow [`bare_token`](crate::names::bare_token), or
+    /// [`bare_file_name`](crate::names::bare_file_name) for a file beside a lock, whose
+    /// name can contain a variant's `+`. This stops a `../`
     /// traversal or an absolute path from escaping the config root (both a read *and*,
     /// via `lock_path`, a write target). Recipe references, which nest one level and
     /// so admit a single `/`, are validated separately ([`InvalidRecipeRef`](Self::InvalidRecipeRef)).
-    #[error("invalid {kind} name '{name}': must be a bare identifier ([A-Za-z0-9._-], no separators or '..')")]
+    #[error("invalid {kind} name '{name}': must be a bare identifier of [A-Za-z0-9._-] that starts with a letter or digit")]
     InvalidName {
         /// Layer kind, e.g. `"soc"`.
         kind: &'static str,
@@ -609,8 +610,8 @@ pub enum ConfigError {
     },
 
     /// A `device_dts` entry is not a contained, relative device-tree source path.
-    /// The entries are joined onto every config-root search path. An absolute path or
-    /// a `..` component would read a file from outside the config tree, and later copy
+    /// The entries are joined onto every config-root search path. One that is not a
+    /// [plain relative path](crate::names::plain_relative) could read a file from outside the config tree, and later copy
     /// it into the kernel tree.
     #[error(
         "device '{device}' has an invalid device_dts entry '{path}': {why} \
@@ -653,8 +654,8 @@ pub enum ConfigError {
         /// The kmod file stem — the offending value itself when the name is what is
         /// wrong.
         kmod: String,
-        /// What is wrong with it.
-        why: &'static str,
+        /// What is wrong with it, the field included.
+        why: String,
     },
 
     /// A device's `device_kmods` lists the same kmod twice. One kmod is one build node,
@@ -1282,14 +1283,17 @@ pub enum ConfigError {
         value: String,
     },
 
-    /// An `extra_debs` `path` locator escapes the config root: it is absolute or
-    /// contains a `..` component. A `path` deb is resolved relative to a config root
+    /// An `extra_debs` `path` locator is not a
+    /// [plain relative path](crate::names::plain_relative), so it could escape the config
+    /// root. A `path` deb is resolved relative to a config root
     /// (an overlay can ship it), so it must stay within one. An out-of-root read is a
     /// config-containment breach, not a valid source.
-    #[error("extra_deb path '{value}' must be a relative path within the config root (no leading `/`, no `..`)")]
+    #[error("extra_deb path '{value}' {why} (expected a path within the config root)")]
     ExtraDebUnsafePath {
         /// The offending path string.
         value: String,
+        /// Which rule it breaks.
+        why: &'static str,
     },
 
     /// A patch handed to `patch import` had no content to normalize.

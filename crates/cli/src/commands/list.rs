@@ -9,7 +9,7 @@
 //! they grow. A hardcoded width silently breaks the day one does.
 
 use crate::render::{constraint, finish_listing, print_columns};
-use boot2deb_core::ConfigRoot;
+use boot2deb_core::{BuildPoint, ConfigRoot};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -49,14 +49,15 @@ pub(crate) fn recipes(root: &ConfigRoot, json: bool) -> Result {
     let mut rows = Vec::new();
     let mut table = Vec::new();
     for name in root.list_recipes()? {
-        let (lock_state, lock_note) = match root.lock(&name) {
-            Ok(_) => ("ok", ""),
-            Err(boot2deb_core::ConfigError::NotFound { .. }) => (
-                "missing",
-                "[no lock — run `boot2deb update` to make it buildable]",
-            ),
-            Err(_) => ("unreadable", "[lock unreadable]"),
-        };
+        let (lock_state, lock_note) =
+            match BuildPoint::parse(&name).and_then(|point| root.lock(&point)) {
+                Ok(_) => ("ok", ""),
+                Err(boot2deb_core::ConfigError::NotFound { .. }) => (
+                    "missing",
+                    "[no lock — run `boot2deb update` to make it buildable]",
+                ),
+                Err(_) => ("unreadable", "[lock unreadable]"),
+            };
         match root.recipe(&name) {
             Ok(r) if json => {
                 rows.push(serde_json::json!({
