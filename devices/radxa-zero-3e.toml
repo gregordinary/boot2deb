@@ -7,8 +7,7 @@
 # that has it.
 description             = "Radxa ZERO 3E (RK3566)"
 soc                     = "rk3566"                 # -> arch, dt_dir, rkbin, tfa
-boot_method             = "rockchip-rkbin"         # default within supported_boot_methods
-supported_boot_methods  = ["rockchip-rkbin"]
+boot_method             = "rockchip-rkbin"
 
 # Both are upstream. One u-boot defconfig serves the 3W and the 3E: its u-boot.itb
 # contains both boards' device trees, and u-boot tells them apart at boot by the
@@ -18,8 +17,6 @@ uboot_defconfig         = "radxa-zero-3-rk3566_defconfig"
 kernel_dtb              = "rockchip/rk3566-radxa-zero-3e.dtb"
 
 # No board kconfig: the SoC fragment covers every driver the board uses.
-device_config_fragments = []
-
 supported_kernels       = ["rk3566-mainline-7.4"]
 default_kernel          = "rk3566-mainline-7.4"
 
@@ -30,10 +27,7 @@ supported_bl31          = ["rkbin", "tfa"]
 default_bl31            = "rkbin"
 
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"               # combined | split
 hostname                = "radxa-zero-3e"
-image_size              = "2G"
 
 # rkbin (BL31 + DDR TPL) is inherited from socs/rk3566.toml. The board's LPDDR4 is one
 # of the SoC default loader's targets, so it overrides no blobs.

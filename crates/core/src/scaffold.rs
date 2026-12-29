@@ -40,20 +40,22 @@ pub struct DeviceScaffold {
     /// The SoC this board uses. It fixes arch, `dt_dir`, and the module list by
     /// inheritance, so none of those appear in the device file.
     pub soc: Soc,
-    /// Boot method. Written as both `boot_method` and the sole
-    /// `supported_boot_methods` entry.
+    /// Boot method, the only one a scaffolded board supports.
     pub boot_method: BootMethod,
     /// Kernel definition id. Written as both `default_kernel` and the sole
     /// `supported_kernels` entry.
     pub kernel: String,
     /// Suite the board defaults to, and the scaffolded recipe's file stem.
     pub suite: String,
-    /// Default image layout.
-    pub layout: Layout,
+    /// The suite `base.toml` defaults to. A board whose [`suite`](Self::suite) is that one
+    /// inherits it, and the device file states no `default_suite`.
+    pub base_suite: Option<String>,
+    /// Default image layout, or `None` to inherit `base.toml`'s.
+    pub layout: Option<Layout>,
     /// Default image hostname.
     pub hostname: String,
-    /// Default image size (authored string, e.g. `2G`).
-    pub image_size: String,
+    /// Default image size, or `None` to inherit `base.toml`'s.
+    pub image_size: Option<crate::size::ImageSize>,
     /// The SoC layer's device-tree subdirectory (e.g. `rockchip`), read from
     /// `socs/<soc>.toml` — used only to shape the `kernel_dtb` suggestion.
     pub dt_dir: String,
@@ -187,11 +189,6 @@ impl DeviceScaffold {
             "boot_method             = {}",
             toml_str(self.boot_method.as_str())
         );
-        let _ = writeln!(
-            s,
-            "supported_boot_methods  = [{}]",
-            toml_str(self.boot_method.as_str())
-        );
         if self.boot_method == BootMethod::RockchipRkbin {
             let _ = writeln!(s, "\n# TODO: verify this defconfig exists in the u-boot tree (unvalidated — fails at the u-boot build).");
             let _ = writeln!(
@@ -206,8 +203,6 @@ impl DeviceScaffold {
             "kernel_dtb              = {}",
             toml_str(&self.kernel_dtb_suggestion())
         );
-        let _ = writeln!(s, "# TODO: board-specific kconfig fragments, or [] for none. Naming a fragment makes its file mandatory.");
-        let _ = writeln!(s, "device_config_fragments = []");
         let _ = writeln!(s, "supported_kernels       = [{}]", toml_str(&self.kernel));
         let _ = writeln!(s, "default_kernel          = {}", toml_str(&self.kernel));
         // The one suite this board has been scaffolded for, which is the only one it
@@ -218,18 +213,20 @@ impl DeviceScaffold {
             "supported_suites        = [{}]        # add each suite as you build it; [\"*\"] for any",
             toml_str(&self.suite)
         );
-        let _ = writeln!(s, "default_suite           = {}", toml_str(&self.suite));
-        let _ = writeln!(
-            s,
-            "default_layout          = {}               # combined | split",
-            toml_str(self.layout.as_str())
-        );
+        if self.base_suite.as_ref() != Some(&self.suite) {
+            let _ = writeln!(s, "default_suite           = {}", toml_str(&self.suite));
+        }
+        if let Some(layout) = self.layout {
+            let _ = writeln!(
+                s,
+                "default_layout          = {}               # combined | split",
+                toml_str(layout.as_str())
+            );
+        }
         let _ = writeln!(s, "hostname                = {}", toml_str(&self.hostname));
-        let _ = writeln!(
-            s,
-            "image_size              = {}",
-            toml_str(&self.image_size)
-        );
+        if let Some(size) = &self.image_size {
+            let _ = writeln!(s, "image_size              = {}", toml_str(size.as_str()));
+        }
         // Left commented, because the honest default for a board nobody has typed at is
         // *no* keymap: boot2deb then writes no /etc/default/keyboard and Debian's own
         // default stands. Only a board with a keyboard under the user's hands — a
@@ -302,12 +299,10 @@ impl DeviceScaffold {
             let _ = writeln!(s, "[rkbin]");
             let _ = writeln!(s, "atf = {}", toml_str(&self.atf_suggestion()));
             let _ = writeln!(s, "tpl = {}", toml_str(&self.tpl_suggestion()));
-            if self.soc_rkbin.upstream.is_none() {
-                // Nowhere to fetch from either: the build needs the repository too.
+            if self.soc_rkbin.upstream.dir.is_none() {
+                // The boot method names the repository, and the directory is the SoC's.
                 let _ = writeln!(s, "\n[rkbin.upstream]");
-                let _ = writeln!(s, "git = \"https://github.com/rockchip-linux/rkbin.git\"");
-                let _ = writeln!(s, "ref = \"master\"");
-                let _ = writeln!(s, "dir = \"bin/CHANGEME\"");
+                let _ = writeln!(s, "dir = \"bin/{PLACEHOLDER}\"");
             }
         }
     }
@@ -341,9 +336,9 @@ impl DeviceScaffold {
         let _ = writeln!(s, "supported_boards = [{board}]");
     }
 
-    /// Render `recipes/<name>/<suite>.toml` — the buildable point pinning this device with
-    /// its default kernel, suite, features, and layout. Returns `None` when
-    /// [`emit_recipe`](Self::emit_recipe) is unset.
+    /// Render `recipes/<name>/<suite>.toml`, a build of this device at its defaults with
+    /// the selected features. A recipe is a delta, so it states nothing the device already
+    /// defaults to. Returns `None` when [`emit_recipe`](Self::emit_recipe) is unset.
     pub fn recipe_toml(&self) -> Option<String> {
         if !self.emit_recipe {
             return None;
@@ -352,23 +347,16 @@ impl DeviceScaffold {
         let _ = writeln!(
             s,
             "# recipes/{name}/{suite}.toml — generated by `boot2deb new-device`.\n\
-             # Constraints only; the exact resolution is written to the sibling .lock by\n\
-             # `boot2deb update {name}/{suite}`.",
+             # Only what differs from the device's defaults; the exact resolution is written\n\
+             # to the sibling .lock by `boot2deb update {name}/{suite}`.",
             name = self.name,
             suite = self.suite
         );
-        let _ = writeln!(s, "device     = {}", toml_str(&self.name));
-        let _ = writeln!(s, "kernel     = {}", toml_str(&self.kernel));
-        let _ = writeln!(s, "suite      = {}", toml_str(&self.suite));
-        let features = self
-            .features
-            .iter()
-            .map(|f| toml_str(f))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(s, "features   = [{features}]");
-        let _ = writeln!(s, "layout     = {}", toml_str(self.layout.as_str()));
-        let _ = writeln!(s, "image_size = {}", toml_str(&self.image_size));
+        let _ = writeln!(s, "device   = {}", toml_str(&self.name));
+        if !self.features.is_empty() {
+            let features: Vec<String> = self.features.iter().map(|f| toml_str(f)).collect();
+            let _ = writeln!(s, "features = [{}]", features.join(", "));
+        }
         Some(s)
     }
 
@@ -448,15 +436,16 @@ mod tests {
             boot_method: BootMethod::RockchipRkbin,
             kernel: "rk3588-mainline-7.1".into(),
             suite: "forky".into(),
-            layout: Layout::Combined,
+            base_suite: Some("forky".into()),
+            layout: None,
             hostname: "h96-max-m9".into(),
-            image_size: "2G".into(),
+            image_size: None,
             dt_dir: "rockchip".into(),
             soc_rkbin: RkbinLayer {
                 atf: Some("rk3588_bl31_v1.51.elf".into()),
                 tpl: Some("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.19.bin".into()),
                 bl32: None,
-                upstream: None,
+                upstream: Default::default(),
             },
             soc_has_tfa: false,
             features: vec!["media-accel-rockchip".into()],
@@ -506,7 +495,6 @@ mod tests {
             let mut d = rk1_like();
             d.description = text.into();
             d.hostname = text.into();
-            d.image_size = text.into();
             d.features = vec![text.into()];
             let device = d.device_toml();
             let parsed: toml::Table = toml::from_str(&device)
@@ -516,7 +504,6 @@ mod tests {
             let recipe = d.recipe_toml().unwrap();
             let parsed: toml::Table = toml::from_str(&recipe)
                 .unwrap_or_else(|e| panic!("{text:?} does not read back: {e}\n{recipe}"));
-            assert_eq!(parsed["image_size"].as_str(), Some(text));
             assert_eq!(parsed["features"][0].as_str(), Some(text));
         }
     }
@@ -542,11 +529,40 @@ mod tests {
         let recipe = d.recipe_toml().unwrap();
         let parsed: crate::model::Recipe = toml::from_str(&recipe).unwrap();
         assert_eq!(parsed.device, "h96-max-m9");
-        assert_eq!(parsed.features, vec!["media-accel-rockchip"]);
+        assert_eq!(parsed.features, Some(vec!["media-accel-rockchip".into()]));
         // No recipe when not requested.
-        let mut base = d;
+        let mut base = d.clone();
         base.emit_recipe = false;
         assert!(base.recipe_toml().is_none());
+    }
+
+    /// The files state what differs from the layers beneath them, and nothing else.
+    #[test]
+    fn what_the_layers_beneath_supply_is_left_out() {
+        let mut d = rk1_like();
+        d.features = vec![];
+        let keys = |text: &str| -> Vec<String> {
+            let table: toml::Table = toml::from_str(text).unwrap();
+            table.keys().cloned().collect()
+        };
+        assert_eq!(keys(&d.recipe_toml().unwrap()), ["device"]);
+        let device = keys(&d.device_toml());
+        for inherited in [
+            "supported_boot_methods",
+            "device_config_fragments",
+            "default_suite",
+            "default_layout",
+            "image_size",
+        ] {
+            assert!(!device.iter().any(|k| k == inherited), "{inherited}");
+        }
+        d.suite = "trixie".into();
+        d.layout = Some(Layout::Split);
+        d.image_size = Some("4G".parse().unwrap());
+        let parsed: crate::model::DeviceLayer = toml::from_str(&d.device_toml()).unwrap();
+        assert_eq!(parsed.default_suite.as_deref(), Some("trixie"));
+        assert_eq!(parsed.default_layout, Some(Layout::Split));
+        assert_eq!(parsed.image_size.unwrap(), "4G");
     }
 
     #[test]
@@ -571,14 +587,11 @@ mod tests {
             "must emit an explicit rkbin block"
         );
         // Parses as a DeviceLayer even with the placeholder blob set, and has the
-        // repository to fetch from, since the SoC has none either.
+        // directory to fetch from, since the SoC has none either.
         let parsed: crate::model::DeviceLayer = toml::from_str(&toml).unwrap();
-        let up = parsed
-            .rkbin
-            .upstream
-            .expect("the scaffold supplies an upstream");
-        assert_eq!(up.git_ref, "master");
-        assert!(up.dir.contains(PLACEHOLDER), "{}", up.dir);
+        let dir = parsed.rkbin.upstream.dir.expect("the scaffold names a dir");
+        assert!(dir.contains(PLACEHOLDER), "{dir}");
+        assert_eq!(parsed.rkbin.upstream.git, None, "the boot method's");
         let fields: Vec<&str> = d.research_notes().iter().map(|n| n.field).collect();
         assert!(fields.contains(&"rkbin.atf") && fields.contains(&"rkbin.tpl"));
     }

@@ -1,23 +1,27 @@
-//! Parse human-authored size / offset strings (`32KiB`, `8MiB`, `2G`) to bytes.
+//! Human-authored sizes and offsets (`32KiB`, `8MiB`, `2G`), read to exact byte counts.
 //!
-//! Config contains the raw-gap offsets and the image size as authored strings
-//! ([`Offsets`](crate::model::Offsets), [`ResolvedImage::image_size`](crate::model::ResolvedBuild)).
-//! They are parsed to exact byte counts only when an artifact is written. Those are
-//! the u-boot deb's documented `dd` offsets, and the image node's partition geometry.
-//!
-//! This is that parse, pure and deterministic, so the geometry is unit-testable
-//! without touching a disk.
+//! A [`Size`] is a raw-gap offset or a partition size, and an [`ImageSize`] is what a
+//! build asks of its whole disk. Each is parsed where the config is read, so a malformed
+//! one is an error in the file that contains it. Each keeps the string its author wrote,
+//! which is the form a resolved build, a lock and a message show.
 //!
 //! Units are binary (powers of 1024), matching the authored values and the builder's
 //! `m = 1024²` / `g = 1024³` convention. `K`/`KB`/`KiB` are all 1024, and so on up
 //! through `T`. Parsing is case-insensitive and tolerates whitespace around the
-//! number and unit.
+//! number and unit. It is pure and deterministic.
 
 use crate::error::ConfigError;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 
-/// Parse a size / offset string to a byte count.
+/// One mebibyte, the unit partitions are aligned to.
+const MIB: u64 = 1 << 20;
+
+/// A size or a disk offset: the bytes, and the string they were written as.
 ///
-/// Accepts a bare integer (bytes), or an integer with a binary unit suffix:
+/// Reads from and writes to that string. It accepts a bare integer (bytes), or an integer
+/// with a binary unit suffix:
 ///
 /// - `K`/`KB`/`KiB` (×1024).
 /// - `M`/`MB`/`MiB` (×1024²).
@@ -28,14 +32,102 @@ use crate::error::ConfigError;
 /// string, a missing or unknown unit, or a value that overflows [`u64`] is a
 /// [`ConfigError::InvalidSize`].
 ///
+/// Two sizes are equal when their strings are. `2G` and `2GiB` are the same number of
+/// bytes, and a build records which of them its config says.
+///
 /// ```
-/// use boot2deb_core::size::parse_size;
-/// assert_eq!(parse_size("32KiB").unwrap(), 32 * 1024);
-/// assert_eq!(parse_size("8MiB").unwrap(), 8 * 1024 * 1024);
-/// assert_eq!(parse_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);
-/// assert_eq!(parse_size("512").unwrap(), 512);
+/// use boot2deb_core::size::Size;
+/// let offset: Size = "32KiB".parse().unwrap();
+/// assert_eq!(offset.bytes(), 32 * 1024);
+/// assert_eq!(offset.to_string(), "32KiB");
+/// assert_eq!("512".parse::<Size>().unwrap().bytes(), 512);
+/// assert!("8 parsecs".parse::<Size>().is_err());
 /// ```
-pub fn parse_size(input: &str) -> Result<u64, ConfigError> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Size {
+    text: String,
+    bytes: u64,
+}
+
+impl Size {
+    /// The size of `bytes`, written in the largest binary unit that divides it
+    /// **exactly**.
+    ///
+    /// For a value resolution *derives*, such as the depthcharge rootfs offset. It then
+    /// reads like the authored offsets beside it. A value no unit divides is written in
+    /// bytes and never rounded, since a rounded offset is the wrong offset.
+    ///
+    /// ```
+    /// use boot2deb_core::size::Size;
+    /// assert_eq!(Size::from_bytes(76 * 1024 * 1024).as_str(), "76MiB");
+    /// assert_eq!(Size::from_bytes(1536).as_str(), "1536"); // 1.5KiB is not exact
+    /// ```
+    pub fn from_bytes(bytes: u64) -> Size {
+        Size {
+            text: format_size(bytes),
+            bytes,
+        }
+    }
+
+    /// The number of bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The string the size was written as.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether this is a non-zero whole number of MiB, which a partition's size has to
+    /// be for the partition behind it to stay aligned.
+    pub fn is_whole_mib(&self) -> bool {
+        self.bytes != 0 && self.bytes.is_multiple_of(MIB)
+    }
+}
+
+/// Implements the string half of a size type, whose `FromStr` is its parser.
+macro_rules! written_as_text {
+    ($($ty:ty),+) => {$(
+        impl TryFrom<String> for $ty {
+            type Error = ConfigError;
+            fn try_from(text: String) -> Result<Self, ConfigError> {
+                text.parse()
+            }
+        }
+        impl From<$ty> for String {
+            fn from(size: $ty) -> String {
+                size.text
+            }
+        }
+        impl PartialEq<&str> for $ty {
+            fn eq(&self, text: &&str) -> bool {
+                self.text == *text
+            }
+        }
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.pad(&self.text)
+            }
+        }
+    )+};
+}
+written_as_text!(Size, ImageSize);
+
+impl FromStr for Size {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Size, ConfigError> {
+        Ok(Size {
+            text: text.to_string(),
+            bytes: parse_size(text)?,
+        })
+    }
+}
+
+/// Parse a size / offset string to a byte count, in the grammar [`Size`] documents.
+fn parse_size(input: &str) -> Result<u64, ConfigError> {
     let s = input.trim();
     // Split the leading run of ASCII digits from the (optional) unit suffix.
     let digits_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -46,27 +138,8 @@ pub fn parse_size(input: &str) -> Result<u64, ConfigError> {
     value.checked_mul(multiplier).ok_or_else(|| invalid(input))
 }
 
-/// Render a byte count in the largest binary unit that divides it **exactly**,
-/// producing a string [`parse_size`] round-trips.
-///
-/// For a value resolution *derived* rather than read from config — the depthcharge
-/// rootfs offset, computed from the slot geometry. Everything else on a resolved
-/// build keeps the author's own string. A derived value therefore reads like one,
-/// instead of appearing as the lone bare byte count in the output.
-///
-/// Exact division only: `76MiB` for 79691776. A value no unit divides stays bytes
-/// rather than being rounded, since these are offsets and a rounded offset is the
-/// wrong offset.
-///
-/// ```
-/// use boot2deb_core::size::{format_size, parse_size};
-/// assert_eq!(format_size(76 * 1024 * 1024), "76MiB");
-/// assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2GiB");
-/// assert_eq!(format_size(1536), "1536");        // 1.5KiB is not exact
-/// assert_eq!(format_size(0), "0");
-/// assert_eq!(parse_size(&format_size(44 * 1024 * 1024)).unwrap(), 44 * 1024 * 1024);
-/// ```
-pub fn format_size(bytes: u64) -> String {
+/// Render a byte count in the largest binary unit that divides it exactly.
+fn format_size(bytes: u64) -> String {
     const K: u64 = 1024;
     for (unit, mult) in [
         ("TiB", K * K * K * K),
@@ -81,8 +154,64 @@ pub fn format_size(bytes: u64) -> String {
     bytes.to_string()
 }
 
-/// What an authored `image_size` asks for: a stated whole-disk size, or one to be
-/// measured from the rootfs itself.
+/// An authored `image_size`: what the disk is asked to be, and the string that says it.
+///
+/// The grammar is a plain size, as a [`Size`] is written, or `fit+<slack>`. The slack is a
+/// share (`fit+20%`, `fit+1.5%`) or a byte count (`fit+512M`).
+///
+/// A bare `fit` is refused. The smallest filesystem holding a rootfs is one with
+/// nothing left in it, which boots into a full disk. The room to leave is therefore
+/// stated rather than defaulted. `fit+0%` is accepted — an explicit zero is a
+/// decision, an unstated one is an omission. A stated size of zero is refused, since no
+/// disk has it.
+///
+/// This validates the *form* only. Whether a share or a byte slack is within the
+/// limits the search will accept is checked where the search lives. That check happens
+/// together with the rest of the image geometry.
+///
+/// ```
+/// use boot2deb_core::size::{DiskSize, ImageSize, Slack};
+/// let disk = |text: &str| text.parse::<ImageSize>().map(|size| size.disk());
+/// assert_eq!(disk("4G").unwrap(), DiskSize::Fixed(4 << 30));
+/// assert_eq!(disk("fit+20%").unwrap(), DiskSize::Fit(Slack::Share(2000)));
+/// assert_eq!(disk("fit+512M").unwrap(), DiskSize::Fit(Slack::Bytes(512 << 20)));
+/// assert!(disk("fit").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ImageSize {
+    text: String,
+    disk: DiskSize,
+}
+
+impl ImageSize {
+    /// What the size asks for.
+    pub fn disk(&self) -> DiskSize {
+        self.disk
+    }
+
+    /// The string the size was written as.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl FromStr for ImageSize {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<ImageSize, ConfigError> {
+        match parse_disk_size(text)? {
+            DiskSize::Fixed(0) => Err(invalid(text)),
+            disk => Ok(ImageSize {
+                text: text.to_string(),
+                disk,
+            }),
+        }
+    }
+}
+
+/// What an [`ImageSize`] asks for: a stated whole-disk size, or one to be measured from
+/// the rootfs itself.
 ///
 /// The two run the image node in opposite orders. A stated size lays out the disk first
 /// and formats the rootfs into the partition that leaves. A fitted one formats first,
@@ -92,7 +221,7 @@ pub fn format_size(bytes: u64) -> String {
 /// Only the grammar is decided here. What a fit costs and what limits it are the
 /// formatter's, and the image node applies them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageSize {
+pub enum DiskSize {
     /// An authored whole-disk size in bytes (`4G`).
     Fixed(u64),
     /// Size the image to its contents, leaving this much of the rootfs free (`fit+20%`).
@@ -113,43 +242,21 @@ pub enum Slack {
     Share(u16),
 }
 
-/// Parse an authored `image_size`.
-///
-/// The grammar is a plain size ([`parse_size`]), or `fit+<slack>` where the slack is a
-/// share (`fit+20%`, `fit+1.5%`) or a byte count (`fit+512M`).
-///
-/// A bare `fit` is refused. The smallest filesystem holding a rootfs is one with
-/// nothing left in it, which boots into a full disk. The room to leave is therefore
-/// stated rather than defaulted. `fit+0%` is accepted — an explicit zero is a
-/// decision, an unstated one is an omission.
-///
-/// This validates the *form* only. Whether a share or a byte slack is within the
-/// limits the search will accept is checked where the search lives. That check happens
-/// together with the rest of the image geometry.
-///
-/// ```
-/// use boot2deb_core::size::{parse_image_size, ImageSize, Slack};
-/// assert_eq!(parse_image_size("4G").unwrap(), ImageSize::Fixed(4 << 30));
-/// assert_eq!(parse_image_size("fit+20%").unwrap(), ImageSize::Fit(Slack::Share(2000)));
-/// assert_eq!(parse_image_size("fit+512M").unwrap(), ImageSize::Fit(Slack::Bytes(512 << 20)));
-/// assert!(parse_image_size("fit").is_err());
-/// ```
-pub fn parse_image_size(input: &str) -> Result<ImageSize, ConfigError> {
+/// Parse an authored `image_size`, in the grammar [`ImageSize`] documents.
+fn parse_disk_size(input: &str) -> Result<DiskSize, ConfigError> {
     let spec = input.trim();
     let Some(slack) = spec.strip_prefix("fit") else {
         // Not a measured size, so it is a stated one — and a malformed stated size is
         // reported as itself, since naming the `fit` forms would only misdirect an author
         // who typed `2GB!`.
-        return parse_size(spec).map(ImageSize::Fixed);
+        return parse_size(spec).map(DiskSize::Fixed);
     };
     let slack = slack
         .strip_prefix('+')
         .ok_or_else(|| invalid_image(input))?;
     match slack.strip_suffix('%') {
-        Some(share) => Ok(ImageSize::Fit(Slack::Share(parse_hundredths(
-            share, input,
-        )?))),
-        None => Ok(ImageSize::Fit(Slack::Bytes(
+        Some(share) => Ok(DiskSize::Fit(Slack::Share(parse_hundredths(share, input)?))),
+        None => Ok(DiskSize::Fit(Slack::Bytes(
             parse_size(slack).map_err(|_| invalid_image(input))?,
         ))),
     }
@@ -260,45 +367,45 @@ mod tests {
     /// land in the right column or a recipe asking for a fifth gets a five-hundredth.
     #[test]
     fn an_image_size_is_a_stated_size_or_a_fit_with_slack() {
-        assert_eq!(parse_image_size("4G").unwrap(), ImageSize::Fixed(4 << 30));
-        assert_eq!(parse_image_size("512").unwrap(), ImageSize::Fixed(512));
+        assert_eq!(parse_disk_size("4G").unwrap(), DiskSize::Fixed(4 << 30));
+        assert_eq!(parse_disk_size("512").unwrap(), DiskSize::Fixed(512));
         assert_eq!(
-            parse_image_size("fit+20%").unwrap(),
-            ImageSize::Fit(Slack::Share(2000))
+            parse_disk_size("fit+20%").unwrap(),
+            DiskSize::Fit(Slack::Share(2000))
         );
         assert_eq!(
-            parse_image_size("fit+1.5%").unwrap(),
-            ImageSize::Fit(Slack::Share(150))
+            parse_disk_size("fit+1.5%").unwrap(),
+            DiskSize::Fit(Slack::Share(150))
         );
         assert_eq!(
-            parse_image_size("fit+0.01%").unwrap(),
-            ImageSize::Fit(Slack::Share(1))
+            parse_disk_size("fit+0.01%").unwrap(),
+            DiskSize::Fit(Slack::Share(1))
         );
         // An explicit zero is a decision and is honored; an unstated one is not.
         assert_eq!(
-            parse_image_size("fit+0%").unwrap(),
-            ImageSize::Fit(Slack::Share(0))
+            parse_disk_size("fit+0%").unwrap(),
+            DiskSize::Fit(Slack::Share(0))
         );
         assert_eq!(
-            parse_image_size("fit+512M").unwrap(),
-            ImageSize::Fit(Slack::Bytes(512 << 20))
+            parse_disk_size("fit+512M").unwrap(),
+            DiskSize::Fit(Slack::Bytes(512 << 20))
         );
 
         // A bare `fit` sets no slack, which would build an image with nothing free.
-        assert!(parse_image_size("fit").is_err());
+        assert!(parse_disk_size("fit").is_err());
         // A third fraction digit is refused rather than rounded away.
-        assert!(parse_image_size("fit+1.234%").is_err());
+        assert!(parse_disk_size("fit+1.234%").is_err());
         for bad in [
             "fit+", "fit+%", "fit+x%", "fit+.%", "fit-20%", "fit20%", "fitful",
         ] {
-            assert!(parse_image_size(bad).is_err(), "{bad} must be refused");
+            assert!(parse_disk_size(bad).is_err(), "{bad} must be refused");
         }
 
         // A share past what any search accepts still *parses*: the magnitude limits are
         // the image node's, and refusing them here would put half a rule in each crate.
         assert_eq!(
-            parse_image_size("fit+95%").unwrap(),
-            ImageSize::Fit(Slack::Share(9500))
+            parse_disk_size("fit+95%").unwrap(),
+            DiskSize::Fit(Slack::Share(9500))
         );
     }
 
@@ -316,5 +423,35 @@ mod tests {
         for v in [0, 1, 512, 1536, 12 * 1024 * 1024, 76 * 1024 * 1024] {
             assert_eq!(parse_size(&format_size(v)).unwrap(), v);
         }
+    }
+
+    /// A size reads and writes as the string its author chose, whatever its unit, and a
+    /// disk of no bytes is refused with the malformed ones.
+    #[test]
+    fn a_size_keeps_the_string_it_was_written_as() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Doc {
+            offset: Size,
+            image: ImageSize,
+        }
+        let text = r#"{"offset":"8 MiB","image":"fit+1.5%"}"#;
+        let doc: Doc = serde_json::from_str(text).unwrap();
+        assert_eq!(doc.offset.bytes(), 8 * MIB);
+        assert_eq!(doc.image.disk(), DiskSize::Fit(Slack::Share(150)));
+        assert_eq!(serde_json::to_string(&doc).unwrap(), text);
+
+        let bad = r#"{"offset":"8 parsecs","image":"4G"}"#;
+        let error = serde_json::from_str::<Doc>(bad).unwrap_err().to_string();
+        assert!(error.contains("invalid size '8 parsecs'"), "{error}");
+        for size in ["0", "0G", "2GB!"] {
+            assert!(size.parse::<ImageSize>().is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn whole_mib_is_non_zero_and_exact() {
+        let whole = |text: &str| text.parse::<Size>().unwrap().is_whole_mib();
+        assert!(whole("1MiB") && whole("1G"));
+        assert!(!whole("0") && !whole("1536K") && !whole("512"));
     }
 }

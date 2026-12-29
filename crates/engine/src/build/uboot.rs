@@ -29,7 +29,6 @@ use boot2deb_core::kconfig::{KernelConfig, Value};
 use boot2deb_core::lock::{blob_pin_file, GitPin, Lock};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
 use boot2deb_core::series::Scope;
-use boot2deb_core::size::parse_size;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
 
@@ -118,7 +117,7 @@ pub struct UbootOptions<'a> {
     /// nothing.
     pub blobs: BlobSource<'a>,
     /// Git URL or local path to clone Trusted Firmware-A from, for a build point whose
-    /// BL31 provider is `tfa`. Defaults to the SoC's `[tfa].git`. Unread under the
+    /// BL31 provider is `tfa`. Defaults to the layers' `[tfa].git`. Unread under the
     /// rkbin provider.
     pub tfa_source: &'a str,
     /// Scratch directory holding the u-boot clone (`<work>/u-boot`).
@@ -463,8 +462,8 @@ pub(crate) fn inputs(build: &ResolvedBuild, boot: &ResolvedRkbinBoot) -> Inputs 
         .one("boot_method", build.boot_method.as_str())
         .one("arch", build.arch.as_str())
         .one("uboot_defconfig", &boot.uboot_defconfig)
-        .one("offset.idbloader", &boot.offsets.idbloader)
-        .one("offset.uboot_itb", &boot.offsets.uboot_itb);
+        .one("offset.idbloader", boot.offsets.idbloader.as_str())
+        .one("offset.uboot_itb", boot.offsets.uboot_itb.as_str());
     if let Some(tfa) = boot.bl31.tfa() {
         inputs
             .one("tfa.plat", &tfa.plat)
@@ -978,8 +977,8 @@ fn stage_tree(
         idbloader,
         uboot_itb,
     } = payloads;
-    let idb_off = parse_size(&boot.offsets.idbloader)?;
-    let itb_off = parse_size(&boot.offsets.uboot_itb)?;
+    let idb_off = boot.offsets.idbloader.bytes();
+    let itb_off = boot.offsets.uboot_itb.bytes();
 
     let lib_dir = pkg_stage.join(format!("usr/lib/u-boot/{}", build.device));
     std::fs::create_dir_all(&lib_dir).map_err(|s| EngineError::io(&lib_dir, s))?;
@@ -999,9 +998,9 @@ fn stage_tree(
     let readme = readme_text(
         &build.device,
         &build.description,
-        &boot.offsets.idbloader,
+        boot.offsets.idbloader.as_str(),
         idb_off,
-        &boot.offsets.uboot_itb,
+        boot.offsets.uboot_itb.as_str(),
         itb_off,
         &bl31_line(bl31),
     );
@@ -1907,8 +1906,12 @@ mod tests {
             digest(&rkbin, &|_, b| {
                 b.uboot_defconfig = "rock5b-rk3588_defconfig".into()
             }),
-            digest(&rkbin, &|_, b| b.offsets.idbloader = "64KiB".into()),
-            digest(&rkbin, &|_, b| b.offsets.uboot_itb = "16MiB".into()),
+            digest(&rkbin, &|_, b| {
+                b.offsets.idbloader = "64KiB".parse().unwrap()
+            }),
+            digest(&rkbin, &|_, b| {
+                b.offsets.uboot_itb = "16MiB".parse().unwrap()
+            }),
             digest(&rkbin, &|r, _| r.description = "Another board".into()),
             digest(&rkbin, &|r, _| r.device = "another-board".into()),
         ] {
@@ -1916,19 +1919,20 @@ mod tests {
         }
         // Where the partitions begin is the image's, not the package's.
         assert_eq!(
-            digest(&rkbin, &|_, b| b.offsets.partitions = "32MiB".into()),
+            digest(&rkbin, &|_, b| b.offsets.partitions =
+                "32MiB".parse().unwrap()),
             base
         );
         // A value's length is recorded with it, so two inputs cannot trade characters
         // across their boundary and digest alike.
         assert_ne!(
             digest(&rkbin, &|_, b| {
-                b.offsets.idbloader = "32KiB 1".into();
-                b.offsets.uboot_itb = "MiB".into();
+                b.offsets.idbloader = "32KiB ".parse().unwrap();
+                b.offsets.uboot_itb = "1MiB".parse().unwrap();
             }),
             digest(&rkbin, &|_, b| {
-                b.offsets.idbloader = "32KiB".into();
-                b.offsets.uboot_itb = "1 MiB".into();
+                b.offsets.idbloader = "32KiB".parse().unwrap();
+                b.offsets.uboot_itb = " 1MiB".parse().unwrap();
             }),
         );
 

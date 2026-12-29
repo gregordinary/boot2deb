@@ -748,7 +748,7 @@ mod tests {
         // A nonsensical rootfs offset (the review's own probe value) is rejected.
         let mut bad_geom = resolved.clone();
         if let boot2deb_core::model::ResolvedBoot::RockchipRkbin(boot) = &mut bad_geom.boot {
-            boot.offsets.partitions = "1".to_string();
+            boot.offsets.partitions = "1".parse().unwrap();
         }
         assert!(
             preflight_config(&root, &bad_geom).is_err(),
@@ -1039,14 +1039,14 @@ mod tests {
         .unwrap();
         assert_eq!(recipe.device, variant.device);
         assert_eq!(image_of(&recipe).suite, image_of(&variant).suite);
-        assert!(image_of(&recipe).features.is_empty());
+        assert_eq!(image_of(&recipe).features, ["wifi"]);
         assert_eq!(
             image_of(&variant)
                 .features
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["media-accel-v4l2"]
+            ["wifi", "media-accel-v4l2"]
         );
         // And the feature changes the kernel, which is what makes a variant more than
         // a package list — the RGA series is on the variant and not on the recipe.

@@ -636,7 +636,7 @@ pub fn check_kernel_slots(
     ib: ImageBuild,
     identity: &ImageIdentity,
 ) -> Result<Option<String>, EngineError> {
-    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    let region = geometry::BootRegion::resolve(&ib.build.boot, ib.boot_volume())?;
     let geometry::BootGeometry::Kpart { slots } = &region.boot else {
         return Ok(None);
     };

@@ -8,16 +8,13 @@
 # The userland is what a minimal Ubuntu server installs, through the distro layer:
 # ubuntu-minimal with netplan bringing up the wired interfaces over systemd-networkd,
 # chrony on Ubuntu's NTS pools, sudo-rs and the uutils coreutils, an initrd dracut
-# builds, and the `ubuntu` account. It has no snapd and no cloud-init. Ubuntu ships
-# its firmware zstd-compressed, which the kernel's loader reads, and the initrd
-# contains the GPU's CSF firmware, since panthor is built in and probes from it.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# builds, and the `ubuntu` account. It has no snapd and no cloud-init. Ubuntu ships its
+# firmware zstd-compressed, which the kernel's loader reads, and the initrd contains the
+# GPU's CSF firmware, since panthor is built in and probes from it. Only what differs
+# from the board's defaults is stated; the exact resolution is written to the sibling
+# .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "resolute"
-features   = []                          # base: accel kernel, no media userspace
-layout     = "combined"                  # omit -> device default_layout
-image_size = "2G"
 
 # `expected`: the kernel and bootloader are turing-rk1/forky's, and nothing built from
 # this recipe has booted the board yet.

@@ -3,13 +3,11 @@
 # plus the media-accel-rockchip capability feature, which builds and installs
 # ffmpeg-rk + MPP + RGA against the accel kernel the base already includes.
 #
-# This is the "bare-ffmpeg box": a ready HW-transcode host with no media
-# application layered on top. A media server (Jellyfin/Plex/Emby) belongs on a
-# recipe of its own that composes this feature plus the app.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# This is the "bare-ffmpeg box": a ready HW-transcode host with no media application
+# layered on top. A media server (Jellyfin/Plex/Emby) belongs on a recipe of its own
+# that composes this feature plus the app. Only what differs from the board's defaults
+# is stated; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
-suite      = "forky"                     # omit -> device default_suite
 # HW transcode userspace (MPP + RGA + ffmpeg-rk), and the GPU driver its filter
 # path needs. `vulkan` is here rather than left a la carte because this recipe's
 # consumer is the FFmpeg command line, and on the command line the Vulkan filters
@@ -18,10 +16,8 @@ suite      = "forky"                     # omit -> device default_suite
 # they are compiled in and cannot open, which is a working image that quietly does
 # the slow thing.
 features   = ["media-accel-rockchip", "vulkan"]
-layout     = "combined"                  # omit -> device default_layout
-# Unchanged at 2G: the whole package set weighs 1003 MiB installed, Vulkan
+# The default 2G image is enough: the whole package set weighs 1003 MiB installed, Vulkan
 # included, so half the volume is still free before the first-boot grow.
-image_size = "2G"
 
 # Derived from turing-rk1/forky along the userspace axis, and re-assessed over 7.4: see
 # that recipe for what the bump moves. Some of it reaches this recipe's own path rather

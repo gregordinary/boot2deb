@@ -11,7 +11,7 @@ use boot2deb_core::inventory::{role, DiskDigest, InventoryFile, StageEntry};
 use boot2deb_core::model::{BootVolume, ImageBuild, Layout, ResolvedBoot, ResolvedRkbinBoot};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::ProvenanceManifest;
-use boot2deb_core::size::{parse_image_size, parse_size, ImageSize, Slack};
+use boot2deb_core::size::{DiskSize, Slack};
 use boot2deb_engine::image::inspect::{self, DiskTable, Partition, RawImage, Superblock};
 use boot2deb_engine::image::{files, part_uuids, ImageIdentity, PartUuids};
 use boot2deb_engine::EngineError;
@@ -106,7 +106,7 @@ impl<'a> Disk<'a> {
             fact("ext4 fits", self.ext4_fits()),
         ];
         checks.extend(self.bootable());
-        if let ImageSize::Fit(slack) = parse_image_size(&self.prov.image.image_size)? {
+        if let DiskSize::Fit(slack) = self.prov.image.image_size.disk() {
             checks.push(fact("slack", self.slack(slack)));
         }
         if let Some(boot) = self.ib.build.rkbin_boot() {
@@ -361,8 +361,7 @@ impl<'a> Disk<'a> {
             let input = self.entry.input(name);
             let input =
                 input.ok_or_else(|| format!("the image stage recorded no {name} it placed"))?;
-            let at = parse_size(offset)
-                .map_err(|e| format!("the {name} offset {offset:?} does not parse: {e}"))?;
+            let at = offset.bytes();
             let sha256 = raw.sha256_at(at, input.size).map_err(message)?;
             if sha256 != input.sha256 {
                 return Err(format!(

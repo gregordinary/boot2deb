@@ -16,13 +16,17 @@ takes a default:
 | Axis | What it decides | Default from |
 | --- | --- | --- |
 | `kernel` | The [kernel](#kernels), with its config fragments and patch series | Device |
-| `suite` | The release that the packages come from, such as `forky` or `resolute`. It also decides the [distribution](#suites-and-distributions) | Device |
+| `suite` | The release that the packages come from, such as `forky` or `resolute`. It also decides the [distribution](#suites-and-distributions) | Device, or `base.toml` |
 | `uboot_series` | The patches applied to [u-boot](#the-bootloader) | Device |
 | `bl31` | Where the [BL31](#the-bl31) firmware comes from: `rkbin` or `tfa` | Device |
 | `loader` | What starts the kernel: [`extlinux` or `efi`](#the-loader) | Boot method |
-| `layout` | One whole-disk image (`combined`), or separate bootloader and rootfs images (`split`) | Device |
+| `layout` | One whole-disk image (`combined`), or separate bootloader and rootfs images (`split`) | Device, or `base.toml` |
 | `features` | A list of [additions](#features) to the base image | None |
-| `image_size` | The [size of the disk image](#image-size) | Device |
+| `image_size` | The [size of the disk image](#image-size) | Device, or `base.toml` |
+
+`base.toml` has a default suite, layout and image size for every board: `default_suite`,
+`default_layout` and `image_size`. A device sets the same key only if its board needs another
+value. In the same way, a recipe states an axis only if it differs from the default.
 
 A device states which values it supports for most of these. `resolve` refuses any other value
 and lists the valid ones:
@@ -55,7 +59,7 @@ The layers are the top-level directories of the config tree:
 
 | Directory | What a layer describes |
 | --- | --- |
-| `base.toml` | Settings for every image: base packages, account, locale, time |
+| `base.toml` | Settings for every image: base packages, account, locale, time, the `patches` repository, and the default suite, layout and size |
 | `distros/` | A distribution: its archive, keyring and default account |
 | `arches/` | A CPU architecture: kernel image path and cross compiler |
 | `socs/` | A SoC: firmware, bootloader blobs, media sources |
@@ -88,9 +92,12 @@ can live in a directory outside the tree. See [Overlays](overlays.md).
 ### Repeated values
 
 Some values appear twice on purpose. `default_kernel` also has to be in `supported_kernels`,
-`boot_method` in `supported_boot_methods`, and `kernel_dtb` repeats the SoC's device tree
-directory. Each file can then be read by itself and found with `grep`. Resolution checks that
-the copies agree, and `boot2deb new-device` writes them for a new board.
+and `kernel_dtb` repeats the SoC's device tree directory. Each file can then be read by itself
+and found with `grep`. Resolution checks that the copies agree, and `boot2deb new-device`
+writes them for a new board.
+
+Leave out any other value that a lower layer already sets. The file then shows what is special
+about the board, and a change to the lower layer applies to it.
 
 ## Suites and distributions
 
@@ -186,6 +193,21 @@ they have no effect without a compile. Resolution refuses them.
 A compiled kernel's definition has a `track`, such as `7.4.y`, and the lock pins the exact
 version. See [Moving a board to a newer kernel](../tutorials/newer-kernel.md).
 
+### A variant of another kernel
+
+A compiled kernel can extend another definition and state only the difference:
+
+```toml
+# kernels/rk3288-libre-7.4.toml
+extends = "rk3288-mainline-7.4"
+source  = { git = "git://linux-libre.fsfla.org/releases.git", ref = "sources/v7.4-gnu" }
+libre   = true
+expect  = []
+```
+
+Every key in the variant replaces the parent's, including a whole list. Here, `expect = []`
+drops the parent's checks for nonfree firmware.
+
 ### Deblobbed kernels
 
 `libre = true` marks a compiled kernel whose source is
@@ -223,11 +245,15 @@ Several layers can name series:
 | Device or recipe | `supported_uboot_series`, `uboot_series` | [u-boot](#the-bootloader) |
 | Feature | `patch_series` in `[[apps]]` | The feature's [application](#applications) |
 
+`base.toml` has the address of the repository, `patches_url`. A kernel, the boot method and an
+application can each set their own `patches_url` and `patches_ref`, for a series that is kept
+somewhere else.
+
 There is no flag to choose a kernel's series, because a series is written for a particular
 kernel version. The kernel's own series apply first, then the device's, then each feature's.
 A series that more than one of them lists applies once, in the first of those places.
 
-A kernel that needs no patches sets `patch_series = "none"`. Its build does not read the
+A kernel that needs no patches sets `patch_series = []`. Its build does not read the
 `patches` repository, and its lock has no `[patches]` table.
 
 ### Version ranges
@@ -287,7 +313,8 @@ fields, and a field from another method is an error.
 | `depthcharge` | ChromeOS devices | The board's own firmware |
 | `rpi-firmware` | Raspberry Pi | Raspberry Pi's GPU firmware, on the disk image |
 
-A device only sets the fields that its boot method uses.
+A device only sets the fields that its boot method uses. It sets `boot_method`, and adds
+`supported_boot_methods` only if the board can start in more than one way.
 
 Each file lists the SoCs that can start that way in `supported_socs`. A device whose SoC is not
 in the list is an error, and `new-device` offers only the boot methods that list the SoC.
@@ -300,18 +327,26 @@ partition. The device sets `uboot_defconfig`.
 
 Most boards also need files from Rockchip: the DDR blob that sets up the RAM
 ([some boards](#the-ddr-init) don't use it), and the [BL31](#the-bl31) if the board uses
-Rockchip's. The SoC layer lists them, and the repository they come from:
+Rockchip's. The boot method sets the repository they come from, and the SoC layer lists the
+files and their directory:
 
 ```toml
+# boot-methods/rockchip-rkbin.toml
+[rkbin.upstream]
+git = "https://github.com/rockchip-linux/rkbin.git"
+ref = "master"
+
+# socs/rk3588.toml
 [rkbin]
 atf = "rk3588_bl31_v1.56.elf"
 tpl = "rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin"
 
 [rkbin.upstream]
-git = "https://github.com/rockchip-linux/rkbin.git"
-ref = "master"
 dir = "bin/rk35"
 ```
+
+A device can set any of these keys too. The device's value is used first, then the SoC's, then
+the boot method's.
 
 The lock pins a commit of that repository and the SHA-256 of each file. The build fetches only
 those files, and refuses one whose hash is different. For an offline build,
@@ -442,16 +477,22 @@ places:
 | `bl31` | Source | Where it's set |
 | --- | --- | --- |
 | `rkbin` | Rockchip's prebuilt file | `atf` in the SoC layer's `[rkbin]` table |
-| `tfa` | Trusted Firmware-A, compiled from source | The SoC layer's `[tfa]` table |
+| `tfa` | Trusted Firmware-A, compiled from source | The `[tfa]` tables of the boot method and the SoC |
 
 ```toml
-# socs/rk3588.toml
+# boot-methods/rockchip-rkbin.toml
 [tfa]
 git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
 ref        = "v2.16.0"
-plat       = "rk3588"          # TF-A's PLAT=
 submodules = ["contrib/dtc"]   # the only one a BL31 build needs
+
+# socs/rk3588.toml
+[tfa]
+plat = "rk3588"                # TF-A's PLAT=
 ```
+
+One line in the boot method therefore moves every board to a new release. A SoC layer can set
+the other keys for itself. A SoC that has no `[tfa]` table cannot use `tfa`.
 
 A device lists the ones it supports, because the BL31 has to be tested on each board:
 
@@ -672,8 +713,8 @@ device_dts  = [
 Tables merge key by key. Any other value in the variant replaces the parent's, including a whole
 list. The example lists the parent's `device_dts` file again for that reason.
 
-Seven lists add to the parent's and do not replace it: `caveats`, `expect`, `packages`,
-`exclude`, `nonfree_firmware_packages`, `groups` and `initramfs.modules`. They describe the
+Eight lists add to the parent's and do not replace it: `caveats`, `expect`, `features`,
+`packages`, `exclude`, `nonfree_firmware_packages`, `groups` and `initramfs.modules`. They describe the
 hardware or what it needs, and the variant has the same hardware.
 
 The variant also gets the parent's `overlay/` files, and can replace any of them with a file at
@@ -686,7 +727,8 @@ cannot.
 ### Image size
 
 `image_size` is the size of the whole disk image, such as `"2G"`. The root filesystem grows to
-fill the disk on the first boot, so it does not limit the installed system.
+fill the disk on the first boot, so it does not limit the installed system. `base.toml` sets the
+default.
 
 The build can also work out the size:
 
@@ -710,6 +752,21 @@ features = ["media-accel-rockchip", "jellyfin", "jellyfin-rockchip"]
 
 The order matters. Features apply after every other layer, in the order listed, and a later one
 wins if two set the same kernel option.
+
+### Features of a board
+
+A SoC or device layer can list features too. Every image for its boards then has them:
+
+```toml
+# socs/rk3576.toml
+features = ["wifi"]
+```
+
+They apply before the recipe's, the SoC's first. They are not part of the build's name, so they
+do not appear in the name of a lock. `resolve` lists them with the others.
+
+A recipe can't leave one out. A recipe or `--feature` that lists one again is an error, because
+the same build would then have two names.
 
 ### Kernel changes
 
@@ -849,7 +906,6 @@ git          = "https://github.com/jellyfin/jellyfin.git"
 ref          = "v12.4"
 deb          = "jellyfin-server"
 patch_series = ["jellyfin"]
-patches_url  = "https://github.com/gregordinary/patches.git"
 
 [apps.build]
 kind       = "dotnet-deb"
@@ -1028,14 +1084,15 @@ layer that they are true of:
 | --- | --- |
 | SoC | "There is no mainline hardware video encoder for this SoC." |
 | Device | "There is no SD-card slot: it is depopulated on this box." |
+| Kernel | "The internal BCM4354 Wi-Fi and Bluetooth do not work." |
 | Feature | "AVS2 and AVS3 decode on the CPU." |
-| Recipe, in `[support]` | "The internal BCM4354 Wi-Fi and Bluetooth do not work." |
+| Recipe, in `[support]` | "Untested on the original ChromeOS firmware." |
 
 Write each caveat as one line of text. One with a line break in it is an error.
 
 A build shows all of the ones that apply to it, and so do `resolve` and the
 [support matrix](support-matrix.md). Each says which layer it came from. That tells a reader
-whether another board, or leaving out a feature, would avoid the problem.
+whether another board, another kernel, or leaving out a feature, would avoid the problem.
 
 If a program can check for the problem, add an `[[expect]]` entry instead. The
 [on-image self-test](self-test.md) then reports it.
@@ -1051,7 +1108,8 @@ h96-max-m9/forky+media-accel-v4l2       the same recipe, with this feature
 turing-rk1/forky+media-accel-rockchip+jellyfin
 ```
 
-The list replaces the recipe's own features and does not add to them. Everything else comes from
+The list replaces the recipe's own features and does not add to them. The
+[features of the board](#features-of-a-board) stay. Everything else comes from
 the recipe. `--feature` does the same thing, so these two name the same build:
 
 ```sh

@@ -58,25 +58,6 @@ fn label(kind: BootVolume) -> &'static str {
     }
 }
 
-/// The image's boot volume and its size in bytes, or `None` when the image has none
-/// ([`ImageBuild::boot_volume`]).
-///
-/// # Errors
-///
-/// [`EngineError::ImageGeometry`] when the resolved size does not parse, which
-/// resolution has already ruled out.
-pub(crate) fn volume(ib: ImageBuild) -> Result<Option<(BootVolume, u64)>, EngineError> {
-    ib.boot_volume()
-        .map(|(kind, size)| {
-            boot2deb_core::size::parse_size(size)
-                .map(|bytes| (kind, bytes))
-                .map_err(|e| EngineError::ImageGeometry {
-                    detail: format!("the {} size '{size}': {e}", kind.describe()),
-                })
-        })
-        .transpose()
-}
-
 /// Check that `bytes` is a conformant FAT32 volume, without writing anything.
 ///
 /// FAT32 rather than whatever suits the size: the UEFI specification requires it of a
@@ -652,15 +633,15 @@ mod tests {
     fn the_volume_follows_the_loader_or_the_boot_method() {
         let efi = efi_build();
         assert_eq!(
-            volume(efi.as_image().unwrap()).unwrap().map(|(k, _)| k),
+            efi.as_image().unwrap().boot_volume().map(|(k, _)| k),
             Some(BootVolume::Esp)
         );
         let rpi = rpi_build();
         assert_eq!(
-            volume(rpi.as_image().unwrap()).unwrap(),
+            rpi.as_image().unwrap().boot_volume(),
             Some((BootVolume::Firmware, 256 << 20))
         );
         let extlinux = resolved("turing-rk1/forky", Some(Loader::Extlinux));
-        assert_eq!(volume(extlinux.as_image().unwrap()).unwrap(), None);
+        assert_eq!(extlinux.as_image().unwrap().boot_volume(), None);
     }
 }

@@ -17,13 +17,6 @@
 # stock-firmware sibling, which boots on either firmware.
 device     = "asus-c201-libreboot"
 kernel     = "rk3288-libre-7.4"
-suite      = "forky"
-features   = []                # a base image, same surface as the other C201 recipes
-layout     = "combined"
-
-# The family's own size. The wider slots take 32 MiB more of it ahead of the rootfs,
-# and first boot grows the partition to fill the card regardless.
-image_size = "2G"
 
 # Assessed over the same 7.4 pin as asus-c201/libre-forky; see that recipe for why the
 # deblobbed tree does not move this board. Neither opt-in — the firmware or the kernel
@@ -31,6 +24,3 @@ image_size = "2G"
 [support]
 status = "expected"
 date   = "2026-12-21"
-caveats = [
-  "The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.",
-]

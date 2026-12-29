@@ -369,9 +369,9 @@ mod tests {
                 },
             },
             offsets: Offsets {
-                idbloader: "32KiB".into(),
-                uboot_itb: "8MiB".into(),
-                partitions: "16MiB".into(),
+                idbloader: "32KiB".parse().unwrap(),
+                uboot_itb: "8MiB".parse().unwrap(),
+                partitions: "16MiB".parse().unwrap(),
             },
         }))
     }
@@ -380,8 +380,8 @@ mod tests {
         ResolvedBoot::Depthcharge(ResolvedDepthchargeBoot {
             board: "speedy".into(),
             kpart: Kpart {
-                offset: "12MiB".into(),
-                size: "16MiB".into(),
+                offset: "12MiB".parse().unwrap(),
+                size: "16MiB".parse().unwrap(),
                 slots: 2,
                 priority: 10,
                 tries: 5,
@@ -389,7 +389,7 @@ mod tests {
                 flags: 0x015A_0000_0000_0000,
             },
             cmdline: "console=tty1 rootwait ro".into(),
-            rootfs_offset: "44MiB".into(),
+            rootfs_offset: "44MiB".parse().unwrap(),
             initramfs_compress: InitramfsCompress::Xz,
         })
     }
@@ -548,7 +548,8 @@ mod tests {
     fn a_fitted_geometry_ends_exactly_on_the_last_usable_lba() {
         for (name, boot) in [("rkbin", rkbin_boot()), ("depthcharge", depthcharge_boot())] {
             let rootfs_bytes = 256 * 1024 * 1024;
-            let geom = Geometry::around_rootfs(&boot, None, rootfs_bytes).unwrap();
+            let region = crate::image::geometry::BootRegion::resolve(&boot, None).unwrap();
+            let geom = Geometry::around_rootfs(region, rootfs_bytes).unwrap();
             // The writer refuses a partition past the usable range, so reaching here at
             // all is the assertion: the disk is one sector-perfect fit.
             let (_, table) = written(&geom);

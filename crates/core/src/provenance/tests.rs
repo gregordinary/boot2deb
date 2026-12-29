@@ -267,7 +267,7 @@ fn a_fitted_image_records_the_size_it_realized_and_not_only_the_rule() {
         ..build_facts()
     };
     let mut build = sample_build();
-    build.image.as_mut().unwrap().image_size = "fit+20%".into();
+    build.image.as_mut().unwrap().image_size = "fit+20%".parse().unwrap();
 
     let text = assembled(build, &sample_lock(), &facts(917_533_184))
         .to_toml_string()

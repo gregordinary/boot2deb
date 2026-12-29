@@ -9,6 +9,4 @@ track            = "7.4.y"               # the lock pins the exact tag (update -
 base_defconfig   = "defconfig"           # in-tree arm64 base; fragments merge onto it
 config_fragments = ["base/debian-arm64-7.4", "base/hardening-arm64", "soc/rk3328"]
 patch_series     = ["rk3328-fixes"]
-patches_url      = "https://github.com/gregordinary/patches.git"
-patches_ref      = "main"                # default constraint; the exact commit is pinned in the lock
 supported_socs   = ["rk3328"]

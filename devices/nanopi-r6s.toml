@@ -6,8 +6,7 @@
 # so the RK3588 SoC layer, kernel definition and patch series serve it unchanged.
 description             = "FriendlyElec NanoPi R6S (RK3588S) router"
 soc                     = "rk3588"                 # -> arch, dt_dir, modules, rkbin, tfa
-boot_method             = "rockchip-rkbin"         # default within supported_boot_methods
-supported_boot_methods  = ["rockchip-rkbin"]
+boot_method             = "rockchip-rkbin"
 
 # Both are upstream: u-boot has the defconfig, and the kernel builds the DTB from its
 # own tree. The board's three ethernet ports are the SoC's GMAC1 (an RTL8211F PHY,
@@ -40,10 +39,7 @@ supported_bl31          = ["rkbin", "tfa"]
 default_bl31            = "rkbin"
 
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"               # combined | split
 hostname                = "nanopi-r6s"
-image_size              = "2G"
 
 # rkbin (BL31 + DDR TPL) is inherited from socs/rk3588.toml. The board's LPDDR4X is
 # the SoC default loader's target, so it overrides no blobs.

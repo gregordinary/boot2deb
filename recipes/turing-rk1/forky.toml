@@ -8,16 +8,11 @@
 # turing-rk1/media-accel-forky.
 #
 # The u-boot it ships includes the turing-rk1-recovery series, whose board patch adds
-# `ums`. That is what lets a disk on the M.2 slot be written from the carrier at
-# all: the management controller writes the module's eMMC and nothing else, so
-# without it an NVMe u-boot enumerates perfectly well has no path to a host.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# `ums`. That is what lets a disk on the M.2 slot be written from the carrier at all:
+# the management controller writes the module's eMMC and nothing else, so without it an
+# NVMe u-boot enumerates perfectly well has no path to a host. Only what differs from
+# the board's defaults is stated; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
-suite      = "forky"                     # omit -> device default_suite
-features   = []                          # base: accel kernel, no media userspace
-layout     = "combined"                  # omit -> device default_layout
-image_size = "2G"
 
 # The pin is v7.4. What the move from 7.3.8 changes on the paths this image runs:
 #

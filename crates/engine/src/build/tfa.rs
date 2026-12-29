@@ -67,7 +67,7 @@ const LICENSE: &str = "license.rst";
 /// Filesystem inputs for the TF-A stage.
 pub struct TfaOptions<'a> {
     /// Git URL or local path to clone TF-A from, at the locked ref. Defaults to the
-    /// SoC's `[tfa].git`. A local clone speeds the shallow clone.
+    /// layers' `[tfa].git`. A local clone speeds the shallow clone.
     pub source: &'a str,
     /// Scratch directory holding the TF-A clone and the stage's outputs. The u-boot
     /// stage's work dir, so its compile root can access `bl31.elf`.

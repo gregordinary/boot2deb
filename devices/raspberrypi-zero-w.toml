@@ -2,16 +2,11 @@
 description             = "Raspberry Pi Zero W (BCM2835)"
 soc                     = "bcm2835"                # -> arch, dt_dir, GPU firmware
 boot_method             = "rpi-firmware"
-supported_boot_methods  = ["rpi-firmware"]
 kernel_dtb              = "broadcom/bcm2835-rpi-zero-w.dtb"
-device_config_fragments = []
 supported_kernels       = ["bcm2835-mainline-7.4"]
 default_kernel          = "bcm2835-mainline-7.4"
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"
 hostname                = "raspberrypi-zero-w"
-image_size              = "2G"
 
 # Both consoles: the mini UART and the HDMI screen. The device tree's stdout-path
 # names the mini UART alone, so without these the screen receives kernel errors and
@@ -24,30 +19,16 @@ image_size              = "2G"
 # that stops to ask for a manual run stops a headless board for good.
 kernel_cmdline = "console=ttyS1,115200 console=tty1 fsck.repair=yes"
 
-# Networking. The Zero W has no ethernet port: Wi-Fi is its only link, so
-# NetworkManager manages the interfaces in place of the base layer's dhcpcd. nmtui is
-# how someone at the console joins a network; a headless first boot takes the
-# network from the seed partition's wifi_ssid and wifi_psk instead. Bluetooth comes
+# Networking. The Zero W has no ethernet port: Wi-Fi is its only link. With the `wifi`
+# feature someone at the console joins a network with nmtui; a headless first boot takes
+# the network from the seed partition's wifi_ssid and wifi_psk instead. Bluetooth comes
 # up with bluez.
-#
-# nmtui left `network-manager` for its own package at 1.56.0-4; forky has the split,
-# so the package is named there and nowhere else.
-packages = [
-    "network-manager",
-    { name = "network-manager-tui", suites = ["forky"] },
-    "wpasupplicant",
-    "iw",
-    "wireless-regdb",
-    "rfkill",
-    "bluez",
-    "ca-certificates",
-]
+features = ["wifi"]
+packages = ["bluez"]
 
 # The CYW43438's Wi-Fi and Bluetooth firmware, from Raspbian's non-free component.
 # Both packages contain the linux-firmware files for this radio.
 nonfree_firmware_packages = ["firmware-brcm80211", "bluez-firmware"]
-
-exclude = ["dhcpcd"]
 
 caveats = [
   "The serial console is on GPIO 14 (TX) and 15 (RX), at 115200 baud. It is the mini UART, `ttyS1`. The PL011 UART is wired to the Bluetooth controller.",

@@ -26,7 +26,7 @@
 use crate::error::EngineError;
 use boot2deb_core::model::{BootVolume, Offsets, PartitionTable, ResolvedBoot};
 use boot2deb_core::press::SEED_PARTITION_BYTES;
-use boot2deb_core::size::{parse_size, Slack as CoreSlack};
+use boot2deb_core::size::Slack as CoreSlack;
 use cros_kpart::SlotAttributes;
 use ferrosys::Slack;
 
@@ -186,7 +186,7 @@ pub(crate) struct Geometry {
 /// Resolved on its own because it is the half of the layout that does **not** answer to
 /// the image's size. That is what lets a fitted image check its boot payload and plan its
 /// filesystem before the disk size exists — under
-/// [`ImageSize::Fit`](boot2deb_core::size::ImageSize::Fit) the size is decided *by* the
+/// [`DiskSize::Fit`](boot2deb_core::size::DiskSize::Fit) the size is decided *by* the
 /// filesystem, so the two halves cannot be resolved in one pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BootRegion {
@@ -215,20 +215,20 @@ pub(crate) struct BootRegion {
 impl BootRegion {
     /// Resolve the head of the disk from the resolved boot configuration and the boot
     /// volume with its size in bytes (`None` when the image has none), validating every
-    /// invariant that does not answer to the image's size: the offsets parse, they are
+    /// invariant that does not answer to the image's size: the offsets are
     /// aligned, they increase, they clear the table's front reservation, and whatever the
     /// boot method occupies ends at or before the partitions begin.
     ///
     /// # Errors
     ///
-    /// [`EngineError::ImageGeometry`] on any malformed value, bad ordering, or
+    /// [`EngineError::ImageGeometry`] on bad ordering or
     /// misalignment, and for an `rpi-firmware` boot given no boot volume.
     pub(crate) fn resolve(
         boot: &ResolvedBoot,
         volume: Option<(BootVolume, u64)>,
     ) -> Result<BootRegion, EngineError> {
         let table = boot.partition_table();
-        let partition_off = parse_size(boot.partition_offset())?;
+        let partition_off = boot.partition_offset().bytes();
         let (boot_geom, boot_end) = match boot {
             ResolvedBoot::RockchipRkbin(b) => Self::raw_gap(&b.offsets, partition_off)?,
             ResolvedBoot::Depthcharge(b) => Self::kpart(b)?,
@@ -403,8 +403,8 @@ impl BootRegion {
     /// The raw-gap boot region: two payloads written outside any partition, ahead of
     /// the partitions. Returns the geometry and the byte the region ends at.
     fn raw_gap(offsets: &Offsets, partition_off: u64) -> Result<(BootGeometry, u64), EngineError> {
-        let idbloader_off = parse_size(&offsets.idbloader)?;
-        let uboot_itb_off = parse_size(&offsets.uboot_itb)?;
+        let idbloader_off = offsets.idbloader.bytes();
+        let uboot_itb_off = offsets.uboot_itb.bytes();
         for (what, v) in [
             ("idbloader offset", idbloader_off),
             ("u-boot.itb offset", uboot_itb_off),
@@ -447,8 +447,8 @@ impl BootRegion {
     fn kpart(
         boot: &boot2deb_core::model::ResolvedDepthchargeBoot,
     ) -> Result<(BootGeometry, u64), EngineError> {
-        let offset = parse_size(&boot.kpart.offset)?;
-        let size = parse_size(&boot.kpart.size)?;
+        let offset = boot.kpart.offset.bytes();
+        let size = boot.kpart.size.bytes();
         for (what, v) in [("kpart offset", offset), ("kpart size", size)] {
             if !v.is_multiple_of(SECTOR) {
                 return Err(geom(format!("{what} ({v}) is not a multiple of {SECTOR}")));
@@ -591,29 +591,19 @@ impl BootRegion {
 }
 
 impl Geometry {
-    /// Resolve the whole layout from the resolved boot configuration, the boot volume
-    /// (see [`BootRegion::resolve`]), and an authored whole-disk size: the head of the
-    /// disk, then the rootfs partition filling what is left of it.
-    ///
-    /// `total_size` is the already-parsed whole-disk size — the caller has read the
-    /// authored `image_size` to learn whether it is fixed at all, so re-parsing the
-    /// string here would be the same work twice and a second place for it to disagree.
+    /// Lay out a disk of `total_size` bytes: `region` at its head, then the rootfs
+    /// partition filling what is left of it.
     ///
     /// # Errors
     ///
-    /// [`EngineError::ImageGeometry`] on any malformed value, bad ordering,
-    /// misalignment, or an image too small to hold the table plus a rootfs partition.
-    pub(crate) fn resolve(
-        boot: &ResolvedBoot,
-        volume: Option<(BootVolume, u64)>,
-        total_size: u64,
-    ) -> Result<Geometry, EngineError> {
+    /// [`EngineError::ImageGeometry`] for a size that is not whole sectors, or an image too
+    /// small to hold the table plus a rootfs partition.
+    pub(crate) fn filling(region: BootRegion, total_size: u64) -> Result<Geometry, EngineError> {
         if !total_size.is_multiple_of(SECTOR) {
             return Err(geom(format!(
                 "image size ({total_size}) is not a multiple of {SECTOR}"
             )));
         }
-        let region = BootRegion::resolve(boot, volume)?;
         let rootfs_off = region.rootfs_off;
 
         let total_lba = total_size / SECTOR;
@@ -648,7 +638,7 @@ impl Geometry {
 
     /// Lay the disk out around a filesystem whose size the format already decided.
     ///
-    /// The inverse of [`resolve`](Self::resolve): there the authored size fixes the disk
+    /// The inverse of [`filling`](Self::filling): there the authored size fixes the disk
     /// and the rootfs fills what is left, here the fitted filesystem fixes the partition
     /// and the disk is sized to contain it plus the table's end reservation.
     /// `rootfs_bytes` is what the format reported, so the partition is exactly the
@@ -662,15 +652,12 @@ impl Geometry {
     ///
     /// # Errors
     ///
-    /// [`EngineError::ImageGeometry`] for a boot region that does not resolve, a
-    /// filesystem that is not whole ext4 blocks, or a total that overflows the offset
+    /// [`EngineError::ImageGeometry`] for a filesystem that is not whole ext4 blocks, or a total that overflows the offset
     /// arithmetic.
     pub(crate) fn around_rootfs(
-        boot: &ResolvedBoot,
-        volume: Option<(BootVolume, u64)>,
+        region: BootRegion,
         rootfs_bytes: u64,
     ) -> Result<Geometry, EngineError> {
-        let region = BootRegion::resolve(boot, volume)?;
         // The disk is the head, the partition, and whatever the table reserves behind it
         // — the smallest medium that contains this filesystem at this offset.
         let total_size = region
@@ -690,7 +677,7 @@ impl Geometry {
     /// The one place a [`Geometry`] is built, whichever direction it was resolved from,
     /// and where the invariants both directions owe the writers are checked.
     ///
-    /// Each direction gets here having decided a different half — [`resolve`](Self::resolve)
+    /// Each direction gets here having decided a different half — [`filling`](Self::filling)
     /// the disk, [`around_rootfs`](Self::around_rootfs) the filesystem — so neither is in a
     /// position to check the *relationship* between them against the other's arithmetic.
     /// Here both are in hand, so the table consistency the writers rely on is stated once
@@ -775,7 +762,7 @@ const MAX_SLACK_BYTES: u64 = 64 << 30;
 /// Translate an authored fit slack into the formatter's own, refusing one the search
 /// will not accept.
 ///
-/// The two types say the same thing in different vocabularies — [`parse_image_size`](boot2deb_core::size::parse_image_size)
+/// The two types say the same thing in different vocabularies — [`ImageSize`](boot2deb_core::size::ImageSize)
 /// validates the *grammar* and stops there, deliberately, because the limits belong to
 /// whoever runs the search. This is where they are applied, and it runs at resolution
 /// time as well as at build time: a `fit+95%` that the formatter would refuse must fail
@@ -846,9 +833,9 @@ mod tests {
                 },
             },
             offsets: Offsets {
-                idbloader: idbloader.into(),
-                uboot_itb: uboot_itb.into(),
-                partitions: rootfs.into(),
+                idbloader: idbloader.parse().unwrap(),
+                uboot_itb: uboot_itb.parse().unwrap(),
+                partitions: rootfs.parse().unwrap(),
             },
         }))
     }
@@ -863,8 +850,8 @@ mod tests {
         ResolvedBoot::Depthcharge(ResolvedDepthchargeBoot {
             board: "speedy".into(),
             kpart: Kpart {
-                offset: offset.into(),
-                size: size.into(),
+                offset: offset.parse().unwrap(),
+                size: size.parse().unwrap(),
                 slots,
                 priority: 10,
                 tries: 5,
@@ -872,7 +859,7 @@ mod tests {
                 flags: 0x015A_0000_0000_0000,
             },
             cmdline: "console=tty1 rootwait ro sysctl.kernel.panic=30".into(),
-            rootfs_offset: rootfs.into(),
+            rootfs_offset: rootfs.parse().unwrap(),
             initramfs_compress: InitramfsCompress::Xz,
         })
     }
@@ -1121,7 +1108,7 @@ mod tests {
         assert_eq!(slots[1].offset, 44 * 1024 * 1024);
     }
 
-    /// `parse_image_size` validates the grammar and stops; the limit is the search's.
+    /// `ImageSize` validates the grammar and stops; the limit is the search's.
     /// A share the formatter would refuse has to fail at resolution time, because the
     /// alternative is discovering it after the whole rootfs has been built.
     #[test]
@@ -1209,6 +1196,15 @@ mod tests {
     }
 
     impl Geometry {
+        /// [`Geometry::filling`] a disk whose head is resolved here.
+        pub(crate) fn resolve(
+            boot: &ResolvedBoot,
+            volume: Option<(BootVolume, u64)>,
+            total_size: u64,
+        ) -> Result<Geometry, EngineError> {
+            Geometry::filling(BootRegion::resolve(boot, volume)?, total_size)
+        }
+
         /// [`Geometry::resolve`] with no boot volume: the extlinux and depthcharge
         /// layouts.
         fn resolve_plain(boot: &ResolvedBoot, total_size: u64) -> Result<Geometry, EngineError> {
@@ -1220,7 +1216,7 @@ mod tests {
             boot: &ResolvedBoot,
             rootfs_bytes: u64,
         ) -> Result<Geometry, EngineError> {
-            Geometry::around_rootfs(boot, None, rootfs_bytes)
+            Geometry::around_rootfs(BootRegion::resolve(boot, None)?, rootfs_bytes)
         }
     }
 
@@ -1257,12 +1253,8 @@ mod tests {
     #[test]
     fn a_fitted_disk_holds_the_esp_ahead_of_the_rootfs() {
         let rootfs_bytes = 1024 * MIB;
-        let g = Geometry::around_rootfs(
-            &rk1_boot(),
-            Some((BootVolume::Esp, 256 * MIB)),
-            rootfs_bytes,
-        )
-        .unwrap();
+        let region = BootRegion::resolve(&rk1_boot(), Some((BootVolume::Esp, 256 * MIB))).unwrap();
+        let g = Geometry::around_rootfs(region, rootfs_bytes).unwrap();
         assert_eq!(g.region.rootfs_off, 272 * MIB);
         assert_eq!(g.total_size, 272 * MIB + rootfs_bytes + 33 * SECTOR);
         assert_eq!(g.rootfs_bytes, rootfs_bytes);
@@ -1285,8 +1277,8 @@ mod tests {
 
     fn rpi_boot_at(offset: &str) -> ResolvedBoot {
         ResolvedBoot::RpiFirmware(ResolvedRpiBoot {
-            partition_offset: offset.into(),
-            boot_size: "256MiB".into(),
+            partition_offset: offset.parse().unwrap(),
+            boot_size: "256MiB".parse().unwrap(),
             config_txt: vec!["enable_uart=1".into()],
             gpu_firmware: GpuFirmware {
                 files: vec![
@@ -1336,7 +1328,7 @@ mod tests {
         assert!(g.region.check_payload_fit(&[("u-boot.itb", 1)]).is_err());
 
         // A fitted disk ends with the rootfs: there is no backup table to make room for.
-        let fitted = Geometry::around_rootfs(&rpi_boot(), FIRMWARE, 1024 * MIB).unwrap();
+        let fitted = Geometry::around_rootfs(g.region.clone(), 1024 * MIB).unwrap();
         assert_eq!(fitted.total_size, 261 * MIB + 1024 * MIB);
     }
 

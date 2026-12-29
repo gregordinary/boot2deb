@@ -1,0 +1,31 @@
+# features/wifi.toml — joining a Wi-Fi network from the console, with NetworkManager.
+#
+# A SoC or device layer selects this for its boards (`features = ["wifi"]`), so every
+# image for a board with a radio has it and no recipe lists it. It suits any other board
+# too: `<recipe>+wifi` gives a wired board the software for a USB adapter. The radio's
+# driver and firmware belong to the layer that knows which radio it is.
+description = "Wi-Fi with NetworkManager: nmtui and nmcli, in place of dhcpcd"
+
+# NetworkManager manages every interface, wired ones included, so the wired DHCP client
+# of the distro layer is excluded: two programs would otherwise configure one NIC.
+#
+# `nmtui` is not optional in practice. Joining a network is the first thing anyone does
+# at the console of a board whose only link is Wi-Fi, and `nmcli` alone is a poor tool to
+# hand them. It costs 568 KiB. The package that contains it depends on the suite. It left
+# `network-manager` for `network-manager-tui` at 1.56.0-4, and forky's entry records the
+# move as `Replaces: network-manager (<< 1.56.0-4~)`. trixie has 1.52.1-1, whose
+# `network-manager` contains `nmtui`, and naming the other package there would fail the
+# resolve.
+#
+# wpasupplicant is what NetworkManager authenticates with, wireless-regdb is the table of
+# channels each country allows, and iw and rfkill are what diagnose a radio that does not
+# associate.
+packages = [
+    "network-manager",
+    { name = "network-manager-tui", suites = ["forky", "sid"] },
+    "wpasupplicant",
+    "iw",
+    "wireless-regdb",
+    "rfkill",
+]
+exclude = ["dhcpcd"]

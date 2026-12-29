@@ -31,21 +31,17 @@ caveats = [
 [rkbin]
 atf = "rk322xh_bl31_v1.49.elf"
 
-# The repository the blobs above are fetched from. The lock pins a commit of it and
-# each file's sha256, and the u-boot stage fetches only the named files at that commit.
+# Where the boot method's rkbin repository keeps this family's blobs. `boot2deb outdated`
+# lists it for a newer file spelled like each pinned one.
 [rkbin.upstream]
-git = "https://github.com/rockchip-linux/rkbin.git"
-ref = "master"
 dir = "bin/rk33"
 
 # Trusted Firmware-A, the BL31 a board selects with `bl31 = "tfa"` in place of the rkbin
-# blob above. `submodules` names what the BL31 build reads of the tree's submodules:
-# libfdt, from contrib/dtc.
+# blob above. The boot method names its source and release. A board offers `tfa` by
+# listing it in `supported_bl31`, and a recipe's `[support]` claim states whether the board
+# has booted it.
 [tfa]
-git        = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
-ref        = "v2.16.0"
-plat       = "rk3328"
-submodules = ["contrib/dtc"]
+plat = "rk3328"
 
 # What every booted RK3328 image must have, checked by boot2deb-selftest. Both decoders
 # are enabled in the SoC device tree itself. The GPU node has no `status` there, so it is

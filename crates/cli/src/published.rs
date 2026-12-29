@@ -414,7 +414,7 @@ mod tests {
         let mut entry =
             StageEntry::published(Stage::Image, lock_sha256, "2026-12-29T00:00:00Z", files);
         entry.layout = Some(Layout::Split);
-        entry.image_size = Some("7G".into());
+        entry.image_size = Some("7G".parse().unwrap());
         inventory::publish(out_dir, stem, entry).unwrap();
     }
 

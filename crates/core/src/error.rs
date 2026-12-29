@@ -64,25 +64,29 @@ pub enum ConfigError {
         why: &'static str,
     },
 
-    /// A device's `extends` chain closes on itself, so there is no base-most device
-    /// to start the merge from. Reported with the whole walk, base-most last, because
-    /// the offending edge is rarely in the device that was asked for.
-    #[error("device '{device}' extends itself through {chain}")]
-    DeviceExtendsCycle {
-        /// The device whose resolution was requested.
-        device: String,
+    /// An `extends` chain closes on itself, so there is no base-most layer to start the
+    /// merge from. Reported with the whole walk, base-most last, because the offending
+    /// edge is rarely in the layer that was asked for.
+    #[error("{kind} '{name}' extends itself through {chain}")]
+    ExtendsCycle {
+        /// The kind of layer (`device`, `kernel`).
+        kind: &'static str,
+        /// The layer whose resolution was requested.
+        name: String,
         /// The walk that closed, joined with `-> `.
         chain: String,
     },
 
-    /// A device's `extends` is present but not a string, so it identifies no parent
-    /// device. Caught while walking the chain, before deserialization, which is
-    /// where the key's own type would otherwise be checked. The message therefore
-    /// reports the device rather than a merged value's field.
-    #[error("device '{device}': extends must be a device name (a string), found {found}")]
-    InvalidDeviceExtends {
-        /// The device whose file contains the bad value.
-        device: String,
+    /// A layer's `extends` is present but not a string, so it identifies no parent.
+    /// Caught while walking the chain, before deserialization, which is where the key's
+    /// own type would otherwise be checked. The message therefore reports the layer
+    /// rather than a merged value's field.
+    #[error("{kind} '{name}': extends must be a {kind} name (a string), found {found}")]
+    InvalidExtends {
+        /// The kind of layer (`device`, `kernel`).
+        kind: &'static str,
+        /// The layer whose file contains the bad value.
+        name: String,
         /// The TOML type that was found instead.
         found: &'static str,
     },
@@ -247,42 +251,25 @@ pub enum ConfigError {
         source: toml::ser::Error,
     },
 
-    /// The chosen kernel is not in the device's `supported_kernels`.
-    #[error("device '{device}' does not support kernel '{kernel}' (supported: {supported})")]
-    UnknownKernelForDevice {
-        /// The device being resolved.
-        device: String,
-        /// The requested kernel id.
-        kernel: String,
-        /// Comma-separated list of what the device does support.
+    /// The build selects a value that is not in the list a layer supports. The layer is a
+    /// device (its kernels, suites, boot methods, BL31 providers, u-boot series and board
+    /// profiles), or a kernel or feature that does not support the board's SoC or
+    /// architecture.
+    ///
+    /// One variant for every such axis, with the axis as data. Built by
+    /// `ConfigError::unsupported`.
+    #[error("{kind} '{name}' does not support {what} '{value}' (supported: {supported})")]
+    Unsupported {
+        /// The kind of layer with the list (`device`, `kernel`, `feature`).
+        kind: &'static str,
+        /// That layer's name.
+        name: String,
+        /// The axis, as the message shows it (`suite`, `u-boot series`).
+        what: &'static str,
+        /// The value selected.
+        value: String,
+        /// Comma-separated list of what the layer supports.
         supported: String,
-    },
-
-    /// The chosen u-boot series is not in the device's `supported_uboot_series`.
-    #[error(
-        "device '{device}' does not support u-boot series '{series}' (supported: {supported})"
-    )]
-    UnknownUbootSeriesForDevice {
-        /// The device being resolved.
-        device: String,
-        /// The requested u-boot series.
-        series: String,
-        /// Comma-separated list of what the device does support.
-        supported: String,
-    },
-
-    /// A recipe declares `deliverable = "uboot"` on a board whose boot method builds
-    /// no bootloader (e.g. depthcharge, whose firmware is its own) — so there
-    /// is no u-boot-only artifact to emit.
-    #[error(
-        "device '{device}' builds no bootloader under boot method '{boot_method}', \
-         so it has no u-boot-only deliverable"
-    )]
-    UbootOnlyWithoutBootloader {
-        /// The device being resolved.
-        device: String,
-        /// The boot method that builds no bootloader.
-        boot_method: String,
     },
 
     /// An override was set on an axis the resolved deliverable does not have. A
@@ -308,56 +295,47 @@ pub enum ConfigError {
         flag: &'static str,
     },
 
-    /// The device declares `supported_uboot_series` but no `default_uboot_series`,
-    /// and none was selected — so a build has no u-boot series to resolve.
+    /// A device lists the values of an axis it supports (`supported_uboot_series`,
+    /// `supported_bl31`) but no default, and none was selected.
     #[error(
-        "device '{device}' lists supported_uboot_series but no default_uboot_series — \
-         set one (or select a series per recipe / with --uboot-series)"
+        "device '{device}' lists supported_{what} but no default_{what} — set one, or \
+         select one with the recipe's `{what}` or --{}",
+        what.replace('_', "-")
     )]
-    MissingDefaultUbootSeries {
+    MissingDefault {
         /// The device being resolved.
         device: String,
-    },
-
-    /// The selected BL31 provider is not in the device's `supported_bl31`. A board
-    /// that lists none supports `rkbin` alone.
-    #[error("device '{device}' does not support BL31 provider '{bl31}' (supported: {supported})")]
-    UnsupportedBl31 {
-        /// The device being resolved.
-        device: String,
-        /// The requested provider.
-        bl31: String,
-        /// Comma-separated providers the device supports.
-        supported: String,
-    },
-
-    /// The device declares `supported_bl31` but no `default_bl31`, and none was
-    /// selected. A build then has no BL31 provider to resolve.
-    #[error(
-        "device '{device}' lists supported_bl31 but no default_bl31 — set one (or select \
-         a provider per recipe / with --bl31)"
-    )]
-    MissingDefaultBl31 {
-        /// The device being resolved.
-        device: String,
-    },
-
-    /// A BL31 provider or a u-boot patch series was selected on a boot method that builds
-    /// no u-boot. Such a method packs no BL31 and patches nothing. The selection is a recipe key,
-    /// its flag, or the device's own default. Rejected rather than ignored, since nothing
-    /// would act on it.
-    #[error(
-        "device '{device}' boots via '{boot_method}', which builds no u-boot and packs no \
-         BL31 — drop the `{what}` selection"
-    )]
-    SelectionWithoutBootloader {
-        /// The device being resolved.
-        device: String,
-        /// The boot method that builds no bootloader.
-        boot_method: String,
-        /// Which selection it is (`bl31`, `uboot_series`, `default_bl31`,
-        /// `default_uboot_series`).
+        /// The axis, as its recipe key is written (`uboot_series`, `bl31`).
         what: &'static str,
+    },
+
+    /// A selection the board's boot method has no use for. It is a BL31 or a u-boot series
+    /// where no u-boot is built, or a board profile where there are none. It is a loader
+    /// where the firmware loads the kernel itself. The selection is a recipe key, its flag,
+    /// or the device's own default.
+    /// Refused rather than ignored, since nothing would act on it.
+    #[error("device '{device}' boots via '{boot_method}', {why} — drop `{what} = \"{value}\"`")]
+    SelectionNotApplicable {
+        /// The device being resolved.
+        device: String,
+        /// The resolved boot method.
+        boot_method: &'static str,
+        /// The key of the selection (`bl31`, `default_uboot_series`, `loader`).
+        what: &'static str,
+        /// The value selected.
+        value: String,
+        /// What about the boot method leaves it unused, as a clause on the method.
+        why: &'static str,
+    },
+
+    /// Nothing selects a suite, and neither the device nor `base.toml` has a default.
+    #[error(
+        "device '{device}' has no default suite — set `default_suite` in base.toml or in \
+         devices/{device}.toml, or select a suite in the recipe or with --suite"
+    )]
+    NoDefaultSuite {
+        /// The device being resolved.
+        device: String,
     },
 
     /// The `tfa` BL31 provider is selected but the SoC's `[tfa]` source cannot be
@@ -380,30 +358,6 @@ pub enum ConfigError {
         path: String,
         /// Which tables contradict each other.
         why: String,
-    },
-
-    /// The chosen kernel does not list the device's SoC in `supported_socs`.
-    #[error("kernel '{kernel}' does not support soc '{soc}' (supported: {supported})")]
-    SocMismatch {
-        /// The kernel id.
-        kernel: String,
-        /// The device's SoC.
-        soc: String,
-        /// Comma-separated SoCs the kernel supports.
-        supported: String,
-    },
-
-    /// The chosen boot method is not in the device's `supported_boot_methods`.
-    #[error(
-        "device '{device}' does not support boot method '{boot_method}' (supported: {supported})"
-    )]
-    UnsupportedBootMethod {
-        /// The device being resolved.
-        device: String,
-        /// The requested boot method.
-        boot_method: String,
-        /// Comma-separated boot methods the device supports.
-        supported: String,
     },
 
     /// The boot method does not list the device's SoC in `supported_socs`. The part
@@ -460,36 +414,6 @@ pub enum ConfigError {
         what: &'static str,
     },
 
-    /// The requested depthcharge board profile is not in the device's
-    /// `supported_boards`. A profile describes the *firmware* the unit runs (a stock
-    /// C201 and a libreboot'd one differ). Picking the wrong one produces an image
-    /// that firmware will not boot, caught here rather than on the hardware.
-    #[error("device '{device}' does not support board profile '{board}' (supported: {supported})")]
-    UnknownBoardProfile {
-        /// The device being resolved.
-        device: String,
-        /// The requested profile.
-        board: String,
-        /// Comma-separated profiles the device does support.
-        supported: String,
-    },
-
-    /// A board profile was selected under a boot method that has none. The selection is a
-    /// recipe's `board` or a `--board`. Rejected rather than ignored, since nothing would
-    /// act on it.
-    #[error(
-        "device '{device}' boots via '{boot_method}', which has no board profile — drop the \
-         `board` selection ('{board}')"
-    )]
-    BoardWithoutProfiles {
-        /// The device being resolved.
-        device: String,
-        /// The resolved boot method.
-        boot_method: String,
-        /// The selected profile.
-        board: String,
-    },
-
     /// The derived rootfs offset (`kpart_offset + slots × kpart_size`) overflows
     /// [`u64`]. Only reachable from author-supplied sizes near the type's maximum, and
     /// reported rather than wrapped. A wrapped value would place the rootfs partition
@@ -523,21 +447,6 @@ pub enum ConfigError {
         supported: String,
     },
 
-    /// A loader was selected under a boot method whose firmware loads the kernel
-    /// itself. Refused rather than ignored, because nothing in the image would act on it.
-    #[error(
-        "device '{device}' boots by '{boot_method}', whose firmware loads the kernel \
-         itself: there is no loader to select ('{loader}' was asked for)"
-    )]
-    LoaderWithoutChoice {
-        /// The device being resolved.
-        device: String,
-        /// The resolved boot method.
-        boot_method: &'static str,
-        /// The selected loader.
-        loader: String,
-    },
-
     /// A boot method's `default_loader` is not among its own `loaders`.
     #[error(
         "boot method '{boot_method}' defaults to the '{loader}' loader, which its \
@@ -550,14 +459,6 @@ pub enum ConfigError {
         loader: String,
         /// Comma-separated `loaders`.
         supported: String,
-    },
-
-    /// The `efi` loader's `esp_size` is zero or not a whole number of MiB. The rootfs
-    /// starts where the partition ends, so a size off a MiB boundary misaligns it.
-    #[error("esp_size '{value}' must be a non-zero whole number of MiB (e.g. '256MiB')")]
-    InvalidEspSize {
-        /// The authored size.
-        value: String,
     },
 
     /// The requested image layout has no meaning under the resolved boot method.
@@ -596,40 +497,22 @@ pub enum ConfigError {
         max: u8,
     },
 
-    /// The device declares an input that only a *compiled* kernel consumes, such as a
-    /// board device tree or board kconfig fragments. The resolved kernel is a distro
-    /// package that compiles nothing. Nothing would ever build the DTB or merge
-    /// the fragments, so the board would read as configured and boot as broken.
+    /// A device or a selected feature declares an input that only a *compiled* kernel
+    /// consumes, such as a board device tree or a patch series. The resolved kernel is a
+    /// distro package that compiles nothing. Nothing would build the
+    /// DTB or the driver, so the image would read as configured and boot as broken.
     #[error(
-        "device '{device}' declares `{what}`, but kernel '{kernel}' is a distro-package \
+        "{kind} '{name}' declares `{what}`, but kernel '{kernel}' is a distro-package \
          kernel that compiles nothing — the value would never be used"
     )]
     DistroKernelCompilesNothing {
-        /// The device being resolved.
-        device: String,
+        /// The kind of layer that declares it (`device`, `feature`).
+        kind: &'static str,
+        /// That layer's name.
+        name: String,
         /// The distro-package kernel it was paired with.
         kernel: String,
-        /// The compile-only device field that would be ignored.
-        what: &'static str,
-    },
-
-    /// A selected feature contributes a kernel input, either kconfig fragments or a
-    /// patch series. The resolved kernel is a distro package that compiles
-    /// nothing. The capability's driver would never be patched in or configured on,
-    /// so the feature would install its userspace against hardware support that is
-    /// not there.
-    #[error(
-        "feature '{feature}' declares `{what}`, but kernel '{kernel}' is a \
-         distro-package kernel that compiles nothing — the feature's driver would \
-         never be built"
-    )]
-    FeatureNeedsCompiledKernel {
-        /// The feature that contributed the kernel input.
-        feature: String,
-        /// The distro-package kernel it was paired with.
-        kernel: String,
-        /// The feature field that would be ignored (`config_fragments` or
-        /// `patch_series`).
+        /// The compile-only field that would be ignored.
         what: &'static str,
     },
 
@@ -717,7 +600,7 @@ pub enum ConfigError {
     },
 
     /// A size / offset string could not be parsed to bytes (bad number, missing
-    /// or unknown unit, or overflow) — see [`parse_size`](crate::size::parse_size).
+    /// or unknown unit, or overflow) — see [`Size`](crate::size::Size).
     #[error("invalid size '{value}' (expected e.g. '512', '32KiB', '8MiB', '2G')")]
     InvalidSize {
         /// The offending size string.
@@ -725,7 +608,7 @@ pub enum ConfigError {
     },
 
     /// An `image_size` could not be parsed — see
-    /// [`parse_image_size`](crate::size::parse_image_size).
+    /// [`ImageSize`](crate::size::ImageSize).
     ///
     /// Distinct from [`InvalidSize`](Self::InvalidSize) because `image_size` accepts a
     /// form the offsets do not: a size measured from the rootfs. An author who wrote a
@@ -753,20 +636,21 @@ pub enum ConfigError {
         source: semver::Error,
     },
 
-    /// A kernel definition lists one or more patch series but no `patches_url`. The
-    /// lock records the source beside the commit, and a commit id is meaningless
-    /// outside the repo it came from. A series without a source cannot be pinned
-    /// honestly.
+    /// A patch series is selected and no layer says which repository it comes from. The
+    /// lock records the source beside the commit, and a commit id is meaningless outside
+    /// the repo it came from. A series without a source cannot be pinned honestly.
     #[error(
-        "kernel '{kernel}' names patch series [{series}] but no patches_url — \
-         add `patches_url` to kernels/{kernel}.toml (the lock records it beside the \
+        "{what} names patch series [{series}], and no layer says which repository they are \
+         in — set `patches_url` in base.toml or in {file} (the lock records it beside the \
          pinned commit, which means nothing without the repo it is in)"
     )]
     MissingPatchesUrl {
-        /// Kernel definition id.
-        kernel: String,
-        /// The series it lists, comma-joined.
+        /// What selects the series, as the message shows it (`kernel 'rk3588-mainline'`).
+        what: String,
+        /// The series, comma-joined.
         series: String,
+        /// The layer file the key belongs in.
+        file: String,
     },
 
     /// A NuGet manifest parses but is not a usable, canonical pin set. An entry is
@@ -778,22 +662,6 @@ pub enum ConfigError {
         path: String,
         /// What is wrong with it.
         why: String,
-    },
-
-    /// A feature declares an app with a patch series but no `patches_url`. The app's
-    /// patches pin records the source beside its commit, mirroring
-    /// [`MissingPatchesUrl`](ConfigError::MissingPatchesUrl).
-    #[error(
-        "app '{app}' in feature '{feature}' names patch series [{series}] but no \
-         patches_url — add `patches_url` to the app in features/{feature}.toml"
-    )]
-    MissingAppPatchesUrl {
-        /// The app's name.
-        app: String,
-        /// The feature declaring it.
-        feature: String,
-        /// The series it lists, comma-joined.
-        series: String,
     },
 
     /// A feature declares an app for a target architecture its toolchain cannot
@@ -813,108 +681,31 @@ pub enum ConfigError {
         arch: String,
     },
 
-    /// A device selects a u-boot patch series but its `rockchip-rkbin` boot method
-    /// declares no `patches_url`. The u-boot series has nowhere to be fetched from and
-    /// no source to pin beside its commit, mirroring [`MissingPatchesUrl`].
-    ///
-    /// [`MissingPatchesUrl`]: ConfigError::MissingPatchesUrl
-    #[error(
-        "device '{device}' selects u-boot series '{series}' but boot method \
-         'rockchip-rkbin' declares no patches_url — add `patches_url` to \
-         boot-methods/rockchip-rkbin.toml"
-    )]
-    MissingUbootPatchesUrl {
-        /// The device being resolved.
-        device: String,
-        /// The u-boot series it selects.
-        series: String,
-    },
-
-    /// The resolved kernel version falls outside the series' declared range —
-    /// the "declared intent" mismatch caught before the verify gate runs.
-    #[error(
-        "series '{series}' does not target kernel {kernel_version} \
-         (applies_to_kernel = '{applies_to}')"
-    )]
-    KernelOutsideSeriesRange {
+    /// The version a scope is built at falls outside the range a series declares for that
+    /// scope. It is the "declared intent" mismatch, caught before any patch is applied.
+    #[error("series '{series}' does not target {what} {version} ({key} = '{applies_to}')")]
+    OutsideSeriesRange {
         /// The patch series.
         series: String,
-        /// The resolved kernel version that is out of range.
-        kernel_version: String,
-        /// The series' declared range.
+        /// What the version is of (`kernel`, `u-boot`, `app version`).
+        what: &'static str,
+        /// The resolved version that is out of range.
+        version: String,
+        /// The manifest key that declares the range (`applies_to_kernel`).
+        key: &'static str,
+        /// The series' declared range, as authored.
         applies_to: String,
     },
 
-    /// The resolved u-boot version falls outside the series' declared
-    /// `applies_to_uboot` range — the u-boot counterpart of
-    /// [`KernelOutsideSeriesRange`](ConfigError::KernelOutsideSeriesRange).
-    #[error(
-        "series '{series}' does not target u-boot {uboot_version} \
-         (applies_to_uboot = '{applies_to}')"
-    )]
-    UbootOutsideSeriesRange {
-        /// The patch series.
-        series: String,
-        /// The resolved u-boot version that is out of range.
-        uboot_version: String,
-        /// The series' declared range.
-        applies_to: String,
-    },
-
-    /// An app's pinned ref is outside the `applies_to_app` range of a series it
-    /// applies. The app-axis counterpart of
-    /// [`UbootOutsideSeriesRange`](ConfigError::UbootOutsideSeriesRange).
-    #[error(
-        "series '{series}' does not target app version {app_version} \
-         (applies_to_app = '{applies_to}')"
-    )]
-    AppOutsideSeriesRange {
-        /// The patch series.
-        series: String,
-        /// The app's pinned ref that is out of range.
-        app_version: String,
-        /// The series' declared range.
-        applies_to: String,
-    },
-
-    /// A selected feature does not support the resolved SoC.
-    #[error("feature '{feature}' does not support soc '{soc}' (supported socs: {supported})")]
-    IncompatibleFeatureSoc {
-        /// The feature being validated.
-        feature: String,
-        /// The resolved SoC.
-        soc: String,
-        /// Comma-separated SoCs the feature's `requires_soc` lists.
-        supported: String,
-    },
-
-    /// A recipe's `[[data_volumes]]` mount path is unusable. It is not a normalized
-    /// absolute path, or has a character `/etc/fstab` would not read as itself. Or it is
-    /// root or a system directory, or is declared twice.
-    #[error("data volume mount {mount:?} {why}")]
-    DataVolumeMount {
-        /// The offending mount path.
-        mount: String,
-        /// What is wrong with it, as a predicate completing the message.
-        why: String,
-    },
-
-    /// A recipe's `[[data_volumes]]` label cannot serve as the volume's identity
-    /// across a reimage. It is empty, too long for the filesystem, holding a character
-    /// that would need quoting in `/etc/fstab`, or declared twice.
-    #[error("data volume label '{label}' {why}")]
-    DataVolumeLabel {
-        /// The offending label.
-        label: String,
-        /// What is wrong with it, as a predicate completing the message.
-        why: String,
-    },
-
-    /// A recipe's `[[data_volumes]]` `match` gives something that cannot identify
-    /// a disk.
-    #[error("data volume match {value:?} {why}")]
-    DataVolumeMatch {
-        /// The offending match value.
+    /// A recipe's `[[data_volumes]]` entry has an unusable value, or one another entry has
+    /// too. The mount path has to be one `/etc/fstab` reads as itself, outside the system's
+    /// own directories. The label is the volume's identity across a reimage, and the match
+    /// has to identify a disk.
+    #[error("data volume {what} {value:?} {why}")]
+    DataVolume {
+        /// Which key it is (`mount`, `label`, `match`).
+        what: &'static str,
+        /// The offending value.
         value: String,
         /// What is wrong with it, as a predicate completing the message.
         why: String,
@@ -977,33 +768,20 @@ pub enum ConfigError {
         soc: String,
     },
 
-    /// A selected feature does not support the resolved arch. The arch gate
-    /// for a discrete-GPU capability feature, orthogonal to the SoC gate.
-    #[error("feature '{feature}' does not support arch '{arch}' (supported arches: {supported})")]
-    IncompatibleFeatureArch {
-        /// The feature being validated.
-        feature: String,
-        /// The resolved arch.
-        arch: String,
-        /// Comma-separated arches the feature's `requires_arch` lists.
-        supported: String,
-    },
-
-    /// Two selected features contribute an apt source with the same `name` but
-    /// differing definitions, so the rootfs solve cannot tell which repo to
-    /// activate. Identical duplicates are fine (de-duplicated). A genuine
-    /// clash is rejected.
-    #[error(
-        "features '{feature}' and '{other}' both define apt source '{name}' with \
-         different settings"
-    )]
-    ConflictingAptSource {
-        /// One feature defining the source.
-        feature: String,
-        /// The other feature defining a clashing source of the same name.
-        other: String,
-        /// The apt-source name that clashes.
+    /// Two selected features declare the same thing and do not agree on it. Apt sources and
+    /// apps are the same by name, FFmpeg libraries by their `./configure` flag. Identical
+    /// declarations are one. Keeping the first of two that differ would build a version
+    /// one feature did not ask for, or leave out a package it needs.
+    #[error("features '{feature}' and '{other}' declare {what} '{name}' differently")]
+    ConflictingDeclaration {
+        /// What is declared twice, as the message shows it (`apt source`).
+        what: &'static str,
+        /// The name both features give it.
         name: String,
+        /// The first feature, in selection order.
+        feature: String,
+        /// The later feature, whose declaration differs.
+        other: String,
     },
 
     /// An `apt_sources` field cannot be rendered into the apt one-line source
@@ -1043,6 +821,22 @@ pub enum ConfigError {
     DuplicateFeature {
         /// The repeated feature name.
         feature: String,
+    },
+
+    /// A feature is selected that a hardware layer already gives every image for the
+    /// board. Refused so that one build has one
+    /// [reference](crate::buildpoint::BuildPoint::reference), and so one lock.
+    #[error(
+        "feature '{feature}' is already in every image for this board, because {layer} \
+         lists it — remove it from {selector}"
+    )]
+    HardwareFeature {
+        /// The repeated feature name.
+        feature: String,
+        /// The layer that lists it, such as `soc 'rk3576'`.
+        layer: String,
+        /// What lists it again.
+        selector: String,
     },
 
     /// Two selected features declare a mutual conflict, so they cannot be
@@ -1103,22 +897,6 @@ pub enum ConfigError {
         value: String,
         /// Why its destination cannot hold it.
         why: &'static str,
-    },
-
-    /// The resolved suite is well-formed but not in the device's `supported_suites`.
-    /// Separate from [`InvalidField`](Self::InvalidField) with `what = "suite"`. That
-    /// one asks whether the string could name a suite at all, and this one whether
-    /// *this board* is built for it. Catches both a typo and a suite whose kernel
-    /// predates the SoC — either of which would otherwise fail minutes into a
-    /// bootstrap.
-    #[error("device '{device}' does not support suite '{suite}' (supported: {supported})")]
-    UnsupportedSuite {
-        /// The device being resolved.
-        device: String,
-        /// The requested suite.
-        suite: String,
-        /// Comma-separated suites the device does support.
-        supported: String,
     },
 
     /// A device's `supported_suites` mixes the `*` wildcard with specific codenames.
@@ -1267,68 +1045,16 @@ pub enum ConfigError {
         generator: String,
     },
 
-    /// An `extra_debs` entry does not set exactly one locator: it must contain either
-    /// a `url` or a `path`, not both and not neither. The sha256
-    /// identifies the offending entry.
-    #[error("extra_deb (sha256 {sha256}) must set exactly one of `url` or `path`")]
-    ExtraDebLocator {
-        /// The content hash of the malformed entry.
-        sha256: String,
-    },
-
-    /// An `extra_debs` entry lists no destination, so its bytes would be fetched,
-    /// verified and then staged nowhere. Config that can never take effect is a
-    /// mistake rather than a no-op, the same way an empty `suites` list is.
-    #[error("extra_deb '{locator}' lists no `targets`; name at least one of `image`, `ffmpeg`")]
-    ExtraDebNoTarget {
-        /// The offending entry's locator, for a message that points at the file.
-        locator: String,
-    },
-
-    /// Two selected features declare an app of the same name but do not agree on it.
-    /// De-duplicating by name alone would keep the first and drop the second without
-    /// saying so. On a differing `ref` that builds a version nobody asked for.
-    #[error("feature '{feature}' declares app '{app}' differently from an earlier feature")]
-    ConflictingApp {
-        /// The app both features name.
-        app: String,
-        /// The feature whose declaration disagrees with the one already merged.
-        feature: String,
-    },
-
-    /// Two selected features declare one FFmpeg `./configure` flag with different `links`.
-    /// Keeping either list would leave out a package the other feature needs in the build
-    /// root.
-    #[error(
-        "feature '{feature}' declares ffmpeg lib '{flag}' with different `links` from an \
-         earlier feature"
-    )]
-    ConflictingFfmpegLib {
-        /// The `./configure` flag both features declare.
-        flag: String,
-        /// The feature whose declaration disagrees with the one already merged.
-        feature: String,
-    },
-
-    /// An `extra_debs` entry's sha256 is not a 64-character lowercase-hex string,
-    /// so it cannot be the content pin the build verifies the fetched bytes against.
-    #[error("extra_deb sha256 '{value}' is not 64 lowercase hex characters")]
-    ExtraDebBadHash {
-        /// The offending sha256 string.
-        value: String,
-    },
-
-    /// An `extra_debs` `path` locator is not a
-    /// [plain relative path](crate::names::plain_relative), so it could escape the config
-    /// root. A `path` deb is resolved relative to a config root
-    /// (an overlay can ship it), so it must stay within one. An out-of-root read is a
-    /// config-containment breach, not a valid source.
-    #[error("extra_deb path '{value}' {why} (expected a path within the config root)")]
-    ExtraDebUnsafePath {
-        /// The offending path string.
-        value: String,
-        /// Which rule it breaks.
-        why: &'static str,
+    /// An `extra_debs` entry the build could not use. It has no locator or two, a `path`
+    /// that leaves the config root, no destination, or a sha256 that is not one. The
+    /// sha256 is the content pin the fetched bytes are verified against. A `path` is
+    /// resolved within a config root, which an overlay can be.
+    #[error("extra_deb '{entry}' {why}")]
+    InvalidExtraDeb {
+        /// The entry, by its locator, or by its sha256 where it has none.
+        entry: String,
+        /// What is wrong with it, as a predicate completing the message.
+        why: String,
     },
 
     /// A patch handed to `patch import` had no content to normalize.
@@ -1434,6 +1160,30 @@ pub enum ConfigError {
          length; drop the length or set first_boot_password = \"generated\""
     )]
     PasswordLengthNotApplicable,
+}
+
+impl ConfigError {
+    /// The [`Unsupported`](Self::Unsupported) for `value`, which the `kind` layer `name`
+    /// does not list among the `supported` values of its `what` axis.
+    pub(crate) fn unsupported<T: std::fmt::Display>(
+        (kind, name): (&'static str, &str),
+        (what, value): (&'static str, &dyn std::fmt::Display),
+        supported: &[T],
+    ) -> ConfigError {
+        ConfigError::Unsupported {
+            kind,
+            name: name.to_string(),
+            what,
+            value: value.to_string(),
+            supported: join(supported),
+        }
+    }
+}
+
+/// `items`, comma-separated, as a message lists them.
+pub(crate) fn join<T: std::fmt::Display>(items: &[T]) -> String {
+    let items: Vec<String> = items.iter().map(T::to_string).collect();
+    items.join(", ")
 }
 
 /// `value` truncated to `max` characters with a trailing `…`, for an error message that

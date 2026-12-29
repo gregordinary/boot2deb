@@ -454,7 +454,10 @@ fn a_loader_the_boot_method_cannot_start_is_refused() {
     let root = ConfigRoot::new(dir.path());
     assert!(matches!(
         resolve_device(&root, "dev", &efi),
-        Err(ConfigError::InvalidEspSize { .. })
+        Err(ConfigError::InvalidField {
+            what: "esp_size",
+            ..
+        })
     ));
 }
 
@@ -500,7 +503,7 @@ fn a_loader_on_a_u_boot_only_build_is_refused() {
     let dir = tree.write();
     let root = ConfigRoot::new(dir.path());
     let overrides = Overrides {
-        deliverable: Deliverable::Uboot,
+        deliverable: Some(Deliverable::Uboot),
         loader: Some(Loader::Efi),
         ..Default::default()
     };
@@ -728,7 +731,7 @@ fn cli_override_beats_recipe_each_axis() {
         suite: Some("sid".into()),
         layout: Some(Layout::Split),
         features: Some(vec!["f2".into()]),
-        image_size: Some("4G".into()),
+        image_size: Some("4G".parse().unwrap()),
         ..Default::default()
     };
     let b = resolve_recipe(&root, "rec", &cli).unwrap();
@@ -739,6 +742,21 @@ fn cli_override_beats_recipe_each_axis() {
     assert_eq!(image_of(&b).image_size, "4G");
     assert!(image_of(&b).rootfs_packages.contains(&"p2".to_string()));
     assert!(!image_of(&b).rootfs_packages.contains(&"p1".to_string()));
+}
+
+#[test]
+fn a_malformed_size_is_an_error_in_the_file_that_has_it() {
+    let tree = Tree {
+        image_size: "2GB!",
+        ..Default::default()
+    };
+    let dir = tree.write();
+    let root = ConfigRoot::new(dir.path());
+    let err = resolve_device(&root, "dev", &Overrides::default()).unwrap_err();
+    let text = err.to_string();
+    assert!(matches!(err, ConfigError::Parse { .. }), "{text}");
+    assert!(text.contains("devices/dev.toml"), "{text}");
+    assert!(text.contains("invalid size '2GB!'"), "{text}");
 }
 
 #[test]
@@ -868,7 +886,10 @@ fn an_ill_formed_data_volume_is_refused_at_resolution() {
     let dir = data_volume_tree(&["data-volume"], bad).write();
     let err =
         resolve_recipe(&ConfigRoot::new(dir.path()), "rec", &Overrides::default()).unwrap_err();
-    assert!(matches!(err, ConfigError::DataVolumeMount { .. }), "{err}");
+    assert!(
+        matches!(err, ConfigError::DataVolume { what: "mount", .. }),
+        "{err}"
+    );
 }
 
 /// A 64-char lowercase-hex sha (all `seed`) — a well-formed content pin for the
@@ -977,10 +998,9 @@ fn an_extra_deb_with_no_target_is_rejected_at_resolve() {
     )
     .unwrap();
     let root = ConfigRoot::new(p);
-    assert!(matches!(
-        resolve_device(&ConfigRoot::new(root.path()), "dev", &Overrides::default()).unwrap_err(),
-        ConfigError::ExtraDebNoTarget { .. }
-    ));
+    let err =
+        resolve_device(&ConfigRoot::new(root.path()), "dev", &Overrides::default()).unwrap_err();
+    assert!(err.to_string().contains("lists no `targets`"), "{err}");
 }
 
 #[test]
@@ -1161,7 +1181,7 @@ fn apps_that_disagree_are_a_resolve_error() {
     });
     assert!(matches!(
         resolve_with_app_features(&[("f1", a), ("f2", b)]),
-        Err(ConfigError::ConflictingApp { .. })
+        Err(ConfigError::ConflictingDeclaration { what: "app", .. })
     ));
 }
 
@@ -1233,8 +1253,51 @@ fn an_app_the_stage_could_not_build_is_refused() {
     });
     assert!(matches!(
         resolve_with_app_features(&[("f1", no_url)]),
-        Err(ConfigError::MissingAppPatchesUrl { .. })
+        Err(ConfigError::MissingPatchesUrl { .. })
     ));
+}
+
+/// A layer that states no `patches_url` takes the base layer's, and one that states its own
+/// keeps it. The same rule serves a kernel, u-boot and an app.
+#[test]
+fn a_series_comes_from_the_base_layers_repository_by_default() {
+    let tree = Tree {
+        kernel_extra: "patch_series = [\"k\"]\n",
+        device_extra: "supported_uboot_series = [\"u\"]\ndefault_uboot_series = \"u\"\n",
+        ..Tree::default()
+    }
+    .write();
+    let kernel = tree.path().join("kernels/k1.toml");
+    let text = fs::read_to_string(&kernel).unwrap();
+    fs::write(&kernel, text.replacen("patch_series = []\n", "", 1)).unwrap();
+    let root = ConfigRoot::new(tree.path());
+    let err = resolve_device(&root, "dev", &Overrides::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("set `patches_url` in base.toml"),
+        "{err}"
+    );
+
+    let base = "packages = []\nexclude = []\npatches_url = \"https://base/patches.git\"\n";
+    fs::write(tree.path().join("base.toml"), base).unwrap();
+    let build = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+    let k = image_of(&build).kernel.compiled().unwrap();
+    assert_eq!(k.patches_url.as_deref(), Some("https://base/patches.git"));
+    assert_eq!(k.patches_ref.as_deref(), Some("main"));
+    let boot = build.rkbin_boot().unwrap();
+    assert_eq!(
+        boot.uboot_patches_url.as_deref(),
+        Some("https://base/patches.git")
+    );
+
+    let own = fs::read_to_string(&kernel).unwrap();
+    fs::write(
+        &kernel,
+        format!("patches_url = \"https://own/patches.git\"\n{own}"),
+    )
+    .unwrap();
+    let build = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+    let k = image_of(&build).kernel.compiled().unwrap();
+    assert_eq!(k.patches_url.as_deref(), Some("https://own/patches.git"));
 }
 
 #[test]
@@ -1249,10 +1312,11 @@ fn extra_deb_malformed_pin_is_rejected_at_resolve() {
     )
     .unwrap();
     let root = ConfigRoot::new(p);
-    assert!(matches!(
-        resolve_device(&root, "dev", &Overrides::default()).unwrap_err(),
-        ConfigError::ExtraDebBadHash { .. }
-    ));
+    let err = resolve_device(&root, "dev", &Overrides::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("not 64 lowercase hex characters"),
+        "{err}"
+    );
 
     // A missing locator is likewise a resolve-time error.
     let sha_a = sha('a');
@@ -1261,10 +1325,52 @@ fn extra_deb_malformed_pin_is_rejected_at_resolve() {
         format!("packages = []\nexclude = []\nextra_debs = [{{ sha256 = \"{sha_a}\" }}]\n"),
     )
     .unwrap();
-    assert!(matches!(
-        resolve_device(&ConfigRoot::new(p), "dev", &Overrides::default()).unwrap_err(),
-        ConfigError::ExtraDebLocator { .. }
-    ));
+    let err = resolve_device(&ConfigRoot::new(p), "dev", &Overrides::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("exactly one of `url` or `path`"),
+        "{err}"
+    );
+}
+
+/// The suite, layout and size come from the base layer where the device names none, and
+/// from the device where it does. No layer naming a suite is an error that says where to.
+#[test]
+fn a_device_inherits_the_base_layers_build_defaults() {
+    let dir = Tree::default().write();
+    let device = dir.path().join("devices/dev.toml");
+    let stated = fs::read_to_string(&device).unwrap();
+    let inherits = |key: &str| {
+        ![
+            "default_suite",
+            "default_layout",
+            "image_size",
+            "supported_boot_methods",
+        ]
+        .contains(&key)
+    };
+    let deltas: Vec<&str> = stated
+        .lines()
+        .filter(|l| inherits(l.split(' ').next().unwrap_or_default()))
+        .collect();
+    fs::write(&device, deltas.join("\n")).unwrap();
+    let root = ConfigRoot::new(dir.path());
+    let err = resolve_device(&root, "dev", &Overrides::default()).unwrap_err();
+    assert!(matches!(err, ConfigError::NoDefaultSuite { .. }), "{err}");
+
+    let base = "packages = []\nexclude = []\ndefault_suite = \"trixie\"\n\
+                default_layout = \"split\"\nimage_size = \"3G\"\n";
+    fs::write(dir.path().join("base.toml"), base).unwrap();
+    let build = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+    assert_eq!(image_of(&build).suite, "trixie");
+    assert_eq!(image_of(&build).image_size, "3G");
+    assert_eq!(build.layout, Layout::Split);
+    assert_eq!(build.boot_method, BootMethod::RockchipRkbin);
+
+    fs::write(&device, stated).unwrap();
+    let build = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+    assert_eq!(image_of(&build).suite, "forky");
+    assert_eq!(image_of(&build).image_size, "2G");
+    assert_eq!(build.layout, Layout::Combined);
 }
 
 /// A tree whose `nonfree` feature sets `ffmpeg_nonfree`, with a recipe that
@@ -1737,7 +1843,7 @@ fn an_rpi_firmware_build_resolves_its_boot_volume_and_gpu_firmware() {
     let dir = rpi_tree("", GPU_FIRMWARE, "");
     let b = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()).unwrap();
     assert_eq!(b.boot.partition_table(), PartitionTable::Mbr);
-    assert_eq!(b.boot.partition_offset(), "4MiB");
+    assert_eq!(b.boot.partition_offset().as_str(), "4MiB");
     let rpi = b.boot.rpi_firmware().expect("the board boots rpi-firmware");
     assert_eq!(rpi.boot_size, "256MiB");
     assert_eq!(rpi.config_txt, ["enable_uart=1"]);
@@ -1751,7 +1857,7 @@ fn an_rpi_firmware_build_resolves_its_boot_volume_and_gpu_firmware() {
     assert!(image_of(&b).loader.is_none());
     assert_eq!(
         b.as_image().unwrap().boot_volume(),
-        Some((BootVolume::Firmware, "256MiB"))
+        Some((BootVolume::Firmware, 256 << 20))
     );
     assert_eq!(BootVolume::Firmware.mount_point(), "/boot/firmware");
     assert_eq!(BootVolume::Firmware.describe(), "boot volume");
@@ -1828,15 +1934,18 @@ fn an_rpi_firmware_build_refuses_what_the_firmware_cannot_act_on() {
     };
     assert!(matches!(
         refused("", GPU_FIRMWARE, efi),
-        ConfigError::LoaderWithoutChoice { .. }
+        ConfigError::SelectionNotApplicable { what: "loader", .. }
     ));
     let uboot = Overrides {
-        deliverable: Deliverable::Uboot,
+        deliverable: Some(Deliverable::Uboot),
         ..Default::default()
     };
     assert!(matches!(
         refused("", GPU_FIRMWARE, uboot),
-        ConfigError::UbootOnlyWithoutBootloader { .. }
+        ConfigError::SelectionNotApplicable {
+            what: "deliverable",
+            ..
+        }
     ));
     let dracut = Overrides {
         initramfs_generator: Some(crate::distro::InitramfsGenerator::Dracut),
@@ -2060,11 +2169,11 @@ fn ffmpeg_libs_that_disagree_on_a_flags_links_are_refused() {
         ..Default::default()
     };
     match resolve_device(&ConfigRoot::new(dir.path()), "dev", &ov) {
-        Err(ConfigError::ConflictingFfmpegLib { flag, feature }) => {
-            assert_eq!(flag, "--enable-libdavs2");
-            assert_eq!(feature, "f2");
-        }
-        other => panic!("expected ConflictingFfmpegLib, got {other:?}"),
+        Err(e @ ConfigError::ConflictingDeclaration { .. }) => assert_eq!(
+            e.to_string(),
+            "features 'f1' and 'f2' declare ffmpeg lib '--enable-libdavs2' differently"
+        ),
+        other => panic!("expected ConflictingDeclaration, got {other:?}"),
     }
 }
 
@@ -2233,7 +2342,7 @@ fn a_selection_the_boot_method_has_no_use_for_is_refused() {
     };
     assert!(matches!(
         resolve_device(&root, "zero", &ov),
-        Err(ConfigError::SelectionWithoutBootloader {
+        Err(ConfigError::SelectionNotApplicable {
             what: "uboot_series",
             ..
         })
@@ -2245,7 +2354,7 @@ fn a_selection_the_boot_method_has_no_use_for_is_refused() {
     .unwrap();
     assert!(matches!(
         resolve_recipe(&root, "pi", &Overrides::default()),
-        Err(ConfigError::SelectionWithoutBootloader {
+        Err(ConfigError::SelectionNotApplicable {
             what: "uboot_series",
             ..
         })
@@ -2253,7 +2362,7 @@ fn a_selection_the_boot_method_has_no_use_for_is_refused() {
     let dir = rpi_tree("", GPU_FIRMWARE, "default_uboot_series = \"some-series\"\n");
     assert!(matches!(
         resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()),
-        Err(ConfigError::SelectionWithoutBootloader {
+        Err(ConfigError::SelectionNotApplicable {
             what: "default_uboot_series",
             ..
         })
@@ -2269,13 +2378,12 @@ fn a_selection_the_boot_method_has_no_use_for_is_refused() {
     }
     .write();
     match resolve_recipe(&ConfigRoot::new(dir.path()), "rec", &Overrides::default()) {
-        Err(ConfigError::BoardWithoutProfiles {
-            boot_method, board, ..
-        }) => {
-            assert_eq!(boot_method, "rockchip-rkbin");
-            assert_eq!(board, "speedy");
-        }
-        other => panic!("expected BoardWithoutProfiles, got {other:?}"),
+        Err(err @ ConfigError::SelectionNotApplicable { .. }) => assert_eq!(
+            err.to_string(),
+            "device 'dev' boots via 'rockchip-rkbin', which has no board profiles — \
+             drop `board = \"speedy\"`"
+        ),
+        other => panic!("expected SelectionNotApplicable, got {other:?}"),
     }
 }
 

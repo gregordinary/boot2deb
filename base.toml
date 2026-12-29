@@ -5,6 +5,27 @@
 # hardware layers and the features stack on top at resolution, and overlay files
 # live in each layer's overlay/ tree.
 
+# --- Build defaults -----------------------------------------------------------
+# What a build gets when neither its recipe nor its device says otherwise. A device
+# sets the same key to give its board another default.
+default_suite  = "forky"
+
+# One image with the bootloader in it. `split` writes the bootloader and the rootfs to
+# two media.
+default_layout = "combined"
+
+# The shipped image only has to hold its own content: the first boot grows the rootfs
+# partition over the medium and resizes the filesystem onto it. A base image occupies
+# about 700 MB. A bigger number gives the running board nothing, and costs a slower
+# flash and a larger smallest card.
+image_size     = "2G"
+
+# The repository every patch series comes from: a kernel's, u-boot's and an app's. A layer
+# sets its own `patches_url` for a series kept somewhere else. The lock pins a commit, so
+# a build with no local checkout fetches exactly that one. `--patches-url` overrides the
+# address for one run, and `--patches-path` reads a local checkout, to work on a series.
+patches_url    = "https://github.com/gregordinary/patches.git"
+
 # --- Localization -------------------------------------------------------------
 # The `LANG` an image boots with. C.UTF-8 is a complete UTF-8 locale built into
 # glibc, so it needs no locale data on disk and no package — it works on the

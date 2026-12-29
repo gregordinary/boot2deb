@@ -209,7 +209,7 @@ mod tests {
     fn an_override_build_also_takes_produces_no_note() {
         let ov = Overrides {
             layout: Some(Layout::Split),
-            image_size: Some("4G".into()),
+            image_size: Some("4G".parse().unwrap()),
             features: Some(vec!["jellyfin".into()]),
             ..Default::default()
         };

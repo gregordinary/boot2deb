@@ -13,64 +13,81 @@ fn layer(atf: Option<&str>, tpl: Option<&str>, bl32: Option<&str>) -> RkbinLayer
     }
 }
 
-fn upstream(dir: &str) -> Option<BlobUpstream> {
-    Some(BlobUpstream {
-        git: "https://example.invalid/rkbin.git".into(),
-        git_ref: "master".into(),
-        dir: dir.into(),
-    })
+fn upstream(dir: &str) -> BlobUpstreamLayer {
+    BlobUpstreamLayer {
+        git: Some("https://example.invalid/rkbin.git".into()),
+        git_ref: Some("master".into()),
+        dir: Some(dir.into()),
+    }
+}
+
+/// [`resolve_rkbin`] of a SoC's and a device's `[rkbin]`, over a boot method that states
+/// nothing.
+fn rkbin_of(
+    soc: &RkbinLayer,
+    device: &RkbinLayer,
+    ddr_init: DdrInit,
+) -> Result<Rkbin, ConfigError> {
+    resolve_rkbin([device, soc, &RkbinLayer::default()], ddr_init, "h96")
 }
 
 #[test]
-fn rkbin_upstream_is_inherited_whole_and_must_name_a_relative_dir() {
-    let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-    let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
-    assert_eq!(r.upstream.dir, "bin/rk35");
-    // A device that takes its blobs from elsewhere replaces the table, not a field.
-    let dev = RkbinLayer {
-        upstream: upstream("vendor/blobs"),
+fn rkbin_upstream_merges_per_field_and_must_be_complete() {
+    let method = RkbinLayer {
+        upstream: BlobUpstreamLayer {
+            dir: None,
+            ..upstream("")
+        },
         ..RkbinLayer::default()
     };
-    assert_eq!(
-        resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev")
-            .unwrap()
-            .upstream
-            .dir,
-        "vendor/blobs"
-    );
-    // The build fetches every blob from it, so no layer declaring one is an error.
-    let bare = RkbinLayer {
-        upstream: None,
-        ..soc.clone()
+    let soc = RkbinLayer {
+        upstream: BlobUpstreamLayer {
+            dir: Some("bin/rk35".into()),
+            ..BlobUpstreamLayer::default()
+        },
+        ..layer(Some("atf.elf"), Some("ddr.bin"), None)
     };
-    assert!(matches!(
-        resolve_rkbin(&bare, &RkbinLayer::default(), DdrInit::Rkbin, "dev"),
-        Err(ConfigError::BadBlobUpstream { .. })
-    ));
+    let none = RkbinLayer::default();
+    let r = resolve_rkbin([&none, &soc, &method], DdrInit::Rkbin, "dev").unwrap();
+    assert_eq!(r.upstream.git, "https://example.invalid/rkbin.git");
+    assert_eq!(
+        (r.upstream.git_ref.as_str(), r.upstream.dir.as_str()),
+        ("master", "bin/rk35")
+    );
+    // A device overrides the field it states and inherits the rest.
+    let dev = RkbinLayer {
+        upstream: BlobUpstreamLayer {
+            dir: Some("vendor/blobs".into()),
+            ..BlobUpstreamLayer::default()
+        },
+        ..RkbinLayer::default()
+    };
+    let r = resolve_rkbin([&dev, &soc, &method], DdrInit::Rkbin, "dev").unwrap();
+    assert_eq!(
+        (r.upstream.git_ref.as_str(), r.upstream.dir.as_str()),
+        ("master", "vendor/blobs")
+    );
+    // The build fetches every blob from it, so a field no layer sets is an error.
+    let err = resolve_rkbin([&none, &soc, &none], DdrInit::Rkbin, "dev").unwrap_err();
+    assert!(err.to_string().contains("no layer sets its `git`"), "{err}");
+    let with = |edit: &dyn Fn(&mut BlobUpstreamLayer)| {
+        let mut bad = layer(Some("atf.elf"), Some("ddr.bin"), None);
+        edit(&mut bad.upstream);
+        rkbin_of(&bad, &RkbinLayer::default(), DdrInit::Rkbin)
+    };
     for bad_ref in ["", " ", "--upload-pack=x"] {
-        let dev = RkbinLayer {
-            upstream: upstream("bin/rk35").map(|u| BlobUpstream {
-                git_ref: bad_ref.into(),
-                ..u
-            }),
-            ..RkbinLayer::default()
-        };
         assert!(
             matches!(
-                resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev"),
+                with(&|u| u.git_ref = Some(bad_ref.into())),
                 Err(ConfigError::BadBlobUpstream { .. })
             ),
             "{bad_ref:?}"
         );
     }
     for bad in ["", "/bin/rk35", "bin/../rk35", "./bin"] {
-        let dev = RkbinLayer {
-            upstream: upstream(bad),
-            ..RkbinLayer::default()
-        };
         assert!(
             matches!(
-                resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev"),
+                with(&|u| u.dir = Some(bad.into())),
                 Err(ConfigError::BadBlobUpstream { .. })
             ),
             "{bad:?}"
@@ -82,7 +99,7 @@ fn rkbin_upstream_is_inherited_whole_and_must_name_a_relative_dir() {
 fn rkbin_inherits_soc_defaults_when_the_device_overrides_nothing() {
     // Standard-memory board: empty device block, everything from the SoC.
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-    let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
+    let r = rkbin_of(&soc, &RkbinLayer::default(), DdrInit::Rkbin).unwrap();
     assert_eq!(r.tpl.as_deref(), Some("ddr.bin"));
     assert_eq!(r.bl32, None);
 }
@@ -92,13 +109,13 @@ fn a_u_boot_ddr_init_takes_no_rkbin_tpl() {
     // The SoC's default serves its other boards, so it is passed over.
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), Some("optee.bin"));
     let none = RkbinLayer::default();
-    let r = resolve_rkbin(&soc, &none, DdrInit::UBoot, "dev").unwrap();
+    let r = rkbin_of(&soc, &none, DdrInit::UBoot).unwrap();
     assert_eq!(r.tpl, None);
     assert_eq!(r.bl32.as_deref(), Some("optee.bin"), "BL32 is unaffected");
     // One the device names itself would be read by nothing.
     let dev = layer(None, Some("ddr-board.bin"), None);
     assert!(matches!(
-        resolve_rkbin(&soc, &dev, DdrInit::UBoot, "dev"),
+        rkbin_of(&soc, &dev, DdrInit::UBoot),
         Err(ConfigError::InvalidField {
             what: "rkbin.tpl",
             ..
@@ -106,7 +123,7 @@ fn a_u_boot_ddr_init_takes_no_rkbin_tpl() {
     ));
     // A SoC with no default is then complete too.
     let soc = layer(Some("atf.elf"), None, None);
-    assert!(resolve_rkbin(&soc, &none, DdrInit::UBoot, "dev").is_ok());
+    assert!(rkbin_of(&soc, &none, DdrInit::UBoot).is_ok());
 }
 
 #[test]
@@ -114,7 +131,7 @@ fn rkbin_device_overrides_win_per_field() {
     // The device swaps only the DDR TPL (different DRAM).
     let soc = layer(Some("atf.elf"), Some("ddr-lpddr4.bin"), Some("optee.bin"));
     let dev = layer(None, Some("ddr-ddr4.bin"), None);
-    let r = resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev").unwrap();
+    let r = rkbin_of(&soc, &dev, DdrInit::Rkbin).unwrap();
     assert_eq!(r.tpl.as_deref(), Some("ddr-ddr4.bin"), "device TPL wins");
     assert_eq!(r.bl32.as_deref(), Some("optee.bin"), "BL32 inherited");
 }
@@ -123,11 +140,11 @@ fn rkbin_device_overrides_win_per_field() {
 fn rkbin_bl32_resolves_from_either_layer_and_stays_optional() {
     // BL32 from the SoC (the RK3576 case): inherited onto a board that omits it.
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), Some("optee.bin"));
-    let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
+    let r = rkbin_of(&soc, &RkbinLayer::default(), DdrInit::Rkbin).unwrap();
     assert_eq!(r.bl32.as_deref(), Some("optee.bin"));
     // A device may still override it.
     let dev = layer(None, None, Some("optee-board.bin"));
-    let r2 = resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev").unwrap();
+    let r2 = rkbin_of(&soc, &dev, DdrInit::Rkbin).unwrap();
     assert_eq!(r2.bl32.as_deref(), Some("optee-board.bin"));
 }
 
@@ -135,7 +152,7 @@ fn rkbin_bl32_resolves_from_either_layer_and_stays_optional() {
 fn rkbin_missing_required_field_is_a_typed_error() {
     // No layer supplies the TPL -> MissingBlob naming the device and field.
     let soc = layer(Some("atf.elf"), None, None);
-    let err = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "h96").unwrap_err();
+    let err = rkbin_of(&soc, &RkbinLayer::default(), DdrInit::Rkbin).unwrap_err();
     match err {
         ConfigError::MissingBlob { device, what } => {
             assert_eq!(device, "h96");
@@ -145,31 +162,48 @@ fn rkbin_missing_required_field_is_a_typed_error() {
     }
     // A blank override does not mask a good SoC default.
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-    let blanked =
-        resolve_rkbin(&soc, &layer(None, Some("  "), None), DdrInit::Rkbin, "h96").unwrap();
+    let blanked = rkbin_of(&soc, &layer(None, Some("  "), None), DdrInit::Rkbin).unwrap();
     assert_eq!(blanked.tpl.as_deref(), Some("ddr.bin"));
 }
 
-fn tfa() -> TfaSource {
-    TfaSource {
-        git: "https://example.invalid/trusted-firmware-a.git".into(),
-        git_ref: "v2.16.0".into(),
-        plat: "rk3588".into(),
-        submodules: vec!["contrib/dtc".into()],
+fn tfa() -> TfaLayer {
+    TfaLayer {
+        git: Some("https://example.invalid/trusted-firmware-a.git".into()),
+        git_ref: Some("v2.16.0".into()),
+        plat: Some("rk3588".into()),
+        submodules: Some(vec!["contrib/dtc".into()]),
     }
 }
+
+/// A layer that states nothing.
+static NO_RKBIN: RkbinLayer = RkbinLayer {
+    atf: None,
+    tpl: None,
+    bl32: None,
+    upstream: BlobUpstreamLayer {
+        git: None,
+        git_ref: None,
+        dir: None,
+    },
+};
+static NO_TFA: TfaLayer = TfaLayer {
+    git: None,
+    git_ref: None,
+    plat: None,
+    submodules: None,
+};
 
 fn bl31_inputs<'a>(
     soc: &'a RkbinLayer,
     dev: &'a RkbinLayer,
-    soc_tfa: Option<&'a TfaSource>,
+    soc_tfa: Option<&'a TfaLayer>,
     supported: &'a [Bl31Provider],
     default: Option<Bl31Provider>,
 ) -> Bl31Inputs<'a> {
     Bl31Inputs {
-        soc_rkbin: soc,
-        device_rkbin: dev,
+        rkbin: [dev, soc, &NO_RKBIN],
         soc_tfa,
+        method_tfa: &NO_TFA,
         supported,
         default,
     }
@@ -189,13 +223,11 @@ fn a_device_that_lists_no_bl31_providers_uses_rkbin_alone() {
     );
     // TF-A existing for the SoC is not support for the board.
     match resolve_bl31(&inputs, "dev", Some(Bl31Provider::Tfa)).unwrap_err() {
-        ConfigError::UnsupportedBl31 {
-            bl31, supported, ..
-        } => {
-            assert_eq!(bl31, "tfa");
-            assert_eq!(supported, "rkbin");
-        }
-        other => panic!("expected UnsupportedBl31, got {other:?}"),
+        err @ ConfigError::Unsupported { .. } => assert_eq!(
+            err.to_string(),
+            "device 'dev' does not support BL31 provider 'tfa' (supported: rkbin)"
+        ),
+        other => panic!("expected Unsupported, got {other:?}"),
     }
 }
 
@@ -229,7 +261,9 @@ fn a_supported_tfa_selection_resolves_the_socs_source_without_an_rkbin_bl31() {
     let both = [Bl31Provider::Rkbin, Bl31Provider::Tfa];
     let inputs = bl31_inputs(&soc, &none, Some(&src), &both, Some(Bl31Provider::Tfa));
     let r = resolve_bl31(&inputs, "dev", None).unwrap();
-    assert_eq!(r, Bl31::Tfa(Box::new(src.clone())));
+    let resolved = r.tfa().unwrap();
+    assert_eq!(resolved.plat, "rk3588");
+    assert_eq!(resolved.submodules, ["contrib/dtc"]);
     assert_eq!(r.provider(), Bl31Provider::Tfa);
     assert_eq!(r.rkbin_file(), None);
     // The default is the board's; an explicit selection wins over it, and then
@@ -241,6 +275,35 @@ fn a_supported_tfa_selection_resolves_the_socs_source_without_an_rkbin_bl31() {
 }
 
 #[test]
+fn the_boot_method_fills_in_what_the_socs_tfa_leaves_out() {
+    let soc = layer(None, Some("ddr.bin"), None);
+    let only = [Bl31Provider::Tfa];
+    let plat = TfaLayer {
+        plat: Some("rk3576".into()),
+        ..TfaLayer::default()
+    };
+    let method = TfaLayer {
+        plat: None,
+        ..tfa()
+    };
+    let mut inputs = bl31_inputs(&soc, &NO_RKBIN, Some(&plat), &only, Some(Bl31Provider::Tfa));
+    // The method's source alone is no platform, and a platform alone is no source.
+    let err = resolve_bl31(&inputs, "dev", None).unwrap_err().to_string();
+    assert!(err.contains("no layer sets the `git` of [tfa]"), "{err}");
+    inputs.method_tfa = &method;
+    let bl31 = resolve_bl31(&inputs, "dev", None).unwrap();
+    let src = bl31.tfa().unwrap();
+    assert_eq!(
+        (src.git_ref.as_str(), src.plat.as_str()),
+        ("v2.16.0", "rk3576")
+    );
+    assert_eq!(src.submodules, ["contrib/dtc"]);
+    inputs.soc_tfa = None;
+    let err = resolve_bl31(&inputs, "dev", None).unwrap_err().to_string();
+    assert!(err.contains("its SoC layer declares no [tfa]"), "{err}");
+}
+
+#[test]
 fn a_device_listing_bl31_providers_must_name_a_default() {
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
     let none = RkbinLayer::default();
@@ -249,7 +312,7 @@ fn a_device_listing_bl31_providers_must_name_a_default() {
     let inputs = bl31_inputs(&soc, &none, Some(&src), &both, None);
     assert!(matches!(
         resolve_bl31(&inputs, "dev", None),
-        Err(ConfigError::MissingDefaultBl31 { .. })
+        Err(ConfigError::MissingDefault { what: "bl31", .. })
     ));
     // A selection makes the missing default moot.
     assert!(resolve_bl31(&inputs, "dev", Some(Bl31Provider::Rkbin)).is_ok());
@@ -260,43 +323,53 @@ fn a_tfa_source_is_shape_checked_where_it_is_selected() {
     let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
     let none = RkbinLayer::default();
     let only = [Bl31Provider::Tfa];
-    let tfa_with = |f: &dyn Fn(&mut TfaSource)| {
+    let tfa_with = |f: &dyn Fn(&mut TfaLayer)| {
         let mut t = tfa();
         f(&mut t);
         t
     };
     let cases = [
         ("no [tfa]", None),
-        ("empty git", Some(tfa_with(&|t| t.git = " ".into()))),
-        ("empty ref", Some(tfa_with(&|t| t.git_ref = String::new()))),
+        ("empty git", Some(tfa_with(&|t| t.git = Some(" ".into())))),
+        (
+            "empty ref",
+            Some(tfa_with(&|t| t.git_ref = Some(String::new()))),
+        ),
         (
             "option-like ref",
-            Some(tfa_with(&|t| t.git_ref = "--upload-pack=x".into())),
+            Some(tfa_with(&|t| t.git_ref = Some("--upload-pack=x".into()))),
         ),
         (
             "plat with a space",
-            Some(tfa_with(&|t| t.plat = "rk3588 X=1".into())),
+            Some(tfa_with(&|t| t.plat = Some("rk3588 X=1".into()))),
         ),
         (
             "plat with a path",
-            Some(tfa_with(&|t| t.plat = "../rk3588".into())),
+            Some(tfa_with(&|t| t.plat = Some("../rk3588".into()))),
         ),
-        ("empty plat", Some(tfa_with(&|t| t.plat = String::new()))),
+        (
+            "empty plat",
+            Some(tfa_with(&|t| t.plat = Some(String::new()))),
+        ),
         (
             "absolute submodule",
-            Some(tfa_with(&|t| t.submodules = vec!["/contrib/dtc".into()])),
+            Some(tfa_with(&|t| {
+                t.submodules = Some(vec!["/contrib/dtc".into()])
+            })),
         ),
         (
             "escaping submodule",
-            Some(tfa_with(&|t| t.submodules = vec!["contrib/../..".into()])),
+            Some(tfa_with(&|t| {
+                t.submodules = Some(vec!["contrib/../..".into()])
+            })),
         ),
         (
             "option-like submodule",
-            Some(tfa_with(&|t| t.submodules = vec!["--init".into()])),
+            Some(tfa_with(&|t| t.submodules = Some(vec!["--init".into()]))),
         ),
         (
             "empty submodule",
-            Some(tfa_with(&|t| t.submodules = vec![String::new()])),
+            Some(tfa_with(&|t| t.submodules = Some(vec![String::new()]))),
         ),
     ];
     for (what, src) in &cases {
@@ -310,7 +383,7 @@ fn a_tfa_source_is_shape_checked_where_it_is_selected() {
         );
     }
     // A malformed [tfa] is not read when the rkbin provider is selected.
-    let bad = tfa_with(&|t| t.plat = String::new());
+    let bad = tfa_with(&|t| t.plat = Some(String::new()));
     let both = [Bl31Provider::Rkbin, Bl31Provider::Tfa];
     let inputs = bl31_inputs(&soc, &none, Some(&bad), &both, Some(Bl31Provider::Rkbin));
     assert!(resolve_bl31(&inputs, "dev", None).is_ok());
@@ -360,12 +433,12 @@ fn a_depthcharge_board_refuses_a_bl31_selection() {
             ..Default::default()
         };
         match resolve_device(&root, "asus-c201", &ov) {
-            Err(ConfigError::SelectionWithoutBootloader {
+            Err(ConfigError::SelectionNotApplicable {
                 boot_method, what, ..
             }) => {
-                assert_eq!((boot_method.as_str(), what), ("depthcharge", "bl31"));
+                assert_eq!((boot_method, what), ("depthcharge", "bl31"));
             }
-            other => panic!("expected SelectionWithoutBootloader, got {other:?}"),
+            other => panic!("expected SelectionNotApplicable, got {other:?}"),
         }
     }
 }
@@ -410,8 +483,8 @@ fn a_uboot_only_recipe_resolves_no_suite_or_kernel() {
     // the device's own default, which is what this board's image builds resolve.
     // Sharing that answer is what lets the two share a provisioned packaging root.
     assert_eq!(
-        b.packaging_suite,
-        root.device("rk3576-generic").unwrap().default_suite
+        b.packaging_suite.as_str(),
+        root.base().unwrap().default_suite.as_deref().unwrap()
     );
     // And the distro serving that suite, whose archive its roots are provisioned
     // from.
@@ -495,7 +568,10 @@ fn an_unknown_uboot_series_is_rejected() {
     let err = resolve_device(&root, "h96-max-m9", &ov).unwrap_err();
     assert!(matches!(
         err,
-        ConfigError::UnknownUbootSeriesForDevice { .. }
+        ConfigError::Unsupported {
+            what: "u-boot series",
+            ..
+        }
     ));
 }
 
@@ -505,13 +581,16 @@ fn a_uboot_only_deliverable_needs_a_bootloader_board() {
     // nothing to emit — rejected at resolve.
     let root = repo_root();
     let ov = Overrides {
-        deliverable: Deliverable::Uboot,
+        deliverable: Some(Deliverable::Uboot),
         ..Default::default()
     };
     let err = resolve_device(&root, "asus-c201", &ov).unwrap_err();
     assert!(matches!(
         err,
-        ConfigError::UbootOnlyWithoutBootloader { .. }
+        ConfigError::SelectionNotApplicable {
+            what: "deliverable",
+            ..
+        }
     ));
 }
 
@@ -528,7 +607,7 @@ fn a_uboot_only_build_resolves_no_out_of_tree_modules() {
         "the board is only a useful test if its image build has kmods"
     );
     let ov = Overrides {
-        deliverable: Deliverable::Uboot,
+        deliverable: Some(Deliverable::Uboot),
         ..Default::default()
     };
     let uboot_only = resolve_device(&root, "h96-max-m9", &ov).unwrap();
@@ -555,7 +634,7 @@ fn a_uboot_only_build_rejects_the_axes_it_does_not_have() {
         (
             "--image-size",
             Overrides {
-                image_size: Some("1M".into()),
+                image_size: Some("1M".parse().unwrap()),
                 ..Default::default()
             },
         ),
@@ -598,7 +677,7 @@ fn a_uboot_only_build_rejects_the_axes_it_does_not_have() {
     // `--image-size` rather than `--suite`, because the RK3576 boards declare one
     // supported suite and a second value would be refused for that reason instead.
     let ov = Overrides {
-        image_size: Some("8G".into()),
+        image_size: Some("8G".parse().unwrap()),
         ..Default::default()
     };
     assert!(resolve_recipe(&root, "h96-max-m9/forky", &ov).is_ok());
@@ -699,10 +778,13 @@ fn a_suite_is_checked_against_the_devices_declared_set() {
     // place, and both name the valid set rather than the path they probed.
     for bad in ["forkey", "bookworm"] {
         match check_suite_supported("dev", &named, bad) {
-            Err(ConfigError::UnsupportedSuite {
-                suite, supported, ..
+            Err(ConfigError::Unsupported {
+                what: "suite",
+                value,
+                supported,
+                ..
             }) => {
-                assert_eq!(suite, bad);
+                assert_eq!(value, bad);
                 assert_eq!(supported, "forky, trixie");
             }
             other => panic!("{bad} should be rejected, got {other:?}"),
@@ -735,8 +817,12 @@ fn a_shipped_board_refuses_a_suite_it_is_not_built_for() {
         ..Default::default()
     };
     match resolve_device(&root, "turing-rk1", &ov).unwrap_err() {
-        ConfigError::UnsupportedSuite { suite, .. } => assert_eq!(suite, "sid"),
-        other => panic!("expected UnsupportedSuite, got {other}"),
+        ConfigError::Unsupported {
+            what: "suite",
+            value,
+            ..
+        } => assert_eq!(value, "sid"),
+        other => panic!("expected Unsupported, got {other}"),
     }
 }
 
@@ -2156,16 +2242,17 @@ fn a_feature_needing_a_compiled_kernel_is_rejected_against_a_distro_one() {
     )
     .unwrap_err();
     match err {
-        ConfigError::FeatureNeedsCompiledKernel {
-            feature,
+        ConfigError::DistroKernelCompilesNothing {
+            kind,
+            name,
             kernel,
             what,
         } => {
-            assert_eq!(feature, "cap");
+            assert_eq!((kind, name.as_str()), ("feature", "cap"));
             assert_eq!(kernel, "k");
             assert_eq!(what, "config_fragments");
         }
-        other => panic!("expected FeatureNeedsCompiledKernel, got {other:?}"),
+        other => panic!("expected DistroKernelCompilesNothing, got {other:?}"),
     }
 }
 
@@ -2184,8 +2271,8 @@ fn rk1_trixie_variants_resolve_the_accel_kernel_over_trixie() {
     // device happens to default to — the board's default is forky.
     assert_eq!(base.packaging_suite, "trixie");
     assert_eq!(
-        root.device("turing-rk1").unwrap().default_suite,
-        "forky",
+        root.base().unwrap().default_suite.as_deref(),
+        Some("forky"),
         "the assertion above only distinguishes the two while these differ"
     );
     assert!(image_of(&base).features.is_empty());
@@ -2394,8 +2481,12 @@ fn a_recipe_selects_a_board_profile_the_device_offers() {
         ..Default::default()
     };
     match resolve_device(&root, "asus-c201", &ov).unwrap_err() {
-        ConfigError::UnknownBoardProfile { board, .. } => assert_eq!(board, "mickey"),
-        other => panic!("expected UnknownBoardProfile, got {other}"),
+        ConfigError::Unsupported {
+            what: "board profile",
+            value,
+            ..
+        } => assert_eq!(value, "mickey"),
+        other => panic!("expected Unsupported, got {other}"),
     }
 }
 
@@ -2489,10 +2580,10 @@ fn a_stock_only_board_offers_exactly_one_profile() {
             ..Default::default()
         };
         match resolve_device(&root, device, &ov).unwrap_err() {
-            ConfigError::UnknownBoardProfile { supported, .. } => {
+            ConfigError::Unsupported { supported, .. } => {
                 assert!(supported.contains(profile));
             }
-            other => panic!("expected UnknownBoardProfile, got {other:?}"),
+            other => panic!("expected Unsupported, got {other:?}"),
         }
     }
 }
@@ -2515,16 +2606,17 @@ fn the_board_profile_is_selectable_and_validated() {
         ..Default::default()
     };
     match resolve_device(&root, "asus-c201", &ov).unwrap_err() {
-        ConfigError::UnknownBoardProfile {
-            device,
-            board,
+        ConfigError::Unsupported {
+            name,
+            value,
             supported,
+            ..
         } => {
-            assert_eq!(device, "asus-c201");
-            assert_eq!(board, "kevin");
+            assert_eq!(name, "asus-c201");
+            assert_eq!(value, "kevin");
             assert!(supported.contains("speedy"));
         }
-        other => panic!("expected UnknownBoardProfile, got {other:?}"),
+        other => panic!("expected Unsupported, got {other:?}"),
     }
 }
 
@@ -2563,15 +2655,16 @@ fn a_depthcharge_board_has_no_loader_to_select() {
         ..Default::default()
     };
     match resolve_device(&root, "asus-c201", &ov).unwrap_err() {
-        ConfigError::LoaderWithoutChoice {
+        ConfigError::SelectionNotApplicable {
             boot_method,
-            loader,
+            what,
+            value,
             ..
         } => {
             assert_eq!(boot_method, "depthcharge");
-            assert_eq!(loader, "efi");
+            assert_eq!((what, value.as_str()), ("loader", "efi"));
         }
-        other => panic!("expected LoaderWithoutChoice, got {other:?}"),
+        other => panic!("expected SelectionNotApplicable, got {other:?}"),
     }
 }
 
@@ -2593,7 +2686,7 @@ fn a_shipped_rkbin_board_defaults_to_extlinux_and_resolves_efi() {
     assert_eq!(kind, BootVolume::Esp);
     assert_eq!(kind.mount_point(), ESP_MOUNT_POINT);
     assert_eq!(kind.describe(), "EFI system partition");
-    assert!(size.ends_with("MiB"), "{size}");
+    assert!(size.is_multiple_of(1 << 20), "{size}");
     assert_eq!(b.boot.partition_table().to_string(), "GPT");
     let image = b.image.unwrap();
     let Some(ResolvedLoader::Efi(efi)) = &image.loader else {
@@ -2688,7 +2781,10 @@ fn unknown_kernel_is_rejected() {
         ..Default::default()
     };
     let err = resolve_device(&root, "turing-rk1", &ov).unwrap_err();
-    assert!(matches!(err, ConfigError::UnknownKernelForDevice { .. }));
+    assert!(matches!(
+        err,
+        ConfigError::Unsupported { what: "kernel", .. }
+    ));
 }
 
 #[test]
@@ -2699,29 +2795,12 @@ fn unsupported_boot_method_is_rejected() {
         ..Default::default()
     };
     let err = resolve_device(&root, "turing-rk1", &ov).unwrap_err();
-    assert!(matches!(err, ConfigError::UnsupportedBootMethod { .. }));
-}
-
-#[test]
-fn invalid_image_size_is_rejected_at_resolve() {
-    let root = repo_root();
-    // A typo'd size fails at resolve, not deep in the image stage.
-    let ov = Overrides {
-        image_size: Some("2GB!".to_string()),
-        ..Default::default()
-    };
     assert!(matches!(
-        resolve_device(&root, "turing-rk1", &ov).unwrap_err(),
-        ConfigError::InvalidSize { .. }
-    ));
-    // A zero-size image is not buildable.
-    let ov = Overrides {
-        image_size: Some("0".to_string()),
-        ..Default::default()
-    };
-    assert!(matches!(
-        resolve_device(&root, "turing-rk1", &ov).unwrap_err(),
-        ConfigError::InvalidSize { .. }
+        err,
+        ConfigError::Unsupported {
+            what: "boot method",
+            ..
+        }
     ));
 }
 
@@ -2739,6 +2818,32 @@ fn duplicate_feature_is_rejected() {
         resolve_device(&root, "turing-rk1", &ov).unwrap_err(),
         ConfigError::DuplicateFeature { .. }
     ));
+}
+
+/// A hardware layer's features are in every image for its boards, ahead of the build's
+/// own, and a selection replaces only the build's.
+#[test]
+fn a_layers_features_come_before_the_builds_own() {
+    let root = repo_root();
+    let features = |reference: &str| {
+        let build = resolve_recipe(&root, reference, &Overrides::default()).unwrap();
+        image_of(&build).features.clone()
+    };
+    assert_eq!(features("h96-max-m9/forky"), ["wifi"]);
+    assert_eq!(
+        features("h96-max-m9/forky+media-accel-v4l2"),
+        ["wifi", "media-accel-v4l2"]
+    );
+    // Selecting it again would give one build two references, and so two locks.
+    let err = resolve_recipe(&root, "h96-max-m9/forky+wifi", &Overrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("soc 'rk3576' lists it") && err.contains("the build's own selection"),
+        "{err}"
+    );
+    // A board without a radio can still select it, for a USB adapter.
+    assert_eq!(features("turing-rk1/forky+wifi"), ["wifi"]);
 }
 
 #[test]
@@ -2882,11 +2987,12 @@ fn a_distro_kernel_rejects_the_device_inputs_it_could_never_compile() {
     let root = ConfigRoot::new(p);
     match resolve_device(&root, "dev", &Overrides::default()).unwrap_err() {
         ConfigError::DistroKernelCompilesNothing {
-            device,
+            kind,
+            name,
             kernel,
             what,
         } => {
-            assert_eq!(device, "dev");
+            assert_eq!((kind, name.as_str()), ("device", "dev"));
             assert_eq!(kernel, "k");
             assert_eq!(what, "device_config_fragments");
         }
@@ -3346,7 +3452,10 @@ fn apt_sources_dedup_identical_and_reject_clashes() {
     );
     assert!(matches!(
         merge_apt_sources(&[a, b]).unwrap_err(),
-        ConfigError::ConflictingAptSource { .. }
+        ConfigError::ConflictingDeclaration {
+            what: "apt source",
+            ..
+        }
     ));
 }
 
@@ -3367,7 +3476,7 @@ fn apt_sources_union_preserves_first_appearance_order() {
     );
 }
 
-/// The three scopes join in order of increasing specificity, tagged with the
+/// The scopes join in order of increasing specificity, tagged with the
 /// layer that stated each — checked against the shipped config, so the ordering
 /// rule is verified against real caveats rather than a fixture that agrees with
 /// it by construction.
@@ -3375,8 +3484,8 @@ fn apt_sources_union_preserves_first_appearance_order() {
 fn caveats_join_silicon_then_board_then_build_point() {
     let root = repo_root();
     // A libre C201: the SoC states an HDMI limit, the board a display-controller
-    // one, and the recipe both the firmware it is untested on and the radio that
-    // linux-libre cannot use.
+    // one, the kernel the radio that linux-libre cannot use, and the recipe the
+    // firmware it is untested on.
     let build = resolve_recipe(&root, "asus-c201/libre-forky", &Overrides::default()).unwrap();
     let scopes: Vec<CaveatScope> = build.caveats.iter().map(|c| c.scope).collect();
     assert_eq!(
@@ -3384,7 +3493,7 @@ fn caveats_join_silicon_then_board_then_build_point() {
         [
             CaveatScope::Soc,
             CaveatScope::Device,
-            CaveatScope::Recipe,
+            CaveatScope::Kernel,
             CaveatScope::Recipe
         ],
         "{:#?}",
@@ -3397,17 +3506,24 @@ fn caveats_join_silicon_then_board_then_build_point() {
     sorted.sort();
     assert_eq!(scopes, sorted);
 
-    // The recipe's own caveat is the recipe's, and no sibling recipe on the same
-    // board picks it up.
+    // The kernel's caveat follows the kernel: to another board's libre recipe, and to no
+    // sibling recipe on this board that builds another tree.
     let sibling = resolve_recipe(&root, "asus-c201/mainline-forky", &Overrides::default()).unwrap();
     let radio = |b: &ResolvedBuild| b.caveats.iter().any(|c| c.text.contains("BCM4354"));
     assert!(radio(&build), "{:#?}", build.caveats);
     assert!(!radio(&sibling), "{:#?}", sibling.caveats);
+    let libreboot = resolve_recipe(
+        &root,
+        "asus-c201-libreboot/libre-forky",
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert!(radio(&libreboot), "{:#?}", libreboot.caveats);
     // ...while the hardware's are kept unchanged, because they are the board's.
     let hardware = |b: &ResolvedBuild| {
         b.caveats
             .iter()
-            .filter(|c| c.scope != CaveatScope::Recipe)
+            .filter(|c| matches!(c.scope, CaveatScope::Soc | CaveatScope::Device))
             .map(|c| c.text.clone())
             .collect::<Vec<_>>()
     };
@@ -3419,4 +3535,55 @@ fn caveats_join_silicon_then_board_then_build_point() {
 #[test]
 fn no_shipped_layer_names_a_suite_that_nothing_builds() {
     assert_eq!(unreachable_suites(&repo_root()).unwrap(), []);
+}
+
+/// A recipe is a delta from its board's defaults. A key that restates one hides what is
+/// special about the build, and keeps the old value when the default moves.
+#[test]
+fn no_shipped_recipe_restates_a_default() {
+    let root = repo_root();
+    let resolve = |table: &toml::Table| {
+        let recipe: Recipe = table.clone().try_into().unwrap();
+        let build = resolve_device(&root, &recipe.device, &recipe.axes()).unwrap();
+        (
+            serde_json::to_value(build).unwrap(),
+            serde_json::to_value(&recipe.data_volumes).unwrap(),
+            recipe.selftest_on_boot,
+        )
+    };
+    let mut restated = Vec::new();
+    for name in root.list_recipes().unwrap() {
+        let path = root.search_paths()[0].join(format!("recipes/{name}.toml"));
+        let table: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let authored = resolve(&table);
+        for key in table
+            .keys()
+            .filter(|k| !["device", "support"].contains(&k.as_str()))
+        {
+            let mut without = table.clone();
+            without.remove(key);
+            if resolve(&without) == authored {
+                restated.push(format!("{name}: {key} = {}", table[key]));
+            }
+        }
+    }
+    assert_eq!(restated, Vec::<String>::new(), "remove these keys");
+}
+
+/// The suite in a recipe's name is the suite it builds, whether the recipe states it or
+/// leaves it to a default that can move.
+#[test]
+fn a_recipe_named_for_a_suite_builds_that_suite() {
+    let root = repo_root();
+    let mut checked = 0;
+    for name in root.list_recipes().unwrap() {
+        let leaf = name.rsplit(['/', '-']).next().unwrap();
+        if !["trixie", "forky", "sid", "resolute"].contains(&leaf) {
+            continue;
+        }
+        let build = resolve_recipe(&root, &name, &Overrides::default()).unwrap();
+        assert_eq!(image_of(&build).suite, leaf, "{name}");
+        checked += 1;
+    }
+    assert!(checked > 20, "only {checked} recipes are named for a suite");
 }

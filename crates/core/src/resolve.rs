@@ -7,11 +7,12 @@ mod packages;
 pub use packages::{unreachable_suites, UnreachableSuite};
 
 use crate::distro::InitramfsGenerator;
-use crate::error::ConfigError;
+use crate::error::{join, ConfigError};
 use crate::expect::{ExpectScope, ExpectationGroup};
 use crate::loader::ConfigRoot;
 use crate::model::*;
 use crate::names;
+use crate::size::Size;
 use packages::PackageLayer;
 
 /// Resolve a device directly (device defaults, then `overrides`).
@@ -35,8 +36,12 @@ fn resolve_layers(
 ) -> Result<(ResolvedBuild, Vec<PackageLayer>), ConfigError> {
     let hw = load_hardware(root, device_name, overrides)?;
     let board = resolve_board(root, &hw, overrides)?;
-    let caveats = hardware_caveats(&hw.soc.caveats, &hw.device.caveats);
-    let resolved = match overrides.deliverable {
+    // The whole of a u-boot deliverable's caveats: the silicon and the board still
+    // constrain the firmware they boot.
+    let mut caveats = Vec::new();
+    add_caveats(&mut caveats, &hw.soc.caveats, CaveatScope::Soc);
+    add_caveats(&mut caveats, &hw.device.caveats, CaveatScope::Device);
+    let resolved = match overrides.deliverable.unwrap_or_default() {
         Deliverable::Image => resolve_image(root, &hw, &board, caveats, overrides)?,
         Deliverable::Uboot => {
             // Refused rather than dropped: this path loads no feature and parses no
@@ -48,8 +53,8 @@ fn resolve_layers(
             // `supported_suites` is not consulted: it constrains what this board is
             // *imaged* for, and nothing here is imaged.
             ResolvedDeliverable {
-                archive: resolve_archive(root, &hw.device.default_suite, hw.soc.arch)?,
-                packaging_suite: hw.device.default_suite.clone(),
+                archive: resolve_archive(root, hw.default_suite()?, hw.soc.arch)?,
+                packaging_suite: hw.default_suite()?.to_string(),
                 caveats,
                 image: None,
                 packages: Vec::new(),
@@ -85,17 +90,31 @@ fn resolve_layers(
     Ok((build, resolved.packages))
 }
 
-/// The hardware layers of a build, loaded, with a boot method that the device lists and
+/// The base and hardware layers of a build, loaded, with a boot method that the device lists and
 /// the SoC can boot by.
 struct Hardware<'a> {
     /// The device's file stem, for every error.
     device_name: &'a str,
     /// The device layers the device extends, nearest first.
     lineage: Vec<String>,
+    base: BaseLayer,
     device: DeviceLayer,
     soc: SocLayer,
     arch: ArchLayer,
     bm: BootMethodLayer,
+}
+
+impl Hardware<'_> {
+    /// The suite a build of this board gets when nothing selects one: the device's, else
+    /// the base layer's.
+    fn default_suite(&self) -> Result<&str, ConfigError> {
+        let suite = self.device.default_suite.as_deref();
+        suite
+            .or(self.base.default_suite.as_deref())
+            .ok_or_else(|| ConfigError::NoDefaultSuite {
+                device: self.device_name.to_string(),
+            })
+    }
 }
 
 /// Load the device, its SoC and architecture, and the boot method `overrides` selects or
@@ -109,13 +128,14 @@ fn load_hardware<'a>(
     let soc = root.soc(device.soc)?;
     let arch = root.arch(soc.arch)?;
     let boot_method = overrides.boot_method.unwrap_or(device.boot_method);
-    if !device.supported_boot_methods.contains(&boot_method) {
-        return Err(ConfigError::UnsupportedBootMethod {
-            device: device_name.to_string(),
-            boot_method: boot_method.to_string(),
-            supported: join(&device.supported_boot_methods),
-        });
+    if !device.boot_methods().contains(&boot_method) {
+        return Err(ConfigError::unsupported(
+            ("device", device_name),
+            ("boot method", &boot_method),
+            device.boot_methods(),
+        ));
     }
+    let base = root.base()?;
     let bm = root.boot_method(boot_method)?;
     // The device's list says what the board's author chose, and this says what the part
     // can do. A wrong pair resolves cleanly otherwise and builds an image nothing boots.
@@ -129,15 +149,20 @@ fn load_hardware<'a>(
     }
     // A u-boot-only deliverable only exists where the boot method builds a u-boot;
     // boot2deb does not emit a depthcharge board's firmware.
-    if overrides.deliverable == Deliverable::Uboot && boot_method != BootMethod::RockchipRkbin {
-        return Err(ConfigError::UbootOnlyWithoutBootloader {
+    let uboot_only = overrides.deliverable.filter(|d| *d == Deliverable::Uboot);
+    if let (Some(value), false) = (uboot_only, boot_method == BootMethod::RockchipRkbin) {
+        return Err(ConfigError::SelectionNotApplicable {
             device: device_name.to_string(),
-            boot_method: boot_method.to_string(),
+            boot_method: boot_method.as_str(),
+            what: "deliverable",
+            value: value.to_string(),
+            why: BUILDS_NO_UBOOT,
         });
     }
     Ok(Hardware {
         device_name,
         lineage,
+        base,
         device,
         soc,
         arch,
@@ -185,7 +210,10 @@ fn resolve_board(
     let kernel_cmdline = validate_kernel_cmdline(device.kernel_cmdline.as_deref())?;
     validate_hostname(&device.hostname)?;
     let initramfs_modules = resolve_initramfs_modules(&soc.initramfs, &device.initramfs)?;
-    let layout = overrides.layout.unwrap_or(device.default_layout);
+    let layout = overrides
+        .layout
+        .or(device.default_layout)
+        .unwrap_or(hw.base.default_layout);
     let boot = resolve_boot(
         &hw.bm,
         device,
@@ -197,6 +225,7 @@ fn resolve_board(
             kernel_cmdline: &kernel_cmdline,
             uboot_series: overrides.uboot_series.as_deref(),
             bl31: overrides.bl31,
+            base: &hw.base,
         },
     )?;
     Ok(Board {
@@ -256,24 +285,25 @@ fn resolve_image(
     root: &ConfigRoot,
     hw: &Hardware,
     board: &Board,
-    caveats: Vec<Caveat>,
+    mut caveats: Vec<Caveat>,
     overrides: &Overrides,
 ) -> Result<ResolvedDeliverable, ConfigError> {
     let (device, soc, bm, device_name) = (&hw.device, &hw.soc, &hw.bm, hw.device_name);
     // Features come before the kernel, because they feed it: a capability whose driver is
     // out-of-tree contributes the patch series and kconfig fragment that build it.
-    let selected = overrides.features.clone().unwrap_or_default();
+    let selected = selected_features(hw, overrides)?;
     let features = load_features(root, hw, &selected)?;
     let KernelChoice {
         id: kernel_id,
         expect: kernel_expect,
+        caveats: kernel_caveats,
         kernel,
     } = choose_kernel(root, hw, overrides.kernel.as_deref(), &features)?;
 
-    let suite = overrides
-        .suite
-        .clone()
-        .unwrap_or_else(|| device.default_suite.clone());
+    let suite = match &overrides.suite {
+        Some(suite) => suite.clone(),
+        None => hw.default_suite()?.to_string(),
+    };
     let archive = resolve_archive(root, &suite, soc.arch)?;
     check_suite_supported(device_name, &device.supported_suites, &suite)?;
     let distro = &archive.layer;
@@ -299,7 +329,7 @@ fn resolve_image(
         },
     )?;
 
-    let base = root.base()?;
+    let base = &hw.base;
     let libre = kernel.libre();
     // The components the image resolves against and offers on the board. A libre kernel
     // narrows them to the distro's free subset, and a distro with none cannot host one:
@@ -313,10 +343,10 @@ fn resolve_image(
         .to_vec();
     let initramfs_generator =
         resolve_initramfs_generator(hw, distro, overrides.initramfs_generator)?;
-    let apps = merge_apps(&features, soc.arch)?;
+    let apps = merge_apps(&features, soc.arch, base)?;
 
     let packages = packages::layers(&packages::Sources {
-        base: &base,
+        base,
         distro: (&archive.name, distro),
         initramfs_generator,
         hw,
@@ -338,16 +368,15 @@ fn resolve_image(
         },
     )?;
 
-    let extra_debs = merge_extra_debs(&base, soc, bm, device, &features)?;
+    let extra_debs = merge_extra_debs(base, soc, bm, device, &features)?;
     let ffmpeg_libs = merge_ffmpeg_libs(&features)?;
-    let image_size = resolve_image_size(device, overrides)?;
     // Validated here so a bad zone or a locale with no codeset is an error at resolution,
     // not a dangling /etc/localtime or an ungenerated LANG found on the booted board.
-    let (locale, locales_generate, timezone, keymap) = resolve_l10n(&base, device, overrides)?;
-    let ntp_servers = resolve_ntp_servers(&base, overrides)?;
+    let (locale, locales_generate, timezone, keymap) = resolve_l10n(base, device, overrides)?;
+    let ntp_servers = resolve_ntp_servers(base, overrides)?;
     // Who can log in to the finished image and what reaching root costs them. Validated
     // here for the same reason: a key `sshd` will skip is invisible on a booted board.
-    let account = resolve_account(&base, soc, bm, device, overrides)?;
+    let account = resolve_account(base, soc, bm, device, overrides)?;
 
     let expectations = declared_expectations(
         hw,
@@ -356,6 +385,11 @@ fn resolve_image(
         &features,
         &board.kmod_expectations,
     );
+
+    add_caveats(&mut caveats, &kernel_caveats, CaveatScope::Kernel);
+    for (_, feature) in &features {
+        add_caveats(&mut caveats, &feature.caveats, CaveatScope::Feature);
+    }
 
     let image = ResolvedImage {
         kernel,
@@ -367,7 +401,10 @@ fn resolve_image(
         initramfs_generator,
         time_client: distro.time_client,
         loader: loader.map(|(resolved, _)| resolved),
-        image_size,
+        image_size: (overrides.image_size.as_ref())
+            .or(device.image_size.as_ref())
+            .unwrap_or(&base.image_size)
+            .clone(),
         hostname: device.hostname.clone(),
         // Filled in by `resolve_recipe`: a direct device build has no recipe and so
         // declares no volumes.
@@ -403,10 +440,41 @@ fn resolve_image(
         // whole build, so a `--suite sid` image does not contain a u-boot deb that
         // forky's `dpkg` produced.
         packaging_suite: suite,
-        caveats: feature_caveats(caveats, &features),
+        caveats,
         image: Some(image),
         packages,
     })
+}
+
+/// The image's features in the order they apply: the SoC's, the device's, then the ones
+/// the recipe or the command line selects.
+fn selected_features(hw: &Hardware, overrides: &Overrides) -> Result<Vec<String>, ConfigError> {
+    let soc = format!("soc '{}'", hw.device.soc);
+    let device = format!("device '{}'", hw.device_name);
+    let build = "the build's own selection".to_string();
+    let own = overrides.features.as_deref().unwrap_or_default();
+    let mut selected: Vec<(String, &String)> = Vec::new();
+    for (layer, features) in [
+        (soc, &hw.soc.features[..]),
+        (device, &hw.device.features[..]),
+        (build, own),
+    ] {
+        for feature in features {
+            // A repeat within one list is `load_features`' to refuse.
+            if let Some((first, _)) = selected
+                .iter()
+                .find(|(first, f)| *f == feature && *first != layer)
+            {
+                return Err(ConfigError::HardwareFeature {
+                    feature: feature.clone(),
+                    layer: first.clone(),
+                    selector: layer,
+                });
+            }
+            selected.push((layer.clone(), feature));
+        }
+    }
+    Ok(selected.into_iter().map(|(_, f)| f.clone()).collect())
 }
 
 /// Load the selected features and check the selection: each is named once, exists,
@@ -454,6 +522,8 @@ struct KernelChoice {
     id: String,
     /// The definition's `[[expect]]` checks.
     expect: Vec<crate::expect::Expectation>,
+    /// The definition's `caveats`.
+    caveats: Vec<String>,
     kernel: ResolvedKernel,
 }
 
@@ -468,23 +538,24 @@ fn choose_kernel(
     let device = &hw.device;
     let id = selected.unwrap_or(&device.default_kernel).to_string();
     if !device.supported_kernels.contains(&id) {
-        return Err(ConfigError::UnknownKernelForDevice {
-            device: hw.device_name.to_string(),
-            kernel: id,
-            supported: device.supported_kernels.join(", "),
-        });
+        return Err(ConfigError::unsupported(
+            ("device", hw.device_name),
+            ("kernel", &id),
+            &device.supported_kernels,
+        ));
     }
     let kdef = root.kernel(&id)?;
     if !kdef.supported_socs().contains(&device.soc) {
-        return Err(ConfigError::SocMismatch {
-            kernel: id,
-            soc: device.soc.to_string(),
-            supported: join(kdef.supported_socs()),
-        });
+        return Err(ConfigError::unsupported(
+            ("kernel", &id),
+            ("soc", &device.soc),
+            kdef.supported_socs(),
+        ));
     }
     Ok(KernelChoice {
         expect: kdef.expect().to_vec(),
-        kernel: resolve_kernel(kdef, id.clone(), device, hw.device_name, features)?,
+        caveats: kdef.caveats().to_vec(),
+        kernel: resolve_kernel(kdef, id.clone(), hw, features)?,
         id,
     })
 }
@@ -547,22 +618,6 @@ fn resolve_initramfs_generator(
         });
     }
     Ok(generator)
-}
-
-/// The authored image size, checked: a typo (`"2GB!"`) fails here, not in the image stage
-/// after the whole pipeline has run.
-///
-/// The resolved build keeps the authored string, and the image node parses it into its
-/// geometry. A zero-size image is not buildable. A *fitted* one has no size yet to be
-/// zero, since the rootfs decides it several stages later.
-fn resolve_image_size(device: &DeviceLayer, overrides: &Overrides) -> Result<String, ConfigError> {
-    let size = overrides.image_size.as_ref().unwrap_or(&device.image_size);
-    if crate::size::parse_image_size(size)? == crate::size::ImageSize::Fixed(0) {
-        return Err(ConfigError::InvalidSize {
-            value: size.clone(),
-        });
-    }
-    Ok(size.clone())
 }
 
 /// Every layer's `[[expect]]` checks, one [`ExpectationGroup`] per **declaring** layer:
@@ -651,10 +706,12 @@ fn resolve_loader(
     let boot_method = bm.method().as_str();
     let BootMethodLayer::RockchipRkbin(l) = bm else {
         return match selected {
-            Some(loader) => Err(ConfigError::LoaderWithoutChoice {
+            Some(loader) => Err(ConfigError::SelectionNotApplicable {
                 device: device_name.to_string(),
                 boot_method,
-                loader: loader.to_string(),
+                what: "loader",
+                value: loader.to_string(),
+                why: "whose firmware loads the kernel itself",
             }),
             None => Ok(None),
         };
@@ -679,13 +736,7 @@ fn resolve_loader(
     let resolved = match &layer {
         LoaderLayer::Extlinux(_) => ResolvedLoader::Extlinux,
         LoaderLayer::Efi(efi) => {
-            const MIB: u64 = 1 << 20;
-            let bytes = crate::size::parse_size(&efi.esp_size)?;
-            if bytes == 0 || !bytes.is_multiple_of(MIB) {
-                return Err(ConfigError::InvalidEspSize {
-                    value: efi.esp_size.clone(),
-                });
-            }
+            check_whole_mib("esp_size", &efi.esp_size)?;
             ResolvedLoader::Efi(ResolvedEfi {
                 esp_size: efi.esp_size.clone(),
                 arch: arch.efi(),
@@ -731,6 +782,15 @@ fn check_value(
     })
 }
 
+/// Check that a partition's size or offset is a non-zero whole number of MiB, so what sits
+/// behind it stays aligned.
+fn check_whole_mib(what: &'static str, size: &Size) -> Result<(), ConfigError> {
+    check_value(what, size.as_str(), |_| {
+        (size.is_whole_mib().then_some(()))
+            .ok_or("must be a non-zero whole number of MiB (e.g. '256MiB')")
+    })
+}
+
 /// Check that the build could fetch a `{ git, ref }` source, and report a failure as the
 /// axis `what`.
 fn check_source(what: &'static str, git: &str, git_ref: &str) -> Result<(), ConfigError> {
@@ -741,16 +801,43 @@ fn check_source(what: &'static str, git: &str, git_ref: &str) -> Result<(), Conf
     })
 }
 
-/// The `patches` repository a patch series comes from, with the ref defaulted, checked as a
-/// source the build could fetch. `what` is the axis in the error.
-fn patches_source(
-    what: &'static str,
-    url: String,
-    git_ref: Option<String>,
-) -> Result<(String, String), ConfigError> {
-    let git_ref = git_ref.unwrap_or_else(|| crate::model::DEFAULT_PATCHES_REF.to_string());
-    check_source(what, &url, &git_ref)?;
-    Ok((url, git_ref))
+/// The patch series one layer names, and what that layer says about where they are.
+struct NamedSeries<'a> {
+    /// The axis in an error about the source, such as `kernel patches source`.
+    axis: &'static str,
+    /// What names the series, as an error shows it.
+    owner: String,
+    /// The layer file that can state its own `patches_url`.
+    file: String,
+    series: &'a [String],
+    /// The layer's own `patches_url` and `patches_ref`.
+    url: Option<&'a String>,
+    git_ref: Option<&'a String>,
+}
+
+impl NamedSeries<'_> {
+    /// The `patches` repository the series come from and the ref to pin: the layer's own,
+    /// else the base layer's repository at [`DEFAULT_PATCHES_REF`]. `None` for no series,
+    /// so nothing downstream considers a source without one.
+    ///
+    /// The lock records the source beside the commit, and a commit id means nothing without
+    /// one. A series no layer gives a repository is therefore refused here, where the
+    /// config is wrong, rather than at pin time.
+    fn source(&self, base: &BaseLayer) -> Result<Option<(String, String)>, ConfigError> {
+        if self.series.is_empty() {
+            return Ok(None);
+        }
+        let url = self.url.or(base.patches_url.as_ref()).ok_or_else(|| {
+            ConfigError::MissingPatchesUrl {
+                what: self.owner.clone(),
+                series: self.series.join(", "),
+                file: self.file.clone(),
+            }
+        })?;
+        let git_ref = self.git_ref.map_or(DEFAULT_PATCHES_REF, String::as_str);
+        check_source(self.axis, url, git_ref)?;
+        Ok(Some((url.clone(), git_ref.to_string())))
+    }
 }
 
 /// Validate the sources a SoC's media-accel stack is built from: the userspace trees and
@@ -807,6 +894,8 @@ struct BootPoint<'a> {
     /// A `--bl31` or recipe `bl31` selection, or `None` for the device's default.
     /// Resolved by `rockchip-rkbin` and rejected by every other method.
     bl31: Option<Bl31Provider>,
+    /// The base layer, for the `patches` repository of a u-boot series.
+    base: &'a BaseLayer,
 }
 
 /// Resolve the boot-method-specific half of a build, enforcing that method's
@@ -824,10 +913,12 @@ fn resolve_boot(
     point: &BootPoint,
 ) -> Result<ResolvedBoot, ConfigError> {
     if let (Some(board), false) = (point.board, bm.method() == BootMethod::Depthcharge) {
-        return Err(ConfigError::BoardWithoutProfiles {
+        return Err(ConfigError::SelectionNotApplicable {
             device: point.device_name.to_string(),
-            boot_method: bm.method().to_string(),
-            board: board.to_string(),
+            boot_method: bm.method().as_str(),
+            what: "board",
+            value: board.to_string(),
+            why: "which has no board profiles",
         });
     }
     match bm {
@@ -861,36 +952,25 @@ fn resolve_rkbin_boot(
             boot_method: BootMethod::RockchipRkbin.as_str(),
             what: "uboot_defconfig",
         })?;
-    // rkbin is layered: the SoC supplies the defaults (SoC-generic BL31, a
-    // common-memory DDR TPL, and BL32 where the boot chain needs OP-TEE) and
-    // the device overrides per field (typically just the DDR TPL).
-    let rkbin = resolve_rkbin(
-        &soc.rkbin,
-        &device.rkbin,
-        device.ddr_init.unwrap_or_default(),
-        device_name,
-    )?;
+    // rkbin is layered: the boot method supplies the repository, the SoC the blob
+    // defaults (SoC-generic BL31, a common-memory DDR TPL, and BL32 where the boot chain
+    // needs OP-TEE), and the device overrides per field (typically just the DDR TPL).
+    let layers = [&device.rkbin, &soc.rkbin, &l.rkbin];
+    let rkbin = resolve_rkbin(layers, device.ddr_init.unwrap_or_default(), device_name)?;
     let bl31 = resolve_bl31(
         &Bl31Inputs {
-            soc_rkbin: &soc.rkbin,
-            device_rkbin: &device.rkbin,
+            rkbin: layers,
             soc_tfa: soc.tfa.as_ref(),
+            method_tfa: &l.tfa,
             supported: &device.supported_bl31,
             default: device.default_bl31,
         },
         device_name,
         point.bl31,
     )?;
-    for s in [
-        &l.idbloader_offset,
-        &l.uboot_itb_offset,
-        &l.partition_offset,
-    ] {
-        crate::size::parse_size(s)?;
-    }
     check_source("uboot_source", &l.uboot_source, &l.uboot_ref)?;
     let (uboot_series, uboot_patches_url, uboot_patches_ref) =
-        resolve_uboot_series(l, device, device_name, point.uboot_series)?;
+        resolve_uboot_series(l, device, point)?;
     Ok(ResolvedRkbinBoot {
         uboot_defconfig,
         uboot_source: l.uboot_source.clone(),
@@ -946,11 +1026,11 @@ fn resolve_depthcharge_boot(
         })?;
     let board = point.board.unwrap_or(&dc.board).to_string();
     if !dc.supported_boards.contains(&board) {
-        return Err(ConfigError::UnknownBoardProfile {
-            device: device_name.to_string(),
-            board,
-            supported: dc.supported_boards.join(", "),
-        });
+        return Err(ConfigError::unsupported(
+            ("device", device_name),
+            ("board profile", &board),
+            &dc.supported_boards,
+        ));
     }
     // Membership says the profile is one the device offers; this says the string
     // is one the rootfs stage can write. Both are needed: `supported_boards` is
@@ -962,8 +1042,6 @@ fn resolve_depthcharge_boot(
     // firmware will accept, and only the device knows which firmware it is
     // built for.
     let kpart_size = dc.kpart_size.as_ref().unwrap_or(&l.kpart_size);
-    let kpart_offset_bytes = crate::size::parse_size(&l.kpart_offset)?;
-    let kpart_size_bytes = crate::size::parse_size(kpart_size)?;
     // The signing cmdline is the boot method's, then the base console gate,
     // then the device's extra arguments; the merged value must pass the same
     // rules (a device-authored `root=` is caught by validate_kernel_cmdline,
@@ -987,18 +1065,18 @@ fn resolve_depthcharge_boot(
     // The rootfs begins where the last slot ends. Derived rather than
     // authored so widening a slot moves the rootfs with it instead of
     // overlapping it; the image node re-checks alignment and fit against the
-    // same value. Rendered back through [`size::format_size`] so it reads like
-    // the authored offsets it sits beside rather than as a bare byte count.
+    // same value.
     //
     // Checked arithmetic even though the slot count is already bounded above:
     // the offset and size are author-supplied u64s, and a wrap here would
     // place the rootfs *inside* the kernel slots.
-    let rootfs_offset = kpart_size_bytes
+    let rootfs_offset = kpart_size
+        .bytes()
         .checked_mul(u64::from(l.kpart_slots))
-        .and_then(|slots| kpart_offset_bytes.checked_add(slots))
+        .and_then(|slots| l.kpart_offset.bytes().checked_add(slots))
         .ok_or_else(|| ConfigError::KpartGeometryOverflow {
-            offset: l.kpart_offset.clone(),
-            size: kpart_size.clone(),
+            offset: l.kpart_offset.to_string(),
+            size: kpart_size.to_string(),
             slots: l.kpart_slots,
         })?;
     Ok(ResolvedDepthchargeBoot {
@@ -1013,12 +1091,12 @@ fn resolve_depthcharge_boot(
             flags,
         },
         cmdline,
-        rootfs_offset: crate::size::format_size(rootfs_offset),
+        rootfs_offset: Size::from_bytes(rootfs_offset),
         // The slot is the whole input: it is the budget the initramfs shares
         // with the kernel image, and a board with room to spare should not be
         // paying xz's decompression time at every boot for margin it does not
         // need.
-        initramfs_compress: InitramfsCompress::for_kpart_size(kpart_size_bytes),
+        initramfs_compress: InitramfsCompress::for_kpart_size(kpart_size.bytes()),
     })
 }
 
@@ -1034,21 +1112,22 @@ type UbootSeriesPins = (Option<String>, Option<String>, Option<String>);
 /// A board that declares no series ships pristine u-boot (`None`); a board that
 /// declares series but no default, with none selected, is a config error. The
 /// [`NO_PATCH_SERIES`](crate::series::NO_PATCH_SERIES) sentinel selects pristine
-/// even on a board that lists series. A real series requires the boot method's
-/// `patches_url`, mirroring a kernel definition's rule.
+/// even on a board that lists series.
 fn resolve_uboot_series(
     l: &RockchipRkbinLayer,
     device: &DeviceLayer,
-    device_name: &str,
-    override_series: Option<&str>,
+    point: &BootPoint,
 ) -> Result<UbootSeriesPins, ConfigError> {
-    let selected = override_series
+    let device_name = point.device_name;
+    let selected = point
+        .uboot_series
         .map(str::to_string)
         .or_else(|| device.default_uboot_series.clone());
     let Some(name) = selected else {
         if !device.supported_uboot_series.is_empty() {
-            return Err(ConfigError::MissingDefaultUbootSeries {
+            return Err(ConfigError::MissingDefault {
                 device: device_name.to_string(),
+                what: "uboot_series",
             });
         }
         return Ok((None, None, None));
@@ -1058,25 +1137,26 @@ fn resolve_uboot_series(
     if crate::series::patch_series(&name).is_some()
         && !device.supported_uboot_series.contains(&name)
     {
-        return Err(ConfigError::UnknownUbootSeriesForDevice {
-            device: device_name.to_string(),
-            series: name,
-            supported: device.supported_uboot_series.join(", "),
-        });
+        return Err(ConfigError::unsupported(
+            ("device", device_name),
+            ("u-boot series", &name),
+            &device.supported_uboot_series,
+        ));
     }
-    let Some(series) = crate::series::patch_series(&name).map(str::to_string) else {
+    if crate::series::patch_series(&name).is_none() {
         return Ok((None, None, None));
-    };
-    // A series must name the repo it comes from: the lock records the source beside
-    // the commit, and a commit id means nothing without one.
-    let Some(url) = l.patches_url.clone() else {
-        return Err(ConfigError::MissingUbootPatchesUrl {
-            device: device_name.to_string(),
-            series,
-        });
-    };
-    let (url, patches_ref) = patches_source("u-boot patches source", url, l.patches_ref.clone())?;
-    Ok((Some(series), Some(url), Some(patches_ref)))
+    }
+    let source = NamedSeries {
+        axis: "u-boot patches source",
+        owner: format!("device '{device_name}'"),
+        file: format!("boot-methods/{}.toml", BootMethod::RockchipRkbin),
+        series: std::slice::from_ref(&name),
+        url: l.patches_url.as_ref(),
+        git_ref: l.patches_ref.as_ref(),
+    }
+    .source(point.base)?;
+    let (url, patches_ref) = source.unzip();
+    Ok((Some(name), url, patches_ref))
 }
 
 /// Validate and normalize a device's extra kernel command-line arguments
@@ -1172,17 +1252,17 @@ fn validate_depthcharge_cmdline(cmdline: &str) -> Result<(), ConfigError> {
 /// merged, and whose out-of-tree modules have no tree to build against. That reads as
 /// configured and boots as broken, so it is a typed error instead. A selected
 /// feature's kernel contributions are rejected for the same reason, under
-/// [`ConfigError::FeatureNeedsCompiledKernel`].
+/// [`ConfigError::DistroKernelCompilesNothing`].
 ///
 /// `features` is the validated selection, in recipe order; its kconfig fragments
 /// and patch series compose last, after the kernel's and the device's.
 fn resolve_kernel(
     kdef: KernelDef,
     kernel_id: String,
-    device: &DeviceLayer,
-    device_name: &str,
+    hw: &Hardware,
     features: &[(String, crate::feature::Feature)],
 ) -> Result<ResolvedKernel, ConfigError> {
+    let (device, device_name) = (&hw.device, hw.device_name);
     let (feature_fragments, feature_series) = crate::feature::kernel_contributions(features);
     match kdef {
         KernelDef::Compiled(k) => {
@@ -1197,7 +1277,7 @@ fn resolve_kernel(
             // series, and nothing downstream reads the `patches` repo for it. Composing
             // them (a SoC-wide fix series from the kernel, an out-of-tree driver
             // series from the board or from a capability feature) all ride the one
-            // `patches_url` checkout below — the patch-series analogue of the
+            // `patches` checkout below — the patch-series analogue of the
             // `config_fragments` merge just above.
             //
             // A series two of them name is applied once, where it is first named. It is a
@@ -1213,27 +1293,19 @@ fn resolve_kernel(
                     patch_series.push(name);
                 }
             }
-            // Named series must name the repo they come from: the lock records the
-            // source beside the commit, and a commit id means nothing without one.
-            // Caught here rather than at pin time, so the config is wrong at `resolve`
-            // instead of surfacing much later in `update`.
-            if !patch_series.is_empty() && k.patches_url.is_none() {
-                return Err(ConfigError::MissingPatchesUrl {
-                    kernel: kernel_id,
-                    series: patch_series.join(", "),
-                });
-            }
             if let KernelSource::Git { git, git_ref } = &k.source {
                 check_source("kernel source", git, git_ref)?;
             }
-            // Paired with the series so the three are present together — nothing
-            // downstream has to consider a source without a series.
-            let (patches_url, patches_ref) = k
-                .patches_url
-                .filter(|_| !patch_series.is_empty())
-                .map(|url| patches_source("kernel patches source", url, k.patches_ref))
-                .transpose()?
-                .unzip();
+            let source = NamedSeries {
+                axis: "kernel patches source",
+                owner: format!("kernel '{kernel_id}'"),
+                file: format!("kernels/{kernel_id}.toml"),
+                series: &patch_series,
+                url: k.patches_url.as_ref(),
+                git_ref: k.patches_ref.as_ref(),
+            }
+            .source(&hw.base)?;
+            let (patches_url, patches_ref) = source.unzip();
             Ok(ResolvedKernel::Compiled(ResolvedCompiledKernel {
                 id: kernel_id,
                 flavor: k.flavor,
@@ -1253,8 +1325,9 @@ fn resolve_kernel(
             // move to a compiled kernel, neither of which is a device-layer edit.
             if let Some((feature, what)) = crate::feature::first_contributing_kernel_input(features)
             {
-                return Err(ConfigError::FeatureNeedsCompiledKernel {
-                    feature: feature.to_string(),
+                return Err(ConfigError::DistroKernelCompilesNothing {
+                    kind: "feature",
+                    name: feature.to_string(),
                     kernel: kernel_id,
                     what,
                 });
@@ -1273,7 +1346,8 @@ fn resolve_kernel(
             ] {
                 if declared {
                     return Err(ConfigError::DistroKernelCompilesNothing {
-                        device: device_name.to_string(),
+                        kind: "device",
+                        name: device_name.to_string(),
                         kernel: kernel_id,
                         what,
                     });
@@ -1475,8 +1549,15 @@ fn validate_kmod(k: &KmodLayer, name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Merge the SoC-layer rkbin defaults with the device overrides (device wins per
-/// field) and validate the result: `tpl` is required where `ddr_init` is `rkbin` (a
+/// The first of `layers`, given narrowest first, to state a field. A blank string counts
+/// as unset, so an empty override never masks a good default beneath it.
+fn first_set<T>(layers: &[&T], field: impl Fn(&T) -> &Option<String>) -> Option<String> {
+    let mut stated = layers.iter().filter_map(|layer| field(layer).as_ref());
+    stated.find(|v| !v.trim().is_empty()).cloned()
+}
+
+/// Merge the `[rkbin]` tables of the device, the SoC and the boot method, given in that
+/// order with the first to state a field winning, and validate the result: `tpl` is required where `ddr_init` is `rkbin` (a
 /// missing or blank one is a [`ConfigError::MissingBlob`]), `bl32` stays optional, each is
 /// a bare file name, and
 /// `upstream` is required with a usable URL, ref and relative directory
@@ -1487,34 +1568,32 @@ fn validate_kmod(k: &KmodLayer, name: &str) -> Result<(), ConfigError> {
 /// since it serves the SoC's other boards, and a `tpl` the device itself names is a
 /// [`ConfigError::InvalidField`], since nothing would read it.
 fn resolve_rkbin(
-    soc: &RkbinLayer,
-    device: &RkbinLayer,
+    layers: [&RkbinLayer; 3],
     ddr_init: DdrInit,
     device_name: &str,
 ) -> Result<Rkbin, ConfigError> {
-    // A blank string counts as unset (filtered per side), so an empty device
-    // override never masks a good SoC default; then device wins over SoC.
-    let clean = |o: &Option<String>| o.clone().filter(|v| !v.trim().is_empty());
-    let pick = |dev: &Option<String>, soc: &Option<String>| clean(dev).or_else(|| clean(soc));
     let require = |v: Option<String>, what: &str| {
         v.ok_or_else(|| ConfigError::MissingBlob {
             device: device_name.to_string(),
             what: what.into(),
         })
     };
-    let upstream = device
-        .upstream
-        .clone()
-        .or_else(|| soc.upstream.clone())
-        .ok_or_else(|| ConfigError::BadBlobUpstream {
+    let stated = |key: &str, value: Option<String>| {
+        value.ok_or_else(|| ConfigError::BadBlobUpstream {
             device: device_name.to_string(),
             table: "rkbin.upstream",
-            why: "no layer declares one, so there is nowhere to fetch the blobs from".into(),
-        })?;
+            why: format!("no layer sets its `{key}`, so there is nowhere to fetch the blobs from"),
+        })
+    };
+    let upstream = BlobUpstream {
+        git: stated("git", first_set(&layers, |l| &l.upstream.git))?,
+        git_ref: stated("ref", first_set(&layers, |l| &l.upstream.git_ref))?,
+        dir: stated("dir", first_set(&layers, |l| &l.upstream.dir))?,
+    };
     validate_blob_upstream(&upstream, "rkbin.upstream", device_name)?;
-    let tpl = match (ddr_init, clean(&device.tpl)) {
+    let tpl = match (ddr_init, first_set(&layers[..1], |l| &l.tpl)) {
         (DdrInit::Rkbin, _) => {
-            let tpl = require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?;
+            let tpl = require(first_set(&layers, |l| &l.tpl), "rkbin.tpl")?;
             check_value("rkbin.tpl", &tpl, names::bare_token)?;
             Some(tpl)
         }
@@ -1528,7 +1607,7 @@ fn resolve_rkbin(
             })
         }
     };
-    let bl32 = pick(&device.bl32, &soc.bl32);
+    let bl32 = first_set(&layers, |l| &l.bl32);
     if let Some(bl32) = &bl32 {
         check_value("rkbin.bl32", bl32, names::bare_token)?;
     }
@@ -1582,20 +1661,8 @@ fn resolve_rpi_boot(
                   is no separate bootloader medium to emit",
         });
     }
-    const MIB: u64 = 1 << 20;
-    for (what, value) in [
-        ("partition_offset", &l.partition_offset),
-        ("boot_size", &l.boot_size),
-    ] {
-        let bytes = crate::size::parse_size(value)?;
-        if bytes == 0 || !bytes.is_multiple_of(MIB) {
-            return Err(ConfigError::InvalidField {
-                what,
-                value: value.clone(),
-                why: "must be a non-zero whole number of MiB",
-            });
-        }
-    }
+    check_whole_mib("partition_offset", &l.partition_offset)?;
+    check_whole_mib("boot_size", &l.boot_size)?;
     for line in &l.config_txt {
         validate_config_txt_line(line)?;
     }
@@ -1628,10 +1695,7 @@ fn resolve_rpi_boot(
         partition_offset: l.partition_offset.clone(),
         boot_size: l.boot_size.clone(),
         config_txt: l.config_txt.clone(),
-        gpu_firmware: GpuFirmware {
-            files: gpu.files.clone(),
-            upstream: gpu.upstream.clone(),
-        },
+        gpu_firmware: gpu.clone(),
     })
 }
 
@@ -1676,14 +1740,15 @@ fn validate_config_txt_line(line: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// What [`resolve_bl31`] reads from the SoC and device layers.
+/// What [`resolve_bl31`] reads from the boot method, SoC and device layers.
 struct Bl31Inputs<'a> {
-    /// The SoC's `[rkbin]`, for its `atf` default.
-    soc_rkbin: &'a RkbinLayer,
-    /// The device's `[rkbin]`, whose `atf` wins over the SoC's.
-    device_rkbin: &'a RkbinLayer,
+    /// The device's, the SoC's and the boot method's `[rkbin]`, for their `atf`: the first
+    /// to state one wins.
+    rkbin: [&'a RkbinLayer; 3],
     /// The SoC's `[tfa]`, when TF-A has a port for it.
-    soc_tfa: Option<&'a TfaSource>,
+    soc_tfa: Option<&'a TfaLayer>,
+    /// The boot method's `[tfa]`, which fills in what the SoC's leaves out.
+    method_tfa: &'a TfaLayer,
     /// The device's `supported_bl31`, empty for `rkbin` alone.
     supported: &'a [Bl31Provider],
     /// The device's `default_bl31`.
@@ -1695,10 +1760,10 @@ struct Bl31Inputs<'a> {
 /// providers. The selection must be in the device's `supported_bl31` (`rkbin` alone
 /// when it lists none), and the provider's own inputs must be present:
 ///
-/// - `rkbin` requires the merged `[rkbin].atf` (device wins over SoC), a
-///   [`ConfigError::MissingBlob`] otherwise.
-/// - `tfa` requires the SoC's `[tfa]`, with a source git can fetch and a bare
-///   `[a-z0-9_]` `plat`, a [`ConfigError::BadTfaSource`] otherwise.
+/// - `rkbin` requires the merged `[rkbin].atf`, a [`ConfigError::MissingBlob`] otherwise.
+/// - `tfa` requires a `[tfa]` on the SoC, which merged with the boot method's gives a
+///   source git can fetch and a bare `[a-z0-9_]` `plat`, a [`ConfigError::BadTfaSource`]
+///   otherwise.
 ///
 /// The provider not selected may be absent, since nothing reads it.
 fn resolve_bl31(
@@ -1715,26 +1780,23 @@ fn resolve_bl31(
         Some(p) => p,
         None if inputs.supported.is_empty() => Bl31Provider::Rkbin,
         None => {
-            return Err(ConfigError::MissingDefaultBl31 {
+            return Err(ConfigError::MissingDefault {
                 device: device_name.to_string(),
+                what: "bl31",
             })
         }
     };
     if !supported.contains(&provider) {
-        return Err(ConfigError::UnsupportedBl31 {
-            device: device_name.to_string(),
-            bl31: provider.to_string(),
-            supported: join(supported),
-        });
+        return Err(ConfigError::unsupported(
+            ("device", device_name),
+            ("BL31 provider", &provider),
+            supported,
+        ));
     }
     match provider {
         Bl31Provider::Rkbin => {
-            let file = [&inputs.device_rkbin.atf, &inputs.soc_rkbin.atf]
-                .into_iter()
-                .flatten()
-                .find(|v| !v.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| ConfigError::MissingBlob {
+            let file =
+                first_set(&inputs.rkbin, |l| &l.atf).ok_or_else(|| ConfigError::MissingBlob {
                     device: device_name.to_string(),
                     what: "rkbin.atf".into(),
                 })?;
@@ -1746,11 +1808,23 @@ fn resolve_bl31(
                 device: device_name.to_string(),
                 why: why.to_string(),
             };
-            let src = inputs
+            let soc = inputs
                 .soc_tfa
-                .ok_or_else(|| bad("its SoC layer declares no [tfa] source"))?;
+                .ok_or_else(|| bad("its SoC layer declares no [tfa]"))?;
+            let layers = [soc, inputs.method_tfa];
+            let stated = |key: &str, value: Option<String>| {
+                value.ok_or_else(|| bad(&format!("no layer sets the `{key}` of [tfa]")))
+            };
+            let src = TfaSource {
+                git: stated("git", first_set(&layers, |l| &l.git))?,
+                git_ref: stated("ref", first_set(&layers, |l| &l.git_ref))?,
+                plat: stated("plat", first_set(&layers, |l| &l.plat))?,
+                submodules: (layers.iter())
+                    .find_map(|l| l.submodules.clone())
+                    .unwrap_or_default(),
+            };
             names::check_git_source(&src.git, &src.git_ref)
-                .map_err(|why| bad(&format!("its SoC layer's [tfa] {why}")))?;
+                .map_err(|why| bad(&format!("its [tfa] {why}")))?;
             let plat_ok = !src.plat.is_empty()
                 && src
                     .plat
@@ -1770,7 +1844,7 @@ fn resolve_bl31(
                      steps in [A-Za-z0-9._-]",
                 ));
             }
-            Ok(Bl31::Tfa(Box::new(src.clone())))
+            Ok(Bl31::Tfa(Box::new(src)))
         }
     }
 }
@@ -1785,28 +1859,28 @@ fn reject_uboot_selections(
     boot_method: BootMethod,
     point: &BootPoint,
 ) -> Result<(), ConfigError> {
-    let builds_uboot = device
-        .supported_boot_methods
-        .contains(&BootMethod::RockchipRkbin);
-    let what = if point.bl31.is_some() {
-        "bl31"
-    } else if point.uboot_series.is_some() {
-        "uboot_series"
-    } else if device.default_bl31.is_some() && !builds_uboot {
-        "default_bl31"
-    } else if device.default_uboot_series.is_some() && !builds_uboot {
-        "default_uboot_series"
-    } else if device.ddr_init.is_some() && !builds_uboot {
-        "ddr_init"
-    } else {
-        return Ok(());
-    };
-    Err(ConfigError::SelectionWithoutBootloader {
-        device: point.device_name.to_string(),
-        boot_method: boot_method.to_string(),
-        what,
-    })
+    let builds_uboot = device.boot_methods().contains(&BootMethod::RockchipRkbin);
+    let selected = |key, value: Option<String>| Some((key, value?));
+    let of_device = |key, value| selected(key, value).filter(|_| !builds_uboot);
+    let found = selected("bl31", point.bl31.map(|p| p.to_string()))
+        .or_else(|| selected("uboot_series", point.uboot_series.map(str::to_string)))
+        .or_else(|| of_device("default_bl31", device.default_bl31.map(|p| p.to_string())))
+        .or_else(|| of_device("default_uboot_series", device.default_uboot_series.clone()))
+        .or_else(|| of_device("ddr_init", device.ddr_init.map(|d| d.to_string())));
+    match found {
+        None => Ok(()),
+        Some((what, value)) => Err(ConfigError::SelectionNotApplicable {
+            device: point.device_name.to_string(),
+            boot_method: boot_method.as_str(),
+            what,
+            value,
+            why: BUILDS_NO_UBOOT,
+        }),
+    }
 }
+
+/// Why a boot method other than `rockchip-rkbin` has no use for a u-boot selection.
+const BUILDS_NO_UBOOT: &str = "for which boot2deb builds no u-boot";
 
 /// Union the pre-built [`ExtraDeb`]s a build's layers and features pull from
 /// outside the Debian mirror, keyed by sha256 — the content identity.
@@ -1851,75 +1925,79 @@ fn merge_extra_debs(
     Ok(merged)
 }
 
+/// Every entry the selected features list under one field, in selection order, each with
+/// the feature that lists it.
+fn declared<'a, T: 'a>(
+    features: &'a [(String, crate::Feature)],
+    field: impl Fn(&'a crate::Feature) -> &'a [T],
+) -> impl Iterator<Item = (&'a str, &'a T)> {
+    features
+        .iter()
+        .flat_map(move |(name, feature)| field(feature).iter().map(|entry| (name.as_str(), entry)))
+}
+
+/// The union of what several features declare, by `key`, in first-appearance order.
+///
+/// Two features can declare one thing only where they agree on it completely. Dropping
+/// the second of two that differ would silently build what one of them did not ask for, so
+/// that is a [`ConfigError::ConflictingDeclaration`], with `what` in its message.
+fn union_by_key<'a, T: PartialEq>(
+    what: &'static str,
+    entries: impl IntoIterator<Item = (&'a str, T)>,
+    key: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, ConfigError> {
+    let mut merged: Vec<(&str, T)> = Vec::new();
+    for (feature, entry) in entries {
+        match merged.iter().find(|(_, m)| key(m) == key(&entry)) {
+            Some((_, prior)) if *prior == entry => {}
+            Some((first, _)) => {
+                return Err(ConfigError::ConflictingDeclaration {
+                    what,
+                    name: key(&entry).to_string(),
+                    feature: first.to_string(),
+                    other: feature.to_string(),
+                })
+            }
+            None => merged.push((feature, entry)),
+        }
+    }
+    Ok(merged.into_iter().map(|(_, entry)| entry).collect())
+}
+
 /// The union of the selected features'
-/// [`ffmpeg_libs`](crate::feature::Feature::ffmpeg_libs), de-duplicated by `flag` in
-/// first-appearance order.
+/// [`ffmpeg_libs`](crate::feature::Feature::ffmpeg_libs), by `flag`.
 ///
 /// Features only: a prebuilt ffmpeg library is a property of a capability that was
 /// selected, never of the silicon — the hardware layers decide which *userspace trees*
 /// ffmpeg links, which is a different question.
 ///
-/// De-duplicated by the flag rather than by the whole entry, because the flag is what
-/// is passed to `./configure` and passing one twice is not a second library. Two entries
-/// for one flag therefore have to agree on their `links`. The list is an ordered pair of
+/// Two entries for one flag have to agree on their `links`. The list is an ordered pair of
 /// packages, so two different ones have no union, and keeping either would leave the
 /// build root without a package the other feature needs.
-fn merge_ffmpeg_libs(
-    features: &[(String, crate::feature::Feature)],
-) -> Result<Vec<crate::model::FfmpegLib>, ConfigError> {
-    let mut merged: Vec<crate::model::FfmpegLib> = Vec::new();
-    for (feat_name, feat) in features {
-        for lib in &feat.ffmpeg_libs {
-            match merged.iter().find(|m| m.flag == lib.flag) {
-                Some(prior) if prior.links != lib.links => {
-                    return Err(ConfigError::ConflictingFfmpegLib {
-                        flag: lib.flag.clone(),
-                        feature: feat_name.clone(),
-                    })
-                }
-                Some(_) => {}
-                None => merged.push(lib.clone()),
-            }
-        }
-    }
-    Ok(merged)
+fn merge_ffmpeg_libs(features: &[(String, crate::Feature)]) -> Result<Vec<FfmpegLib>, ConfigError> {
+    let libs = declared(features, |f| &f.ffmpeg_libs).map(|(name, lib)| (name, lib.clone()));
+    union_by_key("ffmpeg lib", libs, |lib| &lib.flag)
 }
 
-/// Union the selected features' apps in selection order, validating and normalizing
-/// each one for the build's target `arch`.
+/// The union of the selected features' apps, by name, each checked and normalized for the
+/// build's target `arch`.
 ///
-/// Two features naming the same app is only allowed when they agree on it completely.
-/// De-duplicating by name alone would silently drop the second declaration, so a build
-/// that asked for one app at two different refs would get one of them with nothing
-/// said. That is the same reasoning as the `extra_debs` sha256 de-duplication, applied
-/// to a pin rather than to bytes. The comparison is made after normalization, so a
-/// declaration that states the default patches ref agrees with one that omits it.
+/// Apps are compared after normalization, so a declaration that states the default
+/// patches ref agrees with one that omits it.
 fn merge_apps(
-    features: &[(String, crate::feature::Feature)],
+    features: &[(String, crate::Feature)],
     arch: Arch,
-) -> Result<Vec<crate::model::App>, ConfigError> {
-    let mut merged: Vec<crate::model::App> = Vec::new();
-    for (feat_name, feat) in features {
-        for app in &feat.apps {
-            let app = check_app(app, feat_name, arch)?;
-            match merged.iter().find(|a| a.name == app.name) {
-                Some(prior) if *prior != app => {
-                    return Err(ConfigError::ConflictingApp {
-                        app: app.name.clone(),
-                        feature: feat_name.clone(),
-                    })
-                }
-                Some(_) => {}
-                None => merged.push(app),
-            }
-        }
-    }
-    Ok(merged)
+    base: &BaseLayer,
+) -> Result<Vec<App>, ConfigError> {
+    let apps = declared(features, |f| &f.apps)
+        .map(|(name, app)| Ok((name, check_app(app, name, arch, base)?)))
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    union_by_key("app", apps, |app| &app.name)
 }
 
 /// Reject an app declaration the build stage could not act on, and return it
-/// normalized: the patches ref filled with its default when series are named, and
-/// cleared when none are, so nothing downstream considers a ref without a series.
+/// normalized: the patches source filled with its default when series are named, and
+/// cleared when none are.
 ///
 /// The name becomes a work directory, an artifact-cache node and a lock key, so it is
 /// limited to a bare identifier for the same reason [`UserspaceTree::name`] is. The deb
@@ -1929,6 +2007,7 @@ fn check_app(
     app: &crate::model::App,
     feature: &str,
     arch: Arch,
+    base: &BaseLayer,
 ) -> Result<crate::model::App, ConfigError> {
     let bad = |what: &'static str, value: &str, why| {
         Err(ConfigError::InvalidField {
@@ -1942,13 +2021,6 @@ fn check_app(
     check_source("app source", &app.git, &app.git_ref)?;
     if app.patch_series.iter().any(|s| s.is_empty()) {
         return bad("app patch series", "", "names an empty series");
-    }
-    if !app.patch_series.is_empty() && app.patches_url.is_none() {
-        return Err(ConfigError::MissingAppPatchesUrl {
-            app: app.name.clone(),
-            feature: feature.to_string(),
-            series: app.patch_series.join(", "),
-        });
     }
     match &app.build {
         crate::model::AppBuild::DotnetDeb(d) => {
@@ -2002,13 +2074,16 @@ fn check_app(
         }
     }
     let mut normalized = app.clone();
-    normalized.patches_ref = match app.patches_url.clone() {
-        Some(url) if !app.patch_series.is_empty() => {
-            let (_, git_ref) = patches_source("app patches source", url, app.patches_ref.clone())?;
-            Some(git_ref)
-        }
-        _ => None,
-    };
+    let source = NamedSeries {
+        axis: "app patches source",
+        owner: format!("app '{}'", app.name),
+        file: format!("features/{feature}.toml"),
+        series: &app.patch_series,
+        url: app.patches_url.as_ref(),
+        git_ref: app.patches_ref.as_ref(),
+    }
+    .source(base)?;
+    (normalized.patches_url, normalized.patches_ref) = source.unzip();
     Ok(normalized)
 }
 
@@ -2059,39 +2134,20 @@ fn validate_apt_source(feature: &str, src: &AptSource) -> Result<(), ConfigError
     Ok(())
 }
 
-/// Union the selected features' [`AptSource`]s, keyed by `name`. Each source is
-/// validated against the apt line grammar first ([`validate_apt_source`]).
-/// Two features may legitimately reference the same repo — those
-/// collapse to one entry — but a same-name pair with different settings is
-/// [`ConfigError::ConflictingAptSource`], since the bootstrap solve could not tell
-/// which repo to activate. Order follows first appearance across the feature list.
+/// The union of the selected features' [`AptSource`]s, by `name`, each validated against
+/// the apt line grammar ([`validate_apt_source`]). Two features can reference the same
+/// repository, and two settings for one name would leave the bootstrap solve unable to
+/// tell which to activate.
 ///
 /// Keying on the raw `name` is sound because validation already limits it to the
-/// portable file-name stem the rootfs writes it as: the dedup key here and the
+/// portable file-name stem the rootfs writes it as: the key here and the
 /// `sources.list.d` entry there are the same string, so two names that merge into one
 /// file cannot pass as distinct repositories.
-fn merge_apt_sources(
-    features: &[(String, crate::feature::Feature)],
-) -> Result<Vec<AptSource>, ConfigError> {
-    let mut merged: Vec<(String, AptSource)> = Vec::new();
-    for (feat_name, feat) in features {
-        for src in &feat.apt_sources {
-            validate_apt_source(feat_name, src)?;
-            if let Some((owner, existing)) = merged.iter().find(|(_, s)| s.name == src.name) {
-                if existing != src {
-                    return Err(ConfigError::ConflictingAptSource {
-                        feature: owner.clone(),
-                        other: feat_name.clone(),
-                        name: src.name.clone(),
-                    });
-                }
-                // Identical duplicate — already present, skip.
-            } else {
-                merged.push((feat_name.clone(), src.clone()));
-            }
-        }
-    }
-    Ok(merged.into_iter().map(|(_, s)| s).collect())
+fn merge_apt_sources(features: &[(String, crate::Feature)]) -> Result<Vec<AptSource>, ConfigError> {
+    let sources = declared(features, |f| &f.apt_sources)
+        .map(|(name, source)| validate_apt_source(name, source).map(|()| (name, source.clone())))
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    union_by_key("apt source", sources, |source| &source.name)
 }
 
 /// Resolve a [build reference](crate::buildpoint::BuildPoint::reference). Recipe
@@ -2206,17 +2262,8 @@ fn resolve_reference(
             });
         }
     }
-    // The build point's own caveats, after the hardware's: a recipe states what *this
-    // point* does not do, which is the narrowest scope and so the last a reader meets.
-    // De-duplicated against what the layers already said, so a recipe restating an
-    // inherited limitation does not print it twice.
-    for text in recipe.support.iter().flat_map(|s| &s.caveats) {
-        if !build.caveats.iter().any(|c| &c.text == text) {
-            build.caveats.push(Caveat {
-                text: text.clone(),
-                scope: CaveatScope::Recipe,
-            });
-        }
+    if let Some(claim) = &recipe.support {
+        add_caveats(&mut build.caveats, &claim.caveats, CaveatScope::Recipe);
     }
     Ok((build, packages))
 }
@@ -2228,55 +2275,11 @@ fn recipe_overrides(
     point: &crate::buildpoint::BuildPoint,
     cli: &Overrides,
 ) -> Overrides {
-    Overrides {
-        deliverable: recipe.deliverable,
-        kernel: cli.kernel.clone().or_else(|| recipe.kernel.clone()),
-        uboot_series: cli
-            .uboot_series
-            .clone()
-            .or_else(|| recipe.uboot_series.clone()),
-        bl31: cli.bl31.or(recipe.bl31),
-        suite: cli.suite.clone().or_else(|| recipe.suite.clone()),
-        initramfs_generator: cli.initramfs_generator.or(recipe.initramfs_generator),
-        layout: cli.layout.or(recipe.layout),
-        loader: cli.loader.or(recipe.loader),
-        boot_method: cli.boot_method,
-        board: cli.board.clone().or_else(|| recipe.board.clone()),
-        features: cli
-            .features
-            .clone()
-            .or_else(|| point.feature_override())
-            .or_else(|| (!recipe.features.is_empty()).then(|| recipe.features.clone())),
-        image_size: cli.image_size.clone().or_else(|| recipe.image_size.clone()),
-        locale: cli.locale.clone().or_else(|| recipe.locale.clone()),
-        locales_generate: cli
-            .locales_generate
-            .clone()
-            .or_else(|| recipe.locales_generate.clone()),
-        timezone: cli.timezone.clone().or_else(|| recipe.timezone.clone()),
-        ntp_servers: cli
-            .ntp_servers
-            .clone()
-            .or_else(|| recipe.ntp_servers.clone()),
-        keymap: cli.keymap.clone().or_else(|| recipe.keymap.clone()),
-        sudo: cli.sudo.or(recipe.sudo),
-        first_boot_password: cli.first_boot_password.or(recipe.first_boot_password),
-        first_boot_password_length: cli
-            .first_boot_password_length
-            .or(recipe.first_boot_password_length),
-        first_boot_password_hash: cli
-            .first_boot_password_hash
-            .clone()
-            .or_else(|| recipe.first_boot_password_hash.clone()),
-        first_boot_password_expire: cli
-            .first_boot_password_expire
-            .or(recipe.first_boot_password_expire),
-        ssh_authorized_keys: cli
-            .ssh_authorized_keys
-            .clone()
-            .or_else(|| recipe.ssh_authorized_keys.clone()),
-        groups: cli.groups.clone().or_else(|| recipe.groups.clone()),
-    }
+    let point = Overrides {
+        features: point.feature_override(),
+        ..Overrides::default()
+    };
+    cli.clone().or(point).or(recipe.axes())
 }
 
 /// Refuse a recipe whose artifacts another recipe of the tree would publish under the
@@ -2304,67 +2307,23 @@ fn ensure_own_artifact_name(root: &ConfigRoot, recipe: &str) -> Result<(), Confi
     }
 }
 
-/// `hardware` extended with each selected feature's caveats, tagged
-/// [`CaveatScope::Feature`] and de-duplicated by text against what is already there.
+/// Append the caveats one layer states, tagged with its scope, each unless a caveat with
+/// the same text is already there.
 ///
-/// Between the hardware's and the recipe's because that is where a capability sits:
-/// its limits hold only where it is selected, so they are narrower than the
-/// silicon's, and they hold in every recipe that selects it, so they are wider than
-/// a recipe's. Features keep the recipe's order, so a reader meets them in the order
-/// the recipe names them. De-duplication keeps the wider tag, as it does for the
-/// hardware pair — a feature restating a SoC limitation stays the SoC's.
-fn feature_caveats(
-    mut hardware: Vec<Caveat>,
-    features: &[(String, crate::Feature)],
-) -> Vec<Caveat> {
-    for (_, feat) in features {
-        for text in &feat.caveats {
-            if !hardware.iter().any(|c| &c.text == text) {
-                hardware.push(Caveat {
-                    text: text.clone(),
-                    scope: CaveatScope::Feature,
-                });
-            }
-        }
-    }
-    hardware
-}
-
-/// The hardware half of a build point's caveats: the SoC's then the board's, each
-/// tagged with the layer that stated it, de-duplicated by text in first-appearance
-/// order.
-///
-/// Silicon first because it constrains the most: a reader meets the limitation that
-/// is true of every board on the part before the one that is true of this board alone.
-/// First-appearance de-duplication is what makes that ordering matter — a board
-/// restating a SoC caveat keeps the SoC's tag, which is the wider and so the truer
-/// of the two.
-///
-/// This is the whole of a u-boot deliverable's caveats: the silicon and the board still
-/// constrain the firmware they boot, and there is no feature or recipe half to add.
-fn hardware_caveats(soc: &[String], device: &[String]) -> Vec<Caveat> {
-    let mut out: Vec<Caveat> = Vec::new();
-    let tagged = soc
-        .iter()
-        .map(|c| (c, CaveatScope::Soc))
-        .chain(device.iter().map(|c| (c, CaveatScope::Device)));
-    for (text, scope) in tagged {
-        if !out.iter().any(|c| &c.text == text) {
-            out.push(Caveat {
+/// A build point's list is made in order of scope, the widest first: the silicon's, the
+/// board's, each selected feature's in selection order, then the recipe's own. A reader
+/// meets the limitation of every board on the part before the one of this build alone. A
+/// narrower layer that restates a wider one's caveat leaves the wider tag, which is the
+/// truer of the two.
+fn add_caveats(caveats: &mut Vec<Caveat>, texts: &[String], scope: CaveatScope) {
+    for text in texts {
+        if !caveats.iter().any(|c| &c.text == text) {
+            caveats.push(Caveat {
                 text: text.clone(),
                 scope,
             });
         }
     }
-    out
-}
-
-fn join<T: std::fmt::Display>(items: &[T]) -> String {
-    items
-        .iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Reject any override that sets an axis a u-boot-only deliverable does not have.
@@ -2375,59 +2334,13 @@ fn join<T: std::fmt::Display>(items: &[T]) -> String {
 /// The axes that *do* survive — `layout`, `boot_method`, `uboot_series` — are passed to
 /// [`resolve_boot`] and are validated there like any other build's.
 ///
-/// **Why the type split does not remove this.** [`ResolvedImage`] makes the *result*
-/// shape-correct — a u-boot build contains no field these flags would set — but an
-/// [`Overrides`] is assembled from CLI flags and a recipe before the deliverable is
-/// known, so it can always contain one. The rejection is a check on user input, not an
-/// invariant of the model, and it stays a table because that is what a list of flag
-/// names is.
-///
-/// Checked in flag order so the first-reported error is stable.
+/// [`ResolvedImage`] makes the *result* shape-correct, since a u-boot build contains no
+/// field these axes would set. An [`Overrides`] is assembled from CLI flags and a recipe
+/// before the deliverable is known, so it can always contain one. This is a check on user
+/// input.
 fn reject_rootfs_overrides(device_name: &str, overrides: &Overrides) -> Result<(), ConfigError> {
-    let inapplicable: [(&'static str, bool); 18] = [
-        ("--kernel", overrides.kernel.is_some()),
-        ("--suite", overrides.suite.is_some()),
-        // Recipe-only, so named as the key that sets it.
-        (
-            "initramfs_generator",
-            overrides.initramfs_generator.is_some(),
-        ),
-        ("--feature", overrides.features.is_some()),
-        ("--loader", overrides.loader.is_some()),
-        ("--image-size", overrides.image_size.is_some()),
-        ("--locale", overrides.locale.is_some()),
-        ("--locale-gen", overrides.locales_generate.is_some()),
-        ("--timezone", overrides.timezone.is_some()),
-        ("--ntp-server", overrides.ntp_servers.is_some()),
-        ("--keymap", overrides.keymap.is_some()),
-        ("--sudo", overrides.sudo.is_some()),
-        (
-            "--password-length",
-            overrides.first_boot_password_length.is_some(),
-        ),
-        // The password's source, hash and expiry have no flag: recipe keys.
-        (
-            "first_boot_password",
-            overrides.first_boot_password.is_some(),
-        ),
-        (
-            "first_boot_password_hash",
-            overrides.first_boot_password_hash.is_some(),
-        ),
-        (
-            "first_boot_password_expire",
-            overrides.first_boot_password_expire.is_some(),
-        ),
-        // No flag sets this one, so it is named as the recipe key that does.
-        (
-            "ssh_authorized_keys",
-            overrides.ssh_authorized_keys.is_some(),
-        ),
-        // Likewise recipe-only.
-        ("groups", overrides.groups.is_some()),
-    ];
-    match inapplicable.iter().find(|(_, set)| *set) {
-        Some((flag, _)) => Err(ConfigError::OverrideNotApplicable {
+    match overrides.first_image_axis() {
+        Some(flag) => Err(ConfigError::OverrideNotApplicable {
             device: device_name.to_string(),
             flag,
         }),
@@ -2464,11 +2377,11 @@ fn check_suite_supported(
     if wildcard || supported.iter().any(|s| s == suite) {
         Ok(())
     } else {
-        Err(ConfigError::UnsupportedSuite {
-            device: device_name.to_string(),
-            suite: suite.to_string(),
-            supported: supported.join(", "),
-        })
+        Err(ConfigError::unsupported(
+            ("device", device_name),
+            ("suite", &suite),
+            supported,
+        ))
     }
 }
 

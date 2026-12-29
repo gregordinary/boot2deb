@@ -4,14 +4,10 @@
 # device layer's source.
 #
 # u-boot v2026.10 builds from the board's own defconfig, which the eaidk-310-loader
-# series adds. The DDR init is u-boot's own, at 798 MHz, and the BL31 is rkbin's.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# series adds. The DDR init is u-boot's own, at 798 MHz, and the BL31 is rkbin's. Only
+# what differs from the board's defaults is stated; the exact resolution is written to
+# the sibling .lock.
 device     = "eaidk-310"
-kernel     = "rk3328-mainline-7.4"       # omit -> device default_kernel
-suite      = "forky"                     # omit -> device default_suite
-features   = []
-layout     = "combined"                  # omit -> device default_layout
-image_size = "2G"
 
 # This kernel and bootloader have not started on the board. With an unpatched kernel and
 # rkbin's DDR init, the image boots from microSD and from the eMMC, each through its own

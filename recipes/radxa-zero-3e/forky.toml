@@ -4,14 +4,9 @@
 # kernel.
 #
 # u-boot v2026.10 builds from the board's own defconfig, unpatched, with rkbin's DDR
-# init and BL31.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# init and BL31. Only what differs from the board's defaults is stated; the exact
+# resolution is written to the sibling .lock.
 device     = "radxa-zero-3e"
-kernel     = "rk3566-mainline-7.4"       # omit -> device default_kernel
-suite      = "forky"                     # omit -> device default_suite
-features   = []
-layout     = "combined"                  # omit -> device default_layout
-image_size = "2G"
 
 # The pin is v7.4. The RK817 PMIC's power-off handler runs in the final phase of
 # power-off, where the Rockchip I2C driver polls, and in 7.4 that polled transfer no

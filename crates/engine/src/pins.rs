@@ -33,7 +33,7 @@ pub struct UpdateOptions<'a> {
     pub kernel_ref: &'a str,
     /// u-boot ref to pin (defaults to the boot-method's `uboot_ref`).
     pub uboot_ref: &'a str,
-    /// Trusted Firmware-A ref to pin (defaults to the SoC's `[tfa].ref`). Read only
+    /// Trusted Firmware-A ref to pin (defaults to the layers' `[tfa].ref`). Read only
     /// when the resolved BL31 provider is `tfa`.
     pub tfa_ref: &'a str,
     /// Per-tree refs to pin the media-accel userspace sources at (`(name, ref)`), in

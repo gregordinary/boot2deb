@@ -13,6 +13,7 @@ use crate::fsutil::write_scaffold_file;
 use crate::prompt::{ask_choice, ask_features, ask_value};
 use boot2deb_core::model::{BootMethod, KernelDef, Layout, Overrides, Soc};
 use boot2deb_core::scaffold::DeviceScaffold;
+use boot2deb_core::size::ImageSize;
 use boot2deb_core::{resolve_device, ConfigError, ConfigRoot};
 
 /// Run `new-device <name>`.
@@ -206,19 +207,32 @@ fn choose(
         |s| Ok(s.to_string()),
     )?;
 
+    // The base layer's defaults are offered first, and one that is taken is left out of the
+    // device file, so the board follows the base layer.
+    let base = root.base()?;
+    let mut layouts = Layout::all().to_vec();
+    layouts.sort_by_key(|l| *l != base.default_layout);
     let layout = ask_choice(
         "layout",
         args.layout.as_deref(),
-        Layout::all(),
+        &layouts,
         interactive,
         |l: &Layout| l.as_str().to_string(),
         |s| s.parse(),
     )?;
-    let suite = ask_value("suite", args.suite.clone(), "forky", interactive);
+    let base_suite = base.default_suite.as_deref().unwrap_or_default();
+    let suite = ask_value("suite", args.suite.clone(), base_suite, interactive);
     // The suite is the recipe's file stem, so it is checked before it becomes a path.
     boot2deb_core::distro::check_suite(&suite)?;
     let hostname = ask_value("hostname", args.hostname.clone(), name, interactive);
-    let image_size = ask_value("image size", args.image_size.clone(), "2G", interactive);
+    let image_size = args.image_size.clone().map(String::from);
+    let image_size: ImageSize = ask_value(
+        "image size",
+        image_size,
+        base.image_size.as_str(),
+        interactive,
+    )
+    .parse()?;
     let description = ask_value(
         "description",
         args.description.clone(),
@@ -227,10 +241,12 @@ fn choose(
     );
 
     // Features compatible with the resolved SoC/arch (the same gates resolution
-    // enforces), offered for the recipe scaffold.
+    // enforces) and are not in every image for it already, offered for the recipe
+    // scaffold.
     let compatible: Vec<String> = root
         .list("features")?
         .into_iter()
+        .filter(|f| !soc_layer.features.contains(f))
         .filter(|f| {
             root.feature(f)
                 .map(|ft| ft.supports_soc(soc) && ft.supports_arch(arch))
@@ -241,7 +257,7 @@ fn choose(
         for f in &args.features {
             if !compatible.contains(f) {
                 return Err(format!(
-                    "feature '{f}' is not compatible with soc '{soc}'/arch '{arch}' (or does not exist)"
+                    "feature '{f}' is not one a recipe for soc '{soc}'/arch '{arch}' can select: it is unknown, incompatible, or already in every image for the SoC"
                 )
                 .into());
             }
@@ -260,9 +276,10 @@ fn choose(
         boot_method,
         kernel,
         suite,
-        layout,
+        layout: (layout != base.default_layout).then_some(layout),
         hostname,
-        image_size,
+        image_size: (image_size != base.image_size).then_some(image_size),
+        base_suite: base.default_suite,
         dt_dir: soc_layer.dt_dir.clone(),
         soc_rkbin: soc_layer.rkbin.clone(),
         soc_has_tfa: soc_layer.tfa.is_some(),
@@ -516,7 +533,7 @@ mod tests {
         };
         let err = run(&root, "test-board", args).unwrap_err().to_string();
         assert!(
-            err.contains("not compatible") || err.contains("does not exist"),
+            err.contains("'no-such-feature' is not one a recipe"),
             "{err}"
         );
     }

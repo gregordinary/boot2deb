@@ -12,15 +12,6 @@
 # It is a separate build point, so it gets its own PARTUUID and can be flashed to a
 # second card without the kernel mistaking one image for the other.
 device     = "asus-c201-libreboot"
-kernel     = "debian-armmp"    # Debian's own armhf kernel, in forky's version
-suite      = "forky"
-features   = []                # a base image, exactly as asus-c201/forky
-layout     = "combined"
-
-# The C201's own size. The wider kernel slots take 32 MiB more of it ahead of the
-# rootfs (which therefore starts at 76 MiB, not 44), and first boot grows the
-# partition to fill the card regardless.
-image_size = "2G"
 
 [support]
 status = "expected"

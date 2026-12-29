@@ -25,7 +25,7 @@ boot_method = "depthcharge"
 board = "speedy"
 distro = "debian"
 suite = "forky"
-features = []
+features = ["wifi"]
 layout = "combined"
 hostname = "asus-c201"
 

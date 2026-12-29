@@ -8,6 +8,7 @@ use boot2deb_core::model::{
     Bl31Provider, BootMethod, Keymap, Layout, Loader, Overrides, ResolvedBuild, SudoPolicy,
 };
 use boot2deb_core::series::Scope;
+use boot2deb_core::size::ImageSize;
 use boot2deb_core::BuildPoint;
 use boot2deb_engine::image::ImageCompression;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -759,7 +760,7 @@ pub(crate) struct BuildArgs {
     #[command(flatten)]
     pub(crate) sources: SourceArgs,
     /// Trusted Firmware-A clone source (git URL or local path), for a build point
-    /// whose BL31 provider is `tfa`. Default: the SoC's `[tfa].git`. A mirror with the
+    /// whose BL31 provider is `tfa`. Default: the layers' `[tfa].git`. A mirror with the
     /// same tags serves where the canonical host is unreachable.
     #[arg(long)]
     pub(crate) tfa_src: Option<String>,
@@ -830,7 +831,7 @@ pub(crate) struct BuildArgs {
     /// with a fifth of the rootfs left free). Default: the recipe/device `image_size`.
     /// Lock-independent — it changes only image geometry, not any pinned source.
     #[arg(long = "image-size")]
-    pub(crate) image_size: Option<String>,
+    pub(crate) image_size: Option<ImageSize>,
     #[command(flatten)]
     pub(crate) snapshot: SnapshotArg,
     /// After a successful build, capture the current UTC time as a
@@ -1266,7 +1267,7 @@ pub(crate) struct NewDeviceArgs {
     pub(crate) hostname: Option<String>,
     /// Default image size (e.g. 2G). Prompted/defaulted if omitted.
     #[arg(long)]
-    pub(crate) image_size: Option<String>,
+    pub(crate) image_size: Option<ImageSize>,
     /// A feature the scaffolded recipe selects (repeatable). Must be compatible with
     /// the chosen SoC/arch. Prompted from the compatible set on a terminal.
     #[arg(long = "feature")]
@@ -1303,7 +1304,7 @@ pub(crate) struct UpdateArgs {
     #[arg(long)]
     pub(crate) uboot_ref: Option<String>,
     /// Trusted Firmware-A ref to pin, for a recipe whose BL31 provider is `tfa`.
-    /// Defaults to the SoC's `[tfa].ref`, re-read on every update. A feature-release
+    /// Defaults to the layers' `[tfa].ref`, re-read on every update. A feature-release
     /// tag does not move, so the pin moves only when the constraint or this flag does.
     /// A lock pinned to a bare commit sha is kept instead.
     #[arg(long)]
@@ -1544,7 +1545,7 @@ pub(crate) struct OverrideArgs {
     /// rootfs grows to fill its medium on first boot, so this bounds the *artifact*,
     /// not the installed system.
     #[arg(long = "image-size")]
-    pub(crate) image_size: Option<String>,
+    pub(crate) image_size: Option<ImageSize>,
     /// System locale — the image's `LANG` (e.g. `de_DE.UTF-8`). Default: the
     /// recipe/base `locale`. Always generated into the image, so it is safe to name a
     /// locale nothing else lists.
@@ -1585,18 +1586,14 @@ pub(crate) struct OverrideArgs {
 }
 
 impl From<OverrideArgs> for Overrides {
+    /// Every axis a flag sets. The axes left at their default are set from a recipe alone,
+    /// for the reason each one's documentation gives.
     fn from(a: OverrideArgs) -> Self {
         Overrides {
-            // The deliverable is a recipe property, not a CLI override; a direct device
-            // build is always an image.
-            deliverable: Default::default(),
             kernel: a.kernel,
             uboot_series: a.uboot_series,
             bl31: a.bl31,
             suite: a.suite,
-            // Recipe-only: the generator decides what the image's own kernel upgrades
-            // run, which is a property of the build point rather than of one invocation.
-            initramfs_generator: None,
             layout: a.layout,
             loader: a.loader,
             boot_method: a.boot_method,
@@ -1609,22 +1606,8 @@ impl From<OverrideArgs> for Overrides {
             ntp_servers: (!a.ntp_servers.is_empty()).then_some(a.ntp_servers),
             keymap: a.keymap.as_deref().map(Keymap::from_layout),
             sudo: a.sudo,
-            // Config-only: the source, the hash it selects and the expiry describe the
-            // image a point produces. The hash has a second reason. Other users can read
-            // a command line in `ps`.
-            first_boot_password: None,
             first_boot_password_length: a.password_length,
-            first_boot_password_hash: None,
-            first_boot_password_expire: None,
-            // Authorized keys are config-only. A key is written down so that *every*
-            // build of a point includes it, which a per-invocation flag cannot express —
-            // and a flag on `resolve` would name a point `build` could not reach.
-            ssh_authorized_keys: None,
-            // Config-only for the same reason, and one more: the resolved list is a
-            // union across the hardware layers, so a flag would have to say whether it
-            // added to that or replaced it. A recipe's `groups` replaces; there is no
-            // second spelling.
-            groups: None,
+            ..Overrides::default()
         }
     }
 }

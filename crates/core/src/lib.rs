@@ -75,6 +75,7 @@ pub mod resolve;
 pub mod sbom;
 pub mod scaffold;
 pub mod series;
+mod shorthand;
 pub mod size;
 pub mod sources;
 pub mod staticip;

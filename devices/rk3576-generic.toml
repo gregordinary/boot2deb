@@ -14,7 +14,6 @@
 description             = "SoC-generic RK3576 u-boot tools (not a board)"
 soc                     = "rk3576"                 # -> arch, dt_dir, modules, rkbin
 boot_method             = "rockchip-rkbin"
-supported_boot_methods  = ["rockchip-rkbin"]
 
 # Validated against u-boot v2026.10: builds idbloader.img + u-boot.itb.
 uboot_defconfig         = "generic-rk3576_defconfig"
@@ -22,7 +21,6 @@ uboot_defconfig         = "generic-rk3576_defconfig"
 # Schema-required, unused (no image recipe targets this device). The EVB's
 # mainline DTB is a valid placeholder; no device_dts, so nothing is compiled.
 kernel_dtb              = "rockchip/rk3576-evb1-v10.dtb"
-device_config_fragments = []
 supported_kernels       = ["rk3576-mainline-7.4"]
 default_kernel          = "rk3576-mainline-7.4"
 
@@ -35,9 +33,6 @@ default_uboot_series    = "rk3576-loader"
 # axis is still declared, because resolving the device directly does produce an image
 # point and that point should answer the same question every other board answers.
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"
 hostname                = "rk3576-generic"
-image_size              = "2G"
 
 # rkbin (BL31 + unified DDR loader; no BL32) is inherited from socs/rk3576.toml.

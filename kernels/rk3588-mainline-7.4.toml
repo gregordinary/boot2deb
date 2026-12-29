@@ -9,10 +9,6 @@ base_defconfig   = "defconfig"           # in-tree arm64 base; fragments merge o
 # slices.
 config_fragments = ["base/debian-arm64-7.4", "base/hardening-arm64", "soc/rk3588", "accel/full"]
 patch_series   = ["rk3588-accel"]      # -> patches repo, kernel-version-scoped
-# Clone URL of the patches repo, so a build with no local checkout auto-fetches
-# the series at the lock-pinned commit. Override with --patches-url, or point
-# --patches-path at a local checkout to co-develop the series.
-patches_url      = "https://github.com/gregordinary/patches.git"
 supported_socs   = ["rk3588"]
 
 # What this kernel's patch series add at runtime, checked by boot2deb-selftest.

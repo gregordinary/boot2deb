@@ -62,7 +62,7 @@ use boot2deb_core::inventory::{role, DiskDigest, Stage};
 use boot2deb_core::model::{Layout, ResolvedBoot, MAX_KPART_SLOTS};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::FilesystemProvenance;
-use boot2deb_core::size::{parse_image_size, ImageSize};
+use boot2deb_core::size::DiskSize;
 use boot2deb_core::{ImageBuild, ResolvedBuild};
 use geometry::{BootGeometry, Geometry};
 use lzma_rust2::{XzOptions, XzWriterMt};
@@ -507,7 +507,7 @@ pub fn partitions(
     ib: ImageBuild,
     identity: &ImageIdentity,
 ) -> Result<crate::rootfs::Partitions, EngineError> {
-    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    let region = geometry::BootRegion::resolve(&ib.build.boot, ib.boot_volume())?;
     let ids = table::part_uuids(&region, identity);
     Ok(crate::rootfs::Partitions {
         rootfs_partuuid: ids.rootfs,
@@ -527,7 +527,7 @@ pub fn partitions(
 ///
 /// [`EngineError::ImageGeometry`] when the boot region does not resolve.
 pub fn part_uuids(ib: ImageBuild, identity: &ImageIdentity) -> Result<PartUuids, EngineError> {
-    let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+    let region = geometry::BootRegion::resolve(&ib.build.boot, ib.boot_volume())?;
     Ok(table::part_uuids(&region, identity))
 }
 
@@ -549,8 +549,7 @@ pub(crate) fn write_table_for_tests(
         .open(disk)
         .unwrap();
     file.set_len(total).unwrap();
-    let volume = bootvol::volume(ib).unwrap();
-    let geom = Geometry::resolve(&ib.build.boot, volume, total).unwrap();
+    let geom = Geometry::resolve(&ib.build.boot, ib.boot_volume(), total).unwrap();
     let image = ImageFile {
         file: &file,
         name: disk,
@@ -577,15 +576,15 @@ pub fn validate_geometry(build: &ResolvedBuild) -> Result<(), EngineError> {
     let Some(ib) = build.as_image() else {
         return geometry::BootRegion::resolve(&build.boot, None).map(|_| ());
     };
-    let volume = bootvol::volume(ib)?;
+    let volume = ib.boot_volume();
     if let Some((kind, bytes)) = volume {
         bootvol::check_size(kind, bytes)?;
     }
-    match parse_image_size(&ib.image.image_size)? {
-        ImageSize::Fixed(total) => Geometry::resolve(&build.boot, volume, total).map(|_| ()),
-        ImageSize::Fit(slack) => {
-            geometry::fit_slack(&ib.image.image_size, slack)?;
-            geometry::BootRegion::resolve(&build.boot, volume).map(|_| ())
+    let region = geometry::BootRegion::resolve(&build.boot, volume)?;
+    match ib.image.image_size.disk() {
+        DiskSize::Fixed(total) => Geometry::filling(region, total).map(|_| ()),
+        DiskSize::Fit(slack) => {
+            geometry::fit_slack(ib.image.image_size.as_str(), slack).map(|_| ())
         }
     }
 }
@@ -638,7 +637,7 @@ pub fn build_image(
         Layout::Combined => (ArtifactRole::Combined, Some(opts.boot), None),
         Layout::Split => {
             let bootloader = open(ArtifactRole::Boot)?;
-            let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+            let region = geometry::BootRegion::resolve(&ib.build.boot, ib.boot_volume())?;
             write_bootloader(ImageFile::of(&bootloader), &region, opts.boot, &step)?;
             (ArtifactRole::Rootfs, None, Some(bootloader))
         }
@@ -1042,15 +1041,13 @@ struct Assembled {
 fn assemble(ib: ImageBuild, a: &Assembly<'_>, step: &Step) -> Result<Assembled, EngineError> {
     let ImageBuild { build, image } = ib;
     check_rootfs_label(a.rootfs_label)?;
-    let size = parse_image_size(&image.image_size)?;
     // The head of the disk resolves first and on its own, because under a fitted size the
     // rest of the layout follows from the filesystem rather than the other way round: the
     // format decides how large the rootfs is, and the disk is then sized to contain it. The
     // boot region is the half that is the same either way, and it is the half the payload
     // check below asks about. The boot volume is in it: its size is the loader's or the
     // boot method's, not the filesystem's.
-    let volume = bootvol::volume(ib)?;
-    let region = geometry::BootRegion::resolve(&build.boot, volume)?;
+    let region = geometry::BootRegion::resolve(&build.boot, ib.boot_volume())?;
     let identity = a.identity.pressed();
     let ids = table::part_uuids(&region, &identity);
 
@@ -1133,16 +1130,16 @@ fn assemble(ib: ImageBuild, a: &Assembly<'_>, step: &Step) -> Result<Assembled, 
             step,
         )
     };
-    let (geom, rootfs) = match size {
-        ImageSize::Fixed(total) => {
-            let geom = Geometry::resolve(&build.boot, volume, total)?;
+    let (geom, rootfs) = match image.image_size.disk() {
+        DiskSize::Fixed(total) => {
+            let geom = Geometry::filling(region.clone(), total)?;
             let rootfs = plan(tree, ext4::RootfsSize::Exact(geom.rootfs_bytes))?;
             (geom, rootfs)
         }
-        ImageSize::Fit(slack) => {
-            let slack = geometry::fit_slack(&image.image_size, slack)?;
+        DiskSize::Fit(slack) => {
+            let slack = geometry::fit_slack(image.image_size.as_str(), slack)?;
             let rootfs = plan(tree, ext4::RootfsSize::Fit(slack))?;
-            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs.size_bytes())?;
+            let geom = Geometry::around_rootfs(region.clone(), rootfs.size_bytes())?;
             step.log(format!(
                 "sized the image to its contents: {} bytes on disk",
                 geom.total_size
@@ -1496,7 +1493,7 @@ mod tests {
     /// Resolve `recipe` with an image size a test can build quickly.
     fn sized(recipe: &str, overrides: &Overrides, image_size: &str) -> ResolvedBuild {
         let mut build = resolve_recipe(&repo_root(), recipe, overrides).unwrap();
-        build.image.as_mut().unwrap().image_size = image_size.to_string();
+        build.image.as_mut().unwrap().image_size = image_size.parse().unwrap();
         build
     }
 
@@ -2425,8 +2422,7 @@ mod tests {
         // block count N exceeds size of device" and will not mount. The geometry
         // sizes the filesystem to exactly the partition; assert the on-disk
         // superblock agrees.
-        let ImageSize::Fixed(total) = parse_image_size(&pair_of(&build).image.image_size).unwrap()
-        else {
+        let DiskSize::Fixed(total) = pair_of(&build).image.image_size.disk() else {
             unreachable!("the fixture names an explicit size")
         };
         let geom = Geometry::resolve(&build.boot, None, total).unwrap();

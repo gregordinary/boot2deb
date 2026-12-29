@@ -373,7 +373,7 @@ pub struct ImageProvenance {
     #[serde(flatten)]
     pub identity: IdentityImage,
     /// Image size as the recipe authored it, such as `4G` or `fit+20%`.
-    pub image_size: String,
+    pub image_size: crate::size::ImageSize,
     /// The whole-disk size the build realized, in bytes.
     ///
     /// Recorded beside the authored string, because the two answer different questions

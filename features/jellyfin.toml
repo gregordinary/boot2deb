@@ -76,6 +76,10 @@ provides = ["jellyfin"]
 # value in it comes from a glue feature.
 packages = ["jellyfin-server", "jellyfin-web"]
 
+caveats = [
+  "Jellyfin's bundled FFmpeg is not installed. The server uses the FFmpeg that the image's media acceleration feature installs, and there is no second one to fall back to. Jellyfin checks the path when it starts and exits if the binary does not run. A wrong `<EncoderAppPath>` in /etc/jellyfin/encoding.xml therefore stops the server. The dashboard's \"FFmpeg path\" field only displays that path: to change it, stop the service and edit the file.",
+]
+
 # Jellyfin keys its pockets on the base OS codename, and publishes no `forky`
 # pocket — `https://repo.jellyfin.org/debian/dists/forky/` is absent, while
 # `trixie` is current and lists `Architectures: amd64 arm64`. So a forky image

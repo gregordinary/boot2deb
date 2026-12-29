@@ -215,7 +215,7 @@ pub fn source_index(weights: &[PlannedWeight]) -> BTreeMap<String, String> {
 /// Render a kibibyte count the way a size report reads it: one decimal place in the
 /// largest binary unit at or below the value.
 ///
-/// Rounded, unlike [`format_size`](crate::size::format_size), which divides exactly
+/// Rounded, unlike [`Size::from_bytes`](crate::size::Size::from_bytes), which divides exactly
 /// because it renders *offsets* and a rounded offset is the wrong offset. Nothing here
 /// is an offset — these are estimates being compared against each other, where `412.3
 /// MiB` is the useful answer and `422195 KiB` is not.

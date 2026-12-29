@@ -2,8 +2,7 @@
 # Hardware invariants + defaults; a device states only its deltas.
 description             = "H96 MAX M9 (RK3576) TV box"
 soc                     = "rk3576"                 # -> arch, dt_dir, modules, rkbin
-boot_method             = "rockchip-rkbin"         # default within supported_boot_methods
-supported_boot_methods  = ["rockchip-rkbin"]
+boot_method             = "rockchip-rkbin"
 
 # Validated against u-boot v2026.10: builds idbloader.img + u-boot.itb.
 uboot_defconfig         = "generic-rk3576_defconfig"
@@ -66,8 +65,9 @@ device_kmods            = ["aic8800"]
 #  - ir-keytable: loads the NEC keymap onto the gpio-ir-receiver rc device
 #    (ir-keymap-h96.service + overlay/etc/rc_keymaps/h96.toml) so an IR handset
 #    produces input events. The bundled remote is RF and reaches the box over USB.
-#  - v4l-utils: cec-ctl / cec-follower for the HDMI-CEC units (box drives the TV, or
-#    the TV remote drives the box). The units ship disabled -- opt-in via systemctl.
+#  - cec-ctl / cec-follower, which the HDMI-CEC units run (box drives the TV, or the TV
+#    remote drives the box), are in the SoC layer's v4l-utils. The units ship disabled --
+#    opt-in via systemctl.
 #  - libgl1-mesa-dri / libegl-mesa0 / libgbm1: the GPU's userspace. The Mali-G52 is
 #    driven by mainline panfrost, whose userspace is Mesa -- no vendor blob, unlike
 #    the RK3588's G610, which is CSF and takes libmali. libgl1-mesa-dri contains
@@ -80,7 +80,6 @@ packages                = [
     "bluez",
     "gpiod",
     "ir-keytable",
-    "v4l-utils",
     "libgl1-mesa-dri",
     "libegl-mesa0",
     "libgbm1",
@@ -104,10 +103,7 @@ default_bl31            = "rkbin"
 # driver built against the kernel it ships with, so an older suite has neither the
 # SoC support nor a kernel the driver builds for.
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"               # combined | split
 hostname                = "h96-max-m9"
-image_size              = "2G"
 
 # rkbin (BL31 + DDR TPL; no BL32) is inherited from socs/rk3576.toml. The H96
 # has LPDDR4X at 2112 MHz, which is the SoC default loader's native target, so

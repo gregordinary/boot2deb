@@ -1,16 +1,9 @@
-# recipes/asus-c201/forky.toml — the ASUS Chromebook C201 on Debian forky (armhf).
-# The board's supported suite. What has been taken through hardware is the
-# [support] claim below; `boot2deb support-matrix` shows it against the exact pins.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# recipes/asus-c201/forky.toml — the ASUS Chromebook C201 on Debian forky (armhf), with
+# Debian's own kernel. What has been taken through hardware is the [support] claim
+# below; `boot2deb support-matrix` shows it against the exact pins. Only what differs
+# from the board's defaults is stated; the exact resolution is written to the sibling
+# .lock.
 device     = "asus-c201"
-kernel     = "debian-armmp"    # Debian's own armhf kernel, in forky's version
-suite      = "forky"
-features   = []                # a base image: there is no Rockchip media-accel
-                               # userspace for the RK3288 (MPP/RGA are RK35xx parts),
-                               # so video decode uses the mainline V4L2 stateless
-                               # path via Hantro/rkvdec with no feature to select.
-layout     = "combined"
-image_size = "2G"
 
 [support]
 status = "validated"

@@ -11,7 +11,6 @@ track            = "7.4.y"                 # the lock pins the exact tag (update
 base_defconfig   = "multi_v7_defconfig"    # in-tree 32-bit multiplatform base; fragments merge onto it
 config_fragments = ["base/debian-armhf", "soc/rk3288"]
 patch_series   = ["rk3288-fixes"]
-patches_url      = "https://github.com/gregordinary/patches.git"
 supported_socs   = ["rk3288"]
 
 # The BCM4354 radio firmware — on the kernel axis, not the SoC layer, because a

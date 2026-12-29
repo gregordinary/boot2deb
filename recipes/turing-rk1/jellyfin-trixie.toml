@@ -1,15 +1,13 @@
-# recipes/turing-rk1/jellyfin-trixie.toml — accelerated Jellyfin on a Turing RK1,
-# on Debian trixie. The trixie-suite sibling of turing-rk1/jellyfin-forky: the same
-# accel kernel, the same media-accel userspace (built from source and so
-# suite-independent), the same Jellyfin packages — the upstream repository has no
-# forky pocket either way, so both variants install Jellyfin's trixie build.
-# Constraints only; the exact resolution is written to the sibling .lock.
+# recipes/turing-rk1/jellyfin-trixie.toml — accelerated Jellyfin on a Turing RK1, on
+# Debian trixie. The trixie-suite sibling of turing-rk1/jellyfin-forky: the same accel
+# kernel, the same media-accel userspace (built from source and so suite-independent),
+# the same Jellyfin packages — the upstream repository has no forky pocket either way,
+# so both variants install Jellyfin's trixie build. Only what differs from the board's
+# defaults is stated; the exact resolution is written to the sibling .lock.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
 suite      = "trixie"
 features   = ["jellyfin", "media-accel-rockchip", "jellyfin-rockchip"]
-layout     = "combined"                  # omit -> device default_layout
-image_size = "3G"                        # Jellyfin + media-accel over the base
+image_size = "3G"         # Jellyfin + media-accel over the base
 
 # See the forky sibling for why no data volume is declared here.
 
@@ -19,10 +17,3 @@ image_size = "3G"                        # Jellyfin + media-accel over the base
 [support]
 status = "experimental"
 date   = "2026-12-28"
-
-# The same two, for the same reasons: the acceleration shape is a property of the
-# ffmpeg-rk build and the seeded configuration, neither of which is suite-dependent.
-caveats = [
-  "Hardware encoding only. The seeded /etc/jellyfin/encoding.xml selects the `rkmpp` acceleration type and lists no codecs for hardware decoding. The CPU therefore decodes and scales video, and the VEPU580 encodes it. Turning a codec on under Playback > Transcoding > \"Enable hardware decoding for\" makes Jellyfin emit `-hwaccel rkmpp`. Its decoder can't open on a mainline kernel, so FFmpeg decodes in software without saying so. The transcode still works, and costs the CPU the same.",
-  "Jellyfin's bundled FFmpeg is not installed. The image has /opt/ffmpeg-rk/bin/ffmpeg instead, the only build here that can use the VEPU580. There is no second encoder to fall back to. Jellyfin checks the path when it starts and exits if the binary does not run. A wrong `<EncoderAppPath>` in /etc/jellyfin/encoding.xml therefore stops the server. The dashboard's \"FFmpeg path\" field only displays that path: to change it, stop the service and edit the file.",
-]

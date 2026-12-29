@@ -290,7 +290,7 @@ mod tests {
         }];
         assert!(matches!(
             materialize(&root, &escaping, &store, &step).unwrap_err(),
-            EngineError::Config(boot2deb_core::ConfigError::ExtraDebUnsafePath { .. })
+            EngineError::Config(boot2deb_core::ConfigError::InvalidExtraDeb { .. })
         ));
         assert_eq!(
             store.lookup(key(&crate::blobs::sha256_hex(b"host-secret"))),

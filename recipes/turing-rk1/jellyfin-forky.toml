@@ -10,11 +10,8 @@
 # at blobs/keyrings/jellyfin.gpg); see features/jellyfin/README.md. The sibling
 # .lock holds the exact resolved pins; re-pin with `boot2deb update`.
 device     = "turing-rk1"
-kernel     = "rk3588-mainline-7.4"       # omit -> device default_kernel
-suite      = "forky"                     # omit -> device default_suite
 features   = ["jellyfin", "media-accel-rockchip", "jellyfin-rockchip"]
-layout     = "combined"                  # omit -> device default_layout
-image_size = "3G"                        # Jellyfin + media-accel over the base
+image_size = "3G"         # Jellyfin + media-accel over the base
 
 # Where the media lives is deliberately not decided here. An RK1 running Jellyfin
 # might keep its library on an M.2 disk, on an external USB drive, or on network
@@ -45,11 +42,3 @@ image_size = "3G"                        # Jellyfin + media-accel over the base
 [support]
 status = "expected"
 date   = "2026-12-28"
-
-# What an operator gets, stated up front, because the shape of the acceleration is
-# not the shape the Jellyfin dashboard implies. The two limits underneath these ride
-# in from the `media-accel-rockchip` feature and print alongside them.
-caveats = [
-  "Hardware encoding only. The seeded /etc/jellyfin/encoding.xml selects the `rkmpp` acceleration type and lists no codecs for hardware decoding. The CPU therefore decodes and scales video, and the VEPU580 encodes it. Turning a codec on under Playback > Transcoding > \"Enable hardware decoding for\" makes Jellyfin emit `-hwaccel rkmpp`. Its decoder can't open on a mainline kernel, so FFmpeg decodes in software without saying so. The transcode still works, and costs the CPU the same.",
-  "Jellyfin's bundled FFmpeg is not installed. The image has /opt/ffmpeg-rk/bin/ffmpeg instead, the only build here that can use the VEPU580. There is no second encoder to fall back to. Jellyfin checks the path when it starts and exits if the binary does not run. A wrong `<EncoderAppPath>` in /etc/jellyfin/encoding.xml therefore stops the server. The dashboard's \"FFmpeg path\" field only displays that path: to change it, stop the service and edit the file.",
-]

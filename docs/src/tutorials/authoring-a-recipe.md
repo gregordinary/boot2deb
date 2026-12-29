@@ -25,17 +25,18 @@ Save the file as `recipes/<device>/<leaf>.toml`, so that all of a board's recipe
 folder. To build it, use that path without `recipes/` and the extension. For example,
 `recipes/turing-rk1/media-accel-forky.toml` builds as `turing-rk1/media-accel-forky`.
 
-Only `device` is required. Leave out any axis you're happy with, and the recipe follows the
-board's default even if that changes later. These are the axes most recipes use:
+Only `device` is required. State an axis only if you want something other than the board's
+default. The recipe then shows what is special about it, and follows the default if that changes
+later. If you're adding a recipe to boot2deb itself, a test checks this. These are the axes most recipes use:
 
 ```toml
 device       = "<device>"        # required
 kernel       = "<kernel-id>"     # default: the device's default_kernel
 uboot_series = "<series>"        # default: the device's default_uboot_series
-suite        = "forky"           # default: the device's default_suite
+suite        = "forky"           # default: the device's default_suite, or base.toml's
 features     = []                # default: no features
-layout       = "combined"        # default: the device's default_layout
-image_size   = "2G"              # default: the device's image_size
+layout       = "combined"        # default: the device's default_layout, or base.toml's
+image_size   = "2G"              # default: the device's image_size, or base.toml's
 ```
 
 These set the language, the clock and who can log in:

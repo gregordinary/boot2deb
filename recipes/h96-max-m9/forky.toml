@@ -1,14 +1,9 @@
-# recipes/h96-max-m9/forky.toml — the buildable point for the H96 MAX M9 on
-# mainline 7.4 / Debian forky. Constraints only; the exact resolution is written
+# recipes/h96-max-m9/forky.toml — the buildable point for the H96 MAX M9 on mainline 7.4
+# / Debian forky. A base image: `h96-max-m9/media-accel` adds the decode and RGA stack.
+# Only what differs from the board's defaults is stated; the exact resolution is written
 # to the sibling .lock by `boot2deb update h96-max-m9/forky`.
 device     = "h96-max-m9"
-kernel     = "rk3576-mainline-7.4"
-uboot_series = "rk3576-display"
-suite      = "forky"
-features   = []                # base image; add media-accel-v4l2 for the decode/RGA stack
-layout     = "combined"
-bl31       = "tfa"         # omit -> device default_bl31 (rkbin)
-image_size = "2G"
+bl31       = "tfa"    # the board's default is rkbin
 
 # The device's NPU series and DT enable are in the base board, so this image is the
 # configuration the NPU results are taken on. An image from this recipe at the v7.1.6

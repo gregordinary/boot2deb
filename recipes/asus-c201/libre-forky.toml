@@ -21,10 +21,6 @@
 # audio, storage, USB and the keyboard all run on firmware-free drivers.
 device     = "asus-c201"
 kernel     = "rk3288-libre-7.4"
-suite      = "forky"
-features   = []                # a base image, same surface as the other C201 recipes
-layout     = "combined"
-image_size = "2G"
 
 # The deblobbed 7.4 tree is byte-identical to the blobbed one everywhere this board's
 # drivers live. Under `drivers/gpu/drm/rockchip/` the deblob changes only the RK3399's
@@ -39,5 +35,4 @@ status = "expected"
 date   = "2026-12-21"
 caveats = [
   "Untested on the original ChromeOS firmware. The C201 used for testing runs libreboot.",
-  "The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.",
 ]

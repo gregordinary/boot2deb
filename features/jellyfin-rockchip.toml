@@ -22,6 +22,13 @@ description  = "Configure Jellyfin to transcode on the Rockchip stack (ffmpeg-rk
 requires_soc = ["rk3588"]
 requires_capability = ["jellyfin"]
 
+# The shape of the acceleration, which is not the shape the Jellyfin dashboard implies.
+# It follows from the ffmpeg-rk build and the seeded configuration, so it is the same on
+# every suite.
+caveats = [
+  "Hardware encoding only. The seeded /etc/jellyfin/encoding.xml selects the `rkmpp` acceleration type and lists no codecs for hardware decoding. The CPU therefore decodes and scales video, and the VEPU580 encodes it through /opt/ffmpeg-rk/bin/ffmpeg. Turning a codec on under Playback > Transcoding > \"Enable hardware decoding for\" makes Jellyfin emit `-hwaccel rkmpp`. Its decoder can't open on a mainline kernel, so FFmpeg decodes in software without saying so. The transcode still works, and costs the CPU the same.",
+]
+
 # No packages: `jellyfin` brings the server, `media-accel-rockchip` brings
 # ffmpeg-rk. This feature is the seeded `/etc/jellyfin/encoding.xml` under
 # overlay-pre/ and nothing else. See README.md for why that file is `overlay-pre`

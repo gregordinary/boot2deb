@@ -131,8 +131,7 @@ fn row(
         date: claim.date.clone(),
         commit: claim.commit.as_ref().map(|c| short(c).to_string()),
         // From the resolution, not from `claim`: the recipe's own caveats are only
-        // the narrowest of the three scopes, and resolution is what joins them to the
-        // board's and the silicon's.
+        // the narrowest scope, and resolution is what joins them to the rest.
         caveats: build.caveats.clone(),
     }
 }
@@ -153,12 +152,12 @@ impl MatrixRow {
     }
 
     /// The caveats this build point imposes on top of the hardware's: its own, and
-    /// those of the features it selected. Both vary between recipes for one device,
-    /// which is what makes them a per-recipe list.
+    /// those of the kernel and the features it selected. All of them vary between recipes
+    /// for one device, which is what makes them a per-recipe list.
     pub fn build_point_caveats(&self) -> impl Iterator<Item = &Caveat> {
         self.caveats
             .iter()
-            .filter(|c| matches!(c.scope, CaveatScope::Feature | CaveatScope::Recipe))
+            .filter(|c| !matches!(c.scope, CaveatScope::Soc | CaveatScope::Device))
     }
 
     /// Whether this build point states any limitation beyond the hardware's.
@@ -511,16 +510,13 @@ fn render_caveats(matrix: &Matrix) -> String {
     for r in matrix.rows.iter().filter(|r| r.has_build_point_caveats()) {
         s.push_str(&format!("\n### `{}`\n\n", r.recipe));
         for c in r.build_point_caveats() {
-            // Only a feature's scope is named. The heading is already the recipe, so
-            // tagging its own caveats `(recipe)` restates it, while "this came from a
-            // capability you selected" is the one thing the heading does not say —
-            // and it is what tells a reader the limitation follows the feature onto
-            // any other recipe that composes it.
+            // The heading is already the recipe, so tagging its own caveats `(recipe)`
+            // restates it. "This came from the kernel or a feature you selected" is what
+            // the heading does not say. It tells a reader the limitation follows that
+            // choice onto any other recipe that makes it.
             match c.scope {
-                CaveatScope::Feature => {
-                    s.push_str(&format!("- *({})* {}\n", c.scope.as_str(), c.text))
-                }
-                _ => s.push_str(&format!("- {}\n", c.text)),
+                CaveatScope::Recipe => s.push_str(&format!("- {}\n", c.text)),
+                scope => s.push_str(&format!("- *({})* {}\n", scope.as_str(), c.text)),
             }
         }
     }

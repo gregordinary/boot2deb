@@ -41,7 +41,6 @@ git          = "https://github.com/jellyfin/jellyfin.git"
 ref          = "v12.4"
 deb          = "jellyfin-server"
 patch_series = ["jellyfin"]
-patches_url  = "https://github.com/gregordinary/patches.git"
 
 # Jellyfin's own Debian packaging, at the release tag that packaged the server's
 # `ref`. Its `debian/rules` changes into `jellyfin-server/` and publishes

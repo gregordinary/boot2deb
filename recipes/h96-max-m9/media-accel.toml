@@ -1,6 +1,6 @@
-# recipes/h96-max-m9/media-accel.toml -- the H96 MAX M9 with hardware video
-# decode and the RGA 2D accelerator, on mainline 7.4 / Debian forky. Constraints
-# only; the exact resolution is written to the sibling .lock by
+# recipes/h96-max-m9/media-accel.toml -- the H96 MAX M9 with hardware video decode and
+# the RGA 2D accelerator, on mainline 7.4 / Debian forky. Only what differs from the
+# board's defaults is stated; the exact resolution is written to the sibling .lock by
 # `boot2deb update h96-max-m9/media-accel`.
 #
 # The base h96-max-m9/forky image plus the `media-accel-v4l2` capability: an
@@ -12,12 +12,8 @@
 # because the rkrga ffmpeg filters require MPP and this GPU has no Vulkan driver. See
 # features/media-accel-v4l2.toml for the full capability statement.
 device     = "h96-max-m9"
-kernel     = "rk3576-mainline-7.4"
-uboot_series = "rk3576-display"
-suite      = "forky"
 features   = ["media-accel-v4l2"]
-layout     = "combined"
-bl31       = "tfa"         # omit -> device default_bl31 (rkbin)
+bl31       = "tfa"    # the board's default is rkbin
 image_size = "3G"
 
 # The kernel's GPU fix and the u-boot chain are hardware-validated on this board,

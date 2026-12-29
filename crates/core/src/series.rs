@@ -21,6 +21,7 @@
 //! the *enforcement*.
 
 use crate::error::ConfigError;
+use crate::shorthand::{shorthand_deserialize, Shorthand};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::path::Path;
@@ -82,43 +83,23 @@ pub enum PatchEntry {
     Ranged(RangedPatch),
 }
 
-// Manual `Deserialize` rather than `#[serde(untagged)]`, as for `KernelSource` and
-// `Keymap`: an untagged enum ignores unknown fields regardless of
-// `deny_unknown_fields`, and a table that matches no variant gives an opaque "did not
-// match any variant" rather than naming the offending key. `series.toml` lives in the
-// `patches` repo and is hand-authored, so it is exactly the file that earns a precise
-// error. Dispatching on the TOML value kind — string → `Always`, table → the
-// `deny_unknown_fields` `RangedPatch` — makes a typo (`{ path, kernel }`) say so.
-impl<'de> Deserialize<'de> for PatchEntry {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct EntryVisitor;
+impl Shorthand for PatchEntry {
+    type Table = RangedPatch;
+    const EXPECTING: &'static str = "a patch entry: a path string or a { path, kernels } table";
 
-        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
-            type Value = PatchEntry;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a patch entry: a path string or a { path, kernels } table")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<PatchEntry, E> {
-                Ok(PatchEntry::Always(v.to_string()))
-            }
-
-            fn visit_map<A>(self, map: A) -> Result<PatchEntry, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                RangedPatch::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(PatchEntry::Ranged)
-            }
-        }
-
-        deserializer.deserialize_any(EntryVisitor)
+    fn from_shorthand(path: &str) -> Self {
+        PatchEntry::Always(path.to_string())
     }
 }
+
+impl From<RangedPatch> for PatchEntry {
+    /// An entry narrowed to the range the table states.
+    fn from(table: RangedPatch) -> PatchEntry {
+        PatchEntry::Ranged(table)
+    }
+}
+
+shorthand_deserialize!(PatchEntry);
 
 /// A [`PatchEntry`] containing its own kernel range.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -338,15 +319,15 @@ impl PatchSeries {
         Ok(dead)
     }
 
-    /// The declared-intent gate for `scope`: an error when `version` is outside the
-    /// [envelope](Self::envelope) that scope declares. A mismatched pair therefore fails
-    /// before a patch is read. A no-op when the scope declares no envelope.
+    /// `scope`'s [envelope](Self::envelope) as a hard gate, before any patch is fetched or
+    /// applied: [`ConfigError::OutsideSeriesRange`] when `version` is outside it.
+    ///
+    /// `version` is what the scope is built at. It is the kernel's ref for the kernel-family
+    /// scopes, u-boot's for `uboot`, and the app's own for the app scopes. The check passes
+    /// when the series declares no envelope for the scope.
     ///
     /// Release-strict ([`RangeMatch::Release`]), because a build and a lock make claims
-    /// about released versions. The error is the one of the scope's own axis:
-    /// [`ConfigError::KernelOutsideSeriesRange`],
-    /// [`ConfigError::UbootOutsideSeriesRange`] or
-    /// [`ConfigError::AppOutsideSeriesRange`].
+    /// about released versions.
     pub fn ensure_applies(
         &self,
         series: &str,
@@ -359,26 +340,17 @@ impl PatchSeries {
         if self.applies_to_scope(series, scope, version, RangeMatch::Release)? {
             return Ok(());
         }
-        let (series, version, applies_to) =
-            (series.to_string(), version.to_string(), range.to_string());
-        Err(match scope {
-            Scope::Kernel | Scope::Ffmpeg | Scope::Userspace => {
-                ConfigError::KernelOutsideSeriesRange {
-                    series,
-                    kernel_version: version,
-                    applies_to,
-                }
-            }
-            Scope::Uboot => ConfigError::UbootOutsideSeriesRange {
-                series,
-                uboot_version: version,
-                applies_to,
-            },
-            Scope::App | Scope::AppPackaging => ConfigError::AppOutsideSeriesRange {
-                series,
-                app_version: version,
-                applies_to,
-            },
+        let (what, key) = match scope {
+            Scope::Uboot => ("u-boot", "applies_to_uboot"),
+            Scope::App | Scope::AppPackaging => ("app version", "applies_to_app"),
+            Scope::Kernel | Scope::Ffmpeg | Scope::Userspace => ("kernel", "applies_to_kernel"),
+        };
+        Err(ConfigError::OutsideSeriesRange {
+            series: series.to_string(),
+            what,
+            version: version.to_string(),
+            key,
+            applies_to: range.to_string(),
         })
     }
 
@@ -1196,7 +1168,11 @@ mod tests {
         let err = p
             .ensure_applies("rk3588-accel", Scope::Kernel, "6.12.0")
             .unwrap_err();
-        assert!(matches!(err, ConfigError::KernelOutsideSeriesRange { .. }));
+        assert_eq!(
+            err.to_string(),
+            "series 'rk3588-accel' does not target kernel 6.12.0 \
+             (applies_to_kernel = '>=7.0, <7.2')"
+        );
     }
 
     #[test]
@@ -1234,18 +1210,12 @@ mod tests {
         p.applies_to_uboot = Some(">=2026.01, <2027.01".into());
         p.ensure_applies("t", Scope::Uboot, "v2026.04").unwrap();
         let err = p.ensure_applies("t", Scope::Uboot, "v2027.04").unwrap_err();
-        let ConfigError::UbootOutsideSeriesRange {
-            series,
-            uboot_version,
-            applies_to,
-        } = err
-        else {
-            panic!("expected UbootOutsideSeriesRange, got {err:?}");
-        };
-        assert_eq!(series, "t");
-        assert_eq!(uboot_version, "v2027.04");
         // The declared range is reported as authored, not as normalized.
-        assert_eq!(applies_to, ">=2026.01, <2027.01");
+        assert_eq!(
+            err.to_string(),
+            "series 't' does not target u-boot v2027.04 \
+             (applies_to_uboot = '>=2026.01, <2027.01')"
+        );
     }
 
     #[test]
@@ -1373,7 +1343,10 @@ app_packaging = ["jellyfin/packaging/0001-c.patch"]
         p.ensure_applies("jellyfin", Scope::App, "v12.1").unwrap();
         assert!(matches!(
             p.ensure_applies("jellyfin", Scope::App, "v12.2"),
-            Err(ConfigError::AppOutsideSeriesRange { .. })
+            Err(ConfigError::OutsideSeriesRange {
+                key: "applies_to_app",
+                ..
+            })
         ));
         assert_eq!(
             p.series_for(Scope::App, "jellyfin", "v12.1", RangeMatch::Release)
@@ -1510,7 +1483,7 @@ app_packaging = ["jellyfin/packaging/0001-c.patch"]
         ]);
         assert!(matches!(
             set.compose(Scope::Kernel, "v7.4"),
-            Err(ConfigError::KernelOutsideSeriesRange { series, .. }) if series == "narrow"
+            Err(ConfigError::OutsideSeriesRange { series, .. }) if series == "narrow"
         ));
         // An FFmpeg patch is gated by the kernel envelope as well.
         assert!(set.compose(Scope::Ffmpeg, "v7.4").is_err());

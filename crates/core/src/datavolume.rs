@@ -219,19 +219,22 @@ impl DataVolume {
     /// is a normalized path under `/dev/` with the same character rule as the mount.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_mount()
-            .map_err(|why| ConfigError::DataVolumeMount {
-                mount: self.mount.clone(),
+            .map_err(|why| ConfigError::DataVolume {
+                what: "mount",
+                value: self.mount.clone(),
                 why,
             })?;
         // The label is how the next image re-adopts the volume instead of refusing it, and
         // it is written unquoted into /etc/fstab.
-        crate::names::bare_token(&self.label).map_err(|why| ConfigError::DataVolumeLabel {
-            label: self.label.clone(),
+        crate::names::bare_token(&self.label).map_err(|why| ConfigError::DataVolume {
+            what: "label",
+            value: self.label.clone(),
             why: why.into(),
         })?;
         if self.label.len() > MAX_LABEL_BYTES {
-            return Err(ConfigError::DataVolumeLabel {
-                label: self.label.clone(),
+            return Err(ConfigError::DataVolume {
+                what: "label",
+                value: self.label.clone(),
                 why: format!(
                     "is {} bytes; an ext4 label holds at most {MAX_LABEL_BYTES}, and a \
                      truncated one would not be recognised on the next boot",
@@ -246,7 +249,8 @@ impl DataVolume {
                 path_fault(dev)
             };
             if let Some(why) = why {
-                return Err(ConfigError::DataVolumeMatch {
+                return Err(ConfigError::DataVolume {
+                    what: "match",
                     value: dev.clone(),
                     why: why.into(),
                 });
@@ -323,14 +327,16 @@ pub fn validate_all(volumes: &[DataVolume]) -> Result<(), ConfigError> {
     for (i, v) in volumes.iter().enumerate() {
         for other in &volumes[i + 1..] {
             if v.label == other.label {
-                return Err(ConfigError::DataVolumeLabel {
-                    label: v.label.clone(),
+                return Err(ConfigError::DataVolume {
+                    what: "label",
+                    value: v.label.clone(),
                     why: "is declared twice; a label identifies one volume".into(),
                 });
             }
             if v.mount == other.mount {
-                return Err(ConfigError::DataVolumeMount {
-                    mount: v.mount.clone(),
+                return Err(ConfigError::DataVolume {
+                    what: "mount",
+                    value: v.mount.clone(),
                     why: "is declared twice; two volumes cannot share a mount point".into(),
                 });
             }

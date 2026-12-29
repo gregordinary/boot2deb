@@ -221,9 +221,8 @@ flavor           = "mainline"
 source           = "linux-stable"
 track            = "7.5.y"
 base_defconfig   = "defconfig"
-config_fragments = ["base/debian-arm64-7.5", "soc/rk3588", "accel/full"]
+config_fragments = ["base/debian-arm64-7.5", "base/hardening-arm64", "soc/rk3588", "accel/full"]
 patch_series     = ["rk3588-accel"]
-patches_url      = "https://github.com/gregordinary/patches.git"
 supported_socs   = ["rk3588"]
 ```
 
@@ -253,11 +252,8 @@ Write a new recipe instead of editing `forky.toml`. The board then keeps a worki
 you test the new one. Save this as `recipes/turing-rk1/forky-7.5.toml`:
 
 ```toml
-device   = "turing-rk1"
-kernel   = "rk3588-mainline-7.5"
-suite    = "forky"
-features = []
-layout   = "combined"
+device = "turing-rk1"
+kernel = "rk3588-mainline-7.5"
 
 [support]
 status = "experimental"     # nothing has booted this yet

@@ -15,13 +15,6 @@
 # on stock firmware; its stock profile boots on either.
 device     = "asus-c201-libreboot"
 kernel     = "rk3288-mainline-7.4"
-suite      = "forky"
-features   = []                # a base image, same surface as the other C201 recipes
-layout     = "combined"
-
-# The family's own size. The wider slots take 32 MiB more of it ahead of the rootfs, and
-# first boot grows the partition to fill the card regardless.
-image_size = "2G"
 
 # Re-assessed over 7.4; see asus-c201/mainline-forky for the delta.
 # Nothing it moves is firmware-coupled, so the libreboot opt-in does not change it.

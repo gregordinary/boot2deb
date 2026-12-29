@@ -61,8 +61,8 @@ straight to [the device layer](#the-device-layer). The [C100P](../boards/asus-c1
 the [Chromebit CS10](../boards/asus-chromebit-cs10.md) are each a single device file.
 
 Put anything that's true of every board with the same SoC in the SoC layer. For example,
-`socs/rk3288.toml` and `socs/rk3288/` contain the initramfs modules, radio firmware and network
-packages that all the RK3288 Chromebooks share. If you're about to copy a file from one board
+`socs/rk3288.toml` and `socs/rk3288/` contain the initramfs modules, radio firmware and
+features that all the RK3288 Chromebooks share. If you're about to copy a file from one board
 to another, move it to the SoC layer instead.
 
 ### The arch layer
@@ -117,12 +117,10 @@ loader's files up to date after a kernel upgrade are in `loaders/<loader>/overla
 | Field | What it is |
 | --- | --- |
 | `description` | One line that says which board it is |
-| `soc`, `boot_method`, `supported_boot_methods` | The layers it builds on |
+| `soc`, `boot_method` | The layers it builds on |
 | `kernel_dtb` | The board's device tree |
 | `supported_kernels`, `default_kernel` | The kernels it can use |
-| `device_config_fragments` | Extra kernel options, or `[]` |
-| `supported_suites`, `default_suite` | The releases it can use |
-| `default_layout`, `image_size` | The shape of the image |
+| `supported_suites` | The releases it can use |
 | `hostname` | The image's host name |
 
 #### The file name
@@ -157,7 +155,16 @@ and name the fragment:
 device_config_fragments = ["device/my-board"]
 ```
 
-`resolve` fails if the file doesn't exist. If the board needs none, use `[]`.
+`resolve` fails if the file doesn't exist. If the board needs none, leave the key out.
+
+If the board has a Wi-Fi radio, add the `wifi` feature. Every image for the board then has
+NetworkManager and `nmtui`:
+
+```toml
+features = ["wifi"]
+```
+
+An RK3288 or RK3576 board has it from its SoC layer. Listing it again is an error.
 
 #### A variant of another board
 
@@ -308,17 +315,12 @@ This board uses a supported SoC, so it needs only a device file and a recipe.
 description             = "My RK3588 board"
 soc                     = "rk3588"
 boot_method             = "rockchip-rkbin"
-supported_boot_methods  = ["rockchip-rkbin"]
 uboot_defconfig         = "my-board-rk3588_defconfig"    # look this up in u-boot
 kernel_dtb              = "rockchip/rk3588-my-board.dtb" # look this up in the kernel
-device_config_fragments = []
 supported_kernels       = ["rk3588-mainline-7.4"]
 default_kernel          = "rk3588-mainline-7.4"
 supported_suites        = ["forky"]
-default_suite           = "forky"
-default_layout          = "combined"
 hostname                = "my-board"
-image_size              = "2G"
 supported_bl31          = ["rkbin", "tfa"]
 default_bl31            = "rkbin"
 ```
@@ -332,10 +334,7 @@ either Rockchip's prebuilt file or Trusted Firmware-A built from source. Keep th
 
 ```toml
 device   = "my-board"
-kernel   = "rk3588-mainline-7.4"
-suite    = "forky"
-features = ["media-accel-rockchip"]   # or [] for a plain image
-layout   = "combined"
+features = ["media-accel-rockchip"]   # leave this out for a plain image
 ```
 
 Then [bring it up](#bring-it-up) as `my-board/forky`.

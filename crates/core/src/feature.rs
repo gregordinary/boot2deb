@@ -189,7 +189,7 @@ pub struct Feature {
     ///
     /// Requires a *compiled* kernel. A distro-package kernel merges no kconfig, so
     /// selecting such a feature against one is a
-    /// [`ConfigError::FeatureNeedsCompiledKernel`] rather than a value silently
+    /// [`ConfigError::DistroKernelCompilesNothing`] rather than a value silently
     /// ignored.
     #[serde(default)]
     pub config_fragments: Vec<String>,
@@ -216,8 +216,8 @@ pub struct Feature {
     /// Reserve the recipe's own `[support].caveats` for what is true of that build
     /// point alone.
     ///
-    /// Ordered after the hardware's caveats and before the recipe's, and
-    /// de-duplicated by text against both. A feature restating a SoC limitation
+    /// Ordered after the hardware's and the kernel's caveats and before the recipe's, and
+    /// de-duplicated by text against them. A feature restating a SoC limitation
     /// keeps the SoC's wider tag.
     ///
     /// Each is one line of text, as in every other layer with caveats.
@@ -247,43 +247,33 @@ impl Feature {
     }
 
     /// [`supports_soc`](Feature::supports_soc) as a hard gate: a feature whose
-    /// `requires_soc` excludes `soc` is a [`ConfigError::IncompatibleFeatureSoc`],
+    /// `requires_soc` excludes `soc` is a [`ConfigError::Unsupported`],
     /// failing an incompatible selection before any build. `name` labels
     /// the feature in the message.
     pub fn ensure_supports_soc(&self, name: &str, soc: Soc) -> Result<(), ConfigError> {
         if self.supports_soc(soc) {
             Ok(())
         } else {
-            Err(ConfigError::IncompatibleFeatureSoc {
-                feature: name.to_string(),
-                soc: soc.to_string(),
-                supported: self
-                    .requires_soc
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            })
+            Err(ConfigError::unsupported(
+                ("feature", name),
+                ("soc", &soc),
+                &self.requires_soc,
+            ))
         }
     }
 
     /// [`supports_arch`](Feature::supports_arch) as a hard gate: a feature whose
     /// `requires_arch` excludes `arch` is a
-    /// [`ConfigError::IncompatibleFeatureArch`]. `name` labels the feature.
+    /// [`ConfigError::Unsupported`]. `name` labels the feature.
     pub fn ensure_supports_arch(&self, name: &str, arch: Arch) -> Result<(), ConfigError> {
         if self.supports_arch(arch) {
             Ok(())
         } else {
-            Err(ConfigError::IncompatibleFeatureArch {
-                feature: name.to_string(),
-                arch: arch.to_string(),
-                supported: self
-                    .requires_arch
-                    .iter()
-                    .map(|a| a.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            })
+            Err(ConfigError::unsupported(
+                ("feature", name),
+                ("arch", &arch),
+                &self.requires_arch,
+            ))
         }
     }
 }
@@ -512,7 +502,7 @@ mod tests {
         let err = f
             .ensure_supports_arch("some-x86-feature", Arch::Riscv64)
             .unwrap_err();
-        assert!(matches!(err, ConfigError::IncompatibleFeatureArch { .. }));
+        assert!(matches!(err, ConfigError::Unsupported { what: "arch", .. }));
     }
 
     /// A `(name, feature)` pair declaring capabilities, for the gate tests below.
@@ -630,7 +620,7 @@ mod tests {
         let err = f
             .ensure_supports_soc("media-accel-rockchip", Soc::Rk3288)
             .unwrap_err();
-        assert!(matches!(err, ConfigError::IncompatibleFeatureSoc { .. }));
+        assert!(matches!(err, ConfigError::Unsupported { what: "soc", .. }));
     }
 
     #[test]

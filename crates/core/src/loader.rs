@@ -25,7 +25,7 @@
 //! merges over the result. So a variant board states only its deltas, and an
 //! overlay can still retune either the variant or what it extends. See
 //! [`device_with_lineage`](ConfigRoot::device_with_lineage) for the asset ordering
-//! that falls out of it.
+//! that falls out of it. A compiled kernel definition can extend another the same way.
 
 use crate::buildpoint::BuildPoint;
 use crate::error::ConfigError;
@@ -369,70 +369,76 @@ impl ConfigRoot {
         &self,
         name: &str,
     ) -> Result<(DeviceLayer, Vec<String>), ConfigError> {
-        // Walk child -> base-most, collecting each device's own merged value. The
-        // chain is bounded by the cycle check: every step either finds a device not
-        // yet seen or fails.
-        let mut lineage = Vec::new();
-        let mut chain: Vec<(toml::Value, PathBuf)> = Vec::new();
-        let mut current = name.to_string();
-        loop {
-            validate_device_name(&current)?;
-            if lineage.contains(&current) {
-                lineage.push(current);
-                return Err(ConfigError::DeviceExtendsCycle {
-                    device: name.to_string(),
-                    chain: lineage.join(" -> "),
-                });
-            }
-            let rel = format!("devices/{current}.toml");
-            let (mut value, path) = self.merge_value("device", &current, &rel)?;
-            // `extends` is read here, before deserialization, so the chain can be
-            // walked at all; a non-string is reported against the file that contains it
-            // rather than surfacing as a type error on a merged value.
-            let parent = match value.get("extends") {
-                None => None,
-                Some(toml::Value::String(p)) => Some(p.clone()),
-                Some(other) => {
-                    return Err(ConfigError::InvalidDeviceExtends {
-                        device: current,
-                        found: other.type_str(),
-                    })
-                }
-            };
-            // Only the named device's own `extends` should survive the merge, so an
-            // ancestor's does not read as this device's parent.
-            if !chain.is_empty() {
-                if let toml::Value::Table(t) = &mut value {
-                    t.remove("extends");
-                }
-            }
-            lineage.push(current);
-            chain.push((value, path));
-            match parent {
-                Some(p) => current = p,
-                None => break,
-            }
-        }
-
+        let chain = self.extends_chain("device", "devices", name, validate_device_name)?;
         // The additive keys accumulate down the chain instead of being replaced by it
         // — see [`ACCUMULATED`]. Collected here, before the merge overwrites them.
         let accumulated = accumulated_arrays(&chain)?;
-        // Merge base-most -> child, so a variant wins over what it extends. Errors are
-        // attributed to the named device's file: it is the one the operator authored,
-        // and after the merge a bad value cannot be traced to an ancestor anyway.
-        let (mut merged, mut top_path) = chain.pop().expect("the walk pushes at least once");
-        while let Some((value, path)) = chain.pop() {
-            merge_toml(&mut merged, value);
-            top_path = path;
-        }
+        let lineage = chain.iter().rev().map(|l| l.name.clone()).collect();
+        let (mut merged, top_path) = merge_chain(chain);
         if let toml::Value::Table(table) = &mut merged {
             for (key, entries) in accumulated {
                 set_key(table, key, entries);
             }
         }
-        lineage.reverse();
         Ok((deserialize_at(merged, &top_path)?, lineage))
     }
+
+    /// The layer `name` and every layer above it on its `extends` chain, **child first**,
+    /// each merged over the search path.
+    ///
+    /// `extends` is read before deserialization, so the chain can be walked at all. A value
+    /// that is not a string is reported against the layer that contains it, rather than
+    /// surfacing as a type error on a merged value.
+    ///
+    /// Only the named layer's own `extends` stays in its value, so an ancestor's does not
+    /// read as this layer's parent after a merge.
+    fn extends_chain(
+        &self,
+        kind: &'static str,
+        subdir: &str,
+        name: &str,
+        validate: impl Fn(&str) -> Result<(), ConfigError>,
+    ) -> Result<Vec<ChainLevel>, ConfigError> {
+        // Bounded by the cycle check: every step either finds a layer not yet seen or
+        // fails.
+        let mut chain: Vec<ChainLevel> = Vec::new();
+        let mut next = Some(name.to_string());
+        while let Some(current) = next {
+            validate(&current)?;
+            if chain.iter().any(|level| level.name == current) {
+                let mut walk: Vec<&str> = chain.iter().map(|l| l.name.as_str()).collect();
+                walk.push(&current);
+                return Err(ConfigError::ExtendsCycle {
+                    kind,
+                    name: name.to_string(),
+                    chain: walk.join(" -> "),
+                });
+            }
+            let rel = format!("{subdir}/{current}.toml");
+            let (mut value, path) = self.merge_value(kind, &current, &rel)?;
+            next = match value.get("extends") {
+                None => None,
+                Some(toml::Value::String(parent)) => Some(parent.clone()),
+                Some(other) => {
+                    return Err(ConfigError::InvalidExtends {
+                        kind,
+                        name: current,
+                        found: other.type_str(),
+                    })
+                }
+            };
+            if let (false, toml::Value::Table(table)) = (chain.is_empty(), &mut value) {
+                table.remove("extends");
+            }
+            chain.push(ChainLevel {
+                name: current,
+                value,
+                path,
+            });
+        }
+        Ok(chain)
+    }
+
     /// Load the SoC layer for `soc` (`socs/<soc>.toml`).
     pub fn soc(&self, soc: Soc) -> Result<SocLayer, ConfigError> {
         self.load("soc", "socs", soc.as_str())
@@ -479,10 +485,14 @@ impl ConfigRoot {
     /// defconfig, fragments and patch series. A `distro-package` kernel contains only
     /// a package name. Each variant is strict, so a fragment list on a distro kernel
     /// fails at load rather than being ignored. Nothing would ever read it.
+    ///
+    /// A definition that [`extends`](CompiledKernelDef::extends) another is merged over it
+    /// first, so the flavor can come from the parent. Every key the child states replaces
+    /// the parent's, arrays included.
     pub fn kernel(&self, id: &str) -> Result<KernelDef, ConfigError> {
-        validate_name("kernel", id)?;
-        let rel = format!("kernels/{id}.toml");
-        let (value, path) = self.merge_value("kernel", id, &rel)?;
+        let chain =
+            self.extends_chain("kernel", "kernels", id, |id| validate_name("kernel", id))?;
+        let (value, path) = merge_chain(chain);
         let flavor: KernelFlavor = value
             .get("flavor")
             .cloned()
@@ -900,6 +910,28 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
         .map_err(|source| ConfigError::parse(path.display(), source))
 }
 
+/// One layer of an `extends` chain.
+struct ChainLevel {
+    name: String,
+    /// Its file, merged over the search path.
+    value: toml::Value,
+    /// The highest-precedence file that contributed.
+    path: PathBuf,
+}
+
+/// Merge an `extends` chain, given child first, so that each layer wins over what it
+/// extends. The path is the child's: it is the file the operator authored, and after the
+/// merge a bad value cannot be traced to an ancestor anyway.
+fn merge_chain(mut chain: Vec<ChainLevel>) -> (toml::Value, PathBuf) {
+    let base = chain.pop().expect("a chain has at least the named layer");
+    let (mut merged, mut top_path) = (base.value, base.path);
+    while let Some(level) = chain.pop() {
+        merge_toml(&mut merged, level.value);
+        top_path = level.path;
+    }
+    (merged, top_path)
+}
+
 /// The device-layer arrays that **accumulate** base-most → child across
 /// [`extends`](crate::model::DeviceLayer::extends), rather than being replaced
 /// wholesale like every other array.
@@ -925,9 +957,10 @@ fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Resul
 /// one package would be a conflict, not a sum), and every `supported_*`/`default_*` list
 /// lists the alternatives a build may pick from. A variant makes its own selection, so
 /// those replace.
-const ACCUMULATED: [&str; 7] = [
+const ACCUMULATED: [&str; 8] = [
     "caveats",
     "expect",
+    "features",
     "nonfree_firmware_packages",
     "packages",
     "exclude",
@@ -975,13 +1008,13 @@ fn set_key(table: &mut toml::Table, key: &str, entries: Vec<toml::Value>) {
 /// Entries are compared as authored values rather than as strings, so a non-string
 /// element gets to the deserializer and is rejected there against its own type.
 fn accumulated_arrays(
-    chain: &[(toml::Value, PathBuf)],
+    chain: &[ChainLevel],
 ) -> Result<Vec<(&'static str, Vec<toml::Value>)>, ConfigError> {
     let mut out = Vec::new();
     for key in ACCUMULATED {
         let mut entries: Vec<toml::Value> = Vec::new();
         let mut seen = false;
-        for (value, path) in chain.iter().rev() {
+        for ChainLevel { value, path, .. } in chain.iter().rev() {
             match at_key(value, key) {
                 None => {}
                 Some(toml::Value::Array(level)) => {
@@ -1528,7 +1561,7 @@ mod tests {
         // Base-most first: this is the order the devices' assets stack in.
         assert_eq!(lineage, ["base", "variant"]);
         // A key the variant does not state comes from the parent...
-        assert_eq!(d.image_size, "2G");
+        assert_eq!(d.image_size.unwrap(), "2G");
         // ...a key it does state wins...
         assert_eq!(d.hostname, "variant");
         // ...and a *selecting* array is replaced wholesale, not concatenated, matching
@@ -1543,7 +1576,7 @@ mod tests {
         assert!(base.extends.is_none());
     }
 
-    /// The seven device lists that accumulate down an `extends` chain instead of being
+    /// The device lists that accumulate down an `extends` chain instead of being
     /// replaced by it. Each describes or supplies the running system, and a variant is
     /// the same hardware — so last-wins would let a variant that adds one entry silently
     /// drop every entry it inherits: a support claim that is wrong, a selftest that
@@ -1557,7 +1590,7 @@ mod tests {
                 device_toml(
                     "base",
                     "image_size = \"2G\"\ndevice_kmods = [\"a\"]\n\
-                     packages = [\"p-base\"]\nexclude = [\"x-base\"]\n\
+                     packages = [\"p-base\"]\nexclude = [\"x-base\"]\nfeatures = [\"wifi\"]\n\
                      nonfree_firmware_packages = [\"firmware-radio\"]\n\
                      groups = [\"video\", \"dialout\"]\n\
                      caveats = [\"no SuperSpeed on any port\"]\n\
@@ -1578,7 +1611,7 @@ mod tests {
                     "leaf",
                     // Restates one caveat it inherits, to check the de-duplication.
                     "extends = \"mid\"\ndevice_kmods = [\"z\"]\n\
-                     packages = [\"p-leaf\"]\nexclude = [\"x-leaf\"]\n\
+                     packages = [\"p-leaf\"]\nexclude = [\"x-leaf\"]\nfeatures = [\"nfs\"]\n\
                      nonfree_firmware_packages = [\"firmware-wifi\"]\n\
                      groups = [\"dialout\", \"input\"]\n\
                      caveats = [\"no SuperSpeed on any port\", \"the jack is unrouted\"]\n\
@@ -1600,6 +1633,7 @@ mod tests {
         );
         assert_eq!(names(&d.packages), ["p-base", "p-leaf"]);
         assert_eq!(d.exclude, ["x-base", "x-leaf"]);
+        assert_eq!(d.features, ["wifi", "nfs"]);
         assert_eq!(d.groups, ["video", "dialout", "input"]);
         assert_eq!(
             names(&d.nonfree_firmware_packages),
@@ -1684,7 +1718,7 @@ mod tests {
         let (d, lineage) = root.device_with_lineage("c").unwrap();
         assert_eq!(lineage, ["a", "b", "c"]);
         // Inherited across two hops.
-        assert_eq!(d.image_size, "1G");
+        assert_eq!(d.image_size.unwrap(), "1G");
         // Only the named device's own parent survives the merge: `c` extends `b`, and
         // `b`'s own `extends = "a"` must not read as `c`'s parent.
         assert_eq!(d.extends.as_deref(), Some("b"));
@@ -1697,20 +1731,57 @@ mod tests {
             ("y", device_toml("y", "extends = \"x\"\n")),
         ]);
         match root.device_with_lineage("x").unwrap_err() {
-            ConfigError::DeviceExtendsCycle { device, chain } => {
-                assert_eq!(device, "x");
+            ConfigError::ExtendsCycle { name, chain, .. } => {
+                assert_eq!(name, "x");
                 assert_eq!(
                     chain, "x -> y -> x",
                     "the whole walk, so the bad edge is visible"
                 );
             }
-            other => panic!("expected DeviceExtendsCycle, got {other:?}"),
+            other => panic!("expected ExtendsCycle, got {other:?}"),
         }
         // A device that extends itself is the same failure, not a no-op merge.
         let (_tmp, root) = device_root(&[("s", device_toml("s", "extends = \"s\"\n"))]);
         assert!(matches!(
             root.device_with_lineage("s"),
-            Err(ConfigError::DeviceExtendsCycle { .. })
+            Err(ConfigError::ExtendsCycle { .. })
+        ));
+    }
+
+    /// A kernel's `extends` merges by the same walk, and every key the child states
+    /// replaces the parent's: nothing accumulates.
+    #[test]
+    fn a_kernel_extends_another_and_replaces_what_it_states() {
+        let p = tempfile::tempdir().unwrap();
+        let kernels = p.path().join("kernels");
+        std::fs::create_dir_all(&kernels).unwrap();
+        let write = |id: &str, text: &str| {
+            std::fs::write(kernels.join(format!("{id}.toml")), text).unwrap();
+        };
+        write(
+            "main",
+            "flavor = \"mainline\"\nsource = \"linux-stable\"\ntrack = \"7.4.y\"\n\
+             base_defconfig = \"defconfig\"\nconfig_fragments = [\"soc/x\"]\n\
+             patch_series = [\"s\"]\nsupported_socs = [\"rk3288\"]\n\
+             [[expect]]\ncheck = \"firmware\"\npath = \"a.bin\"\n",
+        );
+        write(
+            "libre",
+            "extends = \"main\"\nsource = { git = \"https://x/libre.git\", ref = \"v1-gnu\" }\n\
+             libre = true\nexpect = []\n",
+        );
+        write("loop", "extends = \"loop\"\n");
+        let root = ConfigRoot::new(p.path().to_path_buf());
+        let KernelDef::Compiled(k) = root.kernel("libre").unwrap() else {
+            panic!("the flavor is the parent's");
+        };
+        assert!(matches!(&k.source, KernelSource::Git { git_ref, .. } if git_ref == "v1-gnu"));
+        assert_eq!(k.track.as_deref(), Some("7.4.y"));
+        assert_eq!(k.patch_series, ["s"]);
+        assert!(k.libre && k.expect.is_empty());
+        assert!(matches!(
+            root.kernel("loop"),
+            Err(ConfigError::ExtendsCycle { kind: "kernel", .. })
         ));
     }
 
@@ -1720,11 +1791,11 @@ mod tests {
         // contains the value rather than a field on a merged value.
         let (_tmp, root) = device_root(&[("n", device_toml("n", "extends = 3\n"))]);
         match root.device_with_lineage("n").unwrap_err() {
-            ConfigError::InvalidDeviceExtends { device, found } => {
-                assert_eq!(device, "n");
+            ConfigError::InvalidExtends { name, found, .. } => {
+                assert_eq!(name, "n");
                 assert_eq!(found, "integer");
             }
-            other => panic!("expected InvalidDeviceExtends, got {other:?}"),
+            other => panic!("expected InvalidExtends, got {other:?}"),
         }
 
         // A parent that does not exist is the ordinary not-found, naming the parent.
@@ -1771,9 +1842,9 @@ mod tests {
 
         let root =
             ConfigRoot::with_overlays(p.path().to_path_buf(), [o.path().to_path_buf()]).unwrap();
-        assert_eq!(root.device("base").unwrap().image_size, "9G");
+        assert_eq!(root.device("base").unwrap().image_size.unwrap(), "9G");
         assert_eq!(
-            root.device("variant").unwrap().image_size,
+            root.device("variant").unwrap().image_size.unwrap(),
             "9G",
             "an overlay on the parent reaches what extends it"
         );

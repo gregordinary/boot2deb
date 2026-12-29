@@ -303,8 +303,8 @@ mod tests {
 
     fn rpi_geometry(total: u64) -> Geometry {
         let boot = ResolvedBoot::RpiFirmware(ResolvedRpiBoot {
-            partition_offset: "4MiB".into(),
-            boot_size: "256MiB".into(),
+            partition_offset: "4MiB".parse().unwrap(),
+            boot_size: "256MiB".parse().unwrap(),
             config_txt: Vec::new(),
             gpu_firmware: GpuFirmware {
                 files: vec!["start.elf".into()],

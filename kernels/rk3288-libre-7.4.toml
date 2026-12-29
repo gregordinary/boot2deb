@@ -27,7 +27,7 @@
 # firmware was removed still builds and still loads — it logs that the firmware is
 # not Free and stops, which is what every libre distribution ships and is more
 # informative than the driver silently not existing.
-flavor           = "mainline"
+extends = "rk3288-mainline-7.4"
 
 # The tree is published as a git repository of released sources, tagged
 # `sources/v<version>-gnu` — that whole ref is what the lock pins and what git
@@ -36,15 +36,17 @@ flavor           = "mainline"
 # comes from the pin, not the transport. `update` resolves the tag once and writes
 # the commit into the lock, and every build after that fetches *that commit* by
 # sha and would fail if the server answered with anything else.
-source           = { git = "git://linux-libre.fsfla.org/releases.git", ref = "sources/v7.4-gnu" }
-track            = "7.4.y"                 # the lock pins the exact tag (update --kernel-ref)
-
-base_defconfig   = "multi_v7_defconfig"    # in-tree 32-bit multiplatform base; fragments merge onto it
-config_fragments = ["base/debian-armhf", "soc/rk3288"]
-patch_series     = ["rk3288-fixes"]
-patches_url      = "https://github.com/gregordinary/patches.git"
-supported_socs   = ["rk3288"]
+source  = { git = "git://linux-libre.fsfla.org/releases.git", ref = "sources/v7.4-gnu" }
 
 # Deblobbed: no driver this tree builds can load nonfree firmware, so the image is
 # built and shipped without any.
-libre            = true
+libre   = true
+
+# What the deblobbing costs, on every board this kernel supports.
+caveats = [
+  "The internal BCM4354 Wi-Fi and Bluetooth do not work. linux-libre removes brcmfmac's firmware request and btbcm's patchram filename. This radio is the one part of the board that cannot run without a blob. An AR9271 USB adapter (firmware-ath9k-htc, in Debian main and already installed) is the supported way onto a network.",
+]
+
+# The mainline definition checks that the BCM4354's firmware is on the image. Here it is
+# left out on purpose.
+expect  = []

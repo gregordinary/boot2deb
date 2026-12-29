@@ -143,7 +143,7 @@ pub struct StageEntry {
     /// only. A command that assembles the disk again uses it, so its image has the
     /// build's size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_size: Option<String>,
+    pub image_size: Option<crate::size::ImageSize>,
     /// The ext4 label of the image's rootfs. Present on the image stage's entry only. A
     /// command that assembles the disk again uses it, so its image has the build's label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,7 +383,7 @@ mod tests {
         }
         StageEntry {
             layout: Some(Layout::Combined),
-            image_size: Some("4G".into()),
+            image_size: Some("4G".parse().unwrap()),
             rootfs_label: Some("root".into()),
             first_boot_password: Some(crate::model::PasswordRecord {
                 source: crate::model::PasswordSourceKind::Supplied,
