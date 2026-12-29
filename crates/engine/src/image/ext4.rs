@@ -63,14 +63,16 @@
 //! completes. An optional cross-check must never be worse than absent, so below the
 //! minimum it is skipped with a log line.
 //!
-//! The output is the standalone ext4 image the [image orchestrator](super) splices
-//! into the whole-disk image at the rootfs partition offset.
+//! The filesystem is written, scanned and cross-checked at the rootfs partition's own
+//! place in the disk image, so there is no standalone copy of it.
 
 use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
 use crate::hosttool;
 use crate::image::geometry::EXT4_BLOCK;
+use crate::image::region::Region;
+use crate::image::ImageFile;
 use boot2deb_core::provenance::{FilesystemGeometry, FilesystemProvenance};
 use ferrosys::ext::{
     Anomaly, EntryKind, ErrorBehavior, FeatureSet, FileContent, FormatOptions, FormatPlan,
@@ -80,6 +82,7 @@ use ferrosys::ext::{
 use ferrosys::{ArchiveSource, ReadPolicy, Slack, Timestamp};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 use uuid::Uuid;
@@ -118,14 +121,7 @@ const REFERENCE_PIN_BYTES: u64 = 4 << 30;
 pub const ROOTFS_FS_KIND: &str = "ext4";
 
 /// Parse the rootfs `tarball` into the entry list the image's filesystems are formatted
-/// from, with a press re-assembly's changes applied.
-///
-/// `press` is what a press re-assembly changes in the tree. It is applied here, before
-/// anything is split off the tree or spliced into it, so the EFI system partition is
-/// formatted from the pressed tree too, and the per-image password
-/// ([`build_rootfs_ext4`]) still wins over anything a press could copy. See
-/// [`PressTree`] for the order. It is `None` for a build, whose image contains exactly
-/// the tar.
+/// from.
 ///
 /// `ArchiveSource` reads ownership, mode, times, xattrs, ACLs, and device nodes straight
 /// from the (PAX) headers, so no privileged extraction and no user namespace is needed.
@@ -134,127 +130,158 @@ pub const ROOTFS_FS_KIND: &str = "ext4";
 /// or its largest file. The entries hold the archive open until they are dropped, so
 /// `tarball` must not be rewritten in place while they live — the rootfs node finishes
 /// writing it before the image node runs, so nothing has it open for writing here.
-pub(crate) fn read_tree(
-    tarball: &Path,
-    press: Option<PressTree<'_>>,
-    step: &Step,
-) -> Result<Vec<SourceEntry>, EngineError> {
-    let mut entries = ArchiveSource::from_path(tarball)
+///
+/// An archive cut short fails, and so does one that lacks a [`REQUIRED_MEMBERS`] entry, so
+/// no image is made of a rootfs that is incomplete.
+pub(crate) fn read_tree(tarball: &Path) -> Result<Vec<SourceEntry>, EngineError> {
+    let entries = ArchiveSource::from_path(tarball)
         .map_err(|e| EngineError::Ext4Format {
             detail: format!("parsing rootfs tar {}: {e}", tarball.display()),
         })?
         .into_entries();
-    if let Some(press) = press {
-        press.apply(&mut entries, step)?;
+    let has = |member: &str| entries.iter().any(|entry| entry.path == member.as_bytes());
+    match REQUIRED_MEMBERS.iter().find(|required| !has(required)) {
+        Some(required) => Err(EngineError::ArtifactMissing {
+            what: format!("member {required} in rootfs tarball (incomplete tar?)"),
+            location: tarball.display().to_string(),
+        }),
+        None => Ok(entries),
     }
-    Ok(entries)
 }
 
-/// Format `dest` as an ext4 filesystem holding the rootfs `entries`, then verify it.
-///
-/// `entries` is the tree from [`read_tree`], less anything the image places elsewhere
-/// (the EFI system partition's subtree). `size` either states the filesystem's size or
-/// asks for it to be found — see [`RootfsSize`]. `label` is the ext4 volume label,
-/// which nothing in the image mounts by, and [`check_rootfs_label`] bounds it. `uuid` is the deterministic
-/// superblock UUID the caller derived from the lock, so a rebuild reproduces it.
-/// `first_boot` is the per-image credential spliced into the rootfs's `/etc/shadow`
-/// before the filesystem is written.
-///
-/// The superblock's format times are deterministic: they take the newest source mtime,
-/// which the rootfs export has already clamped to the lock's `SOURCE_DATE_EPOCH`. A
-/// generated first-boot password is unique per build, so such an image as a whole is
-/// not byte-for-byte reproducible. A supplied hash leaves the splice a function of the
-/// config.
-///
-/// Returns what the format realized and what it was checked with — see
-/// [`RootfsFilesystem`].
-pub(crate) fn build_rootfs_ext4(
-    dest: &Path,
-    size: RootfsSize,
-    mut entries: Vec<SourceEntry>,
-    label: &str,
-    uuid: Uuid,
-    first_boot: FirstBoot,
-    step: &Step,
-) -> Result<RootfsFilesystem, EngineError> {
-    check_rootfs_label(label)?;
-    if let RootfsSize::Exact(bytes) = size {
-        assert!(
-            bytes.is_multiple_of(EXT4_BLOCK),
-            "ext4 size must be block-aligned (geometry guarantees this)"
-        );
-    }
-    step.log(match size {
-        RootfsSize::Exact(bytes) => format!(
-            "formatting {bytes}-byte ext4 rootfs at {} (ferrosys, pure-Rust: no mke2fs, no userns)",
-            dest.display()
-        ),
-        RootfsSize::Fit(slack) => format!(
-            "fitting an ext4 rootfs to its contents ({}) at {} (ferrosys, pure-Rust)",
-            describe_slack(slack),
-            dest.display()
-        ),
-    });
+/// Files every finished rootfs contains. `/etc/shadow` is written late, when the account is
+/// made, and the other two are what tell a rootfs from an unrelated archive.
+const REQUIRED_MEMBERS: &[&str] = &["/etc/os-release", "/etc/fstab", "/etc/shadow"];
 
-    // 1. Splice the first-boot password into /etc/shadow, on the parsed entry rather
-    //    than a staged file.
-    splice_first_boot_password(&mut entries, first_boot)?;
-    step.log("spliced the first-boot password into /etc/shadow");
+/// The rootfs filesystem with every decision made and nothing written: its tree, its size
+/// and its options.
+///
+/// Taking the plan before the write is what lets the disk be laid out around a fitted
+/// filesystem, and the filesystem then be written once, at its final place. A rootfs that
+/// cannot be written at all also fails here, with no image started.
+pub(crate) struct RootfsPlan {
+    /// The formatter's plan, the placed tree included.
+    plan: FormatPlan,
+    /// The options it was planned under.
+    options: FormatOptions,
+}
 
-    // 2. Format straight into `dest`. `format_to` streams only the blocks it uses into
-    //    the (sparse) file and extends it to the full size, so the whole image never
-    //    lives in memory; a freshly truncated file gives it the zeroed holes it needs.
-    //    It returns the geometry it realized, which is the writer's own account of what
-    //    it wrote — including a decision no superblock field states, like how far the
-    //    reserved descriptor blocks let this filesystem grow.
-    //    The plan is taken before the destination is touched, so a rootfs that cannot be
-    //    written at all leaves the previous image file intact rather than truncated. A
-    //    fitted plan additionally *decides* the size here, by placing the source into
-    //    candidate geometries until it finds the smallest one that leaves the slack —
-    //    the same placement a format performs, so the size it returns is one that
-    //    formats. The model it built is kept, so the write walks the source once.
-    let options = format_options(uuid, label, &entries);
-    let plan = match size {
-        RootfsSize::Exact(bytes) => FormatPlan::new(entries, bytes, options),
-        RootfsSize::Fit(slack) => FormatPlan::fit(entries, options, slack),
+impl RootfsPlan {
+    /// Plan an ext4 filesystem that contains the rootfs `entries`.
+    ///
+    /// `entries` is the tree from [`read_tree`], less anything the image places elsewhere
+    /// (the EFI system partition's subtree). `size` either states the filesystem's size or
+    /// asks for it to be found — see [`RootfsSize`]. `label` is the ext4 volume label,
+    /// which nothing in the image mounts by, and [`check_rootfs_label`] bounds it. `uuid`
+    /// is the deterministic superblock UUID the caller derived from the lock, so a rebuild
+    /// reproduces it. `first_boot` is the per-image credential spliced into the rootfs's
+    /// `/etc/shadow`.
+    ///
+    /// The superblock's format times are deterministic: they take the newest source mtime,
+    /// which the rootfs export has already clamped to the lock's `SOURCE_DATE_EPOCH`. A
+    /// generated first-boot password is unique per build, so such an image as a whole is
+    /// not byte-for-byte reproducible. A supplied hash leaves the splice a function of the
+    /// config.
+    pub(crate) fn new(
+        mut entries: Vec<SourceEntry>,
+        size: RootfsSize,
+        label: &str,
+        uuid: Uuid,
+        first_boot: FirstBoot,
+        step: &Step,
+    ) -> Result<Self, EngineError> {
+        check_rootfs_label(label)?;
+        // On the parsed entry rather than a staged file.
+        splice_first_boot_password(&mut entries, first_boot)?;
+        step.log("spliced the first-boot password into /etc/shadow");
+
+        // A fitted plan additionally *decides* the size here, by placing the source into
+        // candidate geometries until it finds the smallest one that leaves the slack —
+        // the same placement a format performs, so the size it returns is one that
+        // formats. The model it built is kept, so the write walks the source once.
+        let options = format_options(uuid, label, &entries);
+        let plan = match size {
+            RootfsSize::Exact(bytes) => {
+                assert!(
+                    bytes.is_multiple_of(EXT4_BLOCK),
+                    "ext4 size must be block-aligned (geometry guarantees this)"
+                );
+                FormatPlan::new(entries, bytes, options)
+            }
+            RootfsSize::Fit(slack) => {
+                step.log(format!(
+                    "fitting the ext4 rootfs to its contents ({})",
+                    describe_slack(slack)
+                ));
+                FormatPlan::fit(entries, options, slack)
+            }
+        }
+        .map_err(format_failed)?;
+        if let RootfsSize::Fit(_) = size {
+            step.log(format!(
+                "fitted the rootfs into {} bytes — one ext4 block less does not hold it",
+                plan.size_bytes()
+            ));
+        }
+        Ok(RootfsPlan { plan, options })
     }
-    .map_err(|e| EngineError::Ext4Format {
-        detail: e.to_string(),
-    })?;
-    let size_bytes = plan.size_bytes();
-    if let RootfsSize::Fit(_) = size {
+
+    /// The filesystem's size in bytes, which its partition is laid out around when the plan
+    /// found it.
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.plan.size_bytes()
+    }
+
+    /// The deterministic creation time the format stamps (the newest source mtime,
+    /// already clamped to the lock's `SOURCE_DATE_EPOCH`). The image's FAT volumes reuse
+    /// it, so every timestamp on the image uses the same clock.
+    pub(crate) fn time_secs(&self) -> i64 {
+        self.options.time.secs
+    }
+
+    /// Write the filesystem into `image` at byte `offset`, then verify it there.
+    ///
+    /// The image must read as zeros over the filesystem's extent: only the blocks in use
+    /// are written, so the rest of it stays a hole.
+    ///
+    /// Returns what the format realized and what it was checked with — see
+    /// [`RootfsFilesystem`].
+    pub(crate) fn write(
+        self,
+        image: ImageFile<'_>,
+        offset: u64,
+        step: &Step,
+    ) -> Result<RootfsFilesystem, EngineError> {
+        let bytes = self.plan.size_bytes();
         step.log(format!(
-            "fitted the rootfs into {size_bytes} bytes — one ext4 block less does not hold it"
+            "formatting the {bytes}-byte ext4 rootfs at byte {offset} of {} (ferrosys, \
+             pure-Rust: no mke2fs, no userns)",
+            image.name.display()
         ));
+        let mut partition = Region::new(image.file, offset, bytes);
+        // The geometry comes back from the write, which is the writer's own account of what
+        // it wrote — including a decision no superblock field states, like how far the
+        // reserved descriptor blocks let this filesystem grow.
+        let layout = self.plan.write_to(&mut partition).map_err(format_failed)?;
+        step.log(format!(
+            "formatted {} blocks in {} groups; grows in place to {} blocks ({} GiB)",
+            layout.total_blocks,
+            layout.group_count,
+            layout.max_grow_blocks,
+            layout.max_grow_blocks * u64::from(layout.block_size) / (1 << 30),
+        ));
+        Ok(RootfsFilesystem {
+            provenance: filesystem_provenance(&self.options, &layout)?,
+            verified_with: verify_clean(image, offset, bytes, step)?,
+        })
     }
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(dest)
-        .map_err(|s| EngineError::io(dest, s))?;
-    let layout = plan
-        .write_to(&mut out)
-        .map_err(|e| EngineError::Ext4Format {
-            detail: e.to_string(),
-        })?;
-    out.sync_all().map_err(|s| EngineError::io(dest, s))?;
-    drop(out);
-    step.log(format!(
-        "formatted {} blocks in {} groups; grows in place to {} blocks ({} GiB)",
-        layout.total_blocks,
-        layout.group_count,
-        layout.max_grow_blocks,
-        layout.max_grow_blocks * u64::from(layout.block_size) / (1 << 30),
-    ));
+}
 
-    Ok(RootfsFilesystem {
-        size_bytes,
-        time_secs: options.time.secs,
-        provenance: filesystem_provenance(&options, &layout)?,
-        verified_with: verify_clean(dest, step)?,
-    })
+/// A plan or a write the formatter refused.
+fn format_failed(e: ferrosys::ext::FormatError) -> EngineError {
+    EngineError::Ext4Format {
+        detail: e.to_string(),
+    }
 }
 
 /// How large the rootfs filesystem is: stated by the geometry, or found from the rootfs.
@@ -283,7 +310,7 @@ fn describe_slack(slack: Slack) -> String {
     }
 }
 
-/// What formatting the rootfs produced, beyond the image file itself: the record of what
+/// What formatting the rootfs produced, beyond the filesystem itself: the record of what
 /// was written, and the record of what checked it.
 ///
 /// Both are *reported by the node that did the work* rather than re-derived by the
@@ -292,17 +319,6 @@ fn describe_slack(slack: Slack) -> String {
 /// without repeating the format; the check list is host-dependent, so no caller can
 /// compute it without repeating the probe.
 pub(crate) struct RootfsFilesystem {
-    /// The filesystem's size in bytes, as the format realized it.
-    ///
-    /// Reported rather than echoed back from the request, because under
-    /// [`RootfsSize::Fit`] the caller did not state it. The search decided it, and the
-    /// rootfs partition is then laid out around this number.
-    pub size_bytes: u64,
-    /// The deterministic creation time the format stamped (the newest source
-    /// mtime, already clamped to the lock's `SOURCE_DATE_EPOCH`). The seed
-    /// partition's FAT reuses it, so every timestamp on the image uses the
-    /// same clock.
-    pub time_secs: i64,
     /// The on-disk contract, for the provenance manifest's `[filesystem]`.
     pub provenance: FilesystemProvenance,
     /// The checks the filesystem passed, in the order they ran, for the provenance
@@ -479,10 +495,7 @@ fn volume_name(label: &str) -> [u8; VOLUME_NAME_BYTES] {
 /// lock-derived UUID, so a hash-indexed directory's ordering — and the image bytes —
 /// do not depend on the build host, while staying distinct from the UUID itself.
 fn derive_hash_seed(uuid: Uuid) -> [u8; 16] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"boot2deb-ext4-hash-seed\0");
-    hasher.update(uuid.as_bytes());
-    let digest = hasher.finalize();
+    let digest = Sha256::digest([b"boot2deb-ext4-hash-seed\0", &uuid.as_bytes()[..]].concat());
     let mut seed = [0u8; 16];
     seed.copy_from_slice(&digest[..16]);
     seed
@@ -537,42 +550,6 @@ fn splice_first_boot_password(
     Ok(())
 }
 
-/// What a press re-assembly changes in the tree it formats.
-///
-/// The identity rewrite runs first, on the build's own files. The additions merge next,
-/// so a file the operator adds wins over the build's. The rewrite's check runs last,
-/// over the merged tree, so an added file that contains the build's identity is caught too.
-#[derive(Clone, Copy)]
-pub(crate) struct PressTree<'a> {
-    /// The files the press adds, and the `[pressed]` marker every re-assembly stamps.
-    pub(crate) additions: &'a crate::press::additions::TreeAdditions,
-    /// The PARTUUIDs of the pressed image's partitions, for the additions' templates.
-    pub(crate) partitions: crate::image::PartUuids,
-    /// The rewrite of the build's identity, when the press draws a fresh one.
-    pub(crate) rekey: Option<&'a crate::press::identity::TreeRekey>,
-}
-
-impl PressTree<'_> {
-    /// Apply the rewrite, the additions, and the rewrite's check, in that order.
-    fn apply(&self, entries: &mut Vec<SourceEntry>, step: &Step) -> Result<(), EngineError> {
-        if let Some(rekey) = self.rekey {
-            for line in rekey.apply(entries)? {
-                step.log(line);
-            }
-        }
-        self.additions.apply(entries, &self.partitions)?;
-        step.log(format!(
-            "merged {} tree addition(s) and stamped the pressed marker",
-            self.additions.file_count()
-        ));
-        if let Some(rekey) = self.rekey {
-            rekey.check(entries)?;
-            step.log("checked /etc and /boot: no file names the build's identifiers");
-        }
-        Ok(())
-    }
-}
-
 /// Minimum e2fsprogs version the `e2fsck` cross-check is trusted at, as
 /// `(major, minor)`.
 ///
@@ -583,8 +560,9 @@ impl PressTree<'_> {
 /// completes. An optional cross-check must never be worse than absent.
 const E2FSCK_MIN: (u32, u32) = (1, 43);
 
-/// Verify the finished image: always by scanning it with the crate's own [`Reader`],
-/// and additionally with `e2fsck -fn` where a new enough one is available.
+/// Verify the filesystem written into `image` at byte `offset`, `bytes` long: always by
+/// scanning it with the crate's own [`Reader`], and additionally with `e2fsck -fn` where a
+/// new enough one is available.
 ///
 /// A scan finding means the formatter wrote an image its own reader disagrees with; an
 /// `e2fsck` correction means the formatter and an independent checker disagree about the
@@ -617,14 +595,19 @@ const E2FSCK_MIN: (u32, u32) = (1, 43);
 /// Below the minimum the check is skipped with a log line rather than run: an e2fsprogs
 /// that predates `metadata_csum_seed` would reject the image over a feature it does not
 /// know, which is a disagreement about the *checker*, not about the layout.
-fn verify_clean(dest: &Path, step: &Step) -> Result<Vec<String>, EngineError> {
+fn verify_clean(
+    image: ImageFile<'_>,
+    offset: u64,
+    bytes: u64,
+    step: &Step,
+) -> Result<Vec<String>, EngineError> {
     step.log("verifying ext4 image (ferrosys scan: checksums, placement, every inode)");
-    let file = std::fs::File::open(dest).map_err(|s| EngineError::io(dest, s))?;
+    let partition = || Region::new(image.file, offset, bytes);
     let unreadable = |e| EngineError::Ext4Format {
         detail: format!("re-reading the formatted image: {e}"),
     };
     let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
-    let report = Reader::open_with(&file, &lenient)
+    let report = Reader::open_with(partition(), &lenient)
         .map_err(unreadable)?
         .scan();
     if !report.is_clean() {
@@ -632,7 +615,7 @@ fn verify_clean(dest: &Path, step: &Step) -> Result<Vec<String>, EngineError> {
             detail: scan_failure(&report),
         });
     }
-    Reader::open(&file).map_err(unreadable)?;
+    Reader::open(partition()).map_err(unreadable)?;
     let mut ran = vec!["ferrosys-scan".to_string()];
 
     // `-V`, not `--version`: e2fsck rejects the long form (exit 16) and prints its
@@ -641,7 +624,13 @@ fn verify_clean(dest: &Path, step: &Step) -> Result<Vec<String>, EngineError> {
         E2fsck::Run => {
             step.log("cross-checking with e2fsck -fn (any correction fails the build)");
             let mut cmd = Command::new("e2fsck");
-            cmd.arg("-fn").arg(dest);
+            // By descriptor, since the image may have no name yet. The offset is one of
+            // libext2fs's own I/O options.
+            cmd.arg("-fn").arg(format!(
+                "/proc/{}/fd/{}?offset={offset}",
+                std::process::id(),
+                image.file.as_raw_fd()
+            ));
             build::run(cmd, "e2fsck", "e2fsck -fn (verify formatted rootfs)", step)?;
             ran.push("e2fsck".to_string());
         }
@@ -773,6 +762,7 @@ fn e2fsck_usable(banner: Option<&str>) -> E2fsck {
 mod tests {
     use super::*;
     use ferrosys::ext::Metadata;
+    use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
 
     /// True when `tar` is runnable — needed only to build the fixture archive, not to
@@ -822,6 +812,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_incomplete_rootfs_tarball_is_refused() {
+        if !tar_ready() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let tar = tmp.path().join("rootfs.tar");
+        let pack = || {
+            let status = Command::new("tar")
+                .arg("-C")
+                .arg(&root)
+                .arg("-cf")
+                .arg(&tar)
+                .arg(".")
+                .status()
+                .unwrap();
+            assert!(status.success(), "tar failed");
+        };
+        for member in ["etc/os-release", "etc/fstab"] {
+            std::fs::write(root.join(member), b"x\n").unwrap();
+        }
+        pack();
+        let missing = read_tree(&tar).unwrap_err().to_string();
+        assert!(missing.contains("/etc/shadow"), "{missing}");
+
+        std::fs::write(root.join("etc/shadow"), vec![b'x'; 64 << 10]).unwrap();
+        pack();
+        let whole = read_tree(&tar).unwrap().len();
+        assert_eq!(whole, 5, "the root, etc and the three files");
+
+        // Cut inside the largest member's bytes, as an interrupted export leaves it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tar)
+            .unwrap()
+            .set_len(32 << 10)
+            .unwrap();
+        assert!(read_tree(&tar).is_err());
+    }
+
     /// A shadow entry as `ArchiveSource` would parse it: a `0640` regular file.
     fn shadow_entry(content: &[u8], mtime: Timestamp) -> SourceEntry {
         SourceEntry::new(
@@ -842,7 +874,7 @@ mod tests {
     const FIXTURE_SIZE: u64 = 512 * 1024 * 1024;
 
     /// Format a fixture rootfs image in `dir`, exactly as the image node does, and
-    /// return it beside what the format reported.
+    /// return it with the size the plan chose and what the format reported.
     ///
     /// The tree is small but rootfs-shaped: root ownership recorded in the tar, as the
     /// rootfs stage produces, and a locked account for the first-boot splice to rewrite.
@@ -850,10 +882,12 @@ mod tests {
         dir: &Path,
         size: RootfsSize,
         uuid: Uuid,
-    ) -> Result<(PathBuf, RootfsFilesystem), EngineError> {
+    ) -> Result<(PathBuf, u64, RootfsFilesystem), EngineError> {
         let root = dir.join("tree");
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::write(root.join("etc/hostname"), b"turing-rk1\n").unwrap();
+        std::fs::write(root.join("etc/os-release"), b"ID=debian\n").unwrap();
+        std::fs::write(root.join("etc/fstab"), b"").unwrap();
         std::fs::write(
             root.join("etc/shadow"),
             b"root:*:19000:0:99999:7:::\ndebian:!:19000:0:99999:7:::\n",
@@ -878,9 +912,15 @@ mod tests {
             password_hash: "$6$saltsalt$0123456789abcdef",
             expire: true,
         };
-        let entries = read_tree(&tar, None, &step)?;
-        let fs = build_rootfs_ext4(&img, size, entries, "rootfs", uuid, first_boot, &step)?;
-        Ok((img, fs))
+        let plan = RootfsPlan::new(read_tree(&tar)?, size, "rootfs", uuid, first_boot, &step)?;
+        let chosen = plan.size_bytes();
+        let file = std::fs::File::create_new(&img).unwrap();
+        let image = ImageFile {
+            file: &file,
+            name: &img,
+        };
+        let fs = plan.write(image, 0, &step)?;
+        Ok((img, chosen, fs))
     }
 
     /// A fitted size is decided by the format rather than stated to it, so the two
@@ -896,25 +936,25 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let uuid = Uuid::from_bytes([0x5a; 16]);
-        let (img, fs) =
+        let (img, size_bytes, _) =
             format_fixture(tmp.path(), RootfsSize::Fit(Slack::Share(2000)), uuid).unwrap();
 
         assert!(
-            fs.size_bytes.is_multiple_of(EXT4_BLOCK),
+            size_bytes.is_multiple_of(EXT4_BLOCK),
             "a fitted size must still be whole ext4 blocks, got {}",
-            fs.size_bytes
+            size_bytes
         );
         assert!(
-            fs.size_bytes < FIXTURE_SIZE,
+            size_bytes < FIXTURE_SIZE,
             "fitting a few-kilobyte tree must beat the stated fixture size, got {}",
-            fs.size_bytes
+            size_bytes
         );
 
         let reader = Reader::open(std::fs::File::open(&img).unwrap()).unwrap();
         let sb = reader.superblock();
         assert_eq!(
             sb.blocks_count,
-            fs.size_bytes / EXT4_BLOCK,
+            size_bytes / EXT4_BLOCK,
             "the reported size is the one on disk — the geometry is laid out around it"
         );
         // A fifth of the filesystem free, as asked. The share is of the whole filesystem
@@ -930,7 +970,7 @@ mod tests {
     /// The formatted image must have the supplied UUID, the resize-critical layout
     /// (`sparse_super` + `resize_inode` with reserved GDT blocks reaching the format
     /// maximum), the pinned `remount-ro` error policy, and exactly the requested size —
-    /// and pass the scan `build_rootfs_ext4` runs over it.
+    /// and pass the scan [`RootfsPlan::write`] runs over it.
     ///
     /// Read back through the formatter's own reader rather than by indexing superblock
     /// offsets by hand. Each field is then identified by the format rather than located by
@@ -944,7 +984,8 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let uuid = Uuid::from_bytes([0x5a; 16]);
-        let (img, fs) = format_fixture(tmp.path(), RootfsSize::Exact(FIXTURE_SIZE), uuid).unwrap();
+        let (img, _, fs) =
+            format_fixture(tmp.path(), RootfsSize::Exact(FIXTURE_SIZE), uuid).unwrap();
 
         let reader = Reader::open(std::fs::File::open(&img).unwrap()).unwrap();
         let sb = reader.superblock();
@@ -1022,7 +1063,7 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let (img, _) = format_fixture(
+        let (img, ..) = format_fixture(
             tmp.path(),
             RootfsSize::Exact(FIXTURE_SIZE),
             Uuid::from_bytes([0x5a; 16]),
@@ -1031,13 +1072,23 @@ mod tests {
 
         // `s_volume_name` runs 16 bytes from offset 0x78 of the superblock, which itself
         // begins 1024 bytes into the image. Nothing reads it to find anything else.
-        let mut bytes = std::fs::read(&img).unwrap();
-        bytes[1024 + 0x78] ^= 0xff;
-        std::fs::write(&img, &bytes).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, 1024 + 0x78).unwrap();
+        file.write_all_at(&[!byte[0]], 1024 + 0x78).unwrap();
+        let image = ImageFile {
+            file: &file,
+            name: &img,
+        };
 
         let sink = |_: crate::event::Event| {};
         let step = Step::start(&sink, "image");
-        let err = verify_clean(&img, &step).expect_err("a corrupted image must not pass");
+        let err = verify_clean(image, 0, FIXTURE_SIZE, &step)
+            .expect_err("a corrupted image must not pass");
         let EngineError::Ext4Format { detail } = err else {
             panic!("expected an ext4 format error, got {err:?}");
         };
@@ -1084,7 +1135,7 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let (img, _) = format_fixture(
+        let (img, ..) = format_fixture(
             tmp.path(),
             RootfsSize::Exact(FIXTURE_SIZE),
             Uuid::from_bytes([0x5a; 16]),

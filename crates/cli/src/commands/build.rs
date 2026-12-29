@@ -21,18 +21,16 @@ use crate::workdir::lock_for_writing;
 use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{role, Stage as Published, StageEntry};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
-use boot2deb_core::model::{
-    ExtraDebTarget, Overrides, PasswordSource, ResolvedBoot, ResolvedBuild,
-};
+use boot2deb_core::model::{ExtraDebTarget, Overrides, PasswordSource, ResolvedBuild};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::{app, ffmpeg, kernel, kmod, uboot, userspace};
-use boot2deb_engine::debstore::DebStore;
 use boot2deb_engine::event::{Event, Step};
+use boot2deb_engine::extradebs::DebStore;
 use boot2deb_engine::image::{self, ImageOutput};
 use boot2deb_engine::lockfile::LockFile;
-use boot2deb_engine::rootfs;
+use boot2deb_engine::rootfs::{self, RepoDeb};
 use boot2deb_engine::sandbox::BuildSandbox;
 use boot2deb_engine::secret::CredentialGroup;
 use boot2deb_engine::{extradebs, pins};
@@ -1245,7 +1243,7 @@ fn run_point(
                     )?;
                     emit_artifact(&sink, "bootloader-image", "boot_img", &boot_img);
                     // The standalone medium is a raw disk image, so it is its own disk.
-                    let (bytes, sha256) = boot2deb_engine::blobs::sha256_file(&boot_img)?;
+                    let (bytes, sha256) = crate::inventory::digest(&boot_img)?;
                     published.push(crate::inventory::hashed_disk(
                         &boot_img,
                         ArtifactRole::Boot.key(),
@@ -1333,7 +1331,10 @@ fn run_point(
                 // not once for the build: the rootfs takes a different share of the
                 // same set, and a stage that runs alone must still get its own.
                 let ffmpeg_extra_debs =
-                    materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?;
+                    materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?
+                        .into_iter()
+                        .map(|deb| deb.path)
+                        .collect::<Vec<_>>();
                 // ffmpeg build-depends on the userspace .debs: the ones the userspace
                 // stage published for this lock, so it never compiles against another
                 // lock's libraries (run that stage first, or with --stage all).
@@ -1503,7 +1504,6 @@ fn run_point(
                     args: &args,
                     resolved: &resolved,
                     out_dir: &out_dir,
-                    work_dir: &work_dir,
                     compress: &compress,
                     jobs: build_env.jobs,
                     json,
@@ -1610,7 +1610,7 @@ fn run_point(
             .then(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|now| boot2deb_engine::snapshot::format_timestamp(now.as_secs()))
+                    .map(|now| boot2deb_core::datetime::format_compact(now.as_secs()))
                     .map_err(|e| format!("system clock is before the Unix epoch: {e}"))
             })
             .transpose()?;
@@ -2146,8 +2146,6 @@ struct ImageStage<'a> {
     resolved: &'a ResolvedBuild,
     /// Where produced artifacts land.
     out_dir: &'a std::path::Path,
-    /// The build's scratch tree.
-    work_dir: &'a std::path::Path,
     /// The containers to compress the finished image into, in preference order.
     compress: &'a [image::ImageCompression],
     /// The worker bound `--jobs` set, honored by the `.xz` encoder.
@@ -2213,11 +2211,17 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
         s.lock_sha256,
         &s.state.package_stages,
     )?;
-    let mut repo_debs: Vec<PathBuf> = packages.iter().map(|p| p.path.clone()).collect();
+    let mut repo_debs: Vec<RepoDeb> = packages
+        .iter()
+        .map(|p| RepoDeb {
+            path: p.path.clone(),
+            sha256: p.row.sha256.clone(),
+        })
+        .collect();
     // Materialize the pre-built extra_debs into the content store and
     // add them to the local apt repo's deb set — the way a feature's packages
     // reach the solve, but for bytes pulled from outside the mirror. They then
-    // fold into the rootfs cache key by content (via `file_fingerprints`), so a
+    // fold into the rootfs cache key by content (the pinned digest), so a
     // changed extra_deb re-bootstraps. The local repo is the trust boundary for
     // these unsigned debs; a package set entry (or another package's
     // dependency) is what actually installs them.
@@ -2296,6 +2300,7 @@ fn rootfs_stage(s: RootfsStage) -> Result<(), Box<dyn std::error::Error>> {
         source_date_epoch: rootfs_pin.source_date_epoch,
     };
     let artifacts = rootfs::build_rootfs(s.ib, &opts, s.sink)?;
+    crate::inventory::known(&artifacts.tar, artifacts.tar_bytes, &artifacts.tar_sha256)?;
     // Manifest-as-input verification: unless `--save-manifest` re-pins,
     // a fresh solve must reproduce the committed pin — a drift means the live
     // mirror moved off the pinned package set. Hard error unless the drift is
@@ -2390,56 +2395,30 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
             tar
         }
     };
-    // Structural gate, beyond the digest: the tar is complete and readable through its
-    // appended `./etc/shadow` member, so an external tree that was cut short fails here
-    // rather than formatting into a broken image.
-    rootfs::validate_tar(&rootfs_tar)?;
-    // The boot payload, per method. A raw-gap bootloader is the u-boot stage's, taken
-    // through its inventory entry under the same rule as the tar; a depthcharge board's
-    // signed kernel needs nothing here, because it is already inside the rootfs tarball
-    // (`depthchargectl` built it there, so the same tool re-signs it on the running
-    // board). An rpi-firmware board's GPU firmware is in the tarball too, under the boot
-    // volume's mount point, where the rootfs stage staged it.
-    let payloads = match &s.resolved.boot {
-        ResolvedBoot::RockchipRkbin(_) => {
-            let entry = crate::inventory::current(
-                &inventory,
-                Published::Uboot,
-                s.lock_sha256,
-                s.out_dir,
-                s.recipe,
-            )?;
-            let mut paths = Vec::new();
-            for name in [role::IDBLOADER, role::UBOOT_ITB] {
-                let row = entry.file(name).ok_or_else(|| {
-                    format!("the u-boot stage's inventory entry lists no {name} — rebuild it")
-                })?;
-                paths.push(crate::inventory::verified(s.out_dir, row)?);
-                inputs.push(row.clone());
-            }
-            Some((paths.remove(0), paths.remove(0)))
-        }
-        ResolvedBoot::Depthcharge(_) | ResolvedBoot::RpiFirmware(_) => None,
-    };
-    // Matched on the resolved boot method, not on a boolean, so adding a third
-    // method is a compile error here rather than a silent route into the wrong arm.
-    let boot = match (&s.resolved.boot, &payloads) {
-        (ResolvedBoot::RockchipRkbin(_), Some((idbloader, uboot_itb))) => {
-            image::BootPayload::RockchipRkbin {
-                idbloader,
-                uboot_itb,
-            }
-        }
-        (ResolvedBoot::RockchipRkbin(_), None) => unreachable!("payloads resolved above"),
-        (ResolvedBoot::Depthcharge(_), _) => image::BootPayload::Depthcharge,
-        (ResolvedBoot::RpiFirmware(_), _) => image::BootPayload::RpiFirmware,
-    };
+    // The boot payload: what the boot method takes from the u-boot stage, through its
+    // inventory entry under the same rule as the tar. A board that takes nothing has its
+    // payload in the tar already.
+    let boot = image::image_inputs(
+        &s.resolved.boot,
+        |stage, name| -> Result<_, Box<dyn std::error::Error>> {
+            let row =
+                crate::inventory::current(&inventory, stage, s.lock_sha256, s.out_dir, s.recipe)?
+                    .file(name)
+                    .ok_or_else(|| {
+                        format!(
+                            "the {} stage's inventory entry lists no {name} — rebuild it",
+                            stage.as_str()
+                        )
+                    })?;
+            inputs.push(row.clone());
+            crate::inventory::verified(s.out_dir, row)
+        },
+    )?;
     let opts = image::ImageOptions {
         rootfs_tar: &rootfs_tar,
-        boot,
+        boot: &boot,
         out_dir: s.out_dir,
         stem: s.stem,
-        work_dir: s.work_dir,
         rootfs_label: &s.args.rootfs_label,
         identity: image_identity(s.recipe, s.resolved),
         compress: s.compress,
@@ -2447,8 +2426,16 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
         jobs: s.jobs,
     };
     let artifacts = image::build_image(s.ib, &opts, s.sink)?;
-    // The raw paths are deleted after compression unless --keep-raw, so only
-    // print them when they still exist on disk.
+    if !artifacts.raw_removed {
+        for (image, disk) in &artifacts.disks {
+            crate::inventory::known(image, disk.bytes, &disk.sha256)?;
+        }
+    }
+    for c in &artifacts.compressed {
+        crate::inventory::known(&c.path, c.bytes, &c.sha256)?;
+    }
+    // The raw paths are published beside a container only under --keep-raw, so they are
+    // announced only when they exist on disk.
     if !artifacts.raw_removed {
         match &artifacts.output {
             ImageOutput::Combined { image } => emit_artifact(s.sink, "image", "image", image),
@@ -2493,14 +2480,11 @@ fn image_stage(s: ImageStage) -> Result<(), Box<dyn std::error::Error>> {
         .join(boot2deb_core::credential::credential_name(s.stem));
     let written = match &artifacts.password {
         Some(plain) => {
-            let image_name = rootfs_image
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("the image node names its images");
+            let image_name = boot2deb_engine::publish::file_name(&rootfs_image);
             boot2deb_engine::secret::write_private(
                 &credential,
                 boot2deb_core::credential::FirstBootCredential::new(
-                    image_name,
+                    &image_name,
                     &s.ib.image.user,
                     plain,
                     password.expires,
@@ -2653,7 +2637,7 @@ pub(crate) fn materialize_extra_debs(
     root: &ConfigRoot,
     target: ExtraDebTarget,
     sink: &dyn boot2deb_engine::event::EventSink,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<Vec<RepoDeb>, Box<dyn std::error::Error>> {
     let wanted: Vec<_> = lock
         .extra_debs
         .iter()
@@ -2667,7 +2651,14 @@ pub(crate) fn materialize_extra_debs(
     let store = DebStore::open(&extra_debs_store(root))?;
     let paths = extradebs::materialize(root, &wanted, &store, &step)?;
     step.finish();
-    Ok(paths)
+    Ok(paths
+        .into_iter()
+        .zip(wanted)
+        .map(|(path, pin)| RepoDeb {
+            path,
+            sha256: pin.sha256,
+        })
+        .collect())
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@
 //!   volume (the `bootvol` submodule).
 //! - The partition table is written in Rust: a GPT (`gpt`), or the MBR a Raspberry Pi
 //!   boot ROM reads (`mbr`).
-//! - The boot payload is placed by seek+write.
+//! - Each filesystem, and the boot payload, is written at its own place in the image.
 //! - The result is compressed with pure-Rust encoders, `.xz` via `lzma-rust2` and `.gz`
 //!   via `flate2` ([`ImageCompression`]).
 //!
@@ -39,36 +39,40 @@ mod bootvol;
 mod depthcharge;
 mod ext4;
 pub mod files;
-mod geometry;
-mod gpt;
-pub(crate) mod gptread;
+pub(crate) mod geometry;
+pub(crate) mod gpt;
+mod gptread;
 pub mod inspect;
 mod mbr;
-mod scratch;
+pub(crate) mod region;
 pub(crate) mod table;
 
 pub(crate) use bootvol::fat_time;
 pub use ext4::{check_rootfs_label, ROOTFS_FS_KIND};
-pub use table::{PartUuid, PartUuids};
+pub use table::{PartType, PartUuid, PartUuids, TableEntry};
 
+use crate::blobs::{copy_hashed, CopyError, HashWriter};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::press::additions::TreeAdditions;
 use crate::press::identity::{PressIdentity, TreeRekey};
+use crate::press::output::{Access, OutputFile};
 use boot2deb_core::files::FileManifest;
-use boot2deb_core::inventory::DiskDigest;
+use boot2deb_core::inventory::{role, DiskDigest, Stage};
 use boot2deb_core::model::{Layout, ResolvedBoot, MAX_KPART_SLOTS};
 use boot2deb_core::press::ArtifactRole;
 use boot2deb_core::provenance::FilesystemProvenance;
 use boot2deb_core::size::{parse_image_size, ImageSize};
 use boot2deb_core::{ImageBuild, ResolvedBuild};
-use geometry::{BootGeometry, Geometry, VolumeRegion};
+use geometry::{BootGeometry, Geometry};
 use lzma_rust2::{XzOptions, XzWriterMt};
-use scratch::Scratch;
+use region::Region;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::num::NonZeroU64;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -159,6 +163,10 @@ pub struct CompressedImage {
     pub path: PathBuf,
     /// Which container [`path`](Self::path) is in.
     pub format: ImageCompression,
+    /// The compressed file's length in bytes.
+    pub bytes: u64,
+    /// The compressed file's lowercase-hex sha256, taken as it was written.
+    pub sha256: String,
 }
 
 /// Per-block size for the multithreaded `.xz` encoder. Blocks are the unit of
@@ -214,15 +222,15 @@ impl ProgressShare {
 }
 
 /// Where the image's boot payload comes from, per boot method.
-#[derive(Debug, Clone, Copy)]
-pub enum BootPayload<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootPayload {
     /// `rockchip-rkbin`: the two raw-gap payloads the u-boot stage compiled
     /// ([`UbootArtifacts`](crate::build::uboot::UbootArtifacts)).
     RockchipRkbin {
         /// `idbloader.img`.
-        idbloader: &'a Path,
+        idbloader: PathBuf,
         /// `u-boot.itb`.
-        uboot_itb: &'a Path,
+        uboot_itb: PathBuf,
     },
     /// `depthcharge`: the signed kernel FIT, which contains no path because it is not
     /// produced by a compile stage at all. `depthchargectl` built it *inside the
@@ -234,6 +242,30 @@ pub enum BootPayload<'a> {
     RpiFirmware,
 }
 
+/// What an image of the boot method `boot` takes from the stages before it, beside the
+/// rootfs tarball.
+///
+/// `published` finds one file by the stage that published it and its role in the artifact
+/// inventory ([`role`]). The build and the press both ask here, so
+/// a new boot method is one decision.
+///
+/// # Errors
+///
+/// What `published` returns for a file it cannot give.
+pub fn image_inputs<E>(
+    boot: &ResolvedBoot,
+    mut published: impl FnMut(Stage, &str) -> Result<PathBuf, E>,
+) -> Result<BootPayload, E> {
+    Ok(match boot {
+        ResolvedBoot::RockchipRkbin(_) => BootPayload::RockchipRkbin {
+            idbloader: published(Stage::Uboot, role::IDBLOADER)?,
+            uboot_itb: published(Stage::Uboot, role::UBOOT_ITB)?,
+        },
+        ResolvedBoot::Depthcharge(_) => BootPayload::Depthcharge,
+        ResolvedBoot::RpiFirmware(_) => BootPayload::RpiFirmware,
+    })
+}
+
 /// Filesystem inputs for the image node.
 pub struct ImageOptions<'a> {
     /// Rootfs as a `tar` archive — the artifact of the rootfs backend, staged
@@ -242,8 +274,8 @@ pub struct ImageOptions<'a> {
     /// mounts devtmpfs over the mount point at boot. Under `depthcharge` it also
     /// contains the signed kernel partition image.
     pub rootfs_tar: &'a Path,
-    /// The boot payload to place, per the resolved boot method.
-    pub boot: BootPayload<'a>,
+    /// The boot payload to place, per the resolved boot method ([`image_inputs`]).
+    pub boot: &'a BootPayload,
     /// Directory the finished image(s) are written to.
     pub out_dir: &'a Path,
     /// The build point's
@@ -252,9 +284,6 @@ pub struct ImageOptions<'a> {
     /// named for the point rather than the board. A board has several recipes, and
     /// only one of their images can have a given file name.
     pub stem: &'a str,
-    /// Directory this run makes a scratch directory of its own in, for the filesystems and
-    /// the kernel it places. Nothing it writes there outlives the run.
-    pub work_dir: &'a Path,
     /// ext4 volume label and GPT partition name, e.g. `rootfs`
     /// ([`check_rootfs_label`] says what it can be).
     pub rootfs_label: &'a str,
@@ -267,10 +296,10 @@ pub struct ImageOptions<'a> {
     /// Ordered rather than a set because the two formats serve different
     /// consumers: see [`ImageCompression`].
     pub compress: &'a [ImageCompression],
-    /// Keep the raw `.img` after compressing it. The default is `false`. With
-    /// compression on, the raw image is derivable from any of its containers. It is
-    /// therefore deleted once every requested one is written, to save disk on the
-    /// largest artifact. Ignored when [`compress`](Self::compress) is empty.
+    /// Publish the raw `.img` beside its containers. The default is `false`. With
+    /// compression on, the raw image is derivable from any of its containers. It then
+    /// never gets a name, and its space is freed as the run ends. Ignored when
+    /// [`compress`](Self::compress) is empty.
     pub keep_raw: bool,
     /// Upper bound on the `.xz` encoder's worker pool — the build's
     /// [`jobs`](crate::build::BuildEnv::jobs). `None` uses the host's available
@@ -413,17 +442,17 @@ impl ImageOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageArtifacts {
     /// The raw image(s), per layout. When [`raw_removed`](Self::raw_removed) is
-    /// true these paths no longer exist on disk (compressed, then deleted).
+    /// true these paths do not exist on disk: only their containers do.
     pub output: ImageOutput,
     /// The compressed artifacts — one per (raw image × requested container),
     /// grouped by image in [`ImageOutput::images`] order and, within an image, in
     /// the order the containers were requested. Empty when compression was off.
     pub compressed: Vec<CompressedImage>,
-    /// Whether the raw image files were deleted after compression, so a
-    /// consumer knows only the compressed forms remain.
+    /// Whether the raw image files were left unpublished, so a consumer knows only the
+    /// compressed forms are there.
     pub raw_removed: bool,
     /// Each raw image's own length and sha256, in [`ImageOutput::images`] order, taken
-    /// before anything was compressed from it. A consumer that decompresses a container
+    /// from the bytes its first container was compressed from. A consumer that decompresses a container
     /// checks what comes out against these. The check is then against the build's
     /// record, not against the bytes the consumer itself read.
     pub disks: Vec<(PathBuf, DiskDigest)>,
@@ -544,15 +573,9 @@ pub fn validate_geometry(build: &ResolvedBuild) -> Result<(), EngineError> {
 /// version-4/variant bits so the result is a well-formed UUID any tool accepts,
 /// while remaining fully determined by the inputs.
 fn derive_uuid(seed: &str, device: &str, domain: &str) -> Uuid {
-    let mut hasher = Sha256::new();
     // NUL separators keep the fields unambiguous — no concatenation collision
     // between e.g. ("ab", "c") and ("a", "bc").
-    hasher.update(domain.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(device.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(seed.as_bytes());
-    let digest = hasher.finalize();
+    let digest = Sha256::digest([domain, device, seed].join("\0"));
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     // `from_random_bytes` sets the version-4 + RFC-4122 variant nibbles; the input
@@ -563,260 +586,125 @@ fn derive_uuid(seed: &str, device: &str, domain: &str) -> Uuid {
 /// Assemble the disk image(s) for `build`, emitting the image step's
 /// [`Event`](crate::event::Event)s to `sink`.
 ///
-/// Resolves and validates the geometry, formats the rootfs ext4 partition once
-/// (shared by both layouts), then writes the layout the device resolved to.
-/// The boot payload's size is checked against the space the geometry gave it
-/// before any bytes are placed.
+/// Each image is assembled in a file with no name, compressed from there, and published
+/// with its containers once all of them are written. A run that fails or is killed
+/// therefore leaves the previous run's images as they were.
+///
+/// # Errors
+///
+/// [`EngineError::StageNotApplicable`] when the layout and the boot method disagree.
+/// Otherwise the geometry's, the formatters' and the encoders' own errors, and I/O errors.
 pub fn build_image(
     ib: ImageBuild,
     opts: &ImageOptions,
     sink: &dyn EventSink,
 ) -> Result<ImageArtifacts, EngineError> {
-    let ImageBuild { build, image } = ib;
     let step = Step::start(sink, "image");
-    check_rootfs_label(opts.rootfs_label)?;
-    let size = parse_image_size(&image.image_size)?;
-    // The head of the disk resolves first and on its own, because under a fitted size the
-    // rest of the layout follows from the filesystem rather than the other way round: the
-    // format decides how large the rootfs is, and the disk is then sized to contain it. The
-    // boot region is the half that is the same either way, and it is the half the payload
-    // check below asks about. The boot volume is in it: its size is the loader's or the
-    // boot method's, not the filesystem's.
-    let volume = bootvol::volume(ib)?;
-    let region = geometry::BootRegion::resolve(&build.boot, volume)?;
-    let ids = table::part_uuids(&region, &opts.identity);
-    std::fs::create_dir_all(opts.out_dir).map_err(|s| EngineError::io(opts.out_dir, s))?;
-    let scratch = Scratch::new(opts.work_dir)?;
-
-    // Resolve the boot payload to concrete bytes. Under depthcharge that means
-    // taking the signed kernel out of the rootfs tarball, and checking it is one
-    // *this* image can boot — its cmdline must root on the partition this image is
-    // about to write, and that cannot be repaired later because it is signed.
-    let kpart = match opts.boot {
-        BootPayload::Depthcharge => {
-            let kpart = depthcharge::extract_kpart(opts.rootfs_tar, scratch.path(), &step)?;
-            depthcharge::verify_kpart(&kpart, opts.identity.rootfs_partuuid)?;
-            step.log(format!(
-                "verified the signed kernel partition ({} bytes) roots on PARTUUID={}",
-                file_len(&kpart)?,
-                opts.identity.rootfs_partuuid
-            ));
-            Some(kpart)
-        }
-        BootPayload::RockchipRkbin { .. } | BootPayload::RpiFirmware => None,
+    let open = |role: ArtifactRole| {
+        OutputFile::create(&opts.out_dir.join(role.file_name(opts.stem)), Access::Umask)
     };
-
-    // The payload must fit the space it was given — checked before the expensive
-    // ext4 build, so an oversized boot payload fails fast rather than after
-    // formatting the whole rootfs.
-    let payloads = boot_payloads(&opts.boot, kpart.as_deref())?;
-    region.check_payload_fit(&payloads)?;
-
-    // The first-boot password: decided here so the shared, cacheable rootfs tarball
-    // stays password-free (the account is locked in it) and each built image gets its
-    // own generated credential, or the operator's supplied hash. It is spliced into the
-    // staged `/etc/shadow` before formatting, not surgically into the tar.
-    let secret = crate::secret::first_boot_secret(&image.first_boot_password)?;
-
-    // The tree both filesystems are formatted from. Where the image has a boot volume its
-    // subtree comes off it first, so the rootfs keeps only the empty mount point.
-    let mut tree = ext4::read_tree(opts.rootfs_tar, None, &step)?;
-    let volume_tree = split_volume(ib, &mut tree, &region, &step)?;
-
-    // The ext4 rootfs partition is identical across layouts — build it once. An authored
-    // size lays out the disk first and formats into the partition it leaves; a fitted one
-    // formats first and lays out the disk around the size the search returned. Both end
-    // holding a geometry whose partition is exactly the filesystem written into it, which
-    // is the invariant a mount depends on.
-    let ext4 = scratch.path().join("rootfs.ext4");
-    let (geom, rootfs_size) = match size {
-        ImageSize::Fixed(total) => {
-            let geom = Geometry::resolve(&build.boot, volume, total)?;
-            let rootfs_size = ext4::RootfsSize::Exact(geom.rootfs_bytes);
-            (Some(geom), rootfs_size)
+    // A split build's bootloader is a medium of its own, and its rootfs image is
+    // bootloader-agnostic: the raw gap is empty. The seed belongs with the rootfs — it is
+    // the OS that reads it — and so does the ESP, which the firmware finds on whichever
+    // medium it is on.
+    let (role, boot, bootloader) = match ib.build.layout {
+        Layout::Combined => (ArtifactRole::Combined, Some(opts.boot), None),
+        Layout::Split => {
+            let bootloader = open(ArtifactRole::Boot)?;
+            let region = geometry::BootRegion::resolve(&ib.build.boot, bootvol::volume(ib)?)?;
+            write_bootloader(ImageFile::of(&bootloader), &region, opts.boot, &step)?;
+            (ArtifactRole::Rootfs, None, Some(bootloader))
         }
-        ImageSize::Fit(slack) => (
-            None,
-            ext4::RootfsSize::Fit(geometry::fit_slack(&image.image_size, slack)?),
-        ),
     };
-    let rootfs_fs = ext4::build_rootfs_ext4(
-        &ext4,
-        rootfs_size,
-        tree,
-        opts.rootfs_label,
-        opts.identity.ext4_uuid,
-        ext4::FirstBoot {
-            user: &image.user,
-            password_hash: &secret.hash,
-            expire: image.first_boot_password.expire,
+    let disk = open(role)?;
+    let assembled = assemble(
+        ib,
+        &Assembly {
+            rootfs_tar: opts.rootfs_tar,
+            boot,
+            rootfs_label: opts.rootfs_label,
+            identity: PressIdentity::Built(opts.identity),
+            additions: None,
+            output: ImageFile::of(&disk),
         },
         &step,
     )?;
-    let volume_image = format_volume(
-        volume_tree,
-        &scratch.path().join("boot-volume.fat"),
-        &ids,
-        rootfs_fs.time_secs,
-        &step,
-    )?;
-    // The listing of what the formatted filesystem contains, read back from it once the scan
-    // has passed it: the partition's own account of its files, beside the image.
-    let files_manifest = opts.out_dir.join(files::manifest_name(opts.stem));
-    files::write_manifest(&ext4, &files_manifest, &step)?;
-    let geom = match geom {
-        Some(geom) => geom,
-        None => {
-            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs_fs.size_bytes)?;
-            step.log(format!(
-                "sized the image to its contents: {} bytes on disk",
-                geom.total_size
-            ));
-            geom
-        }
-    };
-    step.progress(10);
-
-    // The built-in seed: an empty template an operator (or `press --hostname`)
-    // later replaces. Deterministic — the volume serial comes off the derived
-    // identity and the timestamp is the rootfs's own — so the image stays a
-    // function of the lock.
-    let seed_image = crate::press::seed::partition_image(
-        &crate::press::seed::SeedKeys::default(),
-        ids.seed.volume_id(),
-        rootfs_fs.time_secs,
-        u32::try_from(geom.region.seed_off / geometry::SECTOR).unwrap_or(0),
-    )?;
-
-    let output = match build.layout {
-        Layout::Combined => {
-            let image = opts.out_dir.join(format!("{}.img", opts.stem));
-            assemble_disk(
-                ImageFile {
-                    file: &create_image_file(&image)?,
-                    name: &image,
-                },
-                &geom,
-                &DiskContents {
-                    ext4: &ext4,
-                    seed_image: &seed_image,
-                    volume: volume_image.as_deref(),
-                    kpart: kpart.as_deref(),
-                },
-                Some(&opts.boot),
-                opts.rootfs_label,
-                &opts.identity,
-                &step,
-            )?;
-            step.log(format!("wrote combined image {}", image.display()));
-            ImageOutput::Combined { image }
-        }
-        Layout::Split => {
-            // Only a method with a bootloader of its own can be split off onto a
-            // separate medium; resolution rejects the combination for any other.
-            let ResolvedBoot::RockchipRkbin(_) = &build.boot else {
-                return Err(EngineError::StageNotApplicable {
-                    stage: "image (split layout)",
-                    why: "this boot method has no separate bootloader medium to emit",
-                });
-            };
-            let BootPayload::RockchipRkbin {
-                idbloader,
-                uboot_itb,
-            } = opts.boot
-            else {
-                return Err(EngineError::StageNotApplicable {
-                    stage: "image (split layout)",
-                    why: "no bootloader payloads were supplied",
-                });
-            };
-            // Rootfs image: GPT + rootfs partition, empty raw gap (bootloader-agnostic).
-            // The seed belongs with the rootfs — it is the OS that reads it — and so does
-            // the ESP, which the firmware finds on whichever medium it is on.
-            let rootfs = opts.out_dir.join(format!("{}-rootfs.img", opts.stem));
-            assemble_disk(
-                ImageFile {
-                    file: &create_image_file(&rootfs)?,
-                    name: &rootfs,
-                },
-                &geom,
-                &DiskContents {
-                    ext4: &ext4,
-                    seed_image: &seed_image,
-                    volume: volume_image.as_deref(),
-                    kpart: None,
-                },
-                None,
-                opts.rootfs_label,
-                &opts.identity,
-                &step,
-            )?;
-            // Bootloader image: just the raw-gap payloads on a gap-sized medium.
-            let bootloader = opts.out_dir.join(format!("{}-boot.img", opts.stem));
-            assemble_bootloader(&bootloader, &region, idbloader, uboot_itb, &step)?;
-            step.log(format!(
-                "wrote split images {} + {}",
-                bootloader.display(),
-                rootfs.display()
-            ));
-            ImageOutput::Split { bootloader, rootfs }
-        }
+    let output = match &bootloader {
+        None => ImageOutput::Combined {
+            image: disk.dest().to_path_buf(),
+        },
+        Some(bootloader) => ImageOutput::Split {
+            bootloader: bootloader.dest().to_path_buf(),
+            rootfs: disk.dest().to_path_buf(),
+        },
     };
     step.progress(COMPRESS_FROM);
 
-    // The disks' own digests, taken while the raw images exist: a container is a
-    // record of these bytes, and the raw images may not outlive compression.
-    let mut disks = Vec::new();
-    for image in output.images() {
-        let (bytes, sha256) = crate::blobs::sha256_file(image)?;
-        disks.push((image.to_path_buf(), DiskDigest { bytes, sha256 }));
-    }
-
+    // In the order of `ImageOutput::images`.
+    let media: Vec<OutputFile> = bootloader.into_iter().chain([disk]).collect();
+    let containers = media.len() * opts.compress.len();
+    let mut finished = Vec::new();
     let mut compressed = Vec::new();
-    let mut raw_removed = false;
-    if !opts.compress.is_empty() {
-        let containers = output.images().len() * opts.compress.len();
-        for image in output.images() {
-            for &format in opts.compress {
-                let dst = append_ext(image, format.extension());
-                let share = ProgressShare::of_compression(compressed.len(), containers);
-                match format {
-                    ImageCompression::Xz => {
-                        compress_xz(image, &dst, opts.jobs, &step, share)?;
-                    }
-                    ImageCompression::Gz => compress_gz(image, &dst, &step)?,
-                }
-                step.log(format!("compressed {}", dst.display()));
-                step.progress(share.to);
-                compressed.push(CompressedImage {
-                    source: image.to_path_buf(),
-                    path: dst,
-                    format,
-                });
-            }
+    let mut disks = Vec::new();
+    for medium in &media {
+        let image = ImageFile::of(medium);
+        let mut disk = None;
+        for &format in opts.compress {
+            let container =
+                OutputFile::create(&append_ext(image.name, format.extension()), Access::Umask)?;
+            let share = ProgressShare::of_compression(compressed.len(), containers);
+            let done = compress(image, format, &container, opts.jobs, &step, share)?;
+            step.log(format!("compressed {}", container.dest().display()));
+            step.progress(share.to);
+            compressed.push(CompressedImage {
+                source: image.name.to_path_buf(),
+                path: container.dest().to_path_buf(),
+                format,
+                bytes: done.bytes,
+                sha256: done.sha256,
+            });
+            disk.get_or_insert(done.disk);
+            finished.push(container);
         }
-        // The raw image is derivable from any of its containers, so drop it unless
-        // asked to keep it — it is the largest artifact.
-        if !opts.keep_raw {
-            for image in output.images() {
-                std::fs::remove_file(image).map_err(|s| EngineError::io(image, s))?;
-            }
-            raw_removed = true;
-            let kept = opts
-                .compress
-                .iter()
-                .map(|f| format!(".{f}"))
-                .collect::<Vec<_>>()
-                .join(" + ");
-            step.log(format!("removed raw image(s); keeping {kept} only"));
-        }
+        let disk = match disk {
+            Some(disk) => disk,
+            None => image.digest()?,
+        };
+        disks.push((image.name.to_path_buf(), disk));
     }
 
-    let written: Vec<&Path> = compressed
-        .iter()
-        .map(|c| c.path.as_path())
-        .chain(output.images().into_iter().filter(|_| !raw_removed))
-        .collect();
+    // The raw image is derivable from any of its containers, and it is the largest
+    // artifact, so it is published only when it is asked for or is all there is.
+    let raw_removed = !opts.compress.is_empty() && !opts.keep_raw;
+    if raw_removed {
+        for medium in &media {
+            // An earlier run's, which this image replaces.
+            match std::fs::remove_file(medium.dest()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(EngineError::io(medium.dest(), e))
+                }
+                _ => {}
+            }
+        }
+        let kept: Vec<String> = opts.compress.iter().map(|f| format!(".{f}")).collect();
+        step.log(format!("kept {} only, not the raw image", kept.join(" + ")));
+    } else {
+        finished.extend(media);
+    }
+    let mut written = Vec::new();
+    for file in finished {
+        written.push(file.dest().to_path_buf());
+        file.publish()?;
+    }
+    // The listing of what the formatted filesystem contains, read back from it once the scan
+    // has passed it: the partition's own account of its files, beside the image.
+    let files_manifest = opts.out_dir.join(files::manifest_name(opts.stem));
+    crate::publish::write(&files_manifest, &assembled.files.to_bytes())?;
+    step.log(format!(
+        "wrote the rootfs file manifest ({} entries) to {}",
+        assembled.files.entries.len() + 1,
+        files_manifest.display()
+    ));
     let retired = retire_stale_outputs(opts.out_dir, opts.stem, &written)?;
     for path in &retired {
         step.log(format!(
@@ -833,11 +721,11 @@ pub fn build_image(
         raw_removed,
         disks,
         retired,
-        password: secret.password,
-        rootfs_verified_with: rootfs_fs.verified_with,
-        rootfs_filesystem: rootfs_fs.provenance,
+        password: assembled.password,
+        rootfs_verified_with: assembled.rootfs.verified_with,
+        rootfs_filesystem: assembled.rootfs.provenance,
         files_manifest,
-        image_bytes: geom.total_size,
+        image_bytes: assembled.bytes,
     })
 }
 
@@ -855,7 +743,7 @@ pub fn build_image(
 fn retire_stale_outputs(
     out_dir: &Path,
     stem: &str,
-    written: &[&Path],
+    written: &[PathBuf],
 ) -> Result<Vec<PathBuf>, EngineError> {
     let mut retired = Vec::new();
     for role in [
@@ -870,7 +758,7 @@ fn retire_stale_outputs(
             Some(append_ext(&raw, ImageCompression::Gz.extension())),
         ];
         for path in names.into_iter().flatten() {
-            if written.contains(&path.as_path()) || std::fs::symlink_metadata(&path).is_err() {
+            if written.contains(&path) || std::fs::symlink_metadata(&path).is_err() {
                 continue;
             }
             std::fs::remove_file(&path).map_err(|s| EngineError::io(&path, s))?;
@@ -904,14 +792,14 @@ pub fn build_bootloader_image(
     // Only the head of the disk: this image *is* the boot region, so it has no rootfs
     // partition and no backup GPT, and the recipe's `image_size` says nothing about it.
     let region = geometry::BootRegion::resolve(&build.boot, None)?;
-    // The same fail-fast fit check the full image node runs before placing bytes.
-    region.check_payload_fit(&[
-        ("idbloader.img", file_len(idbloader)?),
-        ("u-boot.itb", file_len(uboot_itb)?),
-    ])?;
-    std::fs::create_dir_all(out_dir).map_err(|s| EngineError::io(out_dir, s))?;
-    let image = out_dir.join(format!("{stem}-boot.img"));
-    assemble_bootloader(&image, &region, idbloader, uboot_itb, &step)?;
+    let boot = BootPayload::RockchipRkbin {
+        idbloader: idbloader.to_path_buf(),
+        uboot_itb: uboot_itb.to_path_buf(),
+    };
+    let image = out_dir.join(ArtifactRole::Boot.file_name(stem));
+    let output = OutputFile::create(&image, Access::Umask)?;
+    write_bootloader(ImageFile::of(&output), &region, &boot, &step)?;
+    output.publish()?;
     step.log(format!("wrote bootloader image {}", image.display()));
     step.finish();
     Ok(image)
@@ -919,14 +807,56 @@ pub fn build_bootloader_image(
 
 /// A disk image being written: the open file, and the name to call it in messages.
 ///
-/// The two are separate because a press writes a file that has no name yet
-/// ([`OutputFile`](crate::press::output::OutputFile)).
+/// The two are separate because the file has no name until it is finished
+/// ([`OutputFile`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ImageFile<'a> {
     /// The image, open for reading and writing.
     pub file: &'a File,
     /// What an error or a log line calls it.
     pub name: &'a Path,
+}
+
+impl<'a> ImageFile<'a> {
+    /// The file `output` is for.
+    fn of(output: &'a OutputFile) -> Self {
+        ImageFile {
+            file: output.file(),
+            name: output.dest(),
+        }
+    }
+
+    /// Give the empty image its full length. Every byte that is not written then reads as
+    /// zero and takes no space, which is what the formatters expect.
+    fn size(&self, bytes: u64) -> Result<(), EngineError> {
+        self.file
+            .set_len(bytes)
+            .map_err(|s| EngineError::io(self.name, s))
+    }
+
+    /// Write `bytes` at byte `offset`.
+    fn place(&self, offset: u64, bytes: &[u8]) -> Result<(), EngineError> {
+        self.file
+            .write_all_at(bytes, offset)
+            .map_err(|s| EngineError::io(self.name, s))
+    }
+
+    /// The whole image as a stream, from its first byte.
+    fn reader(&self) -> Result<(Region<'a>, u64), EngineError> {
+        let meta = self
+            .file
+            .metadata()
+            .map_err(|s| EngineError::io(self.name, s))?;
+        Ok((Region::new(self.file, 0, meta.len()), meta.len()))
+    }
+
+    /// The image's length and sha256.
+    fn digest(&self) -> Result<DiskDigest, EngineError> {
+        let (reader, _) = self.reader()?;
+        let (bytes, sha256) = crate::blobs::hash_reader::<Sha256>(reader)
+            .map_err(|s| EngineError::io(self.name, s))?;
+        Ok(DiskDigest { bytes, sha256 })
+    }
 }
 
 /// Inputs for one pressed re-assembly — see [`press_image`].
@@ -937,7 +867,7 @@ pub struct PressOptions<'a> {
     /// The boot payload, required for a [`Combined`](ArtifactRole::Combined)
     /// press and absent for a split rootfs image (whose boot half is a separate
     /// file `press` streams unchanged).
-    pub boot: Option<BootPayload<'a>>,
+    pub boot: Option<&'a BootPayload>,
     /// Which artifact this output derives from: `Combined` or `Rootfs`. A
     /// [`Boot`](ArtifactRole::Boot) image contains no filesystem, so it is never
     /// re-assembled.
@@ -945,9 +875,6 @@ pub struct PressOptions<'a> {
     /// The empty file to write the image into, and the name it will have. The caller opens
     /// it, so the caller decides who can read it and when it takes that name.
     pub output: ImageFile<'a>,
-    /// Directory this press makes a scratch directory of its own in, for the filesystems
-    /// and the kernel it places. Nothing it writes there outlives the press.
-    pub work_dir: &'a Path,
     /// ext4 volume label and GPT partition name, e.g. `rootfs`
     /// ([`check_rootfs_label`] says what it can be).
     pub rootfs_label: &'a str,
@@ -1009,65 +936,114 @@ pub fn press_image(
     opts: &PressOptions,
     sink: &dyn EventSink,
 ) -> Result<PressedImage, EngineError> {
-    let ImageBuild { build, image } = ib;
     let step = Step::start(sink, "press");
-    check_rootfs_label(opts.rootfs_label)?;
-    let with_boot = match opts.role {
-        ArtifactRole::Combined => true,
-        ArtifactRole::Rootfs => false,
+    let refuse = |why| EngineError::StageNotApplicable {
+        stage: "press (re-assembly)",
+        why,
+    };
+    let boot = match opts.role {
+        ArtifactRole::Combined => Some(
+            opts.boot
+                .ok_or_else(|| refuse("a combined image needs its boot payload"))?,
+        ),
+        ArtifactRole::Rootfs => None,
         ArtifactRole::Boot => {
-            return Err(EngineError::StageNotApplicable {
-                stage: "press (re-assembly)",
-                why: "a boot image contains no rootfs to add anything to",
-            })
+            return Err(refuse("a boot image contains no rootfs to add anything to"))
         }
     };
+    let assembled = assemble(
+        ib,
+        &Assembly {
+            rootfs_tar: opts.rootfs_tar,
+            boot,
+            rootfs_label: opts.rootfs_label,
+            identity: opts.identity,
+            additions: Some(opts.additions),
+            output: opts.output,
+        },
+        &step,
+    )?;
+    step.log(format!(
+        "pressed {} ({} bytes)",
+        opts.output.name.display(),
+        assembled.bytes
+    ));
+    step.finish();
+    Ok(PressedImage {
+        password: assembled.password,
+        image_bytes: assembled.bytes,
+        files_manifest: assembled.files,
+    })
+}
+
+/// What one image with a rootfs is assembled from: all a build's image and a pressed one
+/// differ in.
+struct Assembly<'a> {
+    /// The rootfs tarball.
+    rootfs_tar: &'a Path,
+    /// The boot payload to place, or `None` for a rootfs image with no bootloader on it.
+    boot: Option<&'a BootPayload>,
+    /// The ext4 volume label and GPT partition name.
+    rootfs_label: &'a str,
+    /// The identifiers the image has, and the build's where a press replaces them.
+    identity: PressIdentity,
+    /// What a press adds to the tree. `None` for a build, whose image contains exactly the
+    /// tarball.
+    additions: Option<&'a TreeAdditions>,
+    /// The empty file the image is written into.
+    output: ImageFile<'a>,
+}
+
+/// What [`assemble`] wrote.
+struct Assembled {
+    /// The disk's size in bytes.
+    bytes: u64,
+    /// The generated first-boot password, unless the config supplies its hash.
+    password: Option<String>,
+    /// The rootfs's on-disk contract, and the checks it passed.
+    rootfs: ext4::RootfsFilesystem,
+    /// Every file in the rootfs, read back from it.
+    files: FileManifest,
+}
+
+/// Assemble one disk image with a rootfs: resolve and validate the layout, read the tree,
+/// then write the partition table, the filesystems and the boot payload into `a.output`.
+///
+/// Each filesystem is formatted at its own place in the image, and verified there. The
+/// sizes of the boot payload and of a stated `image_size` are checked before anything is
+/// written.
+fn assemble(ib: ImageBuild, a: &Assembly<'_>, step: &Step) -> Result<Assembled, EngineError> {
+    let ImageBuild { build, image } = ib;
+    check_rootfs_label(a.rootfs_label)?;
     let size = parse_image_size(&image.image_size)?;
+    // The head of the disk resolves first and on its own, because under a fitted size the
+    // rest of the layout follows from the filesystem rather than the other way round: the
+    // format decides how large the rootfs is, and the disk is then sized to contain it. The
+    // boot region is the half that is the same either way, and it is the half the payload
+    // check below asks about. The boot volume is in it: its size is the loader's or the
+    // boot method's, not the filesystem's.
     let volume = bootvol::volume(ib)?;
     let region = geometry::BootRegion::resolve(&build.boot, volume)?;
-    let scratch = Scratch::new(opts.work_dir)?;
-
-    let identity = opts.identity.pressed();
+    let identity = a.identity.pressed();
     let ids = table::part_uuids(&region, &identity);
-    // The boot payload, exactly as the image node resolves it: a combined press
-    // places it, and under depthcharge that means taking the signed kernel out
-    // of the rootfs tarball and holding it to this identity's root PARTUUID. The
-    // build signed it for the build's root, so a fresh identity re-signs it first.
-    let kpart = match (with_boot, &opts.boot) {
-        (true, Some(BootPayload::Depthcharge)) => {
-            let kpart = depthcharge::extract_kpart(opts.rootfs_tar, scratch.path(), &step)?;
-            if let PressIdentity::Fresh { built, fresh } = opts.identity {
-                depthcharge::resign_kpart(
-                    &kpart,
-                    opts.rootfs_tar,
-                    scratch.path(),
-                    built.rootfs_partuuid,
-                    fresh.rootfs_partuuid,
-                    &step,
-                )?;
-            }
-            depthcharge::verify_kpart(&kpart, identity.rootfs_partuuid)?;
-            Some(kpart)
-        }
-        (true, Some(BootPayload::RockchipRkbin { .. } | BootPayload::RpiFirmware)) => None,
-        (true, None) => {
-            return Err(EngineError::StageNotApplicable {
-                stage: "press (re-assembly)",
-                why: "a combined image needs its boot payload",
-            })
-        }
-        (false, _) => None,
-    };
-    if with_boot {
-        let boot = opts.boot.as_ref().expect("checked above");
-        let payloads = boot_payloads(boot, kpart.as_deref())?;
-        region.check_payload_fit(&payloads)?;
-    }
 
-    // A fresh identity rewrites the tree's own references to the build's root. The
-    // tree's copy of the signed kernel becomes the re-signed one the slot contains, so
-    // the two stay identical, as a build leaves them.
-    let rekey = match opts.identity {
+    let mut tree = ext4::read_tree(a.rootfs_tar)?;
+    let kernel = match a.boot {
+        Some(BootPayload::Depthcharge) => Some(signed_kernel(&tree, &a.identity, step)?),
+        _ => None,
+    };
+    // Checked before the expensive format, so an oversized payload fails first.
+    let payloads = match a.boot {
+        Some(boot) => boot_payloads(&region, boot, kernel.as_ref().map(|(_, bytes)| &bytes[..]))?,
+        None => Vec::new(),
+    };
+
+    // The tree's changes come before anything is split off it: an addition under the boot
+    // volume's mount point goes on that partition, and the check has seen every file the
+    // firmware will read. The identity rewrite runs on the build's own files, so a file the
+    // operator adds wins over the build's. Its check runs over the merged tree, so an added
+    // file that contains the build's identity is caught too.
+    let rekey = match a.identity {
         PressIdentity::Built(_) => None,
         PressIdentity::Fresh { built, fresh } => {
             let rekey = TreeRekey::new(
@@ -1075,278 +1051,108 @@ pub fn press_image(
                 (built, table::part_uuids(&region, &built)),
                 (fresh, ids),
             );
-            Some(match &kpart {
-                Some(kpart) => rekey.with_kpart(depthcharge::tree_path(kpart), kpart.clone()),
+            // The tree's copy of the signed kernel becomes the re-signed one the slot
+            // contains, so the two stay identical, as a build leaves them.
+            Some(match &kernel {
+                Some((path, bytes)) => rekey.with_kpart(path.clone(), bytes.clone()),
                 None => rekey,
             })
         }
     };
+    if let Some(rekey) = &rekey {
+        for line in rekey.apply(&mut tree)? {
+            step.log(line);
+        }
+    }
+    if let Some(additions) = a.additions {
+        additions.apply(&mut tree, &ids)?;
+        step.log(format!(
+            "merged {} tree addition(s) and stamped the pressed marker",
+            additions.file_count()
+        ));
+    }
+    if let Some(rekey) = &rekey {
+        rekey.check(&tree)?;
+        step.log("checked /etc and /boot: no file names the build's identifiers");
+    }
 
-    // A per-unit credential: the kept rootfs tar has the account locked (the build's
-    // password was spliced into the build's image, not the tar), so a pressed image
-    // gets its own generated password, surfaced by the caller, or the supplied hash the
-    // recipe resolves to now.
+    // The first-boot password: decided here so the shared, cacheable rootfs tarball
+    // stays password-free (the account is locked in it) and each image gets its own
+    // generated credential, or the operator's supplied hash.
     let secret = crate::secret::first_boot_secret(&image.first_boot_password)?;
 
-    // The pressed tree, rekeyed and with the additions merged, before anything is split
-    // off it: an addition under the boot volume's mount point goes on the partition, and
-    // the rekey's check has seen every file the firmware will read.
-    let mut tree = ext4::read_tree(
-        opts.rootfs_tar,
-        Some(ext4::PressTree {
-            additions: opts.additions,
-            partitions: ids,
-            rekey: rekey.as_ref(),
-        }),
-        &step,
-    )?;
-    let volume_tree = split_volume(ib, &mut tree, &region, &step)?;
+    // Where the image has a boot volume its subtree comes off the tree, so the rootfs keeps
+    // only the empty mount point.
+    let volume_tree = match &region.volume {
+        Some(partition) => Some(bootvol::split_tree(&mut tree, ib, partition.kind, step)?),
+        None => None,
+    };
 
-    let ext4 = scratch.path().join("rootfs.ext4");
-    let (geom, rootfs_size) = match size {
+    // An authored size lays out the disk first and plans the filesystem into the partition
+    // it leaves; a fitted one plans first and lays out the disk around the size the search
+    // returned. Both end with a geometry whose partition is exactly the filesystem written
+    // into it, which is the invariant a mount depends on.
+    let plan = |tree, size| {
+        ext4::RootfsPlan::new(
+            tree,
+            size,
+            a.rootfs_label,
+            identity.ext4_uuid,
+            ext4::FirstBoot {
+                user: &image.user,
+                password_hash: &secret.hash,
+                expire: image.first_boot_password.expire,
+            },
+            step,
+        )
+    };
+    let (geom, rootfs) = match size {
         ImageSize::Fixed(total) => {
             let geom = Geometry::resolve(&build.boot, volume, total)?;
-            let rootfs_size = ext4::RootfsSize::Exact(geom.rootfs_bytes);
-            (Some(geom), rootfs_size)
+            let rootfs = plan(tree, ext4::RootfsSize::Exact(geom.rootfs_bytes))?;
+            (geom, rootfs)
         }
-        ImageSize::Fit(slack) => (
-            None,
-            ext4::RootfsSize::Fit(geometry::fit_slack(&image.image_size, slack)?),
-        ),
-    };
-    let rootfs_fs = ext4::build_rootfs_ext4(
-        &ext4,
-        rootfs_size,
-        tree,
-        opts.rootfs_label,
-        identity.ext4_uuid,
-        ext4::FirstBoot {
-            user: &image.user,
-            password_hash: &secret.hash,
-            expire: image.first_boot_password.expire,
-        },
-        &step,
-    )?;
-    let volume_image = format_volume(
-        volume_tree,
-        &scratch.path().join("boot-volume.fat"),
-        &ids,
-        rootfs_fs.time_secs,
-        &step,
-    )?;
-    let files_manifest = files::manifest_of(&ext4)?;
-    let geom = match geom {
-        Some(geom) => geom,
-        None => {
-            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs_fs.size_bytes)?;
+        ImageSize::Fit(slack) => {
+            let slack = geometry::fit_slack(&image.image_size, slack)?;
+            let rootfs = plan(tree, ext4::RootfsSize::Fit(slack))?;
+            let geom = Geometry::around_rootfs(&build.boot, volume, rootfs.size_bytes())?;
             step.log(format!(
-                "sized the pressed image to its contents: {} bytes on disk",
+                "sized the image to its contents: {} bytes on disk",
                 geom.total_size
             ));
-            geom
+            (geom, rootfs)
         }
     };
 
-    // The built-in empty seed template, exactly as a build splices it; the
-    // caller personalizes it afterwards where keys were named.
-    let seed_image = crate::press::seed::partition_image(
+    let out = a.output;
+    let time_secs = rootfs.time_secs();
+    out.size(geom.total_size)?;
+    table::write(out, &geom, a.rootfs_label, &identity)?;
+    for payload in &payloads {
+        out.place(payload.offset, &payload.bytes)?;
+    }
+    // The built-in seed: an empty template an operator (or `press --hostname`)
+    // later replaces. Deterministic — the volume serial comes off the derived
+    // identity and the timestamp is the rootfs's own — so the image stays a
+    // function of the lock.
+    let seed = crate::press::seed::partition_image(
         &crate::press::seed::SeedKeys::default(),
         ids.seed.volume_id(),
-        rootfs_fs.time_secs,
+        time_secs,
         u32::try_from(geom.region.seed_off / geometry::SECTOR).unwrap_or(0),
     )?;
-    assemble_disk(
-        opts.output,
-        &geom,
-        &DiskContents {
-            ext4: &ext4,
-            seed_image: &seed_image,
-            volume: volume_image.as_deref(),
-            kpart: kpart.as_deref(),
-        },
-        opts.boot.as_ref().filter(|_| with_boot),
-        opts.rootfs_label,
-        &identity,
-        &step,
+    out.place(geom.region.seed_off, &seed)?;
+    if let Some((partition, tree)) = geom.region.volume.as_ref().zip(volume_tree) {
+        let id = ids.boot_volume.ok_or_else(|| EngineError::ImageGeometry {
+            detail: "the geometry placed a boot volume the image's PARTUUIDs do not name".into(),
+        })?;
+        bootvol::format(out, partition, tree, id.volume_id(), time_secs, step)?;
+    }
+    let rootfs = rootfs.write(out, geom.region.rootfs_off, step)?;
+    let files = files::manifest_of(
+        Region::new(out.file, geom.region.rootfs_off, geom.rootfs_bytes),
+        out.name,
     )?;
-    step.log(format!(
-        "pressed {} ({} bytes)",
-        opts.output.name.display(),
-        geom.total_size
-    ));
-    step.finish();
-    Ok(PressedImage {
-        password: secret.password,
-        image_bytes: geom.total_size,
-        files_manifest,
-    })
-}
-
-/// The boot payloads to place, as `(name, length)` pairs in the order the boot
-/// method writes them: the input to
-/// [`check_payload_fit`](geometry::BootRegion::check_payload_fit).
-fn boot_payloads<'a>(
-    boot: &BootPayload<'a>,
-    kpart: Option<&'a Path>,
-) -> Result<Vec<(&'a str, u64)>, EngineError> {
-    match (boot, kpart) {
-        (
-            BootPayload::RockchipRkbin {
-                idbloader,
-                uboot_itb,
-            },
-            _,
-        ) => Ok(vec![
-            ("idbloader.img", file_len(idbloader)?),
-            ("u-boot.itb", file_len(uboot_itb)?),
-        ]),
-        (BootPayload::Depthcharge, Some(kpart)) => {
-            Ok(vec![("the signed kernel partition", file_len(kpart)?)])
-        }
-        (BootPayload::Depthcharge, None) => Err(EngineError::StageNotApplicable {
-            stage: "image",
-            why: "the signed kernel partition was not extracted from the rootfs",
-        }),
-        (BootPayload::RpiFirmware, _) => Ok(Vec::new()),
-    }
-}
-
-/// Split the boot volume's subtree off `tree`, with the partition the geometry placed it
-/// in. `None` when the image has no boot volume.
-fn split_volume(
-    ib: ImageBuild,
-    tree: &mut Vec<ferrosys::SourceEntry>,
-    region: &geometry::BootRegion,
-    step: &Step,
-) -> Result<Option<(Vec<ferrosys::SourceEntry>, VolumeRegion)>, EngineError> {
-    let Some(partition) = region.volume else {
-        return Ok(None);
-    };
-    let volume_tree = bootvol::split_tree(tree, ib, partition.kind, step)?;
-    Ok(Some((volume_tree, partition)))
-}
-
-/// Format the boot volume's tree [`split_volume`] returned into `dest`, returning the
-/// file the disk assembly splices, or `None` when the image has no boot volume. The
-/// serial comes off the partition's PARTUUID in `ids` and the label time is the rootfs's
-/// own, so the volume is a function of the lock as the rootfs is.
-fn format_volume(
-    split: Option<(Vec<ferrosys::SourceEntry>, VolumeRegion)>,
-    dest: &Path,
-    ids: &PartUuids,
-    time_secs: i64,
-    step: &Step,
-) -> Result<Option<PathBuf>, EngineError> {
-    let Some((tree, partition)) = split else {
-        return Ok(None);
-    };
-    let id = ids.boot_volume.ok_or_else(|| EngineError::ImageGeometry {
-        detail: "the geometry placed a boot volume the image's PARTUUIDs do not name".into(),
-    })?;
-    bootvol::format(
-        dest,
-        tree,
-        partition.kind,
-        partition.bytes,
-        id.volume_id(),
-        time_secs,
-        partition.first_lba(),
-        step,
-    )?;
-    Ok(Some(dest.to_path_buf()))
-}
-
-/// What goes onto a disk beyond its table: the filesystems, and (for a combined
-/// image) the signed kernel partition. One value because they travel together
-/// through both `assemble_disk` calls.
-struct DiskContents<'a> {
-    /// The rootfs ext4 partition image, spliced at the rootfs offset.
-    ext4: &'a Path,
-    /// The seed partition's whole content, spliced at the seed offset.
-    seed_image: &'a [u8],
-    /// The boot volume's FAT image, where the image has one, spliced at the partition
-    /// offset.
-    volume: Option<&'a Path>,
-    /// The signed kernel partition, under `depthcharge` with a boot payload.
-    kpart: Option<&'a Path>,
-}
-
-/// Write a whole-disk image: a full-size file, the partition table, the rootfs ext4
-/// filesystem, the seed partition and any boot volume spliced at their offsets, and —
-/// when `boot` is given — the boot method's payload. Shared by combined (with the boot
-/// payload), the split rootfs image (without), and a press re-assembly (either).
-fn assemble_disk(
-    image: ImageFile<'_>,
-    geom: &Geometry,
-    contents: &DiskContents<'_>,
-    boot: Option<&BootPayload<'_>>,
-    rootfs_label: &str,
-    identity: &ImageIdentity,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let kpart = contents.kpart;
-    size_image(image, geom.total_size)?;
-    table::write(image, geom, rootfs_label, identity)?;
-    splice_bytes(image, geom.region.seed_off, contents.seed_image)?;
-    match (geom.region.volume, contents.volume) {
-        (Some(partition), Some(volume)) => splice_file(image, partition.offset, volume)?,
-        (None, None) => {}
-        // Both come from the same resolved boot, so they cannot disagree — but a table
-        // with a partition and nothing in it is a board that finds nothing to boot.
-        _ => {
-            return Err(EngineError::StageNotApplicable {
-                stage: "image",
-                why: "the boot volume's table entry and its filesystem disagree",
-            })
-        }
-    }
-    splice_file(image, geom.region.rootfs_off, contents.ext4)?;
-    if let Some(boot) = boot {
-        match (&geom.region.boot, boot) {
-            (
-                BootGeometry::RawGap {
-                    idbloader_off,
-                    uboot_itb_off,
-                },
-                BootPayload::RockchipRkbin {
-                    idbloader,
-                    uboot_itb,
-                },
-            ) => {
-                splice_file(image, *idbloader_off, idbloader)?;
-                splice_file(image, *uboot_itb_off, uboot_itb)?;
-            }
-            (BootGeometry::Kpart { slots }, BootPayload::Depthcharge) => {
-                let kpart = kpart.ok_or(EngineError::StageNotApplicable {
-                    stage: "image",
-                    why: "the signed kernel partition was not extracted from the rootfs",
-                })?;
-                // Only the first slot. The spares are left as the zeroes the sparse
-                // image file already contains — an empty slot at priority 0, which the
-                // firmware will not boot and the first on-device kernel upgrade will
-                // fill. Writing a copy of the payload into them instead would give the
-                // upgrade nothing to fall back *to*: both slots would then hold the
-                // same kernel, and a bad upgrade would have overwritten the only other
-                // copy of the one that worked.
-                let payload = slots.first().ok_or(EngineError::StageNotApplicable {
-                    stage: "image",
-                    why: "the depthcharge geometry resolved to no kernel slots",
-                })?;
-                splice_file(image, payload.offset, kpart)?;
-            }
-            // Everything the firmware reads is on the boot volume, already spliced.
-            (BootGeometry::Volume, BootPayload::RpiFirmware) => {}
-            // The geometry and the payload both come from the same resolved boot
-            // method, so they cannot disagree — but they are separate values, and a
-            // mismatch would write a bootloader into a kernel partition.
-            _ => {
-                return Err(EngineError::StageNotApplicable {
-                    stage: "image",
-                    why: "the boot payload does not match the resolved boot geometry",
-                })
-            }
-        }
-    }
     step.log(format!(
         "laid {} + {}rootfs partition{} into {}",
         geom.region.table,
@@ -1354,194 +1160,243 @@ fn assemble_disk(
             Some(v) => format!("{} + ", v.kind.describe()),
             None => String::new(),
         },
-        if boot.is_some() {
+        if a.boot.is_some() {
             " + boot payload"
         } else {
             ""
         },
-        image.name.display()
+        out.name.display()
     ));
-    Ok(())
+    Ok(Assembled {
+        bytes: geom.total_size,
+        password: secret.password,
+        rootfs,
+        files,
+    })
+}
+
+/// The signed kernel of the image, with its path in the tree: the one `depthchargectl`
+/// built inside the rootfs, held to the root PARTUUID the image will have.
+///
+/// The build signed it for the build's root, so a fresh identity re-signs it first. The
+/// check cannot wait: the command line is inside the signature, so nothing later can
+/// repair it.
+fn signed_kernel(
+    tree: &[ferrosys::SourceEntry],
+    identity: &PressIdentity,
+    step: &Step,
+) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
+    let mut kernel = depthcharge::SignedKernel::of_tree(tree)?;
+    if let PressIdentity::Fresh { built, fresh } = identity {
+        kernel.resign(tree, built.rootfs_partuuid, fresh.rootfs_partuuid, step)?;
+    }
+    let root = identity.pressed().rootfs_partuuid;
+    kernel.verify(root)?;
+    let path = kernel.path.clone();
+    let bytes = kernel.into_bytes();
+    step.log(format!(
+        "verified the signed kernel partition ({} bytes) roots on PARTUUID={root}",
+        bytes.len()
+    ));
+    Ok((path, bytes))
+}
+
+/// One boot payload, and where the boot method puts it.
+struct Payload<'a> {
+    /// What the geometry's messages call it.
+    name: &'static str,
+    /// Its byte offset on the medium.
+    offset: u64,
+    /// Its bytes.
+    bytes: Cow<'a, [u8]>,
+}
+
+/// The payloads `boot` places in `region`, in the order the boot method writes them, once
+/// each is known to fit the space the geometry gives it.
+///
+/// `kernel` is the signed kernel under `depthcharge`.
+fn boot_payloads<'a>(
+    region: &geometry::BootRegion,
+    boot: &BootPayload,
+    kernel: Option<&'a [u8]>,
+) -> Result<Vec<Payload<'a>>, EngineError> {
+    let read = |name, offset, path: &Path| {
+        Ok::<_, EngineError>(Payload {
+            name,
+            offset,
+            bytes: std::fs::read(path)
+                .map_err(|s| EngineError::io(path, s))?
+                .into(),
+        })
+    };
+    let payloads = match (&region.boot, boot, kernel) {
+        (
+            BootGeometry::RawGap {
+                idbloader_off,
+                uboot_itb_off,
+            },
+            BootPayload::RockchipRkbin {
+                idbloader,
+                uboot_itb,
+            },
+            _,
+        ) => vec![
+            read("idbloader.img", *idbloader_off, idbloader)?,
+            read("u-boot.itb", *uboot_itb_off, uboot_itb)?,
+        ],
+        // Only the first slot. The spares are left as the zeroes the sparse image file
+        // already contains — an empty slot at priority 0, which the firmware will not boot
+        // and the first on-device kernel upgrade will fill. Writing a copy of the payload
+        // into them instead would give the upgrade nothing to fall back *to*: both slots
+        // would then hold the same kernel, and a bad upgrade would have overwritten the
+        // only other copy of the one that worked.
+        (BootGeometry::Kpart { slots }, BootPayload::Depthcharge, Some(kernel)) => {
+            let slot = slots.first().ok_or(EngineError::StageNotApplicable {
+                stage: "image",
+                why: "the depthcharge geometry resolved to no kernel slots",
+            })?;
+            vec![Payload {
+                name: "the signed kernel partition",
+                offset: slot.offset,
+                bytes: kernel.into(),
+            }]
+        }
+        // Everything the firmware reads is on the boot volume.
+        (BootGeometry::Volume, BootPayload::RpiFirmware, _) => Vec::new(),
+        // The geometry and the payload both come from the same resolved boot method, so
+        // they cannot disagree — but they are separate values, and a mismatch would write
+        // a bootloader into a kernel partition.
+        _ => {
+            return Err(EngineError::StageNotApplicable {
+                stage: "image",
+                why: "the boot payload does not match the resolved boot geometry",
+            })
+        }
+    };
+    let sizes: Vec<(&str, u64)> = payloads
+        .iter()
+        .map(|p| (p.name, p.bytes.len() as u64))
+        .collect();
+    region.check_payload_fit(&sizes)?;
+    Ok(payloads)
 }
 
 /// Write a bootloader-only image: a raw medium sized to the gap, holding just the
 /// two payloads at their offsets (no GPT — this medium contains only the
 /// bootloader). Shared by the split layout and [`build_bootloader_image`].
-fn assemble_bootloader(
-    image: &Path,
+///
+/// # Errors
+///
+/// [`EngineError::StageNotApplicable`] for a boot method that writes no bootloader into a
+/// raw gap, and so has no separate medium to emit.
+fn write_bootloader(
+    image: ImageFile<'_>,
     region: &geometry::BootRegion,
-    idbloader: &Path,
-    uboot_itb: &Path,
+    boot: &BootPayload,
     step: &Step,
 ) -> Result<(), EngineError> {
-    let BootGeometry::RawGap {
-        idbloader_off,
-        uboot_itb_off,
-    } = region.boot
-    else {
+    let BootGeometry::RawGap { .. } = region.boot else {
         return Err(EngineError::StageNotApplicable {
             stage: "bootloader-image",
             why: "this boot method writes no bootloader into a raw gap",
         });
     };
-    let file = create_image_file(image)?;
-    let out = ImageFile {
-        file: &file,
-        name: image,
-    };
-    size_image(out, region.partition_off())?;
-    splice_file(out, idbloader_off, idbloader)?;
-    splice_file(out, uboot_itb_off, uboot_itb)?;
-    step.log(format!("laid bootloader payloads into {}", image.display()));
+    let payloads = boot_payloads(region, boot, None)?;
+    image.size(region.partition_off())?;
+    for payload in &payloads {
+        image.place(payload.offset, &payload.bytes)?;
+    }
+    step.log(format!(
+        "laid bootloader payloads into {}",
+        image.name.display()
+    ));
     Ok(())
 }
 
-/// Create (truncate) the image file at `path`, for [`size_image`] to give its length.
-fn create_image_file(path: &Path) -> Result<File, EngineError> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .read(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|s| EngineError::io(path, s))
+/// What one compression wrote, and what it read.
+struct Compressed {
+    /// The container's length in bytes.
+    bytes: u64,
+    /// The container's sha256.
+    sha256: String,
+    /// The disk that went into it, hashed on the way, so a build reads its image once per
+    /// container and not once more for its digest.
+    disk: DiskDigest,
 }
 
-/// Set the empty `image` to exactly `size` bytes (sparse). The GPT writer places the
-/// backup table relative to the file's length, so the file must be full-size first.
-fn size_image(image: ImageFile<'_>, size: u64) -> Result<(), EngineError> {
-    image
-        .file
-        .set_len(size)
-        .map_err(|s| EngineError::io(image.name, s))
-}
-
-/// Write `bytes` into the image at `offset` — the seed partition, whose whole
-/// content is built in memory. Zero runs are written as-is rather than
-/// hole-punched: the partition is 1 MiB, so sparseness saves nothing.
-fn splice_bytes(image: ImageFile<'_>, offset: u64, bytes: &[u8]) -> Result<(), EngineError> {
-    let mut dst = image.file;
-    dst.seek(SeekFrom::Start(offset))
-        .and_then(|_| dst.write_all(bytes))
-        .map_err(|s| EngineError::io(image.name, s))
-}
-
-/// Copy the whole of `src` into `image` starting at byte `offset`, without
-/// truncating `image` (the surrounding partitions/tables are already written).
+/// Compress the whole of `image` into `container` as `format`.
 ///
-/// A **sparse** copy: runs of zero bytes in the source are skipped by seeking the
-/// destination forward rather than writing them, so the output keeps the ~2 GB
-/// ext4's holes instead of materializing every zero block — halving write I/O on
-/// the largest artifact. Correct only because the caller pre-sizes `image`
-/// (via [`size_image`]) to cover `offset + len(src)`, so seeking over a
-/// trailing hole never shortens the file; the skipped bytes were already zero from
-/// the sparse `set_len`.
-fn splice_file(image: ImageFile<'_>, offset: u64, src: &Path) -> Result<(), EngineError> {
-    /// Sparse-copy block size; also the zero-run granularity.
-    const CHUNK: usize = 1 << 20; // 1 MiB
-    let mut dst = image.file;
-    dst.seek(SeekFrom::Start(offset))
-        .map_err(|s| EngineError::io(image.name, s))?;
-    let mut source = std::fs::File::open(src).map_err(|s| EngineError::io(src, s))?;
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = read_chunk(&mut source, &mut buf).map_err(|s| EngineError::io(src, s))?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        if chunk.iter().all(|&b| b == 0) {
-            // Leave the destination's existing zeros (from set_len) as a hole.
-            dst.seek(SeekFrom::Current(n as i64))
-                .map_err(|s| EngineError::io(image.name, s))?;
-        } else {
-            dst.write_all(chunk)
-                .map_err(|s| EngineError::io(image.name, s))?;
-        }
-    }
-    Ok(())
-}
-
-/// Write the whole of `input` to `output`, a chunk at a time.
-///
-/// A failure is reported against the file that had it: `src` when `input` cannot be read,
-/// `dst` when `output` cannot be written. A full disk is then never blamed on the source.
-fn copy_stream(
-    input: &mut impl Read,
-    src: &Path,
-    output: &mut impl Write,
-    dst: &Path,
-) -> Result<(), EngineError> {
-    let mut buf = [0u8; 8 << 10];
-    loop {
-        let n = read_chunk(input, &mut buf).map_err(|s| EngineError::io(src, s))?;
-        if n == 0 {
-            return Ok(());
-        }
-        output
-            .write_all(&buf[..n])
-            .map_err(|s| EngineError::io(dst, s))?;
-    }
-}
-
-/// Read up to `buf.len()` bytes, looping over short reads until the buffer is full
-/// or EOF; returns the number of bytes read (0 at EOF). Lets [`splice_file`] test
-/// whole `CHUNK`-sized blocks for zero-ness rather than whatever a single `read`
-/// returned.
-fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
-/// `.xz`-compress `src` to `dst` with the pure-Rust multithreaded encoder.
-///
-/// Image-sized inputs make single-threaded LZMA impractical, so this fans the
-/// encode across `jobs` workers ([`XzWriterMt`], one block per worker), defaulting to
-/// the host's available parallelism when the build set no cap; a small input
-/// degenerates to a single block. The container is standard `.xz` either way.
-///
-/// The encoder counts the bytes its workers have compressed, and the step reports them
-/// as progress over `share`. The encode runs on a thread of its own for that: `finish`
-/// is one blocking call that compresses everything still queued, which is a block per
-/// worker and more, so a report made between writes would go quiet for it.
-fn compress_xz(
-    src: &Path,
-    dst: &Path,
+/// The step's progress over an `.xz` covers `share`; `jobs` bounds its workers.
+fn compress(
+    image: ImageFile<'_>,
+    format: ImageCompression,
+    container: &OutputFile,
     jobs: Option<usize>,
     step: &Step,
     share: ProgressShare,
-) -> Result<(), EngineError> {
-    let workers = xz_workers(jobs);
-    step.log(format!(
-        "compressing {} -> {} (xz preset {XZ_PRESET}, {workers} worker(s))",
-        src.display(),
-        dst.display()
-    ));
-    let mut input = std::fs::File::open(src).map_err(|s| EngineError::io(src, s))?;
-    let total = input.metadata().map_err(|s| EngineError::io(src, s))?.len();
-    let output = std::fs::File::create(dst).map_err(|s| EngineError::io(dst, s))?;
+) -> Result<Compressed, EngineError> {
+    let (input, total) = image.reader()?;
+    let output = HashWriter::<Sha256, _>::new(container.file());
+    let started = |how: String| {
+        step.log(format!(
+            "compressing {} -> {} ({how})",
+            image.name.display(),
+            container.dest().display()
+        ));
+    };
+    let (output, (bytes, sha256)) = match format {
+        ImageCompression::Xz => {
+            let workers = xz_workers(jobs);
+            started(format!("xz preset {XZ_PRESET}, {workers} worker(s)"));
+            compress_xz(input, total, output, workers, step, share)
+        }
+        ImageCompression::Gz => {
+            started(format!("gzip level {GZ_LEVEL}"));
+            compress_gz(input, output)
+        }
+    }
+    .map_err(|e| e.at(image.name, container.dest()))?;
+    let disk = DiskDigest { bytes, sha256 };
+    let (_, (bytes, sha256)) = output.finish();
+    Ok(Compressed {
+        bytes,
+        sha256,
+        disk,
+    })
+}
+
+/// `.xz`-compress `input` into `output` with the pure-Rust multithreaded encoder. Returns
+/// `output`, with the length and sha256 of what was read.
+///
+/// Image-sized inputs make single-threaded LZMA impractical, so this fans the
+/// encode across `workers` ([`XzWriterMt`], one block per worker); a small input
+/// degenerates to a single block. The container is standard `.xz` either way.
+///
+/// The encoder counts the bytes its workers have compressed, and the step reports them,
+/// out of `total`, as progress over `share`. The encode runs on a thread of its own for
+/// that: `finish` is one blocking call that compresses everything still queued, which is a
+/// block per worker and more, so a report made between writes would go quiet for it.
+fn compress_xz<W: Write + Send>(
+    input: impl Read + Send,
+    total: u64,
+    output: W,
+    workers: u32,
+    step: &Step,
+    share: ProgressShare,
+) -> Result<(W, (u64, String)), CopyError> {
     let mut opts = XzOptions::with_preset(XZ_PRESET);
     // MT requires an explicit block size — it is the work-unit boundary.
     opts.set_block_size(Some(
         NonZeroU64::new(XZ_BLOCK_SIZE).expect("block size is non-zero"),
     ));
-    let mut writer = XzWriterMt::new(output, opts, workers).map_err(|s| EngineError::io(dst, s))?;
+    let mut writer = XzWriterMt::new(output, opts, workers).map_err(CopyError::Write)?;
     let done = Arc::new(AtomicU64::new(0));
     writer
         .set_progress(Arc::clone(&done))
-        .map_err(|s| EngineError::io(dst, s))?;
+        .map_err(CopyError::Write)?;
     let encode = move || {
-        copy_stream(&mut input, src, &mut writer, dst)?;
-        writer.finish().map_err(|s| EngineError::io(dst, s))?;
-        Ok(())
+        let read = copy_hashed::<Sha256>(input, &mut writer)?;
+        Ok((writer.finish().map_err(CopyError::Write)?, read))
     };
     std::thread::scope(|scope| {
         // The sender drops when the encode ends, however it ends, which wakes this side
@@ -1579,33 +1434,19 @@ fn xz_workers(jobs: Option<usize>) -> u32 {
     n.clamp(1, u32::MAX as usize) as u32
 }
 
-/// `.gz`-compress `src` to `dst` with the pure-Rust `miniz_oxide` backend.
+/// `.gz`-compress `input` into `output` with the pure-Rust `miniz_oxide` backend. Returns
+/// `output`, with the length and sha256 of what was read.
 ///
 /// Single-threaded: gzip is one deflate stream with no block index to fan out
 /// across, so unlike [`compress_xz`] there is no worker count to size. The header's
 /// mtime is pinned to zero so the container is a function of the image bytes alone
 /// — a build that replays to the same image replays to the same `.gz`.
-fn compress_gz(src: &Path, dst: &Path, step: &Step) -> Result<(), EngineError> {
-    step.log(format!(
-        "compressing {} -> {} (gzip level {GZ_LEVEL})",
-        src.display(),
-        dst.display()
-    ));
-    let mut input = std::fs::File::open(src).map_err(|s| EngineError::io(src, s))?;
-    let output = std::fs::File::create(dst).map_err(|s| EngineError::io(dst, s))?;
+fn compress_gz<W: Write>(input: impl Read, output: W) -> Result<(W, (u64, String)), CopyError> {
     let mut writer = flate2::GzBuilder::new()
         .mtime(0)
         .write(output, flate2::Compression::new(GZ_LEVEL));
-    copy_stream(&mut input, src, &mut writer, dst)?;
-    writer.finish().map_err(|s| EngineError::io(dst, s))?;
-    Ok(())
-}
-
-/// The byte length of `path`.
-fn file_len(path: &Path) -> Result<u64, EngineError> {
-    Ok(std::fs::metadata(path)
-        .map_err(|s| EngineError::io(path, s))?
-        .len())
+    let read = copy_hashed::<Sha256>(input, &mut writer)?;
+    Ok((writer.finish().map_err(CopyError::Write)?, read))
 }
 
 /// `foo.img` + `xz` → `foo.img.xz`. Appends rather than replaces, so the raw
@@ -1620,42 +1461,135 @@ fn append_ext(path: &Path, ext: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
+    use crate::hosttool::require;
+    use boot2deb_core::testsupport::{pair_of, repo_root};
     use boot2deb_core::{resolve_recipe, Overrides};
     use std::process::Command;
 
-    /// Resolve the RK1 build, overriding the image size so tests build a small
-    /// (but geometry-valid) image quickly.
+    /// Resolve `recipe` with an image size a test can build quickly.
+    fn sized(recipe: &str, overrides: &Overrides, image_size: &str) -> ResolvedBuild {
+        let mut build = resolve_recipe(&repo_root(), recipe, overrides).unwrap();
+        build.image.as_mut().unwrap().image_size = image_size.to_string();
+        build
+    }
+
+    /// The RK1 build at `image_size`.
     fn small_rk1_build(image_size: &str) -> ResolvedBuild {
-        let mut b =
-            resolve_recipe(&repo_root(), "turing-rk1/forky", &Overrides::default()).unwrap();
-        b.image.as_mut().unwrap().image_size = image_size.to_string();
-        b
+        sized("turing-rk1/forky", &Overrides::default(), image_size)
     }
 
-    /// Whether the end-to-end image path can run: every tool in `tools` is runnable.
-    /// The ext4 format itself is pure Rust and needs no host tool; `tools` covers only
-    /// the fixture helper the test drives (`tar`).
-    fn require_host_tools(tools: &[&str]) -> bool {
-        crate::hosttool::require(tools)
+    fn quiet(_: crate::event::Event) {}
+
+    const IDBLOADER: &[u8] = b"IDBLOADER-PAYLOAD";
+    const UBOOT_ITB: &[u8] = b"UBOOT-ITB-PAYLOAD";
+
+    /// The recipe reference and device of the build every RK1 fixture stands for.
+    const STEM: &str = "turing-rk1-forky";
+
+    /// What an image is assembled from: a rootfs tarball, and the payloads the u-boot
+    /// stage publishes.
+    struct Inputs {
+        tmp: tempfile::TempDir,
+        rootfs_tar: PathBuf,
+        boot: BootPayload,
     }
 
-    /// Build a tiny rootfs tarball (a few dirs + files) at `path`.
-    fn make_rootfs_tar(dir: &Path, path: &Path) {
-        make_rootfs_tar_with(dir, path, &[]);
-    }
-
-    /// [`make_rootfs_tar`] with `extra` files (tree path, content) laid in as well.
-    fn make_rootfs_tar_with(dir: &Path, path: &Path, extra: &[(&str, &[u8])]) {
-        let root = dir.join("rootfs");
-        for (tree_path, content) in extra {
-            let dest = root.join(tree_path.trim_start_matches('/'));
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::write(dest, content).unwrap();
+    impl Inputs {
+        /// A tiny rootfs with `extra` files (tree path, content) in it. `None` on a host
+        /// with no `tar` to make the archive with; the rest is pure Rust.
+        fn new(extra: &[(&str, &[u8])]) -> Option<Self> {
+            if !require(&["tar"]) {
+                return None;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let rootfs_tar = tmp.path().join("rootfs.tar");
+            make_rootfs_tar(tmp.path(), &rootfs_tar, extra);
+            let boot = payloads_in(tmp.path());
+            Some(Inputs {
+                tmp,
+                rootfs_tar,
+                boot,
+            })
         }
+
+        /// The options of a build into `out_dir`: its raw image, with no container.
+        fn options<'a>(&'a self, out_dir: &'a Path) -> ImageOptions<'a> {
+            ImageOptions {
+                rootfs_tar: &self.rootfs_tar,
+                boot: &self.boot,
+                out_dir,
+                stem: STEM,
+                rootfs_label: "rootfs",
+                identity: ImageIdentity::derive("test-seed", "turing-rk1"),
+                compress: &[],
+                keep_raw: false,
+                jobs: None,
+            }
+        }
+
+        /// Press a combined image to `card`.
+        fn press(
+            &self,
+            build: &ResolvedBuild,
+            identity: PressIdentity,
+            additions: &TreeAdditions,
+            card: &Path,
+        ) -> PressedImage {
+            press_image(
+                pair_of(build),
+                &PressOptions {
+                    rootfs_tar: &self.rootfs_tar,
+                    boot: Some(&self.boot),
+                    role: ArtifactRole::Combined,
+                    output: ImageFile {
+                        file: &File::create_new(card).unwrap(),
+                        name: card,
+                    },
+                    rootfs_label: "rootfs",
+                    identity,
+                    additions,
+                },
+                &quiet,
+            )
+            .unwrap()
+        }
+    }
+
+    /// The two u-boot payloads, written into `dir`.
+    fn payloads_in(dir: &Path) -> BootPayload {
+        let (idbloader, uboot_itb) = (dir.join("idbloader.img"), dir.join("u-boot.itb"));
+        std::fs::write(&idbloader, IDBLOADER).unwrap();
+        std::fs::write(&uboot_itb, UBOOT_ITB).unwrap();
+        BootPayload::RockchipRkbin {
+            idbloader,
+            uboot_itb,
+        }
+    }
+
+    /// Whether `bytes` contains both payloads at the RK1's raw-gap offsets.
+    fn has_bootloader(bytes: &[u8]) -> bool {
+        bytes[32 << 10..].starts_with(IDBLOADER) && bytes[8 << 20..].starts_with(UBOOT_ITB)
+    }
+
+    /// The one image of a combined build.
+    fn combined(arts: &ImageArtifacts) -> &Path {
+        match &arts.output {
+            ImageOutput::Combined { image } => image,
+            other => panic!("expected combined, got {other:?}"),
+        }
+    }
+
+    /// Make a rootfs tarball at `path` out of a few files and `extra`, staged under `dir`.
+    ///
+    /// Every mode is one root would leave, so a tree a FAT volume is formatted from loses
+    /// nothing there.
+    fn make_rootfs_tar(dir: &Path, path: &Path, extra: &[(&str, &[u8])]) {
+        let root = dir.join("rootfs");
         std::fs::create_dir_all(root.join("etc/boot2deb")).unwrap();
         std::fs::create_dir_all(root.join("usr/bin")).unwrap();
         std::fs::write(root.join("etc/hostname"), b"turing-rk1\n").unwrap();
+        std::fs::write(root.join("etc/os-release"), b"ID=debian\n").unwrap();
+        std::fs::write(root.join("etc/fstab"), b"").unwrap();
         std::fs::write(root.join("usr/bin/true"), b"#!/bin/true\n").unwrap();
         // The identity document every rootfs contains — what the pressed marker is
         // written into.
@@ -1685,11 +1619,16 @@ mod tests {
             b"root:*:19000:0:99999:7:::\ndebian:!:19000:0:99999:7:::\n",
         )
         .unwrap();
-        let out = std::fs::File::create(path).unwrap();
+        for (tree_path, content) in extra {
+            let dest = root.join(tree_path.trim_start_matches('/'));
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, content).unwrap();
+        }
         // Record root ownership like the real rootfs tar (which emits uid 0); the
         // formatter reads each entry's ownership straight from the tar headers.
         let status = Command::new("tar")
-            .args(["--owner=0", "--group=0", "--numeric-owner", "-C"])
+            .args(["--owner=0", "--group=0", "--numeric-owner"])
+            .args(["--mode=u=rwX,go=rX", "-C"])
             .arg(&root)
             .arg("-cf")
             .arg(path)
@@ -1697,7 +1636,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "tar failed");
-        drop(out);
     }
 
     #[test]
@@ -1765,30 +1703,56 @@ mod tests {
         assert_eq!(a.get_variant(), uuid::Variant::RFC4122);
     }
 
-    #[test]
-    fn compress_xz_roundtrips_via_xz_container() {
-        // Pure-Rust encode; decode with host `xz -d` to prove the container is valid.
-        if !require_host_tools(&["xz"]) {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("data.bin");
-        let payload: Vec<u8> = (0..64u32 * 1024)
+    /// 64 KiB that do not compress away.
+    fn payload() -> Vec<u8> {
+        (0..64u32 * 1024)
             .map(|i| i.wrapping_mul(2654435761) as u8)
-            .collect();
-        std::fs::write(&src, &payload).unwrap();
-        let xz = tmp.path().join("data.bin.xz");
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "image");
-        compress_xz(&src, &xz, None, &step, ProgressShare::of_compression(0, 1)).unwrap();
+            .collect()
+    }
 
-        let out = Command::new("xz").args(["-dc"]).arg(&xz).output().unwrap();
-        assert!(
-            out.status.success(),
-            "xz -d failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, payload);
+    /// [`compress_xz`] of `input` with one worker.
+    fn xz<W: Write + Send>(
+        input: impl Read + Send,
+        output: W,
+    ) -> Result<(W, (u64, String)), CopyError> {
+        let step = Step::start(&quiet, "image");
+        let share = ProgressShare::of_compression(0, 1);
+        compress_xz(input, 1, output, 1, &step, share)
+    }
+
+    /// Each container is one the format's own tool reads, which for `.gz` is the reason it
+    /// is here: u-boot's `gzwrite` is the consumer and cannot read `.xz`. What comes back
+    /// with it is the digest of the bytes that went in.
+    #[test]
+    fn a_container_is_one_its_own_tool_reads() {
+        let payload = payload();
+        let tmp = tempfile::tempdir().unwrap();
+        for (tool, encoded) in [
+            ("xz", xz(&payload[..], Vec::new())),
+            ("gzip", compress_gz(&payload[..], Vec::new())),
+        ] {
+            let (container, read) = encoded.unwrap();
+            assert_eq!(
+                read,
+                (payload.len() as u64, crate::blobs::sha256_hex(&payload))
+            );
+            if !require(&[tool]) {
+                continue;
+            }
+            let path = tmp.path().join(tool);
+            std::fs::write(&path, container).unwrap();
+            let out = Command::new(tool)
+                .arg("-dc")
+                .stdin(File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{tool} -d failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, payload);
+        }
     }
 
     /// The containers of one build divide the step's compression range between them, in
@@ -1814,78 +1778,27 @@ mod tests {
         assert_eq!(whole.at(9 * gib, 4 * gib), COMPRESS_TO);
     }
 
-    /// A full disk is reported against the container being written, by either encoder, and
-    /// a source that cannot be read against the source.
+    /// A full disk is the container's failure, by either encoder, and a source that cannot
+    /// be read is the source's. Neither is lost with the encoder's thread.
     #[test]
-    fn a_failed_compression_names_the_file_that_failed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("disk.img");
-        std::fs::write(&src, vec![0xa5; 1 << 20]).unwrap();
-        let full = Path::new("/dev/full");
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "image");
-        let share = ProgressShare::of_compression(0, 1);
-        for written in [
-            compress_xz(&src, full, Some(1), &step, share),
-            compress_gz(&src, full, &step),
-        ] {
-            let err = written.unwrap_err().to_string();
-            assert!(
-                err.contains("/dev/full") && !err.contains("disk.img"),
-                "{err}"
-            );
-        }
+    fn a_failed_compression_names_the_side_that_failed() {
+        let noise = vec![0xa5; 1 << 20];
+        let full = || File::options().write(true).open("/dev/full").unwrap();
         // A directory opens and then refuses to be read.
-        let err = compress_gz(tmp.path(), &tmp.path().join("out.gz"), &step)
-            .unwrap_err()
-            .to_string();
-        assert!(!err.contains("out.gz"), "{err}");
-    }
-
-    /// A failing encode is reported as its own error, not lost with its thread.
-    #[test]
-    fn a_failed_xz_encode_is_the_callers_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A directory opens and then refuses to be read.
-        let src = tmp.path().join("src");
-        std::fs::create_dir(&src).unwrap();
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "image");
-        let share = ProgressShare::of_compression(0, 1);
-        let err = compress_xz(&src, &tmp.path().join("out.xz"), Some(1), &step, share).unwrap_err();
-        assert!(matches!(err, EngineError::Io { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn compress_gz_roundtrips_via_gzip_container() {
-        // Pure-Rust encode; decode with host `gzip` to prove the container is one a
-        // gzip reader accepts — which is the whole reason this format exists here,
-        // since u-boot's `gzwrite` is the consumer and cannot read `.xz`.
-        if !require_host_tools(&["gzip"]) {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("data.bin");
-        let payload: Vec<u8> = (0..64u32 * 1024)
-            .map(|i| i.wrapping_mul(2654435761) as u8)
-            .collect();
-        std::fs::write(&src, &payload).unwrap();
-        let gz = tmp.path().join("data.bin.gz");
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "image");
-        compress_gz(&src, &gz, &step).unwrap();
-
-        let out = Command::new("gzip")
-            .args(["-dc"])
-            .arg(&gz)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "gzip -d failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, payload);
+        let unreadable = || File::open("/").unwrap();
+        assert!(matches!(xz(&noise[..], full()), Err(CopyError::Write(_))));
+        assert!(matches!(
+            compress_gz(&noise[..], full()),
+            Err(CopyError::Write(_))
+        ));
+        assert!(matches!(
+            xz(unreadable(), Vec::new()),
+            Err(CopyError::Read(_))
+        ));
+        assert!(matches!(
+            compress_gz(unreadable(), Vec::new()),
+            Err(CopyError::Read(_))
+        ));
     }
 
     #[test]
@@ -1893,15 +1806,8 @@ mod tests {
         // The gzip header contains an mtime field, which the encoder pins to zero.
         // Without that a rebuild would produce a different `.gz` for an identical
         // image, and the reproducibility claim is about artifact bytes.
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("data.bin");
-        std::fs::write(&src, b"the same bytes both times").unwrap();
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "image");
-        let (a, b) = (tmp.path().join("a.gz"), tmp.path().join("b.gz"));
-        compress_gz(&src, &a, &step).unwrap();
-        compress_gz(&src, &b, &step).unwrap();
-        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        let (container, _) = compress_gz(&b"the same bytes"[..], Vec::new()).unwrap();
+        assert_eq!(container[4..8], [0; 4]);
     }
 
     #[test]
@@ -1921,31 +1827,55 @@ mod tests {
         assert!(xz_workers(None) >= 1);
     }
 
+    /// The payloads an image takes follow its boot method alone.
+    #[test]
+    fn an_image_takes_its_boot_methods_payloads() {
+        let inputs_of = |recipe: &str| {
+            let build = resolve_recipe(&repo_root(), recipe, &Overrides::default()).unwrap();
+            image_inputs(&build.boot, |stage, role| {
+                Ok::<_, std::convert::Infallible>(PathBuf::from(format!(
+                    "{}/{role}",
+                    stage.as_str()
+                )))
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            inputs_of("turing-rk1/forky"),
+            BootPayload::RockchipRkbin {
+                idbloader: "uboot/idbloader".into(),
+                uboot_itb: "uboot/uboot-itb".into(),
+            }
+        );
+        assert_eq!(inputs_of("asus-c201/forky"), BootPayload::Depthcharge);
+        assert_eq!(
+            inputs_of("raspberrypi-zero-w/forky"),
+            BootPayload::RpiFirmware
+        );
+    }
+
     #[test]
     fn bootloader_image_is_gap_sized_with_payloads_and_no_gpt() {
-        // No ext4/rootfs here — pure geometry + splice — so this runs on any host
-        // (no host-tool gate), unlike the whole-disk tests below.
+        // No rootfs here — pure geometry and placement — so this runs on any host.
         let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("out");
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
-
+        let BootPayload::RockchipRkbin {
+            idbloader,
+            uboot_itb,
+        } = payloads_in(tmp.path())
+        else {
+            unreachable!("the fixture's payloads are a raw gap's")
+        };
         let build = small_rk1_build("192MiB");
-        let sink = |_: crate::event::Event| {};
+        let out = tmp.path().join("out");
         let image =
-            build_bootloader_image(&build, "turing-rk1-forky", &idb, &itb, &out, &sink).unwrap();
+            build_bootloader_image(&build, STEM, &idbloader, &uboot_itb, &out, &quiet).unwrap();
 
         // Named after the build point, and sized to the raw gap (rootfs offset =
-        // 16 MiB), NOT the 48 MiB image size — this medium contains only the bootloader.
-        assert_eq!(image.file_name().unwrap(), "turing-rk1-forky-boot.img");
-        assert_eq!(std::fs::metadata(&image).unwrap().len(), 16 * 1024 * 1024);
-
+        // 16 MiB), NOT the image size — this medium contains only the bootloader.
+        assert_eq!(image, out.join("turing-rk1-forky-boot.img"));
         let bytes = std::fs::read(&image).unwrap();
-        let at = |off: usize, tag: &[u8]| assert_eq!(&bytes[off..off + tag.len()], tag);
-        at(32 * 1024, b"IDBLOADER-PAYLOAD");
-        at(8 * 1024 * 1024, b"UBOOT-ITB-PAYLOAD");
+        assert_eq!(bytes.len(), 16 << 20);
+        assert!(has_bootloader(&bytes));
         // No GPT: the protective-MBR signature slot stays zero (the combined and
         // rootfs images write 0x55AA there; this one must not).
         assert_eq!(&bytes[510..512], &[0x00, 0x00]);
@@ -1961,45 +1891,18 @@ mod tests {
         use ferrosys::ext::{OpenOptions as ExtOpen, Reader as ExtReader};
         use std::collections::BTreeMap;
 
-        if !require_host_tools(&["tar"]) {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
+        };
+        let tmp = &inputs.tmp;
         let build = small_rk1_build("fit+20%");
-        let identity = ImageIdentity::derive("test-seed", "turing-rk1");
-        let sink = |_: crate::event::Event| {};
 
         // The baseline: the build's own combined image, raw.
         let out = tmp.path().join("out");
-        let arts = build_image(
-            pair_of(&build),
-            &ImageOptions {
-                rootfs_tar: &rootfs_tar,
-                boot: BootPayload::RockchipRkbin {
-                    idbloader: &idb,
-                    uboot_itb: &itb,
-                },
-                out_dir: &out,
-                stem: "turing-rk1-forky",
-                work_dir: &tmp.path().join("work-build"),
-                rootfs_label: "rootfs",
-                identity,
-                compress: &[],
-                keep_raw: false,
-                jobs: None,
-            },
-            &sink,
-        )
-        .unwrap();
-        let ImageOutput::Combined { image: baseline } = &arts.output else {
-            panic!("expected combined, got {:?}", arts.output)
-        };
+        let opts = inputs.options(&out);
+        let identity = opts.identity;
+        let arts = build_image(pair_of(&build), &opts, &quiet).unwrap();
+        let baseline = combined(&arts);
 
         // The press: one config copied over a shipped file, one new file with
         // missing parents, one first-boot deb, one embedded artifact.
@@ -2031,27 +1934,12 @@ mod tests {
             .unwrap();
 
         let pressed_path = tmp.path().join("card.img");
-        let pressed = press_image(
-            pair_of(&build),
-            &PressOptions {
-                rootfs_tar: &rootfs_tar,
-                boot: Some(BootPayload::RockchipRkbin {
-                    idbloader: &idb,
-                    uboot_itb: &itb,
-                }),
-                role: ArtifactRole::Combined,
-                output: ImageFile {
-                    file: &create_image_file(&pressed_path).unwrap(),
-                    name: &pressed_path,
-                },
-                work_dir: &tmp.path().join("work-press"),
-                rootfs_label: "rootfs",
-                identity: PressIdentity::Built(identity),
-                additions: &additions,
-            },
-            &sink,
-        )
-        .unwrap();
+        let pressed = inputs.press(
+            &build,
+            PressIdentity::Built(identity),
+            &additions,
+            &pressed_path,
+        );
         assert!(pressed.password.as_deref().is_some_and(|p| !p.is_empty()));
         assert_eq!(
             std::fs::metadata(&pressed_path).unwrap().len(),
@@ -2059,8 +1947,7 @@ mod tests {
         );
 
         // The boot payload is placed exactly as a build places it.
-        let bytes = std::fs::read(&pressed_path).unwrap();
-        assert_eq!(&bytes[32 * 1024..32 * 1024 + 17], b"IDBLOADER-PAYLOAD");
+        assert!(has_bootloader(&std::fs::read(&pressed_path).unwrap()));
 
         // Walk both filesystems into path -> (mode, uid, content) maps, each read
         // from its own GPT entry and limited to that partition's extent.
@@ -2196,16 +2083,9 @@ mod tests {
         const HASH: &str =
             "$y$j9T$gvKlIol.znHQIkCtXFT1S0$.30Z0ypfuSvsVWCFep4UYIalkRvfBr.AlJ7HbK6P8a3";
 
-        if !require_host_tools(&["tar"]) {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
+        };
         let mut build = small_rk1_build("fit+20%");
         build.image.as_mut().unwrap().first_boot_password = FirstBootPassword {
             source: PasswordSource::Supplied {
@@ -2213,35 +2093,12 @@ mod tests {
             },
             expire: false,
         };
-        let sink = |_: crate::event::Event| {};
-
         let mut shadows = Vec::new();
         for run in ["first", "second"] {
-            let arts = build_image(
-                pair_of(&build),
-                &ImageOptions {
-                    rootfs_tar: &rootfs_tar,
-                    boot: BootPayload::RockchipRkbin {
-                        idbloader: &idb,
-                        uboot_itb: &itb,
-                    },
-                    out_dir: &tmp.path().join(run),
-                    stem: "turing-rk1-forky",
-                    work_dir: &tmp.path().join(format!("work-{run}")),
-                    rootfs_label: "rootfs",
-                    identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-                    compress: &[],
-                    keep_raw: false,
-                    jobs: None,
-                },
-                &sink,
-            )
-            .unwrap();
+            let out = inputs.tmp.path().join(run);
+            let arts = build_image(pair_of(&build), &inputs.options(&out), &quiet).unwrap();
             assert!(arts.password.is_none(), "a supplied build drew a password");
-            let ImageOutput::Combined { image } = &arts.output else {
-                panic!("expected combined, got {:?}", arts.output)
-            };
-            shadows.push(read_back_rootfs(image, b"/etc/shadow").1);
+            shadows.push(read_back_rootfs(combined(&arts), b"/etc/shadow").1);
         }
         assert_eq!(shadows[0], shadows[1]);
         let shadow = String::from_utf8(shadows.remove(0)).unwrap();
@@ -2302,156 +2159,30 @@ mod tests {
         (uuid, reader.read_data(&entry.inode).unwrap())
     }
 
-    /// Whether no run left its scratch directory in `work_dir`.
-    fn no_scratch_in(work_dir: &Path) -> bool {
-        std::fs::read_dir(work_dir)
-            .unwrap()
-            .all(|e| !e.unwrap().path().is_dir())
-    }
-
     /// The build's `/etc/fstab` for a u-boot board whose image has `id`.
     fn fstab_of(id: &ImageIdentity) -> String {
         format!("PARTUUID={}\t/\text4\tdefaults\t0 1\n", id.rootfs_partuuid)
-    }
-
-    /// Presses of one recipe that run at once, each with an identity of its own, give
-    /// images that are each whole: the table, the filesystem and the `/etc/fstab` in it
-    /// all have one identity. Builds of one point in one work directory do too.
-    #[test]
-    fn assemblies_that_run_at_once_do_not_mix_their_filesystems() {
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
-        const RUNS: usize = 4;
-        let built = ImageIdentity::derive("turing-rk1/forky", "turing-rk1");
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        let menu = format!(
-            "label l0\n\tappend root=PARTUUID={} rw\n",
-            built.rootfs_partuuid
-        );
-        make_rootfs_tar_with(
-            tmp.path(),
-            &rootfs_tar,
-            &[
-                ("/etc/fstab", fstab_of(&built).as_bytes()),
-                ("/boot/extlinux/extlinux.conf", menu.as_bytes()),
-                // Large enough that the runs overlap while they format and splice.
-                ("/usr/lib/big", &vec![0x5a; 24 << 20]),
-            ],
-        );
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
-        let boot = BootPayload::RockchipRkbin {
-            idbloader: &idb,
-            uboot_itb: &itb,
-        };
-        let build = small_rk1_build("fit+20%");
-        let work = tmp.path().join("work");
-        let start = std::sync::Barrier::new(RUNS * 2);
-        let holds = |path: &Path, identity: &ImageIdentity| {
-            let raw = inspect::RawImage::open(path, tmp.path()).unwrap();
-            let rooted = inspect::rooted_image(&raw, pair_of(&build), identity).unwrap();
-            files::manifest_of_image(&raw, &rooted.rootfs).unwrap()
-        };
-        std::thread::scope(|scope| {
-            for run in 0..RUNS {
-                let (rootfs_tar, build, work, start, holds, tmp) =
-                    (&rootfs_tar, &build, &work, &start, &holds, &tmp);
-                scope.spawn(move || {
-                    let fresh = ImageIdentity::derive(&format!("press {run}"), "turing-rk1");
-                    let identity = PressIdentity::Fresh { built, fresh };
-                    let additions =
-                        TreeAdditions::new("turing-rk1-forky", "turing-rk1/forky", &identity);
-                    let card = tmp.path().join(format!("card-{run}.img"));
-                    let file = create_image_file(&card).unwrap();
-                    start.wait();
-                    let pressed = press_image(
-                        pair_of(build),
-                        &PressOptions {
-                            rootfs_tar,
-                            boot: Some(boot),
-                            role: ArtifactRole::Combined,
-                            output: ImageFile {
-                                file: &file,
-                                name: &card,
-                            },
-                            work_dir: work,
-                            rootfs_label: "rootfs",
-                            identity,
-                            additions: &additions,
-                        },
-                        &|_: crate::event::Event| {},
-                    )
-                    .unwrap();
-                    assert_eq!(holds(&card, &fresh), pressed.files_manifest);
-                });
-                scope.spawn(move || {
-                    let out_dir = tmp.path().join(format!("out-{run}"));
-                    start.wait();
-                    build_image(
-                        pair_of(build),
-                        &ImageOptions {
-                            rootfs_tar,
-                            boot,
-                            out_dir: &out_dir,
-                            stem: "p",
-                            work_dir: work,
-                            rootfs_label: "rootfs",
-                            identity: built,
-                            compress: &[],
-                            keep_raw: false,
-                            jobs: None,
-                        },
-                        &|_: crate::event::Event| {},
-                    )
-                    .unwrap();
-                    holds(&out_dir.join("p.img"), &built);
-                });
-            }
-        });
-        assert!(no_scratch_in(&work));
     }
 
     /// The check of a finished image refuses a filesystem that is not its table's: another
     /// identity's superblock, or an `/etc/fstab` that roots on another disk.
     #[test]
     fn a_rootfs_from_another_image_is_refused() {
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
         let identity = ImageIdentity::derive("turing-rk1/forky", "turing-rk1");
         let other = ImageIdentity::derive("another", "turing-rk1");
         let build = small_rk1_build("fit+20%");
+        if !require(&["tar"]) {
+            return;
+        }
         let check = |fstab: &str, identity: &ImageIdentity, expect: &ImageIdentity| {
-            let tmp = tempfile::tempdir().unwrap();
-            let rootfs_tar = tmp.path().join("rootfs.tar");
-            make_rootfs_tar_with(tmp.path(), &rootfs_tar, &[("/etc/fstab", fstab.as_bytes())]);
-            let blob = tmp.path().join("blob");
-            std::fs::write(&blob, b"PAYLOAD").unwrap();
-            build_image(
-                pair_of(&build),
-                &ImageOptions {
-                    rootfs_tar: &rootfs_tar,
-                    boot: BootPayload::RockchipRkbin {
-                        idbloader: &blob,
-                        uboot_itb: &blob,
-                    },
-                    out_dir: tmp.path(),
-                    stem: "p",
-                    work_dir: &tmp.path().join("work"),
-                    rootfs_label: "rootfs",
-                    identity: *identity,
-                    compress: &[],
-                    keep_raw: false,
-                    jobs: None,
-                },
-                &|_: crate::event::Event| {},
-            )
-            .unwrap();
-            let raw = inspect::RawImage::open(&tmp.path().join("p.img"), tmp.path()).unwrap();
+            let inputs = Inputs::new(&[("/etc/fstab", fstab.as_bytes())]).unwrap();
+            let out = inputs.tmp.path().join("out");
+            let opts = ImageOptions {
+                identity: *identity,
+                ..inputs.options(&out)
+            };
+            let arts = build_image(pair_of(&build), &opts, &quiet).unwrap();
+            let raw = inspect::RawImage::open(combined(&arts), &out).unwrap();
             inspect::rooted_image(&raw, pair_of(&build), expect).map_err(|e| e.to_string())
         };
         assert!(check(&fstab_of(&identity), &identity, &identity).is_ok());
@@ -2470,68 +2201,30 @@ mod tests {
     /// fresh one, the two files that name the root follow it, and the marker says so.
     #[test]
     fn a_fresh_identity_press_rewrites_an_rkbin_image_end_to_end() {
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
         let built = ImageIdentity::derive("turing-rk1/forky", "turing-rk1");
         let fresh = ImageIdentity::derive("a fresh seed", "turing-rk1");
         let root = |id: &ImageIdentity| id.rootfs_partuuid.hyphenated().to_string();
         let extlinux =
             |id: &ImageIdentity| format!("label l0\n\tappend root=PARTUUID={} rw\n", root(id));
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar_with(
-            tmp.path(),
-            &rootfs_tar,
-            &[
-                ("/etc/fstab", fstab_of(&built).as_bytes()),
-                ("/boot/extlinux/extlinux.conf", extlinux(&built).as_bytes()),
-            ],
-        );
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
+        let Some(inputs) = Inputs::new(&[
+            ("/etc/fstab", fstab_of(&built).as_bytes()),
+            ("/boot/extlinux/extlinux.conf", extlinux(&built).as_bytes()),
+        ]) else {
+            return;
+        };
         let build = small_rk1_build("fit+20%");
         let identity = PressIdentity::Fresh { built, fresh };
         // Nothing added: the fresh identity alone is what this press changes.
         let additions = TreeAdditions::new("turing-rk1-forky", "turing-rk1/forky", &identity);
-        let card = tmp.path().join("card.img");
-        press_image(
-            pair_of(&build),
-            &PressOptions {
-                rootfs_tar: &rootfs_tar,
-                boot: Some(BootPayload::RockchipRkbin {
-                    idbloader: &idb,
-                    uboot_itb: &itb,
-                }),
-                role: ArtifactRole::Combined,
-                output: ImageFile {
-                    file: &create_image_file(&card).unwrap(),
-                    name: &card,
-                },
-                work_dir: &tmp.path().join("work-press"),
-                rootfs_label: "rootfs",
-                identity,
-                additions: &additions,
-            },
-            &|_: crate::event::Event| {},
-        )
-        .unwrap();
+        let card = inputs.tmp.path().join("card.img");
+        inputs.press(&build, identity, &additions, &card);
 
         let table = crate::press::verify::read_back_table(&card).unwrap();
-        let guid = |name: &str| {
-            table
-                .iter()
-                .find(|e| e.name == name)
-                .unwrap()
-                .partuuid
-                .clone()
-        };
-        assert_eq!(guid("rootfs"), root(&fresh));
+        let guid = |name: &str| table.iter().find(|e| e.name == name).unwrap().partuuid;
+        assert_eq!(guid("rootfs"), PartUuid::Gpt(fresh.rootfs_partuuid));
         assert_eq!(
             guid(boot2deb_core::press::SEED_PARTLABEL),
-            fresh.seed_partuuid.hyphenated().to_string()
+            PartUuid::Gpt(fresh.seed_partuuid)
         );
         let (ext4_uuid, fstab_now) = read_back_rootfs(&card, b"/etc/fstab");
         assert_eq!(ext4_uuid, fresh.ext4_uuid);
@@ -2557,9 +2250,6 @@ mod tests {
     /// is the same bytes.
     #[test]
     fn a_fresh_identity_press_re_signs_a_depthcharge_kernel_end_to_end() {
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
         const SIGNED: &[u8] = include_bytes!("../../../cros-kpart/testdata/signed.kpart");
         const DATA_KEY: &[u8] =
             include_bytes!("../../../cros-kpart/testdata/kernel_data_key.vbprivk");
@@ -2567,45 +2257,24 @@ mod tests {
         let mut built = ImageIdentity::derive("asus-c201/forky", "asus-c201");
         built.rootfs_partuuid = Uuid::parse_str("0a6f3e5c-2b1d-4c8e-9f70-1a2b3c4d5e6f").unwrap();
         let fresh = ImageIdentity::derive("a fresh seed", "asus-c201");
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
         let fstab = format!(
             "PARTUUID={}\t/\text4\terrors=remount-ro\t0 1\n",
             built.rootfs_partuuid.hyphenated()
         );
-        make_rootfs_tar_with(
-            tmp.path(),
-            &rootfs_tar,
-            &[
-                ("/etc/fstab", fstab.as_bytes()),
-                ("/boot/depthcharge/7.2.9-1-armv7.img", SIGNED),
-                ("/usr/share/vboot/devkeys/kernel_data_key.vbprivk", DATA_KEY),
-            ],
-        );
-        let mut build =
-            resolve_recipe(&repo_root(), "asus-c201/forky", &Overrides::default()).unwrap();
-        build.image.as_mut().unwrap().image_size = "fit+20%".into();
+        let Some(mut inputs) = Inputs::new(&[
+            ("/etc/fstab", fstab.as_bytes()),
+            ("/boot/depthcharge/7.2.9-1-armv7.img", SIGNED),
+            ("/usr/share/vboot/devkeys/kernel_data_key.vbprivk", DATA_KEY),
+        ]) else {
+            return;
+        };
+        inputs.boot = BootPayload::Depthcharge;
+        let build = sized("asus-c201/forky", &Overrides::default(), "fit+20%");
         let identity = PressIdentity::Fresh { built, fresh };
         let additions = TreeAdditions::new("asus-c201-forky", "asus-c201/forky", &identity);
+        let tmp = &inputs.tmp;
         let card = tmp.path().join("card.img");
-        press_image(
-            pair_of(&build),
-            &PressOptions {
-                rootfs_tar: &rootfs_tar,
-                boot: Some(BootPayload::Depthcharge),
-                role: ArtifactRole::Combined,
-                output: ImageFile {
-                    file: &create_image_file(&card).unwrap(),
-                    name: &card,
-                },
-                work_dir: &tmp.path().join("work-press"),
-                rootfs_label: "rootfs",
-                identity,
-                additions: &additions,
-            },
-            &|_: crate::event::Event| {},
-        )
-        .unwrap();
+        inputs.press(&build, identity, &additions, &card);
 
         let table = crate::press::verify::read_back_table(&card).unwrap();
         let slot = table.iter().find(|e| e.name == "KERN-A").unwrap();
@@ -2659,8 +2328,6 @@ mod tests {
         assert!(String::from_utf8(fstab_now)
             .unwrap()
             .contains(&fresh.rootfs_partuuid.hyphenated().to_string()));
-        // The press leaves no copy of the key behind, nor anything else it extracted.
-        assert!(no_scratch_in(&tmp.path().join("work-press")));
     }
 
     /// A fitted image is the whole orchestration in the other direction: the format
@@ -2670,47 +2337,18 @@ mod tests {
     /// rootfs exists.
     #[test]
     fn a_fitted_image_sizes_the_disk_to_what_the_format_chose() {
-        if !require_host_tools(&["tar"]) {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let work = tmp.path().join("work");
-        let out = tmp.path().join("out");
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
-
+        };
         let build = small_rk1_build("fit+20%");
-        let opts = ImageOptions {
-            rootfs_tar: &rootfs_tar,
-            boot: BootPayload::RockchipRkbin {
-                idbloader: &idb,
-                uboot_itb: &itb,
-            },
-            out_dir: &out,
-            stem: "turing-rk1-forky",
-            work_dir: &work,
-            rootfs_label: "rootfs",
-            identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-            compress: &[],
-            keep_raw: false,
-            jobs: None,
-        };
-        let sink = |_: crate::event::Event| {};
-        let arts = build_image(pair_of(&build), &opts, &sink).unwrap();
-        let ImageOutput::Combined { image } = &arts.output else {
-            panic!("expected combined, got {:?}", arts.output)
-        };
+        let out = inputs.tmp.path().join("out");
+        let arts = build_image(pair_of(&build), &inputs.options(&out), &quiet).unwrap();
+        let image = combined(&arts);
 
         let len = std::fs::metadata(image).unwrap().len();
         let bytes = std::fs::read(image).unwrap();
         // The boot region is untouched by the inversion.
-        let at = |off: usize, tag: &[u8]| assert_eq!(&bytes[off..off + tag.len()], tag);
-        at(32 * 1024, b"IDBLOADER-PAYLOAD");
-        at(8 * 1024 * 1024, b"UBOOT-ITB-PAYLOAD");
+        assert!(has_bootloader(&bytes));
         assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR");
 
         // The disk is the head, the filesystem, and the backup table — nothing more.
@@ -2729,55 +2367,29 @@ mod tests {
 
     #[test]
     fn combined_image_has_gpt_rootfs_and_bootloader_at_offsets() {
-        // End-to-end (Linux only): ferrosys ext4 format + GPT + splices.
-        if !require_host_tools(&["tar"]) {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let work = tmp.path().join("work");
-        let out = tmp.path().join("out");
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        // Distinctive payloads to find at their offsets.
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
-
+        };
         // 192 MiB total: rootfs at 16 MiB leaves ~176 MiB — above the geometry's
         // 128 MiB rootfs minimum, small enough to format quickly.
         let build = small_rk1_build("192MiB");
-        let opts = ImageOptions {
-            rootfs_tar: &rootfs_tar,
-            boot: BootPayload::RockchipRkbin {
-                idbloader: &idb,
-                uboot_itb: &itb,
-            },
-            out_dir: &out,
-            stem: "turing-rk1-forky",
-            work_dir: &work,
-            rootfs_label: "rootfs",
-            identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-            compress: &[],
-            keep_raw: false,
-            jobs: None,
-        };
-        let sink = |_: crate::event::Event| {};
-        let arts = build_image(pair_of(&build), &opts, &sink).unwrap();
-        let image = match &arts.output {
-            ImageOutput::Combined { image } => image.clone(),
-            other => panic!("expected combined, got {other:?}"),
-        };
+        let out = inputs.tmp.path().join("out");
+        let arts = build_image(pair_of(&build), &inputs.options(&out), &quiet).unwrap();
+        let image = combined(&arts);
         assert!(arts.compressed.is_empty());
+        // The digest a consumer checks a container against is this file's.
+        let (bytes, sha256) = crate::blobs::sha256_file(image).unwrap();
+        assert_eq!(
+            arts.disks,
+            [(image.to_path_buf(), DiskDigest { bytes, sha256 })]
+        );
 
         // Whole-disk image is exactly the resolved size.
-        assert_eq!(std::fs::metadata(&image).unwrap().len(), 192 * 1024 * 1024);
+        assert_eq!(std::fs::metadata(image).unwrap().len(), 192 * 1024 * 1024);
 
         // Payloads land at their raw-gap byte offsets.
-        let bytes = std::fs::read(&image).unwrap();
-        let at = |off: usize, tag: &[u8]| assert_eq!(&bytes[off..off + tag.len()], tag);
-        at(32 * 1024, b"IDBLOADER-PAYLOAD");
-        at(8 * 1024 * 1024, b"UBOOT-ITB-PAYLOAD");
+        let bytes = std::fs::read(image).unwrap();
+        assert!(has_bootloader(&bytes));
         // Protective MBR signature at 0x1FE.
         assert_eq!(&bytes[510..512], &[0x55, 0xAA]);
 
@@ -2786,12 +2398,12 @@ mod tests {
         // block count N exceeds size of device" and will not mount. The geometry
         // sizes the filesystem to exactly the partition; assert the on-disk
         // superblock agrees.
-        let ImageSize::Fixed(total) = parse_image_size(&image_of(&build).image_size).unwrap()
+        let ImageSize::Fixed(total) = parse_image_size(&pair_of(&build).image.image_size).unwrap()
         else {
             unreachable!("the fixture names an explicit size")
         };
         let geom = Geometry::resolve(&build.boot, None, total).unwrap();
-        let blocks_count = blocks_of_ext4_at(&image, 16 * 1024 * 1024);
+        let blocks_count = blocks_of_ext4_at(image, 16 * 1024 * 1024);
         assert_eq!(
             blocks_count,
             geom.rootfs_bytes / 4096,
@@ -2805,10 +2417,10 @@ mod tests {
 
         // If `sfdisk` is around, the GPT must be parseable and name the partition —
         // an sfdisk *failure* means a corrupt table and fails the test.
-        if crate::hosttool::have("sfdisk") {
+        if require(&["sfdisk"]) {
             let o = Command::new("sfdisk")
                 .arg("-d")
-                .arg(&image)
+                .arg(image)
                 .output()
                 .unwrap();
             assert!(
@@ -2826,12 +2438,6 @@ mod tests {
     /// and the table marks the ESP, not the rootfs, bootable.
     #[test]
     fn an_efi_image_lays_the_esp_ahead_of_the_rootfs() {
-        use std::os::unix::fs::PermissionsExt;
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
         let esp_files: [(&str, &[u8]); 3] = [
             ("/boot/efi/EFI/BOOT/BOOTAA64.EFI", b"MZ-REMOVABLE"),
             ("/boot/efi/EFI/debian/grubaa64.efi", b"MZ-REMOVABLE"),
@@ -2840,79 +2446,20 @@ mod tests {
                 b"\xd0\x0d\xfe\xed",
             ),
         ];
-        make_rootfs_tar_with(tmp.path(), &rootfs_tar, &[]);
-        // Root's modes, as the customize step leaves them: the only ones FAT records.
-        let root = tmp.path().join("rootfs");
-        for (path, content) in esp_files {
-            let dest = root.join(path.trim_start_matches('/'));
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::write(&dest, content).unwrap();
-        }
-        for dir in [
-            "boot",
-            "boot/efi",
-            "boot/efi/EFI",
-            "boot/efi/EFI/BOOT",
-            "boot/efi/EFI/debian",
-            "boot/efi/dtb",
-            "boot/efi/dtb/rockchip",
-        ] {
-            std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        for (path, _) in esp_files {
-            std::fs::set_permissions(
-                root.join(path.trim_start_matches('/')),
-                std::fs::Permissions::from_mode(0o644),
-            )
-            .unwrap();
-        }
-        let status = Command::new("tar")
-            .args(["--owner=0", "--group=0", "--numeric-owner", "-C"])
-            .arg(&root)
-            .arg("-cf")
-            .arg(&rootfs_tar)
-            .arg(".")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDBLOADER-PAYLOAD").unwrap();
-        std::fs::write(&itb, b"UBOOT-ITB-PAYLOAD").unwrap();
-
-        let mut build = resolve_recipe(
-            &repo_root(),
-            "turing-rk1/forky",
-            &Overrides {
-                loader: Some(boot2deb_core::model::Loader::Efi),
-                ..Overrides::default()
-            },
-        )
-        .unwrap();
+        let Some(inputs) = Inputs::new(&esp_files) else {
+            return;
+        };
+        let tmp = &inputs.tmp;
+        let efi = Overrides {
+            loader: Some(boot2deb_core::model::Loader::Efi),
+            ..Overrides::default()
+        };
         // 16 MiB of raw gap, the 128 MiB ESP, and the 128 MiB rootfs minimum.
-        build.image.as_mut().unwrap().image_size = "320MiB".into();
+        let mut build = sized("turing-rk1/forky", &efi, "320MiB");
         let out = tmp.path().join("out");
-        let opts = ImageOptions {
-            rootfs_tar: &rootfs_tar,
-            boot: BootPayload::RockchipRkbin {
-                idbloader: &idb,
-                uboot_itb: &itb,
-            },
-            out_dir: &out,
-            stem: "turing-rk1-efi",
-            work_dir: &tmp.path().join("work"),
-            rootfs_label: "rootfs",
-            identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-            compress: &[],
-            keep_raw: false,
-            jobs: None,
-        };
-        let sink = |_: crate::event::Event| {};
-        let arts = build_image(pair_of(&build), &opts, &sink).unwrap();
-        let ImageOutput::Combined { image } = &arts.output else {
-            panic!("expected a combined image");
-        };
+        let opts = inputs.options(&out);
+        let arts = build_image(pair_of(&build), &opts, &quiet).unwrap();
+        let image = combined(&arts);
 
         let table = crate::press::verify::read_back_table(image).unwrap();
         let names: Vec<&str> = table.iter().map(|e| e.name.as_str()).collect();
@@ -2925,7 +2472,7 @@ mod tests {
             .boot_volume
             .expect("the efi loader gives the ESP a PARTUUID");
         assert_eq!(esp_id, PartUuid::Gpt(opts.identity.boot_volume_partuuid));
-        assert_eq!(esp_entry.partuuid, esp_id.to_string());
+        assert_eq!(esp_entry.partuuid, esp_id);
         assert_eq!(table[2].first_lba, 144 * 1024 * 1024 / 512);
         assert_eq!(table[2].flags, 0);
 
@@ -3026,7 +2573,7 @@ mod tests {
             std::fs::write(out.join(name), b"x").unwrap();
         }
         let gz = out.join("p.img.gz");
-        let mut retired = retire_stale_outputs(out, "p", &[gz.as_path()]).unwrap();
+        let mut retired = retire_stale_outputs(out, "p", std::slice::from_ref(&gz)).unwrap();
         retired.sort();
         assert_eq!(
             retired,
@@ -3043,160 +2590,75 @@ mod tests {
         }
     }
 
+    /// `--compress xz,gz`: one raw image and two containers, in the order they were asked
+    /// for, each recording the raw image it came from and its own digest. The raw image is
+    /// derivable from either, so it is not published, and an earlier run's is removed.
     #[test]
-    fn compression_deletes_the_raw_image_unless_kept() {
-        // End-to-end (Linux only): compress, then confirm the raw is dropped and
-        // only the .xz remains, and that --keep-raw retains it.
-        if !require_host_tools(&["tar"]) {
+    fn a_compressed_build_publishes_its_containers_and_no_raw_image() {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDB").unwrap();
-        std::fs::write(&itb, b"ITB").unwrap();
-        let sink = |_: crate::event::Event| {};
-
-        let run = |out: &Path, keep_raw: bool| {
-            let opts = ImageOptions {
-                rootfs_tar: &rootfs_tar,
-                boot: BootPayload::RockchipRkbin {
-                    idbloader: &idb,
-                    uboot_itb: &itb,
-                },
-                out_dir: out,
-                stem: "turing-rk1-forky",
-                work_dir: &out.join("work"),
-                rootfs_label: "rootfs",
-                identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-                compress: &[ImageCompression::Xz],
-                keep_raw,
-                jobs: None,
-            };
-            {
-                let b = small_rk1_build("192MiB");
-                build_image(pair_of(&b), &opts, &sink).unwrap()
-            }
         };
-
-        // Default: raw deleted, only .xz remains.
-        let out = tmp.path().join("out-default");
-        let arts = run(&out, false);
-        assert!(arts.raw_removed);
-        assert_eq!(arts.compressed.len(), 1);
-        assert!(arts.compressed[0].path.exists());
-        match &arts.output {
-            ImageOutput::Combined { image } => assert!(!image.exists(), "raw should be gone"),
-            other => panic!("expected combined, got {other:?}"),
-        }
-
-        // --keep-raw: both the raw and the .xz survive.
-        let out = tmp.path().join("out-keep");
-        let arts = run(&out, true);
-        assert!(!arts.raw_removed);
-        assert!(arts.compressed[0].path.exists());
-        match &arts.output {
-            ImageOutput::Combined { image } => assert!(image.exists(), "raw should be kept"),
-            other => panic!("expected combined, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn two_containers_both_land_and_name_the_same_source() {
-        // `--compress xz,gz`: one raw image, two artifacts, each recording the raw
-        // image it came from so a consumer can group them without counting.
-        if !require_host_tools(&["tar"]) {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDB").unwrap();
-        std::fs::write(&itb, b"ITB").unwrap();
-        let out = tmp.path().join("out");
+        let out = inputs.tmp.path().join("out");
+        let raw = out.join("turing-rk1-forky.img");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&raw, b"an earlier image").unwrap();
         let opts = ImageOptions {
-            rootfs_tar: &rootfs_tar,
-            boot: BootPayload::RockchipRkbin {
-                idbloader: &idb,
-                uboot_itb: &itb,
-            },
-            out_dir: &out,
-            stem: "turing-rk1-forky",
-            work_dir: &out.join("work"),
-            rootfs_label: "rootfs",
-            identity: ImageIdentity::derive("test-seed", "turing-rk1"),
             compress: &[ImageCompression::Xz, ImageCompression::Gz],
-            keep_raw: false,
-            jobs: None,
+            ..inputs.options(&out)
         };
-        let sink = |_: crate::event::Event| {};
-        let b = small_rk1_build("192MiB");
-        let arts = build_image(pair_of(&b), &opts, &sink).unwrap();
+        let arts = build_image(pair_of(&small_rk1_build("fit+20%")), &opts, &quiet).unwrap();
 
-        assert_eq!(arts.compressed.len(), 2);
-        // Request order is preserved, so the first entry is the preferred container.
-        assert_eq!(arts.compressed[0].format, ImageCompression::Xz);
-        assert_eq!(arts.compressed[1].format, ImageCompression::Gz);
-        assert_eq!(arts.compressed[0].source, arts.compressed[1].source);
+        assert!(arts.raw_removed && !raw.exists());
+        let formats: Vec<_> = arts.compressed.iter().map(|c| c.format).collect();
+        assert_eq!(formats, opts.compress);
+        let [(path, disk)] = arts.disks.as_slice() else {
+            panic!("one image, got {:?}", arts.disks)
+        };
+        assert_eq!(path, &raw);
         for c in &arts.compressed {
-            assert!(c.path.exists(), "{} missing", c.path.display());
-            assert!(c.path.to_string_lossy().ends_with(c.format.extension()));
+            assert_eq!(c.source, raw);
+            assert_eq!(c.path, append_ext(&raw, c.format.extension()));
+            assert_eq!(
+                crate::blobs::sha256_file(&c.path).unwrap(),
+                (c.bytes, c.sha256.clone())
+            );
+            let decoded = crate::press::write::open_decoded_whole(&c.path).unwrap();
+            let (bytes, sha256) = crate::blobs::hash_reader::<Sha256>(decoded).unwrap();
+            assert_eq!(&DiskDigest { bytes, sha256 }, disk);
         }
-        // The raw is still dropped: it is derivable from either container.
-        assert!(arts.raw_removed);
+        // The containers and the file manifest, and no temporary.
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
     }
 
     #[test]
     fn split_layout_emits_bootloader_and_rootfs_images() {
-        if !require_host_tools(&["tar"]) {
+        let Some(inputs) = Inputs::new(&[]) else {
             return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let rootfs_tar = tmp.path().join("rootfs.tar");
-        make_rootfs_tar(tmp.path(), &rootfs_tar);
-        let idb = tmp.path().join("idbloader.img");
-        let itb = tmp.path().join("u-boot.itb");
-        std::fs::write(&idb, b"IDB").unwrap();
-        std::fs::write(&itb, b"ITB").unwrap();
-
+        };
         let mut build = small_rk1_build("192MiB");
         build.layout = Layout::Split;
+        let out = inputs.tmp.path().join("out");
+        // Kept beside its container, which only the flag does.
         let opts = ImageOptions {
-            rootfs_tar: &rootfs_tar,
-            boot: BootPayload::RockchipRkbin {
-                idbloader: &idb,
-                uboot_itb: &itb,
-            },
-            out_dir: &tmp.path().join("out"),
-            stem: "turing-rk1-forky",
-            work_dir: &tmp.path().join("work"),
-            rootfs_label: "rootfs",
-            identity: ImageIdentity::derive("test-seed", "turing-rk1"),
-            compress: &[],
-            keep_raw: false,
-            jobs: None,
+            compress: &[ImageCompression::Gz],
+            keep_raw: true,
+            ..inputs.options(&out)
         };
-        let sink = |_: crate::event::Event| {};
-        let arts = build_image(pair_of(&build), &opts, &sink).unwrap();
-        match &arts.output {
-            ImageOutput::Split { bootloader, rootfs } => {
-                // Bootloader image is gap-sized with the payloads at their offsets.
-                let boot = std::fs::read(bootloader).unwrap();
-                assert_eq!(boot.len() as u64, 16 * 1024 * 1024);
-                assert_eq!(&boot[32 * 1024..32 * 1024 + 3], b"IDB");
-                assert_eq!(&boot[8 * 1024 * 1024..8 * 1024 * 1024 + 3], b"ITB");
-                // Rootfs image is full-size with the ext4 magic, no bootloader in the gap.
-                let rf = std::fs::metadata(rootfs).unwrap().len();
-                assert_eq!(rf, 192 * 1024 * 1024);
-                let rfbytes = std::fs::read(rootfs).unwrap();
-                assert_eq!(&rfbytes[32 * 1024..32 * 1024 + 3], b"\0\0\0"); // gap empty
-                assert!(blocks_of_ext4_at(rootfs, 16 * 1024 * 1024) > 0);
-            }
-            other => panic!("expected split, got {other:?}"),
-        }
+        let arts = build_image(pair_of(&build), &opts, &quiet).unwrap();
+        assert!(!arts.raw_removed);
+        let ImageOutput::Split { bootloader, rootfs } = &arts.output else {
+            panic!("expected split, got {:?}", arts.output)
+        };
+        let sources: Vec<_> = arts.compressed.iter().map(|c| &c.source).collect();
+        assert_eq!(sources, [bootloader, rootfs]);
+        // Bootloader image is gap-sized with the payloads at their offsets.
+        let boot = std::fs::read(bootloader).unwrap();
+        assert_eq!(boot.len(), 16 << 20);
+        assert!(has_bootloader(&boot));
+        // Rootfs image is full-size with the ext4 magic, no bootloader in the gap.
+        let rf = std::fs::read(rootfs).unwrap();
+        assert_eq!(rf.len(), 192 << 20);
+        assert_eq!(&rf[32 << 10..(32 << 10) + 3], b"\0\0\0"); // gap empty
+        assert!(blocks_of_ext4_at(rootfs, 16 << 20) > 0);
     }
 }

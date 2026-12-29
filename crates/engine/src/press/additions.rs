@@ -35,6 +35,7 @@
 use crate::error::EngineError;
 use crate::image::{ImageIdentity, PartUuids};
 use crate::press::identity::PressIdentity;
+use crate::press::printable;
 use crate::press::template::{self, ImageFacts, Template, MAX_TEMPLATE_BYTES};
 use boot2deb_core::provenance::{IdentityPressed, SystemIdentity};
 use ferrosys::{EntryKind, FileContent, FileRange, Metadata, Source as _, SourceEntry};
@@ -507,17 +508,25 @@ impl TreeAdditions {
             self.seed_hostname.as_deref(),
         );
 
-        // Keys are owned so the index outlives mutation of the entries it maps.
-        let mut index: HashMap<Vec<u8>, usize> = HashMap::with_capacity(entries.len());
-        for (i, entry) in entries.iter().enumerate() {
-            index.insert(entry.path.clone(), i);
-        }
-        let mut links = HardLinks::of(entries);
-
         // Sorted by destination so parent synthesis is order-independent: the
         // flags may arrive in any order and press the same bytes.
         let mut files: Vec<&AddedFile> = self.files.iter().collect();
         files.sort_by(|a, b| a.dest.cmp(&b.dest));
+
+        // Where the tree has each path the merge asks about: the destinations and their
+        // parents. The rest of a tree of many thousand entries is not indexed.
+        let mut index: HashMap<&[u8], Option<usize>> = files
+            .iter()
+            .flat_map(|file| ancestors(&file.dest).into_iter().chain([&file.dest[..]]))
+            .map(|path| (path, None))
+            .collect();
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(at) = index.get_mut(entry.path.as_slice()) {
+                *at = Some(i);
+            }
+        }
+        // Read at the first replacement, ahead of any change to an entry.
+        let mut links: Option<HardLinks> = None;
 
         let mut appended: Vec<SourceEntry> = Vec::new();
         // Paths that will exist once the merge is applied, for parent checks across
@@ -525,8 +534,8 @@ impl TreeAdditions {
         let mut planned_dirs: Vec<Vec<u8>> = Vec::new();
         for file in files {
             let dest = printable(&file.dest);
-            match index.get(file.dest.as_slice()) {
-                Some(&i) => {
+            match index[file.dest.as_slice()] {
+                Some(i) => {
                     // Replace anything but a directory: a config copied over the
                     // shipped one is the point; a directory swallowed by a file
                     // would orphan everything under it.
@@ -536,7 +545,9 @@ impl TreeAdditions {
                             detail: "the image holds a directory at this path".into(),
                         });
                     }
-                    links.release(entries, i);
+                    links
+                        .get_or_insert_with(|| HardLinks::of(entries))
+                        .release(entries, i);
                     entries[i] = SourceEntry::new(
                         file.dest.clone(),
                         file.kind(&facts),
@@ -545,8 +556,8 @@ impl TreeAdditions {
                 }
                 None => {
                     for parent in ancestors(&file.dest) {
-                        match index.get(parent) {
-                            Some(&i) => {
+                        match index[parent] {
+                            Some(i) => {
                                 if !matches!(entries[i].kind, EntryKind::Directory) {
                                     return Err(EngineError::PressAddition {
                                         dest,
@@ -878,11 +889,6 @@ fn ancestors(path: &[u8]) -> Vec<&[u8]> {
         }
     }
     out
-}
-
-/// An entry path for an error message.
-fn printable(path: &[u8]) -> String {
-    String::from_utf8_lossy(path).into_owned()
 }
 
 #[cfg(test)]

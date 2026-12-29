@@ -31,10 +31,7 @@ pub(crate) fn check_packages(
     let mut report = String::new();
     let mut failing = 0usize;
     for deb in debs {
-        let name = deb
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| deb.display().to_string());
+        let name = boot2deb_engine::publish::file_name(deb);
         match boot2deb_engine::debfile::check(deb, arch) {
             Ok(findings) if findings.is_empty() => continue,
             Ok(findings) => {
@@ -207,17 +204,13 @@ impl EmittedArtifacts {
     ) -> Result<Vec<boot2deb_core::outputs::Output>, Box<dyn std::error::Error>> {
         let mut by_file = BTreeMap::new();
         for (step, role, path) in self.seen.borrow().iter() {
-            let file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("artifact {} has no file name", path.display()))?
-                .to_string();
+            let file = inventory::file_name(path)?;
             by_file.insert(file, (step.clone(), role.clone(), path.clone()));
         }
         by_file
             .into_iter()
             .map(|(file, (step, role, path))| {
-                let (size, sha256) = boot2deb_engine::blobs::sha256_file(&path)?;
+                let (size, sha256) = inventory::digest(&path)?;
                 Ok(boot2deb_core::outputs::Output {
                     per_image: per_image.contains(&path),
                     step,

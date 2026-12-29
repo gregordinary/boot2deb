@@ -10,7 +10,7 @@
 
 use crate::config::resolve;
 use crate::workdir::work_dir_for;
-use boot2deb_core::model::Overrides;
+use boot2deb_core::model::{AppBuild, Overrides};
 use boot2deb_core::ConfigRoot;
 use boot2deb_engine::checks::{Check, CheckStatus};
 use boot2deb_engine::keyring::{KeyHorizon, Lapse};
@@ -154,11 +154,16 @@ pub(crate) fn run(
         compiles: build.compiles_from_source().then(|| {
             boot2deb_engine::sandbox::build_root_uppers(&work_dir_for(root, &target, work_dir))
         }),
-        // `cp` and `tar` are only invoked on the image path — the overlay staging and
-        // the rootfs-tar verification — and it is also the only path that enters a
-        // target-arch root, which is what makes qemu a requirement. A u-boot-only
-        // deliverable emits payloads and asks for none of the three.
+        // The image path is the only one that enters a target-arch root, which is what
+        // makes qemu a requirement. A u-boot-only deliverable emits payloads and asks
+        // for no interpreter.
         assembles_image: build.produces_image(),
+        unpacks_sdk: build.image.as_ref().is_some_and(|image| {
+            image
+                .apps
+                .iter()
+                .any(|app| matches!(app.build, AppBuild::DotnetDeb(_)))
+        }),
     };
     let checks = boot2deb_engine::checks::tool_checks(&needs);
     // The build's archive keyring, and its host distribution's when the host-arch roots

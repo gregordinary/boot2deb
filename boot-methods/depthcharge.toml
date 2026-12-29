@@ -45,7 +45,7 @@ kpart_slots   = 2                        # KERN-A (payload) + KERN-B (spare) -> 
 # GPT attribute bits 48-63 of the *payload* slot's entry (KERN-A). `successful` is
 # what stops the firmware decrementing `tries` to zero and giving up on the image.
 # Packed, these are 0x015A000000000000 — plain bits in a standard GPT entry, so the
-# `gpt` crate writes them and no ChromeOS host tooling (cgpt) is needed.
+# builder writes them and no ChromeOS host tooling (cgpt) is needed.
 #
 # The spare slot is not authored: it ships all-zero, and priority 0 is precisely
 # "never boot", which is what an empty partition deserves. depthcharge-tools still

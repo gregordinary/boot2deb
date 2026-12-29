@@ -827,7 +827,7 @@ pub enum EngineError {
         detail: String,
     },
 
-    /// GPT partition-table assembly (`gpt` crate) failed.
+    /// GPT partition-table assembly failed.
     #[error("GPT assembly failed ({context}): {detail}")]
     Gpt {
         /// What the engine was doing (e.g. `add rootfs partition`).
@@ -1298,8 +1298,8 @@ fn fmt_keys(heading: &str, keys: &[String]) -> String {
         .join("")
 }
 impl From<cros_kpart::Error> for EngineError {
-    /// Every kernel partition the engine parses is one it is about to re-sign, or has just
-    /// re-signed.
+    /// For a partition the engine re-signs. A caller that only reads one maps the error
+    /// itself.
     fn from(e: cros_kpart::Error) -> Self {
         EngineError::KpartResign {
             detail: e.to_string(),

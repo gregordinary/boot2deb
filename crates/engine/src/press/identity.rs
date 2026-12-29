@@ -31,11 +31,10 @@
 
 use crate::error::EngineError;
 use crate::image::{ImageIdentity, PartUuids};
+use crate::press::printable;
 use boot2deb_core::model::{ImageBuild, Loader, ResolvedBoot};
-use ferrosys::{EntryKind, FileContent, FileRange, SourceEntry};
+use ferrosys::{EntryKind, FileContent, SourceEntry};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use uuid::Uuid;
 
 /// The identifiers a pressed image contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,17 +61,6 @@ impl PressIdentity {
         match self {
             PressIdentity::Built(identity) => *identity,
             PressIdentity::Fresh { fresh, .. } => *fresh,
-        }
-    }
-
-    /// The identifiers the build derived, which the kept artifacts contain.
-    #[must_use]
-    pub fn built(&self) -> ImageIdentity {
-        match self {
-            PressIdentity::Built(identity)
-            | PressIdentity::Fresh {
-                built: identity, ..
-            } => *identity,
         }
     }
 
@@ -128,8 +116,8 @@ pub(crate) struct TreeRekey {
     /// Whether the image boots through `rpi-firmware`, whose kernel hook writes the root
     /// PARTUUID into the boot volume's `cmdline.txt`.
     firmware_cmdline: bool,
-    /// The tree path of the signed kernel image, and the re-signed file that replaces it.
-    kpart: Option<(Vec<u8>, PathBuf)>,
+    /// The tree path of the signed kernel image, and the re-signed bytes that replace it.
+    kpart: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl TreeRekey {
@@ -150,9 +138,9 @@ impl TreeRekey {
         }
     }
 
-    /// Replace the tree's signed kernel image at `tree_path` with `resigned`, the file
-    /// the image node re-signed for the fresh root and places in the kernel slot.
-    pub(crate) fn with_kpart(mut self, tree_path: Vec<u8>, resigned: PathBuf) -> Self {
+    /// Replace the tree's signed kernel image at `tree_path` with `resigned`, the
+    /// kernel the image node re-signed for the fresh root and places in the kernel slot.
+    pub(crate) fn with_kpart(mut self, tree_path: Vec<u8>, resigned: Vec<u8>) -> Self {
         self.kpart = Some((tree_path, resigned));
         self
     }
@@ -227,7 +215,7 @@ impl TreeRekey {
                 // and the root filesystem in the search that finds /boot, so both
                 // identifiers move, every time either appears.
                 let roots = rewrite_text(entries, GRUB_CFG, &old, &new, Occurrences::AtLeastOnce)?;
-                let (fs_old, fs_new) = (hyphenated(built.ext4_uuid), hyphenated(fresh.ext4_uuid));
+                let (fs_old, fs_new) = (built.ext4_uuid.to_string(), fresh.ext4_uuid.to_string());
                 let searches = rewrite_text(
                     entries,
                     GRUB_CFG,
@@ -243,15 +231,8 @@ impl TreeRekey {
             None => {}
         }
         if let Some((tree_path, resigned)) = &self.kpart {
-            let len = std::fs::metadata(resigned)
-                .map_err(|s| EngineError::io(resigned, s))?
-                .len();
             let entry = regular_file(entries, tree_path)?;
-            entry.kind = EntryKind::File(FileContent::Range(FileRange::at_path(
-                resigned.clone(),
-                0,
-                len,
-            )));
+            entry.kind = EntryKind::File(FileContent::Owned(resigned.clone()));
             log.push(format!(
                 "replaced {} with the kernel partition re-signed for {new}",
                 printable(tree_path)
@@ -378,15 +359,15 @@ fn identifier_names(identity: &ImageIdentity, ids: &PartUuids) -> Identifiers {
             .or_default()
             .insert(text.into_bytes(), name);
     };
-    add(hyphenated(identity.ext4_uuid), "ext4 UUID");
-    add(hyphenated(identity.disk_guid), "disk GUID");
+    add(identity.ext4_uuid.to_string(), "ext4 UUID");
+    add(identity.disk_guid.to_string(), "disk GUID");
     for slot in identity.kpart_guids {
-        add(hyphenated(slot), "kernel-slot GUID");
+        add(slot.to_string(), "kernel-slot GUID");
     }
-    add(hyphenated(identity.rootfs_partuuid), "root PARTUUID");
-    add(hyphenated(identity.seed_partuuid), "seed PARTUUID");
+    add(identity.rootfs_partuuid.to_string(), "root PARTUUID");
+    add(identity.seed_partuuid.to_string(), "seed PARTUUID");
     add(
-        hyphenated(identity.boot_volume_partuuid),
+        identity.boot_volume_partuuid.to_string(),
         "boot volume PARTUUID",
     );
     for (id, name) in ids.named() {
@@ -410,22 +391,13 @@ fn first_identifier(bytes: &[u8], names: &Identifiers) -> Option<&'static str> {
     })
 }
 
-/// A UUID in the lowercase hyphenated form the build writes everywhere it uses one.
-fn hyphenated(uuid: Uuid) -> String {
-    uuid.hyphenated().to_string().to_ascii_lowercase()
-}
-
-/// An entry path for a message.
-fn printable(path: &[u8]) -> String {
-    String::from_utf8_lossy(path).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use boot2deb_core::testsupport::repo_root;
     use boot2deb_core::{resolve_recipe, Overrides};
     use ferrosys::{Metadata, Timestamp};
+    use uuid::Uuid;
 
     /// The rewrite from `built` to `fresh` for `recipe`'s image under `loader`, with the
     /// PARTUUIDs each identity gives its partitions.
@@ -477,7 +449,7 @@ mod tests {
             "# regenerate extlinux.conf via /boot/mk_extlinux after editing the root entry\n\
              PARTUUID={}\t/\text4\terrors=remount-ro\t0      1\n\
              LABEL=data\t/srv\text4\tnofail\t0 2\n",
-            hyphenated(root)
+            root
         )
     }
 
@@ -485,16 +457,15 @@ mod tests {
         format!(
             "default l0\nlabel l0\n\tappend root=PARTUUID={0} rw rootwait\n\
              label l1\n\tappend root=PARTUUID={0} rw rootwait single\n",
-            hyphenated(root)
+            root
         )
     }
 
     #[test]
-    fn a_fresh_identity_contains_the_fresh_ids_and_remembers_the_builds() {
+    fn a_fresh_identity_is_the_one_the_press_writes() {
         let (built, fresh) = identities();
         let id = PressIdentity::Fresh { built, fresh };
         assert_eq!(id.pressed(), fresh);
-        assert_eq!(id.built(), built);
         assert!(id.is_fresh());
         let id = PressIdentity::Built(built);
         assert_eq!(id.pressed(), built);
@@ -561,29 +532,23 @@ mod tests {
     #[test]
     fn a_depthcharge_tree_has_its_fstab_rewritten_and_its_kernel_replaced() {
         let (built, fresh) = identities();
-        let tmp = tempfile::tempdir().unwrap();
-        let resigned = tmp.path().join("7.2.9-1-armv7.img");
-        std::fs::write(
-            &resigned,
-            format!("signed for {}", hyphenated(fresh.rootfs_partuuid)),
-        )
-        .unwrap();
+        let resigned = format!("signed for {}", fresh.rootfs_partuuid);
         let mut entries = vec![
             file("/etc/fstab", &fstab(built.rootfs_partuuid)),
             file(
                 "/boot/depthcharge/7.2.9-1-armv7.img",
-                &format!("signed for {}", hyphenated(built.rootfs_partuuid)),
+                &format!("signed for {}", built.rootfs_partuuid),
             ),
         ];
         let rekey = rekey_of("asus-c201/forky", None, built, fresh).with_kpart(
             b"/boot/depthcharge/7.2.9-1-armv7.img".to_vec(),
-            resigned.clone(),
+            resigned.clone().into_bytes(),
         );
         rekey.apply(&mut entries).unwrap();
         assert_eq!(body(&entries, "/etc/fstab"), fstab(fresh.rootfs_partuuid));
         assert_eq!(
             body(&entries, "/boot/depthcharge/7.2.9-1-armv7.img"),
-            std::fs::read_to_string(&resigned).unwrap()
+            resigned
         );
         rekey.check(&entries).unwrap();
     }
@@ -592,7 +557,7 @@ mod tests {
     fn a_file_left_naming_any_build_identifier_fails_the_check() {
         let (built, fresh) = identities();
         let rekey = rekey_of("asus-c201/forky", None, built, fresh);
-        let upper = hyphenated(built.disk_guid).to_ascii_uppercase();
+        let upper = built.disk_guid.to_string().to_ascii_uppercase();
         let entries = vec![
             file("/etc/fstab", &fstab(fresh.rootfs_partuuid)),
             file("/etc/site.conf", &format!("disk = {upper}\n")),
@@ -600,7 +565,7 @@ mod tests {
             // the build's identity by design.
             file(
                 "/var/lib/boot2deb/install/note",
-                &hyphenated(built.rootfs_partuuid),
+                &built.rootfs_partuuid.to_string(),
             ),
         ];
         let Err(EngineError::IdentityRewrite { detail }) = rekey.check(&entries) else {
@@ -617,15 +582,13 @@ mod tests {
         format!(
             "PARTUUID={}\t/\text4\terrors=remount-ro\t0      1\n\
              PARTUUID={}\t/boot/efi\tvfat\tumask=0077,nofail\t0      2\n",
-            hyphenated(root),
-            hyphenated(esp)
+            root, esp
         )
     }
 
     /// The shape update-grub writes: the filesystem UUID in the entry ids and the
     /// search, the root PARTUUID on each linux line.
     fn grub_cfg(root: Uuid, fs: Uuid) -> String {
-        let (root, fs) = (hyphenated(root), hyphenated(fs));
         format!(
             "menuentry 'Debian GNU/Linux' $menuentry_id_option 'gnulinux-simple-{fs}' {{\n\
              \tsearch --no-floppy --fs-uuid --set=root {fs}\n\
@@ -683,7 +646,7 @@ mod tests {
         // The check reports a leftover ESP PARTUUID like any other identifier.
         let left = vec![file(
             "/etc/site.conf",
-            &hyphenated(built.boot_volume_partuuid),
+            &built.boot_volume_partuuid.to_string(),
         )];
         let Err(EngineError::IdentityRewrite { detail }) = rekey.check(&left) else {
             panic!("the check passed a tree naming the build's ESP");

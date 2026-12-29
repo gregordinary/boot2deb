@@ -14,16 +14,15 @@
 //! length. That is the honest coordinate. It advances at the rate the operation
 //! actually proceeds, whatever the compression ratio does locally.
 
+use crate::blobs::{for_each_chunk, HashWriter};
 use crate::error::EngineError;
 use crate::event::Step;
-use sha2::{Digest, Sha256};
+use crate::image::region::SparseWriter;
+use sha2::Sha256;
+use std::cell::RefCell;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-
-/// Chunk size for the copy loop: large enough that the write pattern is friendly
-/// to eMMC/SD erase blocks, small enough to keep progress lively.
-const CHUNK: usize = 4 << 20;
 
 /// The compression container an image artifact is in, read from its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,29 +75,61 @@ pub struct WrittenImage {
 }
 
 /// A reader that counts and hashes what has been consumed: the count for progress
-/// against the compressed input's length, the hash for the artifact's own digest. Both
-/// live behind shared `Rc`s so they stay readable while the decoder has the reader.
-struct TapReader<R> {
+/// against the compressed input's length, the hash for the artifact's own digest. The
+/// digest is shared so it stays readable while the decoder has the reader.
+struct TapReader<'a, R> {
     inner: R,
-    consumed: std::rc::Rc<std::cell::Cell<u64>>,
-    hasher: std::rc::Rc<std::cell::RefCell<Sha256>>,
+    consumed: &'a RefCell<HashWriter<Sha256>>,
 }
 
-impl<R: Read> Read for TapReader<R> {
+impl<R: Read> Read for TapReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.consumed.set(self.consumed.get() + n as u64);
-        self.hasher.borrow_mut().update(&buf[..n]);
+        self.consumed.borrow_mut().write_all(&buf[..n])?;
         Ok(n)
+    }
+}
+
+/// How far a pass over `total` bytes is, reported on a step whenever the whole percentage
+/// goes up.
+pub(super) struct Progress<'a, 'b> {
+    /// The step it is reported on.
+    step: &'a Step<'b>,
+    /// The length that is 100 percent.
+    total: u64,
+    /// The percentage last reported.
+    last: u64,
+}
+
+impl<'a, 'b> Progress<'a, 'b> {
+    /// A pass over `total` bytes that has not begun.
+    pub(super) fn new(step: &'a Step<'b>, total: u64) -> Self {
+        Progress {
+            step,
+            total,
+            last: 0,
+        }
+    }
+
+    /// `done` bytes are behind the pass. Never past 100, since a file growing under the
+    /// read could push `done` past the length measured at open.
+    pub(super) fn at(&mut self, done: u64) {
+        if let Some(pct) = (done.min(self.total) * 100).checked_div(self.total) {
+            if pct > self.last {
+                self.last = pct;
+                self.step.progress(pct as u8);
+            }
+        }
     }
 }
 
 /// Decompress `artifact` into `dest`, hashing the decompressed stream, reporting
 /// progress on `step`.
 ///
-/// `dest` is any writer, in practice the output file `press` creates, and `dest_name` is
-/// what an error calls it. The caller is responsible for durability (`fsync`). This
-/// function only moves and measures bytes.
+/// `dest` is the new, empty file `press` writes, and `dest_name` is what an error calls
+/// it. A long run of zeros is left as a hole, so the file takes only the space of the
+/// image's data. The caller is responsible for durability (`fsync`). This function only
+/// moves and measures bytes.
 ///
 /// # Errors
 ///
@@ -107,80 +138,51 @@ impl<R: Read> Read for TapReader<R> {
 /// full disk is reported against `dest_name` and never against the artifact.
 pub fn stream_image(
     artifact: &Path,
-    dest: &mut dyn Write,
+    dest: &File,
     dest_name: &Path,
     step: &Step,
 ) -> Result<WrittenImage, EngineError> {
     let file = File::open(artifact).map_err(|e| EngineError::io(artifact, e))?;
-    let compressed_len = file
+    let source_len = file
         .metadata()
         .map_err(|e| EngineError::io(artifact, e))?
         .len();
-    let container = Container::of(artifact)?;
-
-    let consumed = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let source_hasher = std::rc::Rc::new(std::cell::RefCell::new(Sha256::new()));
+    let consumed = RefCell::new(HashWriter::new(std::io::sink()));
     let tap = TapReader {
-        inner: std::io::BufReader::with_capacity(1 << 20, file),
-        consumed: std::rc::Rc::clone(&consumed),
-        hasher: std::rc::Rc::clone(&source_hasher),
+        inner: BufReader::with_capacity(1 << 20, file),
+        consumed: &consumed,
     };
-    let mut decoder = decode(container, tap);
+    let decoder = decode(Container::of(artifact)?, tap);
 
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; CHUNK];
-    let mut written: u64 = 0;
-    let mut last_pct: u8 = 0;
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|e| EngineError::io(artifact, e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        dest.write_all(&buf[..n])
-            .map_err(|e| EngineError::io(dest_name, e))?;
-        written += n as u64;
+    let mut disk = HashWriter::<Sha256, _>::new(SparseWriter::new(dest, 0));
+    // Progress from the compressed side: it advances at the rate the input is actually
+    // consumed.
+    let mut progress = Progress::new(step, source_len);
+    for_each_chunk(decoder, |chunk| {
+        disk.write_all(chunk)?;
+        progress.at(consumed.borrow().bytes());
+        Ok(())
+    })
+    .map_err(|e| e.at(artifact, dest_name))?;
+    let (sparse, (bytes, sha256)) = disk.finish();
+    sparse.finish().map_err(|e| EngineError::io(dest_name, e))?;
 
-        // Progress from the compressed side: it advances at the rate the input is
-        // actually consumed, and keeps 100 back for the completed stream. Clamped
-        // because a file growing under the read could push consumed past the
-        // length measured at open.
-        if let Some(pct) = (consumed.get().min(compressed_len) * 100).checked_div(compressed_len) {
-            let pct = pct as u8;
-            if pct > last_pct {
-                last_pct = pct;
-                step.progress(pct.min(99));
-            }
-        }
-    }
-    drop(decoder);
-    dest.flush().map_err(|e| EngineError::io(dest_name, e))?;
     // A decoder that stopped short of the file's end left bytes no stream accounted for.
     // They are still the artifact's, so they are hashed too, and a digest check then
     // fails on them rather than passing without them.
-    let mut source_bytes = consumed.get();
+    let mut source = consumed.into_inner();
     let mut rest = File::open(artifact).map_err(|e| EngineError::io(artifact, e))?;
-    std::io::Seek::seek(&mut rest, std::io::SeekFrom::Start(source_bytes))
+    rest.seek(SeekFrom::Start(source.bytes()))
         .map_err(|e| EngineError::io(artifact, e))?;
-    loop {
-        let n = rest
-            .read(&mut buf)
-            .map_err(|e| EngineError::io(artifact, e))?;
-        if n == 0 {
-            break;
-        }
-        source_hasher.borrow_mut().update(&buf[..n]);
-        source_bytes += n as u64;
-    }
+    for_each_chunk(rest, |chunk| source.write_all(chunk)).map_err(|e| e.at(artifact, artifact))?;
+    let (_, (source_bytes, source_sha256)) = source.finish();
     step.progress(100);
 
     Ok(WrittenImage {
-        bytes: written,
-        sha256: boot2deb_core::hex::encode(&hasher.finalize()),
+        bytes,
+        sha256,
         source_bytes,
-        source_sha256: boot2deb_core::hex::encode(&source_hasher.take().finalize()),
+        source_sha256,
     })
 }
 
@@ -206,7 +208,7 @@ pub fn decompressed_prefix(artifact: &Path, len: usize) -> Result<Vec<u8>, Engin
 ///
 /// A build writes one stream, but concatenated streams are legal xz and `xz -T` produces
 /// them; accepting both means any file `xzcat` accepts.
-fn decode<R: Read + 'static>(container: Container, inner: R) -> Box<dyn Read> {
+fn decode<'a, R: Read + 'a>(container: Container, inner: R) -> Box<dyn Read + 'a> {
     match container {
         Container::Raw => Box::new(inner),
         Container::Xz => Box::new(lzma_rust2::XzReader::new(inner, true)),
@@ -219,20 +221,45 @@ fn decode<R: Read + 'static>(container: Container, inner: R) -> Box<dyn Read> {
 /// # Errors
 ///
 /// [`EngineError`] for an unreadable artifact or one no build writes.
-pub(crate) fn open_decoded(artifact: &Path) -> Result<Box<dyn Read>, EngineError> {
+fn open_decoded(artifact: &Path) -> Result<Box<dyn Read>, EngineError> {
     let file = File::open(artifact).map_err(|e| EngineError::io(artifact, e))?;
-    let reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let reader = BufReader::with_capacity(1 << 20, file);
     Ok(decode(Container::of(artifact)?, reader))
+}
+
+/// The most threads one decoder uses. Each holds a whole decompressed block, and past this
+/// many the reader's own thread is what limits the pass.
+const MAX_DECODERS: usize = 8;
+
+/// [`open_decoded`] for a caller that reads the whole image: an `.xz` of several blocks, as
+/// a build writes it, is decoded by several threads at once.
+///
+/// Each thread holds one decompressed block. A file of one block is therefore streamed
+/// instead, since that block is the whole image. So is a file whose index the parallel
+/// decoder does not accept: the streaming one is what says whether it is damaged.
+///
+/// # Errors
+///
+/// As [`open_decoded`].
+pub(crate) fn open_decoded_whole(artifact: &Path) -> Result<Box<dyn Read>, EngineError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_DECODERS);
+    if threads > 1 && Container::of(artifact)? == Container::Xz {
+        let file = File::open(artifact).map_err(|e| EngineError::io(artifact, e))?;
+        match lzma_rust2::XzReaderMt::new(file, true, threads as u32) {
+            Ok(reader) if reader.block_count() > 1 => return Ok(Box::new(reader)),
+            _ => {}
+        }
+    }
+    open_decoded(artifact)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blobs::sha256_hex;
     use crate::event::Event;
-
-    fn sink() -> impl Fn(Event) {
-        |_| {}
-    }
 
     /// A payload with recognizable structure and an incompressible tail, so a
     /// truncated decode cannot accidentally match.
@@ -254,8 +281,16 @@ mod tests {
         p
     }
 
-    fn sha256_hex(data: &[u8]) -> String {
-        boot2deb_core::hex::encode(&Sha256::digest(data))
+    /// [`stream_image`] of `artifact` into a new file, and the bytes that file then has.
+    fn stream(artifact: &Path) -> Result<(WrittenImage, Vec<u8>), EngineError> {
+        let sink_fn = |_: Event| {};
+        let step = Step::start(&sink_fn, "press");
+        let dest = tempfile::tempfile().unwrap();
+        let written = stream_image(artifact, &dest, Path::new("card.img"), &step)?;
+        step.finish();
+        let mut bytes = Vec::new();
+        (&dest).read_to_end(&mut bytes).unwrap();
+        Ok((written, bytes))
     }
 
     #[test]
@@ -276,12 +311,7 @@ mod tests {
         let raw = payload();
         let artifact = xz_file(tmp.path(), "t.img.xz", &raw);
 
-        let sink_fn = sink();
-        let step = Step::start(&sink_fn, "press");
-        let mut dest = Vec::new();
-        let out = stream_image(&artifact, &mut dest, Path::new("card.img"), &step).unwrap();
-        step.finish();
-
+        let (out, dest) = stream(&artifact).unwrap();
         assert_eq!(dest, raw);
         assert_eq!(out.bytes, raw.len() as u64);
         assert_eq!(out.sha256, sha256_hex(&raw));
@@ -299,10 +329,7 @@ mod tests {
         let raw = payload();
         let artifact = xz_file(tmp.path(), "t.img.xz", &raw);
         let clean = std::fs::read(&artifact).unwrap();
-        let sink_fn = sink();
-        let step = Step::start(&sink_fn, "press");
-        let before =
-            stream_image(&artifact, &mut Vec::new(), Path::new("card.img"), &step).unwrap();
+        let (before, _) = stream(&artifact).unwrap();
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&artifact)
@@ -311,11 +338,10 @@ mod tests {
         drop(f);
         // Whether the decoder accepts the padding is its business; if it does, the
         // artifact's digest still has to move.
-        if let Ok(after) = stream_image(&artifact, &mut Vec::new(), Path::new("card.img"), &step) {
+        if let Ok((after, _)) = stream(&artifact) {
             assert_ne!(after.source_sha256, before.source_sha256);
             assert_eq!(after.source_bytes, clean.len() as u64 + 4);
         }
-        step.finish();
     }
 
     #[test]
@@ -325,11 +351,7 @@ mod tests {
         let artifact = tmp.path().join("t.img");
         std::fs::write(&artifact, &raw).unwrap();
 
-        let sink_fn = sink();
-        let step = Step::start(&sink_fn, "press");
-        let mut dest = Vec::new();
-        let out = stream_image(&artifact, &mut dest, Path::new("card.img"), &step).unwrap();
-        step.finish();
+        let (out, dest) = stream(&artifact).unwrap();
         assert_eq!(dest, raw);
         assert_eq!(out.sha256, sha256_hex(&raw));
     }
@@ -345,11 +367,7 @@ mod tests {
         let cut = tmp.path().join("cut.img.xz");
         std::fs::write(&cut, &full[..full.len() / 2]).unwrap();
 
-        let sink_fn = sink();
-        let step = Step::start(&sink_fn, "press");
-        let mut dest = Vec::new();
-        assert!(stream_image(&cut, &mut dest, Path::new("card.img"), &step).is_err());
-        step.finish();
+        assert!(stream(&cut).is_err());
     }
 
     /// A write that fails names the destination, and not the artifact it was reading.
@@ -357,18 +375,60 @@ mod tests {
     fn a_full_disk_is_reported_against_the_destination() {
         let tmp = tempfile::tempdir().unwrap();
         let artifact = xz_file(tmp.path(), "t.img.xz", &payload());
-        let sink_fn = sink();
+        let sink_fn = |_: Event| {};
         let step = Step::start(&sink_fn, "press");
-        let mut full = std::fs::OpenOptions::new()
+        let full = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let err = stream_image(&artifact, &mut full, Path::new("card.img"), &step)
+        let err = stream_image(&artifact, &full, Path::new("card.img"), &step)
             .unwrap_err()
             .to_string();
         step.finish();
         assert!(err.contains("card.img"), "{err}");
         assert!(!err.contains("t.img.xz"), "{err}");
+    }
+
+    /// The parallel decoder yields the bytes the streaming one does: for a file of several
+    /// blocks, for one of a single block, and for two streams end to end.
+    #[test]
+    fn a_whole_read_is_the_same_bytes_however_it_is_decoded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = payload();
+        let single = xz_file(tmp.path(), "single.img.xz", &raw);
+
+        let blocks = tmp.path().join("blocks.img.xz");
+        let mut opts = lzma_rust2::XzOptions::with_preset(1);
+        opts.set_block_size(std::num::NonZeroU64::new(1 << 20));
+        let mut w = lzma_rust2::XzWriterMt::new(File::create(&blocks).unwrap(), opts, 2).unwrap();
+        w.write_all(&raw).unwrap();
+        w.finish().unwrap();
+
+        let twice = tmp.path().join("twice.img.xz");
+        std::fs::write(&twice, std::fs::read(&single).unwrap().repeat(2)).unwrap();
+
+        for (file, want) in [
+            (&single, raw.clone()),
+            (&blocks, raw.clone()),
+            (&twice, raw.repeat(2)),
+        ] {
+            let mut got = Vec::new();
+            open_decoded_whole(file)
+                .unwrap()
+                .read_to_end(&mut got)
+                .unwrap();
+            assert!(got == want, "{}", file.display());
+        }
+
+        // A damaged block is an error from the parallel decoder too.
+        let mut bytes = std::fs::read(&blocks).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::write(&blocks, bytes).unwrap();
+        assert!(open_decoded_whole(&blocks)
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err());
     }
 
     /// The prefix decode hands back exactly the head of the decompressed image —

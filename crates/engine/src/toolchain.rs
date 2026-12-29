@@ -108,8 +108,9 @@ impl Interpreter {
 
 /// sha256 of the file at `path`, lowercase hex; `None` when it cannot be read.
 fn digest_of(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(crate::blobs::sha256_hex(&bytes))
+    crate::blobs::sha256_file(path)
+        .ok()
+        .map(|(_, sha256)| sha256)
 }
 
 /// First line of `path --version`; `None` when it cannot be run or reports nothing.

@@ -348,35 +348,10 @@ pub fn write_private(
     contents: &[u8],
     group: Option<&CredentialGroup>,
 ) -> Result<(), EngineError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut suffix = [0u8; 6];
-    fill_random(&mut suffix)?;
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.partial",
-        std::process::id(),
-        boot2deb_core::hex::encode(&suffix)
-    ));
-    let written = (|| {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        fill_private(&file, contents, group)?;
-        std::fs::rename(&tmp, path)
-    })();
-    written.map_err(|s| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(path, s)
-    })
+    let staged = crate::publish::Staged::beside(path);
+    let file = staged.create(0o600)?;
+    fill_private(&file, contents, group).map_err(|s| EngineError::io(path, s))?;
+    staged.publish()
 }
 
 #[cfg(test)]

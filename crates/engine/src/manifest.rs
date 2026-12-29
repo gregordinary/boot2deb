@@ -87,7 +87,7 @@ pub fn write(header: &str, plan: &Plan, out: &Path) -> Result<usize, EngineError
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|s| EngineError::io(parent, s))?;
     }
-    std::fs::write(out, render(header, &packages)).map_err(|s| EngineError::io(out, s))?;
+    crate::publish::write(out, render(header, &packages).as_bytes())?;
     Ok(packages.len())
 }
 
@@ -95,8 +95,7 @@ pub fn write(header: &str, plan: &Plan, out: &Path) -> Result<usize, EngineError
 /// pins. The rootfs node writes canonically-sorted manifest content, so this
 /// digest is stable across builds that solve the same package set.
 pub fn digest(path: &Path) -> Result<String, EngineError> {
-    let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
-    Ok(sha256_hex(&bytes))
+    crate::blobs::sha256_file(path).map(|(_, sha256)| sha256)
 }
 
 /// Verify that a freshly-solved manifest reproduces the committed pin. `expected`
@@ -243,7 +242,7 @@ mod tests {
         // Same bytes as sha256_hex over the content.
         assert_eq!(
             digest(&f).unwrap(),
-            sha256_hex(b"libc6 2.41-1 arm64 aaaa\n")
+            crate::blobs::sha256_hex(b"libc6 2.41-1 arm64 aaaa\n")
         );
     }
 

@@ -1,5 +1,5 @@
 //! The .NET half of a [`DotnetDeb`](boot2deb_core::model::AppBuild::DotnetDeb) app.
-//! It keeps the SDK and NuGet content stores, and fills the offline folder feed a build
+//! It keeps the content store of the SDK and the NuGet packages, and fills the offline folder feed a build
 //! restores from. It also reads a restore's packages folder into a pinned
 //! [`NugetManifest`].
 //!
@@ -15,12 +15,14 @@
 //! Side effects: HTTP(S) fetches through [`crate::netfetch`], the durable content
 //! stores under the config root's cache, and the host `tar` that unpacks the SDK.
 
+use crate::blobs::hash_reader;
+use crate::contentstore::{ContentKey, ContentStore, Entry};
 use crate::error::EngineError;
 use crate::event::Step;
+use crate::publish::{self, file_name, Staged};
 use boot2deb_core::model::{dotnet_sdk_url, DotnetSdk};
 use boot2deb_core::nuget::{NugetManifest, NugetPackage};
 use sha2::{Digest, Sha512};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -30,7 +32,7 @@ const SDK_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Body-size cap for the SDK tarball. The 10.0 SDK is about 230 MiB; 1 GiB is far
 /// above any real one, so a larger body is a misbehaving server, refused rather than
-/// buffered.
+/// stored.
 const MAX_SDK_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Overall timeout for fetching one NuGet package.
@@ -42,108 +44,13 @@ const MAX_NUPKG_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The lowercase-hex sha512 of `bytes`: the form every .NET pin is written in.
 pub fn sha512_hex(bytes: &[u8]) -> String {
-    let digest = Sha512::digest(bytes);
-    let mut out = String::with_capacity(128);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-/// A content-addressed store of files under one directory, each named
-/// `<sha512>.<extension>` and written only after its bytes hash to that name. A hit is
-/// hashed again before it is used, and an entry whose bytes do not match its name is
-/// fetched again. Two pins naming identical bytes share an entry.
-///
-/// Durable: it lives under the config root's cache and outlives any one recipe's work
-/// directory, so a second build of the same pins fetches nothing.
-pub struct Sha512Store {
-    dir: PathBuf,
-}
-
-impl Sha512Store {
-    /// Open the store rooted at `dir`, creating it if needed, and sweep the `.partial`
-    /// temps an interrupted write leaves behind.
-    pub fn open(dir: &Path) -> Result<Sha512Store, EngineError> {
-        std::fs::create_dir_all(dir).map_err(|s| EngineError::io(dir, s))?;
-        crate::gc::sweep_stale_temps(dir);
-        Ok(Sha512Store {
-            dir: dir.to_path_buf(),
-        })
-    }
-
-    /// Where the file with hash `sha512` and `extension` lives, present or not.
-    pub fn path_for(&self, sha512: &str, extension: &str) -> PathBuf {
-        self.dir.join(format!("{sha512}.{extension}"))
-    }
-
-    /// Store `bytes` after verifying they hash to `expected`, returning the stored
-    /// path. A mismatch stores nothing and is [`EngineError::DotnetHashMismatch`]. The
-    /// write is a temp beside the destination renamed into place, so an interrupted
-    /// put never leaves a truncated file at that name.
-    fn put_bytes(
-        &self,
-        bytes: &[u8],
-        expected: &str,
-        extension: &str,
-        what: &str,
-        url: &str,
-    ) -> Result<PathBuf, EngineError> {
-        let actual = sha512_hex(bytes);
-        if actual != expected {
-            return Err(EngineError::DotnetHashMismatch {
-                what: what.to_string(),
-                url: url.to_string(),
-                expected: expected.to_string(),
-                actual,
-            });
-        }
-        let dest = self.path_for(expected, extension);
-        crate::publish::write(&dest, bytes)?;
-        Ok(dest)
-    }
-
-    /// The stored file for the pin (`url`, `sha512`), and whether it had to be fetched.
-    ///
-    /// The stored bytes are hashed on every call. A build runs beside this store as the
-    /// same user, so a file's name does not prove its contents.
-    fn fetch_pinned(&self, pin: &Pinned, step: &Step) -> Result<(PathBuf, bool), EngineError> {
-        let path = self.path_for(pin.sha512, pin.extension);
-        if path.is_file() {
-            if sha512_file(&path).is_ok_and(|actual| actual == pin.sha512) {
-                return Ok((path, false));
-            }
-            step.log(format!(
-                "{}: the cached file does not match its pin, so it is fetched again",
-                pin.what
-            ));
-        }
-        step.log(format!("fetching {} from {}", pin.what, pin.url));
-        let bytes =
-            crate::netfetch::fetch_bounded(pin.url, pin.max_bytes, pin.timeout).map_err(|e| {
-                EngineError::DotnetFetch {
-                    what: pin.what.to_string(),
-                    url: pin.url.to_string(),
-                    detail: e.0,
-                }
-            })?;
-        self.put_bytes(&bytes, pin.sha512, pin.extension, pin.what, pin.url)
-            .map(|stored| (stored, true))
-    }
+    boot2deb_core::hex::encode(&Sha512::digest(bytes))
 }
 
 /// The lowercase-hex sha512 of the file at `path`, streamed.
 fn sha512_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha512::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut buf)? {
-            0 => break,
-            n => hasher.update(&buf[..n]),
-        }
-    }
-    Ok(boot2deb_core::hex::encode(&hasher.finalize()))
+    let (_, sha512) = hash_reader::<Sha512>(std::fs::File::open(path)?)?;
+    Ok(sha512)
 }
 
 /// A digest of the whole tree at `dir`: each entry's path, kind and permissions, a
@@ -191,28 +98,65 @@ fn tree_digest(dir: &Path) -> std::io::Result<String> {
 struct Pinned<'a> {
     what: &'a str,
     url: &'a str,
-    sha512: &'a str,
-    extension: &'a str,
+    key: ContentKey<'a>,
     max_bytes: u64,
     timeout: Duration,
+}
+
+/// Fetch `pin` into `store`, replacing a damaged file there, and return the stored path.
+/// A body that does not hash to the pin stores nothing and is
+/// [`EngineError::DotnetHashMismatch`].
+fn fetch(
+    store: &ContentStore<Sha512>,
+    pin: &Pinned<'_>,
+    step: &Step,
+) -> Result<PathBuf, EngineError> {
+    if store.path_for(pin.key).is_file() {
+        step.log(format!(
+            "{}: the cached file does not match its pin, so it is fetched again",
+            pin.what
+        ));
+    }
+    step.log(format!("fetching {} from {}", pin.what, pin.url));
+    store.put(
+        pin.key,
+        |out| {
+            crate::netfetch::fetch_to(pin.url, out, pin.max_bytes, pin.timeout).map_err(|e| {
+                EngineError::DotnetFetch {
+                    what: pin.what.to_string(),
+                    url: pin.url.to_string(),
+                    detail: e.0,
+                }
+            })
+        },
+        |actual| EngineError::DotnetHashMismatch {
+            what: pin.what.to_string(),
+            url: pin.url.to_string(),
+            expected: pin.key.digest.to_string(),
+            actual,
+        },
+    )
 }
 
 /// The durable caches this module keeps under the config root's cache directory.
 pub struct DotnetCache {
     /// Downloaded SDK tarballs and `.nupkg` files, by sha512.
-    downloads: Sha512Store,
+    downloads: ContentStore<Sha512>,
     /// Unpacked SDKs, one directory per tarball.
     sdks: PathBuf,
 }
 
 impl DotnetCache {
-    /// Open the caches under `cache_root` (`<root>/cache`), creating them if needed.
+    /// Open the caches under `cache_root` (`<root>/cache`), creating them if needed, and
+    /// sweep the temporaries a killed run left in them.
     pub fn open(cache_root: &Path) -> Result<DotnetCache, EngineError> {
         let base = cache_root.join("dotnet");
         let sdks = base.join("sdk");
         std::fs::create_dir_all(&sdks).map_err(|s| EngineError::io(&sdks, s))?;
+        // An unpacking that was killed leaves several hundred megabytes here.
+        crate::gc::sweep_stale_temps(&sdks);
         Ok(DotnetCache {
-            downloads: Sha512Store::open(&base.join("downloads"))?,
+            downloads: ContentStore::open(&base.join("downloads"))?,
             sdks,
         })
     }
@@ -259,45 +203,34 @@ impl DotnetCache {
                 "{what}: the unpacked copy has changed since it was unpacked, so it is replaced"
             ));
         }
-        let (tarball, _) = self.downloads.fetch_pinned(
-            &Pinned {
-                what: &what,
-                url: &url,
-                sha512,
+        let pin = Pinned {
+            what: &what,
+            url: &url,
+            key: ContentKey {
+                digest: sha512,
                 extension: "tar.gz",
-                max_bytes: MAX_SDK_BYTES,
-                timeout: SDK_TIMEOUT,
             },
-            step,
-        )?;
-        let staging = self.sdks.join(format!(
-            ".{}.{}.partial",
-            dir.file_name().and_then(|n| n.to_str()).unwrap_or("sdk"),
-            std::process::id()
-        ));
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging).map_err(|s| EngineError::io(&staging, s))?;
-        }
-        std::fs::create_dir_all(&staging).map_err(|s| EngineError::io(&staging, s))?;
+            max_bytes: MAX_SDK_BYTES,
+            timeout: SDK_TIMEOUT,
+        };
+        let tarball = match self.downloads.lookup(pin.key) {
+            Entry::Verified(path) => path,
+            Entry::Damaged | Entry::Absent => fetch(&self.downloads, &pin, step)?,
+        };
+        let staged = Staged::beside(&dir);
+        let unpacked = staged.path();
+        std::fs::create_dir(unpacked).map_err(|s| EngineError::io(unpacked, s))?;
         step.log(format!("unpacking {what}"));
         let mut tar = Command::new("tar");
         tar.arg("-xzf")
             .arg(&tarball)
             .arg("-C")
-            .arg(&staging)
+            .arg(unpacked)
             .arg("--no-same-owner");
-        crate::build::run(tar, "tar", &format!("unpack {what}"), step).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&staging);
-        })?;
-        let digest = tree_digest(&staging).map_err(|s| EngineError::io(&staging, s))?;
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-        }
-        crate::publish::write(&record, digest.as_bytes())?;
-        std::fs::rename(&staging, &dir).map_err(|s| {
-            let _ = std::fs::remove_dir_all(&staging);
-            EngineError::io(&dir, s)
-        })?;
+        crate::build::run(tar, "tar", &format!("unpack {what}"), step)?;
+        let digest = tree_digest(unpacked).map_err(|s| EngineError::io(unpacked, s))?;
+        publish::write(&record, digest.as_bytes())?;
+        staged.publish_dir()?;
         Ok(dir)
     }
 
@@ -321,20 +254,22 @@ impl DotnetCache {
         for package in &manifest.packages {
             let what = format!("NuGet package {} {}", package.id, package.version);
             let url = package.url();
-            let (stored, was_fetched) = self.downloads.fetch_pinned(
-                &Pinned {
-                    what: &what,
-                    url: &url,
-                    sha512: &package.sha512,
+            let pin = Pinned {
+                what: &what,
+                url: &url,
+                key: ContentKey {
+                    digest: &package.sha512,
                     extension: "nupkg",
-                    max_bytes: MAX_NUPKG_BYTES,
-                    timeout: NUPKG_TIMEOUT,
                 },
-                step,
-            )?;
-            fetched += usize::from(was_fetched);
+                max_bytes: MAX_NUPKG_BYTES,
+                timeout: NUPKG_TIMEOUT,
+            };
             let dest = feed.join(package.file_name());
-            std::fs::copy(&stored, &dest).map_err(|s| EngineError::io(&dest, s))?;
+            if !self.downloads.copy_to(pin.key, &dest)? {
+                fetched += 1;
+                let stored = fetch(&self.downloads, &pin, step)?;
+                std::fs::copy(&stored, &dest).map_err(|s| EngineError::io(&dest, s))?;
+            }
         }
         step.log(format!(
             "NuGet feed: {} package(s), {fetched} fetched, the rest from the cache",
@@ -366,9 +301,8 @@ pub fn read_packages_folder(
         for version_entry in sorted_dirs(&id_entry)? {
             let version = file_name(&version_entry);
             let nupkg = version_entry.join(format!("{id}.{version}.nupkg"));
-            let bytes = std::fs::read(&nupkg)
-                .map_err(|e| unreadable(format!("{}: {e}", nupkg.display())))?;
-            let sha512 = sha512_hex(&bytes);
+            let sha512 =
+                sha512_file(&nupkg).map_err(|e| unreadable(format!("{}: {e}", nupkg.display())))?;
             let recorded = version_entry.join(format!("{id}.{version}.nupkg.sha512"));
             if let Ok(text) = std::fs::read_to_string(&recorded) {
                 let decoded = boot2deb_core::base64::decode(text.trim())
@@ -400,7 +334,7 @@ pub fn write_manifest(path: &Path, manifest: &NugetManifest) -> Result<String, E
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|s| EngineError::io(dir, s))?;
     }
-    crate::publish::write(path, text.as_bytes())?;
+    publish::write(path, text.as_bytes())?;
     Ok(crate::blobs::sha256_hex(text.as_bytes()))
 }
 
@@ -413,7 +347,7 @@ pub fn read_pinned_manifest(
     path: &Path,
     expected_sha256: &str,
 ) -> Result<NugetManifest, EngineError> {
-    crate::publish::settle(path, expected_sha256)?;
+    publish::settle(path, expected_sha256)?;
     let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
     let actual = crate::blobs::sha256_hex(&bytes);
     if actual != expected_sha256 {
@@ -449,14 +383,6 @@ fn sorted_dirs(dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
     }
     out.sort();
     Ok(out)
-}
-
-/// A path's last component as a `String`.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// The environment a `dotnet` command runs under inside a build root.
@@ -511,21 +437,24 @@ mod tests {
         assert!(h.starts_with("ddaf35a193617aba"));
     }
 
-    /// A store writes only bytes that hash to the name they are stored under.
-    #[test]
-    fn a_store_refuses_bytes_that_do_not_hash_to_the_pin() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Sha512Store::open(tmp.path()).unwrap();
-        let pinned = sha512_hex(b"pinned");
-        let err = store
-            .put_bytes(b"other", &pinned, "nupkg", "pkg", "https://x/p.nupkg")
-            .unwrap_err();
-        assert!(matches!(err, EngineError::DotnetHashMismatch { .. }));
-        assert!(!store.path_for(&pinned, "nupkg").exists());
-        let stored = store
-            .put_bytes(b"pinned", &pinned, "nupkg", "pkg", "https://x/p.nupkg")
-            .unwrap();
-        assert_eq!(std::fs::read(stored).unwrap(), b"pinned");
+    /// What the store has a file with these bytes under.
+    fn key<'a>(sha512: &'a str, extension: &'a str) -> ContentKey<'a> {
+        ContentKey {
+            digest: sha512,
+            extension,
+        }
+    }
+
+    /// Store `bytes` as a finished download, and return the stored path.
+    fn seed(store: &ContentStore<Sha512>, bytes: &[u8], extension: &str) -> PathBuf {
+        use std::io::Write;
+        let fill = |out: &mut crate::contentstore::Filling<'_, Sha512>| {
+            out.write_all(bytes).unwrap();
+            Ok(())
+        };
+        store
+            .put(key(&sha512_hex(bytes), extension), fill, |_| unreachable!())
+            .unwrap()
     }
 
     /// A restore's packages folder becomes a canonical manifest, and a `.nupkg` whose
@@ -581,10 +510,7 @@ mod tests {
         let bytes = std::fs::read(&tarball).unwrap();
         let sha512 = sha512_hex(&bytes);
         let cache = DotnetCache::open(&root.join("cache")).unwrap();
-        cache
-            .downloads
-            .put_bytes(&bytes, &sha512, "tar.gz", "sdk", "https://x/sdk")
-            .unwrap();
+        seed(&cache.downloads, &bytes, "tar.gz");
         let sdk = DotnetSdk {
             version: "10.0.401".into(),
             sha512: [("amd64".to_string(), sha512)].into_iter().collect(),
@@ -616,33 +542,60 @@ mod tests {
         assert!(!dir.join("shared/added.dll").exists());
     }
 
-    /// A cached download that no longer hashes to its name is not used. The refetch
-    /// here goes nowhere, which shows that the damaged file was refused.
+    /// An unpacking that was killed is removed by a later run, and one under way is not.
     #[test]
-    fn a_damaged_cached_download_is_not_served() {
+    fn a_killed_unpacking_is_swept_from_the_sdk_cache() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Sha512Store::open(tmp.path()).unwrap();
-        let sha512 = sha512_hex(b"pinned");
-        let path = store
-            .put_bytes(b"pinned", &sha512, "nupkg", "pkg", "https://x/p.nupkg")
+        let sdks = tmp.path().join("dotnet/sdk");
+        let (old, new) = (sdks.join(".sdk.1.0.partial"), sdks.join(".sdk.2.0.partial"));
+        for dir in [&old, &new] {
+            std::fs::create_dir_all(dir.join("shared")).unwrap();
+        }
+        let day = Duration::from_secs(86_400);
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - day)
             .unwrap();
+        DotnetCache::open(tmp.path()).unwrap();
+        assert!(!old.exists());
+        assert!(new.exists());
+    }
+
+    /// A download is stored only when it hashes to its pin, and a cached package that no
+    /// longer does is not laid into the feed. The refetch here goes nowhere, which shows
+    /// that the damaged file was refused.
+    #[test]
+    fn only_bytes_that_match_the_pin_are_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = DotnetCache::open(tmp.path()).unwrap();
         let step = Step::start(&quiet, "test");
-        let fetch = || {
-            store.fetch_pinned(
-                &Pinned {
-                    what: "pkg",
-                    url: "not-a-url",
-                    sha512: &sha512,
-                    extension: "nupkg",
-                    max_bytes: 16,
-                    timeout: Duration::from_secs(1),
-                },
-                &step,
-            )
+        let sha512 = sha512_hex(b"pinned");
+        let (url, server) = crate::test_support::serve_once("200 OK", "", b"other".to_vec());
+        let pin = |url| Pinned {
+            what: "pkg",
+            url,
+            key: key(&sha512, "nupkg"),
+            max_bytes: 16,
+            timeout: Duration::from_secs(5),
         };
-        assert_eq!(fetch().unwrap(), (path.clone(), false));
+        let err = fetch(&cache.downloads, &pin(&url), &step).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            matches!(err, EngineError::DotnetHashMismatch { .. }),
+            "{err}"
+        );
+        assert_eq!(cache.downloads.lookup(key(&sha512, "nupkg")), Entry::Absent);
+
+        let path = seed(&cache.downloads, b"pinned", "nupkg");
         std::fs::write(&path, b"planted").unwrap();
-        assert!(matches!(fetch(), Err(EngineError::DotnetFetch { .. })));
+        assert!(!cache
+            .downloads
+            .copy_to(key(&sha512, "nupkg"), &tmp.path().join("feed.nupkg"))
+            .unwrap());
+        assert!(matches!(
+            fetch(&cache.downloads, &pin("not-a-url"), &step),
+            Err(EngineError::DotnetFetch { .. })
+        ));
     }
 
     /// A write to a package in the feed stays in the feed.
@@ -651,10 +604,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = DotnetCache::open(&tmp.path().join("cache")).unwrap();
         let sha512 = sha512_hex(b"package");
-        let stored = cache
-            .downloads
-            .put_bytes(b"package", &sha512, "nupkg", "pkg", "https://x/p.nupkg")
-            .unwrap();
+        let stored = seed(&cache.downloads, b"package", "nupkg");
         let package = NugetPackage {
             id: "a".into(),
             version: "1.0.0".into(),

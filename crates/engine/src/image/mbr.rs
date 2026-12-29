@@ -21,8 +21,8 @@
 
 use crate::error::EngineError;
 use crate::image::geometry::{Geometry, PartRole, SECTOR};
+use crate::image::table::{PartType, PartUuid, TableEntry, MBR_ACTIVE};
 use crate::image::{ImageFile, ImageIdentity};
-use crate::press::verify::TableEntry;
 use boot2deb_core::model::BootVolume;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -160,6 +160,24 @@ fn sector(geom: &Geometry, signature: u32) -> Result<[u8; SECTOR as usize], Engi
     Ok(sector)
 }
 
+/// Sector 0 of a GPT disk whose last sector is `last_lba`: one entry of the protective type
+/// over everything behind the sector itself. A tool that reads only an MBR then sees a disk
+/// in use. The length saturates on a disk past 32 bits of sectors.
+pub(crate) fn protective_sector(last_lba: u64) -> [u8; SECTOR as usize] {
+    let mut sector = [0u8; SECTOR as usize];
+    let entry = &mut sector[ENTRIES_OFFSET..ENTRIES_OFFSET + ENTRY_BYTES];
+    // The CHS fields span the whole of the addressing, as the specification asks: from
+    // sector 2 of the first track to the maximum.
+    entry[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+    entry[4] = PROTECTIVE_TYPE;
+    entry[5..8].copy_from_slice(&[0xff, 0xff, 0xff]);
+    entry[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let length = u32::try_from(last_lba).unwrap_or(u32::MAX);
+    entry[12..16].copy_from_slice(&length.to_le_bytes());
+    sector[510..512].copy_from_slice(&BOOT_SIGNATURE);
+    sector
+}
+
 /// `lba` as the three CHS bytes of an entry, under [`HEADS`] and [`SECTORS_PER_TRACK`].
 /// An address past cylinder 1023 is written as the maximum, as partitioning tools do;
 /// every reader of these media uses the LBA fields.
@@ -232,7 +250,7 @@ pub(crate) fn read<R: Read + Seek>(dev: &mut R) -> Result<Table, String> {
                 "entry {index} is an extended partition, which no image writes"
             ));
         }
-        if raw[0] != 0 && raw[0] != 0x80 {
+        if raw[0] != 0 && raw[0] != MBR_ACTIVE {
             return Err(format!(
                 "entry {index} has the status byte {:#04x}, neither 00 nor 80",
                 raw[0]
@@ -253,12 +271,11 @@ pub(crate) fn read<R: Read + Seek>(dev: &mut R) -> Result<Table, String> {
             name: String::new(),
             first_lba: first,
             last_lba: first + length - 1,
-            part_type: format!("{part_type:#04x}"),
-            partuuid: crate::image::PartUuid::Mbr {
+            part_type: PartType::Mbr(part_type),
+            partuuid: PartUuid::Mbr {
                 signature,
                 entry: index,
-            }
-            .to_string(),
+            },
             flags: u64::from(raw[0]),
         });
     }
@@ -317,19 +334,37 @@ mod tests {
             .map(|e| {
                 (
                     e.index,
-                    e.part_type.as_str(),
+                    e.part_type.to_string(),
                     e.first_lba,
                     e.last_lba,
-                    e.partuuid.as_str(),
+                    e.partuuid.to_string(),
                 )
             })
             .collect();
         assert_eq!(
             summary,
             vec![
-                (1, "0x0c", 8192, 8192 + 524_288 - 1, "1234abcd-01"),
-                (2, "0x01", 532_480, 532_480 + 2048 - 1, "1234abcd-02"),
-                (3, "0x83", 534_528, (2 << 30) / SECTOR - 1, "1234abcd-03"),
+                (
+                    1,
+                    "0x0c".to_string(),
+                    8192,
+                    8192 + 524_288 - 1,
+                    "1234abcd-01".to_string()
+                ),
+                (
+                    2,
+                    "0x01".to_string(),
+                    532_480,
+                    532_480 + 2048 - 1,
+                    "1234abcd-02".to_string()
+                ),
+                (
+                    3,
+                    "0x83".to_string(),
+                    534_528,
+                    (2 << 30) / SECTOR - 1,
+                    "1234abcd-03".to_string()
+                ),
             ]
         );
     }

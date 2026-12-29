@@ -5,16 +5,24 @@
 //! the destination, reach the disk, and are renamed over the name. The directory is then
 //! synced too, since a rename is durable only once its directory entry is.
 //!
-//! The two syncs are what make this hold across a power cut. Without the first, a rename
+//! The two syncs are what make this safe across a power cut. Without the first, a rename
 //! can reach the disk before the file's bytes, which leaves a truncated file at the
 //! final path.
 //!
-//! [`crate::gc`] sweeps the temporaries a killed run leaves behind. [`temp_sibling`] is
-//! the one place that forms such a name and [`is_temp_file_name`] the one that recognizes it.
+//! [`write()`], [`write_with`] and [`copy`] publish a file in one call. [`Staged`] is the
+//! same thing in steps, for a caller that needs the temporary's path, and
+//! [`Staged::publish_dir`] publishes a whole directory. No other module makes a
+//! temporary's name or renames one into place.
+//!
+//! [`crate::gc`] sweeps the temporaries a killed run leaves behind, which
+//! [`is_temp_file_name`] recognizes.
 
+use crate::blobs::copy_hashed;
 use crate::error::EngineError;
+use sha2::Sha256;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,44 +36,42 @@ fn parent_of(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The last component of `path`, which is the name its file has in a directory. Empty for
+/// a path that ends in none, such as `/`.
+#[must_use]
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// A temporary's path beside `dest`: `.<name>.<pid>.<n>.partial`.
 ///
 /// It shares the destination's directory so that the rename stays on one filesystem,
 /// where it is atomic. The process id separates two runs, and the counter separates two
 /// writers within one.
-pub fn temp_sibling(dest: &Path) -> PathBuf {
+fn temp_sibling(dest: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     parent_of(dest).join(format!(
-        ".{name}.{}.{}{TEMP_SUFFIX}",
+        ".{}.{}.{}{TEMP_SUFFIX}",
+        file_name(dest),
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
 
-/// Whether `name` has the form of a temporary file the engine makes.
-///
-/// That form is a leading dot, the destination's name, the process id, at most two further
-/// parts, and `.partial`.
+/// Whether `name` has the form of a temporary the engine makes: a leading dot, the
+/// destination's name, two numbers and `.partial`.
 ///
 /// Strict because the names are matched in directories an operator chose, where a file
 /// that only mentions `.partial` is the operator's own.
 pub fn is_temp_file_name(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix('.')
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix('.')
         .and_then(|n| n.strip_suffix(TEMP_SUFFIX))
-    else {
-        return false;
-    };
-    let is_pid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    // The destination's own name comes first and may contain dots, so the process id is
-    // looked for from the right, and never in the first part.
-    let parts: Vec<&str> = stem.split('.').collect();
-    let first_candidate = parts.len().saturating_sub(3).max(1);
-    !parts[0].is_empty() && parts[first_candidate..].iter().any(|p| is_pid(p))
+        .and_then(|stem| stem.rsplit_once('.'))
+        .and_then(|(rest, n)| Some((rest.rsplit_once('.')?, n)))
+        .is_some_and(|((dest, pid), n)| !dest.is_empty() && is_number(pid) && is_number(n))
 }
 
 /// Write `bytes` to `dest`, replacing any file there, so that `dest` is never partial.
@@ -74,47 +80,62 @@ pub fn is_temp_file_name(name: &str) -> bool {
 ///
 /// [`EngineError::Io`] naming the path that failed. The temporary is removed.
 pub fn write(dest: &Path, bytes: &[u8]) -> Result<(), EngineError> {
-    let tmp = temp_sibling(dest);
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes));
-    if let Err(source) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(EngineError::io(&tmp, source));
-    }
-    persist(&tmp, dest)
+    write_with(dest, |mut file| {
+        file.write_all(bytes).map_err(|s| EngineError::io(dest, s))
+    })
+}
+
+/// Publish at `dest` what `fill` writes into the new file it is given, and return what
+/// `fill` returns. An error from `fill` leaves `dest` as it was.
+///
+/// # Errors
+///
+/// What `fill` returns, or [`EngineError::Io`] naming the path that failed. The temporary
+/// is removed.
+pub fn write_with<T>(
+    dest: &Path,
+    fill: impl FnOnce(&File) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    let staged = Staged::beside(dest);
+    let filled = fill(&staged.create(0o666)?)?;
+    staged.publish()?;
+    Ok(filled)
+}
+
+/// Copy the file `src` to `dest`, replacing any file there, and return the byte length and
+/// sha256 of what was copied. The caller then needs no second read to record the file.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] naming the path that failed. The temporary is removed.
+pub fn copy(src: &Path, dest: &Path) -> Result<(u64, String), EngineError> {
+    let from = File::open(src).map_err(|s| EngineError::io(src, s))?;
+    write_with(dest, |to| {
+        copy_hashed::<Sha256>(from, to).map_err(|e| e.at(src, dest))
+    })
 }
 
 /// Sync the finished file `tmp`, rename it over `dest`, and sync the directory.
 ///
-/// For a caller that produced the temporary itself, by a copy or a long write. `tmp`
-/// has to be on `dest`'s filesystem, which a [`temp_sibling`] is.
-///
 /// # Errors
 ///
-/// [`EngineError::Io`] naming the path that failed. The temporary is removed, and any
-/// earlier `dest` is untouched unless the rename itself succeeded.
-pub fn persist(tmp: &Path, dest: &Path) -> Result<(), EngineError> {
-    let synced = File::open(tmp).and_then(|file| file.sync_all());
-    if let Err(source) = synced {
-        let _ = std::fs::remove_file(tmp);
-        return Err(EngineError::io(tmp, source));
-    }
-    if let Err(source) = std::fs::rename(tmp, dest) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(EngineError::io(dest, source));
-    }
+/// [`EngineError::Io`] naming the path that failed. An earlier `dest` is untouched unless
+/// the rename itself succeeded.
+fn persist(tmp: &Path, dest: &Path) -> Result<(), EngineError> {
+    File::open(tmp)
+        .and_then(|file| file.sync_all())
+        .map_err(|s| EngineError::io(tmp, s))?;
+    std::fs::rename(tmp, dest).map_err(|s| EngineError::io(dest, s))?;
     sync_dir(parent_of(dest))
 }
 
-/// A finished file waiting beside its destination, for a file that another one names by
-/// digest. Dropping it unpublished removes it.
+/// A file or directory being put together beside its destination, under a temporary name.
+/// Dropping it unpublished removes it.
 ///
-/// A lock records the digest of a file beside it, and two files cannot be renamed at
-/// once. [`publish_with`] therefore keeps both versions on disk while the lock changes,
-/// and [`settle`] lets a reader finish a change that was interrupted.
+/// It is also how a file is replaced together with another that records its digest, such
+/// as a file beside a lock. Two files cannot be renamed at once.
+/// [`publish_with`] therefore keeps both versions on disk while the lock changes, and
+/// [`settle`] lets a reader finish a change that was interrupted.
 #[derive(Debug)]
 pub struct Staged {
     tmp: PathBuf,
@@ -122,41 +143,113 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// A temporary for `dest` that does not exist yet: the caller makes a file or a
+    /// directory at [`path`](Self::path).
+    #[must_use]
+    pub fn beside(dest: &Path) -> Self {
+        Staged {
+            tmp: temp_sibling(dest),
+            dest: dest.to_path_buf(),
+        }
+    }
+
     /// Write `bytes` beside `dest`, leaving `dest` as it is.
     ///
     /// # Errors
     ///
     /// [`EngineError::Io`] naming the path that failed.
     pub fn new(dest: &Path, bytes: &[u8]) -> Result<Self, EngineError> {
-        let staged = Staged {
-            tmp: temp_sibling(dest),
-            dest: dest.to_path_buf(),
-        };
-        std::fs::write(&staged.tmp, bytes).map_err(|s| EngineError::io(&staged.tmp, s))?;
+        let staged = Self::beside(dest);
+        staged
+            .create(0o666)?
+            .write_all(bytes)
+            .map_err(|s| EngineError::io(&staged.tmp, s))?;
         Ok(staged)
     }
 
-    /// The file this one is to replace.
+    /// Create the temporary as a new file, readable and writable, with `mode` under the
+    /// umask. The mode is set from the start, so a private file is never readable by
+    /// anyone else.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] naming the temporary.
+    pub fn create(&self, mode: u32) -> Result<File, EngineError> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&self.tmp)
+            .map_err(|s| EngineError::io(&self.tmp, s))
+    }
+
+    /// The temporary's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// The file or directory this one is to replace.
+    #[must_use]
     pub fn dest(&self) -> &Path {
         &self.dest
+    }
+
+    /// Give the finished file its name, replacing any file there, once its bytes are on
+    /// disk.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] naming the path that failed. The temporary is removed, and an
+    /// earlier file is untouched unless the rename itself succeeded.
+    pub fn publish(self) -> Result<(), EngineError> {
+        persist(&self.tmp, &self.dest)
+    }
+
+    /// Give the finished directory its name, replacing any directory there.
+    ///
+    /// An earlier directory is renamed aside first and deleted last. A deletion cut short
+    /// then never leaves half of one at the destination. When the new one cannot take the
+    /// name, the earlier one gets it back.
+    ///
+    /// The files inside are not synced. A caller whose reader does not check them syncs
+    /// each one as it writes it.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] naming the path that failed. The temporary is removed.
+    pub fn publish_dir(self) -> Result<(), EngineError> {
+        let earlier = Staged::beside(&self.dest);
+        match std::fs::rename(&self.dest, &earlier.tmp) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(EngineError::io(&self.dest, e))
+            }
+            _ => {}
+        }
+        if let Err(e) = std::fs::rename(&self.tmp, &self.dest) {
+            let _ = std::fs::rename(&earlier.tmp, &self.dest);
+            return Err(EngineError::io(&self.dest, e));
+        }
+        sync_dir(parent_of(&self.dest))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        // Already renamed, once published.
-        let _ = std::fs::remove_file(&self.tmp);
+        // Nothing has the name any more once it is published.
+        if let Err(e) = std::fs::remove_file(&self.tmp) {
+            if e.kind() != ErrorKind::NotFound {
+                let _ = std::fs::remove_dir_all(&self.tmp);
+            }
+        }
     }
 }
 
 /// Where a staged file waits while the file that names its digest is replaced:
 /// `.<name>.pending`. The name is fixed, so [`settle`] finds it.
 fn pending_sibling(dest: &Path) -> PathBuf {
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    parent_of(dest).join(format!(".{name}.pending"))
+    parent_of(dest).join(format!(".{}.pending", file_name(dest)))
 }
 
 /// Publish `parts` together with the file that records their digests, which `index` writes.
@@ -295,6 +388,46 @@ mod tests {
         assert!(dest.join("kept").is_dir());
     }
 
+    /// A copy reports the digest of what it copied, and one whose source cannot be read
+    /// leaves the destination alone.
+    #[test]
+    fn a_copy_reports_what_it_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+        std::fs::write(&src, b"bytes").unwrap();
+        assert_eq!(
+            copy(&src, &dest).unwrap(),
+            (5, crate::blobs::sha256_hex(b"bytes"))
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"bytes");
+        assert!(copy(tmp.path(), &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"bytes");
+        assert_eq!(names(tmp.path()), ["dest", "src"]);
+    }
+
+    /// A directory replaces another whole, and one that is dropped or cannot be published
+    /// leaves the earlier one in place and nothing beside it.
+    #[test]
+    fn a_directory_is_replaced_whole_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("entry");
+        let stage = |file: &str| {
+            let staged = Staged::beside(&dest);
+            std::fs::create_dir(staged.path()).unwrap();
+            std::fs::write(staged.path().join(file), b"x").unwrap();
+            staged
+        };
+        stage("one").publish_dir().unwrap();
+        stage("two").publish_dir().unwrap();
+        assert_eq!(names(&dest), ["two"]);
+
+        drop(stage("three"));
+        // Never made, so there is nothing to give the name to.
+        assert!(Staged::beside(&dest).publish_dir().is_err());
+        assert_eq!(names(&dest), ["two"]);
+        assert_eq!(names(tmp.path()), ["entry"]);
+    }
+
     #[test]
     fn two_writers_in_one_process_get_two_temporaries() {
         let dest = Path::new("/x/a.deb");
@@ -303,25 +436,20 @@ mod tests {
 
     #[test]
     fn a_temporary_is_recognized_and_a_users_file_is_not() {
-        let made = temp_sibling(Path::new("/x/a.tar.xz"));
-        assert!(is_temp_file_name(
-            made.file_name().unwrap().to_str().unwrap()
-        ));
-        for ours in [
-            ".linux-image_7.4.0_arm64.deb.123.partial",
-            ".rootfs.tar.9.splice.partial",
-            ".a.img.12.0f3c.press.partial",
-        ] {
-            assert!(is_temp_file_name(ours), "{ours}");
+        for dest in ["/x/a.tar.xz", "/x/linux-image_7.4.0_arm64.deb", "/x/3f"] {
+            let made = file_name(&temp_sibling(Path::new(dest)));
+            assert!(is_temp_file_name(&made), "{made}");
         }
         for theirs in [
             "notes.partial.md",
             "holiday.partial",
             ".partial",
             ".notes.partial",
-            ".123.partial",
-            "a.123.partial",
-            ".a.123.partial.txt",
+            ".1.23.partial",
+            ".a.123.partial",
+            ".a.1.x.partial",
+            "a.1.23.partial",
+            ".a.1.23.partial.txt",
         ] {
             assert!(!is_temp_file_name(theirs), "{theirs}");
         }

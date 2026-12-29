@@ -969,7 +969,7 @@ fn found_outputs(
         if !path.is_file() {
             continue;
         }
-        let (size, sha256) = boot2deb_engine::blobs::sha256_file(&path)?;
+        let (size, sha256) = crate::inventory::digest(&path)?;
         found.push(boot2deb_core::outputs::Output {
             size,
             sha256,

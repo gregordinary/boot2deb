@@ -158,6 +158,8 @@ mod tests {
             source: PathBuf::from(raw),
             path: PathBuf::from(format!("{raw}.{}", format.extension())),
             format,
+            bytes: 0,
+            sha256: String::new(),
         }
     }
 

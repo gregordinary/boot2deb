@@ -792,7 +792,7 @@ fn rootfs_partuuid(disk: &Path) -> Result<String, EngineError> {
     table
         .iter()
         .find(|e| e.name == "rootfs")
-        .map(|e| e.partuuid.clone())
+        .map(|e| e.partuuid.to_string())
         .ok_or_else(|| EngineError::TryBoot {
             context: "find the rootfs partition".into(),
             message: format!(
@@ -1801,9 +1801,8 @@ pub fn try_boot(opts: &TryOptions, sink: &dyn EventSink) -> Result<TryReport, En
         opts.disk.display()
     ));
     {
-        let mut dest =
-            std::fs::File::create(&opts.disk).map_err(|s| EngineError::io(&opts.disk, s))?;
-        crate::press::write::stream_image(opts.image, &mut dest, &opts.disk, &step)?;
+        let dest = std::fs::File::create(&opts.disk).map_err(|s| EngineError::io(&opts.disk, s))?;
+        crate::press::write::stream_image(opts.image, &dest, &opts.disk, &step)?;
         dest.sync_all()
             .map_err(|s| EngineError::io(&opts.disk, s))?;
     }

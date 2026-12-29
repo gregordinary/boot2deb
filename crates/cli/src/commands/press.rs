@@ -77,13 +77,14 @@ use boot2deb_core::{resolve_recipe, ConfigRoot, ResolvedBuild};
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::image::inspect::{self, RawImage};
 use boot2deb_engine::image::{
-    files, press_image, BootPayload, ImageFile, ImageIdentity, PressOptions,
+    files, image_inputs, press_image, ImageFile, ImageIdentity, PressOptions,
 };
 use boot2deb_engine::press::additions::TreeAdditions;
 use boot2deb_engine::press::identity::PressIdentity;
 use boot2deb_engine::press::output::{Access, OutputFile};
 use boot2deb_engine::press::seed::SeedKeys;
 use boot2deb_engine::press::{seed, verify, write};
+use boot2deb_engine::publish;
 use boot2deb_engine::secret::CredentialGroup;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::MetadataExt;
@@ -112,7 +113,7 @@ pub(crate) fn run(
     let roles = roles(&resolved);
 
     let work_dir = crate::workdir::work_dir_for(root, recipe, args.work_dir.clone());
-    let reading = crate::workdir::lock_for_reading(&work_dir, false)?;
+    let _reading = crate::workdir::lock_for_reading(&work_dir, false)?;
     let out_dir = absolutize(
         args.out_dir
             .clone()
@@ -232,11 +233,6 @@ pub(crate) fn run(
     }
 
     let sink = move |e: Event| print_event_at(verbosity, &e);
-    let _reading = if plan.iter().any(|p| p.reassemble) {
-        Some(crate::workdir::lock_for_scratch(&work_dir, reading)?)
-    } else {
-        reading
-    };
     let mut staged = Staged::default();
     for p in &plan {
         let output = if p.reassemble {
@@ -244,7 +240,6 @@ pub(crate) fn run(
                 &resolved,
                 p,
                 &sources,
-                &work_dir,
                 &args,
                 &additions,
                 identity,
@@ -511,7 +506,7 @@ fn check_image_name(out: &Path) -> Result<()> {
         )
         .into());
     }
-    let name = file_name(out);
+    let name = publish::file_name(out);
     for suffix in [files::manifest_name(""), credential_name("")] {
         if name.ends_with(&suffix) {
             return Err(format!(
@@ -558,7 +553,7 @@ fn stream(
         p.out.display()
     ));
     let output = OutputFile::create(&p.out, p.access)?;
-    let written = write::stream_image(&artifact, &mut output.file(), &p.out, &step)?;
+    let written = write::stream_image(&artifact, output.file(), &p.out, &step)?;
     output.sync()?;
     // Checked against what the build recorded, not to what this press read: the file as
     // stored, and the disk it decompressed to.
@@ -672,7 +667,6 @@ fn reassemble(
     resolved: &ResolvedBuild,
     p: &Planned,
     sources: &Sources,
-    work_dir: &Path,
     args: &PressArgs,
     additions: &TreeAdditions,
     identity: PressIdentity,
@@ -681,32 +675,15 @@ fn reassemble(
     sink: &impl Fn(Event),
 ) -> Result<OutputFile> {
     let rootfs_tar = sources.published(Stage::Rootfs, role::ROOTFS_TAR)?;
-    boot2deb_engine::rootfs::validate_tar(&rootfs_tar)?;
 
     // The boot payload, only where this output places one: a combined image contains
     // it, a split rootfs image is bootloader-agnostic. The u-boot stage's, through its
     // entry, under the same lock as the tar.
-    let payloads = match (p.role, &resolved.boot) {
-        (ArtifactRole::Combined, boot2deb_core::model::ResolvedBoot::RockchipRkbin(_)) => Some((
-            sources.published(Stage::Uboot, role::IDBLOADER)?,
-            sources.published(Stage::Uboot, role::UBOOT_ITB)?,
-        )),
-        _ => None,
-    };
-    let boot = match (p.role, &resolved.boot, &payloads) {
-        (ArtifactRole::Combined, _, Some((idbloader, uboot_itb))) => {
-            Some(BootPayload::RockchipRkbin {
-                idbloader,
-                uboot_itb,
-            })
-        }
-        (ArtifactRole::Combined, boot2deb_core::model::ResolvedBoot::Depthcharge(_), None) => {
-            Some(BootPayload::Depthcharge)
-        }
-        (ArtifactRole::Combined, boot2deb_core::model::ResolvedBoot::RpiFirmware(_), None) => {
-            Some(BootPayload::RpiFirmware)
-        }
-        _ => None,
+    let boot = match p.role {
+        ArtifactRole::Combined => Some(image_inputs(&resolved.boot, |stage, name| {
+            sources.published(stage, name)
+        })?),
+        ArtifactRole::Boot | ArtifactRole::Rootfs => None,
     };
 
     // A re-assembly rebuilds a rootfs into a new image, so it needs the image axis; a
@@ -720,13 +697,12 @@ fn reassemble(
         image,
         &PressOptions {
             rootfs_tar: &rootfs_tar,
-            boot,
+            boot: boot.as_ref(),
             role: p.role,
             output: ImageFile {
                 file: output.file(),
                 name: &p.out,
             },
-            work_dir: &work_dir.join("press"),
             rootfs_label: args.rootfs_label.as_deref().unwrap_or("rootfs"),
             identity,
             additions,
@@ -740,23 +716,14 @@ fn reassemble(
         .rootfs
         .to_string();
     if !args.no_verify {
-        // The rootfs was scan-verified before it was placed. What is left is the disk as a
-        // whole: that its table, its filesystem and the `/etc/fstab` in it are one image's,
-        // and that the filesystem is the one this press formatted, file for file.
+        // The filesystem was scanned where it sits, and the listing was read back from it
+        // there. What is left is the disk as a whole: that its table, its filesystem and the
+        // `/etc/fstab` in it are one image's.
         step.log("verifying: reading the pressed image back");
         let raw = RawImage::of_file(output.file().try_clone()?, &p.out)?;
         let rooted = inspect::rooted_image(&raw, image, &identity.pressed())?;
-        if files::manifest_of_image(&raw, &rooted.rootfs)? != pressed.files_manifest {
-            return Err(format!(
-                "the rootfs in {} is not the one this press assembled: its files differ from \
-                 the listing",
-                p.out.display()
-            )
-            .into());
-        }
         step.log(format!(
-            "verified: {}, {} entries, rooting on {root}; the rootfs contains the files \
-             listed",
+            "verified: {}, {} entries, rooting on {root}",
             rooted.table.kind,
             rooted.table.entries.len()
         ));
@@ -779,7 +746,7 @@ fn reassemble(
             boot2deb_engine::secret::fill_private(
                 document.file(),
                 boot2deb_core::credential::FirstBootCredential::new(
-                    &file_name(&p.out),
+                    &publish::file_name(&p.out),
                     &image.image.user,
                     plain,
                     password.expires,
@@ -1356,13 +1323,6 @@ pub(crate) fn describe_keys(keys: &SeedKeys) -> String {
         });
     }
     parts.join(", ")
-}
-
-/// The final component of `path`, for names derived from it.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 /// The wall clock, for the seed FAT's timestamp — per-unit data, not a

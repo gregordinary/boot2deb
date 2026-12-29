@@ -52,11 +52,12 @@
 //! the solved set, but only usually. A libre build narrows to `main` and would solve
 //! identically to an ordinary one on a board whose layers declare no nonfree firmware.
 //!
-//! Pure except [`dir_fingerprints`] / [`file_fingerprints`] (which hash files) and
+//! Pure except [`dir_fingerprints`] (which hashes files) and
 //! [`RootfsStore`] (the on-disk store). The parse, key, and splice are deterministic
 //! and unit-tested.
 
-use crate::blobs::sha256_hex;
+use crate::artstore::ArtifactStore;
+use crate::blobs::sha256_file;
 use crate::error::EngineError;
 use crate::event::Step;
 use crate::signature::{Signature, SignatureBuilder};
@@ -76,7 +77,7 @@ use std::path::{Path, PathBuf};
 /// bootstrapped tree's dpkg state, apt configuration, and configure ordering, so a
 /// dependency bump that changes the emitted tree for unchanged inputs is a bump here
 /// too.
-const ROOTFS_STAGE_VERSION: u32 = 18;
+const ROOTFS_STAGE_VERSION: u32 = 19;
 
 /// Everything that determines the produced rootfs tree *except* the per-image
 /// password (applied on restore) — the inputs [`cache_key`] hashes.
@@ -94,8 +95,9 @@ pub struct CacheKeyInputs<'a> {
     /// Content fingerprints of the assembled overlay trees ([`dir_fingerprints`]),
     /// including the config the node generates into them.
     pub overlay: &'a [String],
-    /// Content hashes of the build's local-repo `.deb`s ([`file_fingerprints`]) — the
-    /// packages no archive index vouches for.
+    /// The sha256 of each of the build's local-repo `.deb`s — the packages no archive index
+    /// vouches for, so their bytes are the key. Order-insensitive, and two of the same
+    /// digest count once.
     pub repo_debs: &'a [String],
     /// One opaque record per feature apt repository: its identity and the content of
     /// the keyring it is verified against. The provisioner writes both into the tree.
@@ -150,7 +152,10 @@ pub fn cache_key(inputs: &CacheKeyInputs) -> Signature {
     b.fold_scalar("customize_sha256", inputs.customize_sha256);
     b.fold_set("solved", inputs.solved);
     b.fold_set("overlay", inputs.overlay);
-    b.fold_set("repo_debs", inputs.repo_debs);
+    let mut repo_debs = inputs.repo_debs.to_vec();
+    repo_debs.sort();
+    repo_debs.dedup();
+    b.fold_set("repo_debs", &repo_debs);
     // Order-insensitive: each repository writes its own distinct pair of files, so
     // their order is not a property of the tree.
     if !inputs.apt_sources.is_empty() {
@@ -163,11 +168,16 @@ pub fn cache_key(inputs: &CacheKeyInputs) -> Signature {
     b.finish()
 }
 
-/// Content fingerprints of every regular file and symlink under `dir`, sorted: a
-/// `relpath\0<octal-mode>\0<sha256>` record per file and a `relpath\0L\0<target>`
-/// record per symlink (NUL-separated, so no path can forge a field boundary).
-/// Directories contribute only through their contents. A non-existent `dir` yields
-/// an empty list. Used to fold the assembled overlay tree into [`cache_key`].
+/// Fingerprints of everything under `dir`, sorted, NUL-separated so no path can forge a
+/// field boundary:
+///
+/// - `relpath\0<octal-mode>\0<sha256>` for a file.
+/// - `relpath\0L\0<target>` for a symlink.
+/// - `relpath\0D\0<octal-mode>` for a directory. The overlay copy creates an empty one
+///   in the tree, and gives every one its mode.
+///
+/// A non-existent `dir` yields an empty list. Used to fold the assembled overlay tree into
+/// [`cache_key`].
 pub fn dir_fingerprints(dir: &Path) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::new();
     if dir.exists() {
@@ -178,8 +188,7 @@ pub fn dir_fingerprints(dir: &Path) -> Result<Vec<String>, EngineError> {
 }
 
 /// Recursive worker for [`dir_fingerprints`]: descend `dir`, recording each entry
-/// relative to `base`. Symlinks record their target (not chased); files record mode
-/// + content hash.
+/// relative to `base`. A symlink is not followed.
 fn walk_fingerprints(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(), EngineError> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|s| EngineError::io(dir, s))?
@@ -193,29 +202,18 @@ fn walk_fingerprints(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&path).map_err(|s| EngineError::io(&path, s))?;
             out.push(format!("{rel}\0L\0{}", target.to_string_lossy()));
-        } else if meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.is_dir() {
+            out.push(format!("{rel}\0D\0{mode:o}"));
             walk_fingerprints(&path, base, out)?;
         } else {
-            let bytes = std::fs::read(&path).map_err(|s| EngineError::io(&path, s))?;
-            let mode = meta.permissions().mode() & 0o7777;
-            out.push(format!("{rel}\0{mode:o}\0{}", sha256_hex(&bytes)));
+            let (_, sha256) = sha256_file(&path)?;
+            out.push(format!("{rel}\0{mode:o}\0{sha256}"));
         }
     }
     Ok(())
-}
-
-/// sha256 of each file in `files`, sorted + de-duplicated — the content identity of
-/// the build's local-repo `.deb`s folded into [`cache_key`]. No archive index vouches for
-/// these packages, so their bytes are the key.
-pub fn file_fingerprints(files: &[PathBuf]) -> Result<Vec<String>, EngineError> {
-    let mut out = Vec::with_capacity(files.len());
-    for f in files {
-        let bytes = std::fs::read(f).map_err(|s| EngineError::io(f, s))?;
-        out.push(sha256_hex(&bytes));
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
 }
 
 /// Replace `user`'s line in an `/etc/shadow` text with the crypt `hash`. Returns `None`
@@ -248,63 +246,73 @@ pub fn splice_shadow(shadow: &str, user: &str, hash: &str, expire: bool) -> Opti
     found.then_some(out)
 }
 
-/// A cached rootfs the store restores instead of re-bootstrapping.
-pub struct CachedRootfs {
-    /// The stored rootfs tarball. It is password-free: the account is present but
-    /// locked, and the per-image password is spliced in on restore.
-    pub tar: PathBuf,
-    /// The stored content-pinned solved manifest for this tarball.
-    pub manifest: PathBuf,
-}
+/// The node every entry is stored under, beside nothing else.
+const NODE: &str = "rootfs";
 
-/// Content-addressed store of bootstrapped rootfs trees under `<cache>/rootfs/`,
-/// keyed by the [`cache_key`] signature. A stored entry is a directory `<key>/`
-/// holding `rootfs.tar` + `manifest.pkgs`. It is published atomically, staged in a
-/// pid-distinct `.partial` temp and then renamed. An interrupted store therefore
-/// never leaves a half-written entry a later build would trust. Two concurrent builds
-/// of the same key cannot clobber each other's staging, the same discipline as
-/// [`crate::artstore::ArtifactStore`].
+/// The role of a stored tarball. It is password-free: the account is present but locked,
+/// and the image stage splices the per-image password in.
+const TAR: &str = "tar";
+
+/// The role of the content-pinned solved manifest stored with a tarball.
+const MANIFEST: &str = "manifest";
+
+/// Store of bootstrapped rootfs trees under `<cache>/rootfs/`, keyed by the [`cache_key`]
+/// signature.
+///
+/// Each entry is an [`ArtifactStore`] entry with a tarball and its manifest. It is
+/// published whole, and a hit is verified by digest as it is copied out. A damaged tarball
+/// is therefore a miss, and the bootstrap that follows replaces it.
 pub struct RootfsStore {
-    /// The `<cache>/rootfs` root the entries live under.
-    root: PathBuf,
+    store: ArtifactStore,
 }
 
 impl RootfsStore {
-    /// A store rooted at `<cache_dir>/rootfs`. Opportunistically sweeps stale
-    /// `<key>.partial` temps a hard-killed `put` can have left behind.
-    pub fn new(cache_dir: &Path) -> Self {
-        let root = cache_dir.join("rootfs");
-        crate::gc::sweep_stale_temps(&root);
-        RootfsStore { root }
-    }
-
-    /// The entry directory for `key`.
-    fn entry(&self, key: &Signature) -> PathBuf {
-        self.root.join(key.as_str())
-    }
-
-    /// The cached rootfs for `key`, or `None` on a miss. A hit requires **both** the
-    /// tarball and its manifest present (a partially-written entry is a miss).
-    pub fn get(&self, key: &Signature) -> Option<CachedRootfs> {
-        let entry = self.entry(key);
-        let tar = entry.join("rootfs.tar");
-        let manifest = entry.join("manifest.pkgs");
-        (tar.is_file() && manifest.is_file()).then_some(CachedRootfs { tar, manifest })
-    }
-
-    /// Store `tar` + `manifest` under `key`, replacing any prior entry. A
-    /// `--refresh-rootfs` rebuild must refresh the stored bytes, so (unlike
-    /// [`crate::artstore::ArtifactStore::put`]) an existing entry is not kept.
+    /// The store under `<cache_dir>/rootfs`, created if needed.
     ///
-    /// Concurrency discipline is three rules:
+    /// # Errors
     ///
-    /// - Staging uses a pid-distinct `.partial` temp, so two builds of the same key
-    ///   cannot delete each other's in-flight staging.
-    /// - A prior entry is atomically moved aside rather than deleted in place. A
-    ///   concurrent `get`'s exposure is then one rename, not a recursive delete.
-    /// - Losing the publish rename to a concurrent `put` keeps the winner's complete
-    ///   entry, since content is signature-keyed and any complete entry for `key` is
-    ///   equivalent.
+    /// [`EngineError::Io`] when the directory cannot be created.
+    pub fn open(cache_dir: &Path) -> Result<Self, EngineError> {
+        Ok(RootfsStore {
+            store: ArtifactStore::open(&cache_dir.join("rootfs"))?,
+        })
+    }
+
+    /// Copy the rootfs stored under `key` to `tar`, and its manifest to `manifest`. Returns
+    /// the tarball's byte length and sha256, or `None` on a miss, with neither file
+    /// touched.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] when either file cannot be written.
+    pub fn restore(
+        &self,
+        key: &Signature,
+        tar: &Path,
+        manifest: &Path,
+    ) -> Result<Option<(u64, String)>, EngineError> {
+        let to = |role: &str| match role {
+            TAR => Some(tar.to_path_buf()),
+            MANIFEST => Some(manifest.to_path_buf()),
+            _ => None,
+        };
+        let restored = self
+            .store
+            .restore_as(NODE, key.as_str(), |file| to(&file.role))?;
+        Ok(restored.and_then(|files| {
+            files
+                .into_iter()
+                .find(|(file, _)| file.role == TAR)
+                .map(|(file, _)| (file.size, file.sha256))
+        }))
+    }
+
+    /// Store `tar` + `manifest` under `key`, replacing any entry there, since a
+    /// `--refresh-rootfs` rebuild must refresh the stored bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] when a source cannot be read or the entry cannot be written.
     pub fn put(
         &self,
         key: &Signature,
@@ -312,42 +320,8 @@ impl RootfsStore {
         manifest: &Path,
         step: &Step,
     ) -> Result<(), EngineError> {
-        let entry = self.entry(key);
-        let pid = std::process::id();
-        let partial = self.root.join(format!(".{}.{pid}.partial", key.as_str()));
-        let _ = std::fs::remove_dir_all(&partial);
-        std::fs::create_dir_all(&partial).map_err(|s| EngineError::io(&partial, s))?;
-        std::fs::copy(tar, partial.join("rootfs.tar")).map_err(|s| EngineError::io(tar, s))?;
-        std::fs::copy(manifest, partial.join("manifest.pkgs"))
-            .map_err(|s| EngineError::io(manifest, s))?;
-        // Move any prior entry aside (atomic; the `.partial` infix keeps it
-        // sweepable if we crash before the cleanup below).
-        let replaced = self
-            .root
-            .join(format!(".{}.{pid}.partial-replaced", key.as_str()));
-        let _ = std::fs::remove_dir_all(&replaced);
-        match std::fs::rename(&entry, &replaced) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&partial);
-                return Err(EngineError::io(&entry, e));
-            }
-        }
-        match std::fs::rename(&partial, &entry) {
-            Ok(()) => {}
-            // Lost the publish race to a concurrent put of the same key: theirs
-            // is complete and key-equivalent, so drop ours.
-            Err(_) if entry.join("rootfs.tar").is_file() => {
-                let _ = std::fs::remove_dir_all(&partial);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&partial);
-                let _ = std::fs::remove_dir_all(&replaced);
-                return Err(EngineError::io(&entry, e));
-            }
-        }
-        let _ = std::fs::remove_dir_all(&replaced);
+        self.store
+            .replace(NODE, key.as_str(), &[(TAR, tar), (MANIFEST, manifest)])?;
         step.log(format!("cached rootfs {} in the store", key.short()));
         Ok(())
     }
@@ -356,55 +330,6 @@ impl RootfsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn put_replaces_the_entry_and_spares_another_builds_staging() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = RootfsStore::new(tmp.path());
-        let sink = |_e: crate::event::Event| {};
-        let step = crate::event::Step::start(&sink, "rootfs");
-        let key = crate::signature::SignatureBuilder::new("t", 1).finish();
-
-        let tar_one = tmp.path().join("a.tar");
-        let manifest = tmp.path().join("a.pkgs");
-        std::fs::write(&tar_one, b"tar-one").unwrap();
-        std::fs::write(&manifest, b"man-one").unwrap();
-
-        // A concurrent build's pid-distinct staging must survive our put: deleting a
-        // shared-name partial on entry would clobber the other build's staging.
-        let foreign = tmp
-            .path()
-            .join("rootfs")
-            .join(format!(".{}.999999.partial", key.as_str()));
-        std::fs::create_dir_all(&foreign).unwrap();
-        std::fs::write(foreign.join("rootfs.tar"), b"in-flight").unwrap();
-
-        store.put(&key, &tar_one, &manifest, &step).unwrap();
-        let hit = store.get(&key).expect("stored entry");
-        assert_eq!(std::fs::read(&hit.tar).unwrap(), b"tar-one");
-        assert!(
-            foreign.join("rootfs.tar").exists(),
-            "foreign staging must survive"
-        );
-
-        // A re-put replaces the entry (--refresh-rootfs refreshes stored bytes)...
-        let tar_two = tmp.path().join("b.tar");
-        std::fs::write(&tar_two, b"tar-two").unwrap();
-        store.put(&key, &tar_two, &manifest, &step).unwrap();
-        assert_eq!(
-            std::fs::read(store.get(&key).unwrap().tar).unwrap(),
-            b"tar-two"
-        );
-
-        // ...and leaves nothing behind but the entry and the foreign staging.
-        let leftovers: Vec<String> = std::fs::read_dir(tmp.path().join("rootfs"))
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n != key.as_str() && !n.contains(".999999."))
-            .collect();
-        assert!(leftovers.is_empty(), "temps left behind: {leftovers:?}");
-    }
 
     /// The inputs the key tests vary one field of at a time (`..base`).
     fn inputs<'a>(
@@ -618,7 +543,7 @@ mod tests {
         let debs = vec!["def".to_string()];
         assert_eq!(
             cache_key(&inputs(&solved, &overlay, &debs)).as_str(),
-            "2f9d7c1e09926a567b44f2a71108633e66f8ebf8a03b3656f791e80e19193e81"
+            "6d45e069efd6c8954520e2ffcaebb2e48c084ebe2362b665252e272663a845d6"
         );
     }
 
@@ -650,20 +575,35 @@ mod tests {
         assert!(dir_fingerprints(&root.join("nope")).unwrap().is_empty());
     }
 
+    /// An empty directory in an overlay is part of the image, and so is a directory's mode,
+    /// so each moves the fingerprints.
     #[test]
-    fn file_fingerprints_hash_content_order_independent() {
+    fn dir_fingerprints_capture_directories() {
         let tmp = tempfile::tempdir().unwrap();
-        let a = tmp.path().join("a.deb");
-        let b = tmp.path().join("b.deb");
-        std::fs::write(&a, b"AAAA").unwrap();
-        std::fs::write(&b, b"BBBB").unwrap();
-        let ab = file_fingerprints(&[a.clone(), b.clone()]).unwrap();
-        let ba = file_fingerprints(&[b.clone(), a.clone()]).unwrap();
-        assert_eq!(ab, ba, "order of the deb list must not matter");
-        // Changing a deb's bytes changes the set (the whole point: a rebuilt accel
-        // deb at the same version still busts the cache).
-        std::fs::write(&a, b"AAAB").unwrap();
-        assert_ne!(ab, file_fingerprints(&[a, b]).unwrap());
+        let root = tmp.path();
+        std::fs::create_dir(root.join("srv")).unwrap();
+        let base = dir_fingerprints(root).unwrap();
+        std::fs::create_dir(root.join("srv/media")).unwrap();
+        let added = dir_fingerprints(root).unwrap();
+        assert_ne!(base, added);
+        std::fs::set_permissions(
+            root.join("srv/media"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_ne!(added, dir_fingerprints(root).unwrap());
+    }
+
+    /// The local packages key by content alone: neither their order nor a repeat is a
+    /// property of the tree.
+    #[test]
+    fn the_key_reads_the_local_packages_as_a_set() {
+        let of = |debs: &[&str]| {
+            let debs: Vec<String> = debs.iter().map(|d| d.to_string()).collect();
+            cache_key(&inputs(&[], &[], &debs))
+        };
+        assert_eq!(of(&["aa", "bb"]), of(&["bb", "aa", "bb"]));
+        assert_ne!(of(&["aa", "bb"]), of(&["aa", "bc"]));
     }
 
     #[test]
@@ -691,51 +631,44 @@ mod tests {
         assert!(standing.contains("root:*:20000:0:99999:7:::\n"));
     }
 
+    /// A stored rootfs comes back byte for byte with its digest, a refresh replaces it, and
+    /// a tarball whose bytes changed on disk is a miss that leaves the output alone.
     #[test]
-    fn store_round_trips_and_publishes_atomically() {
+    fn a_stored_rootfs_is_verified_as_it_is_restored() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = RootfsStore::new(tmp.path());
-        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
-        let key = cache_key(&inputs(&solved, &[], &[]));
-        // Miss before anything is stored.
-        assert!(store.get(&key).is_none());
-        // Put a (tar, manifest) pair.
-        let tar = tmp.path().join("src.tar");
-        let manifest = tmp.path().join("src.pkgs");
-        std::fs::write(&tar, b"TARBYTES").unwrap();
-        std::fs::write(&manifest, b"libc6 2.41-2 arm64 abc\n").unwrap();
+        let store = RootfsStore::open(tmp.path()).unwrap();
+        let key = cache_key(&inputs(&["libc6 2.41-2 arm64 aa".to_string()], &[], &[]));
+        let (tar, manifest) = (tmp.path().join("src.tar"), tmp.path().join("src.pkgs"));
+        let (tar_out, manifest_out) = (tmp.path().join("out.tar"), tmp.path().join("out.pkgs"));
         let sink = |_: crate::event::Event| {};
         let step = Step::start(&sink, "rootfs");
-        store.put(&key, &tar, &manifest, &step).unwrap();
-        // Hit returns both artifacts, byte-identical.
-        let hit = store.get(&key).expect("stored entry is a hit");
-        assert_eq!(std::fs::read(&hit.tar).unwrap(), b"TARBYTES");
-        assert_eq!(
-            std::fs::read(&hit.manifest).unwrap(),
-            b"libc6 2.41-2 arm64 abc\n"
-        );
-        // No leftover .partial after a successful publish.
-        assert!(!tmp
-            .path()
-            .join("rootfs")
-            .join(format!("{}.partial", key.as_str()))
-            .exists());
-        // A different key is still a miss.
-        let other_solved = vec!["bash 5.2-1 arm64 bb".to_string()];
-        let other = cache_key(&inputs(&other_solved, &[], &[]));
-        assert!(store.get(&other).is_none());
-    }
+        let restore = || store.restore(&key, &tar_out, &manifest_out).unwrap();
 
-    #[test]
-    fn store_get_requires_both_tar_and_manifest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = RootfsStore::new(tmp.path());
-        let solved = vec!["libc6 2.41-2 arm64 aa".to_string()];
-        let key = cache_key(&inputs(&solved, &[], &[]));
-        // Only the tarball present (a torn write) → miss, never a partial hit.
-        let entry = tmp.path().join("rootfs").join(key.as_str());
-        std::fs::create_dir_all(&entry).unwrap();
-        std::fs::write(entry.join("rootfs.tar"), b"x").unwrap();
-        assert!(store.get(&key).is_none());
+        assert_eq!(restore(), None);
+        for bytes in [b"TARBYTES", b"REBUILT!"] {
+            std::fs::write(&tar, bytes).unwrap();
+            std::fs::write(&manifest, b"libc6 2.41-2 arm64 abc\n").unwrap();
+            store.put(&key, &tar, &manifest, &step).unwrap();
+            assert_eq!(restore(), Some((8, crate::blobs::sha256_hex(bytes))));
+            assert_eq!(std::fs::read(&tar_out).unwrap(), bytes);
+            assert_eq!(
+                std::fs::read(&manifest_out).unwrap(),
+                b"libc6 2.41-2 arm64 abc\n"
+            );
+        }
+
+        let stored = tmp
+            .path()
+            .join("rootfs/rootfs")
+            .join(key.as_str())
+            .join("src.tar");
+        std::fs::write(&stored, b"BITROT!!").unwrap();
+        assert_eq!(restore(), None);
+        assert_eq!(std::fs::read(&tar_out).unwrap(), b"REBUILT!");
+        let other = cache_key(&inputs(&["bash 5.2-1 arm64 bb".to_string()], &[], &[]));
+        assert_eq!(
+            store.restore(&other, &tar_out, &manifest_out).unwrap(),
+            None
+        );
     }
 }

@@ -27,35 +27,26 @@
 //! Pure except for reading the artifact and writing the sparse temporary file: no mount,
 //! no loop device, no root.
 
-use super::gptread::{self, SECTOR};
-use super::{bootvol, depthcharge, geometry, mbr, table, ImageIdentity, PartUuid, PartUuids};
+use super::geometry::SECTOR;
+use super::region::{is_zero, Region, SparseWriter};
+use super::table::{
+    PartType, PartUuid, PartUuids, TableEntry, CHROMEOS_KERNEL_TYPE, EFI_SYSTEM_TYPE,
+};
+use super::{bootvol, depthcharge, geometry, gptread, mbr, table, ImageIdentity};
+use crate::blobs::{for_each_chunk, hash_reader};
 use crate::error::EngineError;
 use crate::press::seed::{SEED_FILE, SEED_LABEL};
-use crate::press::verify::TableEntry;
+use crate::press::write::{open_decoded_whole, Container};
 use boot2deb_core::model::{BootVolume, ImageBuild, PartitionTable};
-use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
-use cros_kpart::{KernelPartition, KERNEL_TYPE_GUID};
+use boot2deb_core::press::SEED_PARTITION_BYTES;
+use cros_kpart::KernelPartition;
 use ferrosys::ext;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-/// The GPT type GUID of a Linux filesystem partition, which the image node gives the
-/// rootfs.
-pub const LINUX_FS_TYPE: Uuid = Uuid::from_u128(0x0fc63daf_8483_4772_8e79_3d69d8477de4);
-
-/// The GPT type GUID of an EFI system partition, which firmware selects the partition by.
-pub const EFI_SYSTEM_TYPE: Uuid = Uuid::from_u128(0xc12a7328_f81f_11d2_ba4b_00a0c93ec93b);
-
-/// GPT attribute bit 2, "legacy BIOS bootable", read back here as the writer's
-/// [`gpt`](super::gpt) side sets it.
-const LEGACY_BIOS_BOOTABLE: u64 = 1 << 2;
-
-/// An MBR entry's status byte when the entry is marked active, the MBR's "bootable".
-const MBR_ACTIVE: u64 = 0x80;
 
 /// A finished image, readable by offset.
 ///
@@ -82,14 +73,11 @@ impl RawImage {
     /// [`EngineError`] when the artifact cannot be read or decompressed, or is not an
     /// image artifact by name.
     pub fn open(artifact: &Path, scratch: &Path) -> Result<Self, EngineError> {
-        use crate::press::write::Container;
         let file = if Container::of(artifact)? == Container::Raw {
             File::open(artifact).map_err(|s| EngineError::io(artifact, s))?
         } else {
-            let mut temp =
-                tempfile::tempfile_in(scratch).map_err(|s| EngineError::io(scratch, s))?;
-            decompress_sparse(artifact, &mut temp, scratch)?;
-            temp.rewind().map_err(|s| EngineError::io(scratch, s))?;
+            let temp = tempfile::tempfile_in(scratch).map_err(|s| EngineError::io(scratch, s))?;
+            decompress_sparse(artifact, &temp, scratch)?;
             temp
         };
         Self::of_file(file, artifact)
@@ -147,20 +135,10 @@ impl RawImage {
     /// [`EngineError::Io`] when it cannot be read.
     pub fn sha256_at(&self, offset: u64, len: u64) -> Result<String, EngineError> {
         self.check_extent(offset, len, "the region")?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1 << 20];
-        let mut done = 0u64;
-        while done < len {
-            let n = buf
-                .len()
-                .min(usize::try_from(len - done).unwrap_or(buf.len()));
-            self.file
-                .read_exact_at(&mut buf[..n], offset + done)
-                .map_err(|s| EngineError::io(&self.artifact, s))?;
-            hasher.update(&buf[..n]);
-            done += n as u64;
-        }
-        Ok(boot2deb_core::hex::encode(&hasher.finalize()))
+        let region = Region::new(&self.file, offset, len);
+        let (_, sha256) =
+            hash_reader::<Sha256>(region).map_err(|s| EngineError::io(&self.artifact, s))?;
+        Ok(sha256)
     }
 
     /// The `len` bytes at `offset`, read whole. For a region with a small fixed limit, such
@@ -217,34 +195,6 @@ pub struct DiskTable {
     pub backup: Option<Result<(), String>>,
 }
 
-/// A partition entry's type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartType {
-    /// A GPT type GUID.
-    Gpt(Uuid),
-    /// An MBR type byte.
-    Mbr(u8),
-}
-
-impl PartType {
-    /// Whether the type is a Linux filesystem's, the type the image node gives the
-    /// rootfs: [`LINUX_FS_TYPE`] or MBR type `83`.
-    #[must_use]
-    pub fn is_linux_fs(&self) -> bool {
-        *self == PartType::Gpt(LINUX_FS_TYPE) || *self == PartType::Mbr(mbr::LINUX_TYPE)
-    }
-}
-
-impl std::fmt::Display for PartType {
-    /// A GPT type GUID hyphenated, an MBR type as `0x` and two hex digits.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PartType::Gpt(guid) => write!(f, "{}", guid.hyphenated()),
-            PartType::Mbr(byte) => write!(f, "{byte:#04x}"),
-        }
-    }
-}
-
 /// One partition, its extent resolved and checked against the image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
@@ -258,15 +208,12 @@ pub struct Partition {
     pub bytes: u64,
     /// The entry's type.
     pub part_type: PartType,
-    /// Whether the entry is marked bootable: a GPT entry's legacy-BIOS-bootable
-    /// attribute, or an MBR entry's active status.
-    ///
-    /// U-Boot's `bootflow scan` narrows to the partitions marked with it as soon as any
-    /// partition on the medium is. It scans partition 1 alone when none is, and
-    /// partition 1 is the seed. An unmarked boot partition is therefore a board that
-    /// gets to its prompt and finds nothing to boot, which no filesystem-level check can
-    /// see.
+    /// Whether the entry is marked bootable ([`TableEntry::is_bootable`]).
     pub bootable: bool,
+    /// The entry's flags as the table has them ([`TableEntry::flags`]).
+    pub flags: u64,
+    /// Whether the board finds its seed in this partition ([`TableEntry::is_seed`]).
+    pub seed: bool,
 }
 
 /// Read `image`'s partition table: the primary, strictly, and a GPT's backup against it.
@@ -301,47 +248,24 @@ impl DiskTable {
     /// [`EngineError::ImageVerifyTable`] when no entry has the PARTUUID, and
     /// [`EngineError::ImageFileInvalid`] when its extent runs past the image's end.
     pub fn by_partuuid(&self, image: &RawImage, id: &PartUuid) -> Result<Partition, EngineError> {
-        let want = id.to_string();
         let entry = self
             .entries
             .iter()
-            .find(|e| e.partuuid == want)
+            .find(|e| e.partuuid == *id)
             .ok_or_else(|| EngineError::ImageVerifyTable {
                 target: image.artifact.display().to_string(),
-                detail: format!("no partition with PARTUUID {want} in the primary table"),
+                detail: format!("no partition with PARTUUID {id} in the primary table"),
             })?;
-        // The table reader already held first <= last; the byte extent is what the image
-        // must contain.
-        let start = entry.first_lba.checked_mul(SECTOR);
-        let bytes = (entry.last_lba - entry.first_lba)
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(SECTOR));
-        let (Some(start), Some(bytes)) = (start, bytes) else {
-            return Err(image.invalid(format!(
-                "partition {} (LBA {}..{}) is beyond any addressable offset",
-                entry.index, entry.first_lba, entry.last_lba
-            )));
-        };
-        image.check_extent(start, bytes, &format!("partition {}", entry.index))?;
-        let (part_type, bootable) = match self.kind {
-            PartitionTable::Gpt => (
-                PartType::Gpt(Uuid::parse_str(&entry.part_type).unwrap_or(Uuid::nil())),
-                entry.flags & LEGACY_BIOS_BOOTABLE != 0,
-            ),
-            PartitionTable::Mbr => (
-                PartType::Mbr(
-                    u8::from_str_radix(entry.part_type.trim_start_matches("0x"), 16).unwrap_or(0),
-                ),
-                entry.flags == MBR_ACTIVE,
-            ),
-        };
+        let (start, bytes) = entry.extent(image.len).map_err(|why| image.invalid(why))?;
         Ok(Partition {
             index: entry.index,
             name: entry.name.clone(),
             start,
             bytes,
-            part_type,
-            bootable,
+            part_type: entry.part_type,
+            bootable: entry.is_bootable(),
+            flags: entry.flags,
+            seed: entry.is_seed(),
         })
     }
 }
@@ -609,11 +533,7 @@ pub fn check_seed(
 ) -> Result<String, EngineError> {
     use ferrosys::fat::{FatType, OpenOptions, Reader};
     let part = table.by_partuuid(image, &ids.seed)?;
-    let findable = match table.kind {
-        PartitionTable::Gpt => part.name == SEED_PARTLABEL,
-        PartitionTable::Mbr => part.part_type == PartType::Mbr(table::MBR_SEED_TYPE),
-    };
-    if !findable {
+    if !part.seed {
         return Err(image.invalid(format!(
             "partition {} is the seed, but its label {:?} and type {} are not what the board \
              finds it by",
@@ -695,7 +615,7 @@ pub fn check_kernel_slots(
                 i + 1
             ))
         };
-        if part.part_type != PartType::Gpt(Uuid::from_u128(KERNEL_TYPE_GUID)) {
+        if part.part_type != PartType::Gpt(CHROMEOS_KERNEL_TYPE) {
             return Err(bad(format!(
                 "has type {}, not a ChromeOS kernel's",
                 part.part_type
@@ -708,23 +628,18 @@ pub fn check_kernel_slots(
                 part.bytes, part.start, slot.offset
             )));
         }
-        let flags = table
-            .entries
-            .iter()
-            .find(|e| e.partuuid == id.to_string())
-            .map(|e| e.flags);
-        if flags != Some(slot.flags) {
+        if part.flags != slot.flags {
             return Err(bad(format!(
                 "has the attributes {:#018x}, not {:#018x}",
-                flags.unwrap_or_default(),
-                slot.flags
+                part.flags, slot.flags
             )));
         }
         let content = image.bytes_at(part.start, part.bytes, "a kernel slot")?;
         if i == 0 {
-            depthcharge::verify_kpart_bytes(&content, identity.rootfs_partuuid)?;
-            KernelPartition::parse(content).map_err(|e| bad(format!("does not verify: {e}")))?;
-        } else if content.iter().any(|&b| b != 0) {
+            let kernel = KernelPartition::parse(content)
+                .map_err(|e| bad(format!("does not verify: {e}")))?;
+            depthcharge::verify_kpart(&kernel, identity.rootfs_partuuid)?;
+        } else if !is_zero(&content) {
             return Err(bad("is a spare one that is not empty".into()));
         }
     }
@@ -735,38 +650,23 @@ pub fn check_kernel_slots(
     )))
 }
 
-/// Decompress `artifact` into `out`, seeking past every all-zero chunk rather than
-/// writing it. An image is mostly unallocated filesystem, so the file stays sparse and
-/// the write stays proportional to the data. `scratch` is the directory `out` was made in,
-/// which a failed write is reported against.
-fn decompress_sparse(artifact: &Path, out: &mut File, scratch: &Path) -> Result<(), EngineError> {
-    use std::io::Write;
-    let mut decoder = crate::press::write::open_decoded(artifact)?;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut len: u64 = 0;
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|s| EngineError::io(artifact, s))?;
-        if n == 0 {
-            break;
-        }
-        if buf[..n].iter().all(|&b| b == 0) {
-            out.seek(SeekFrom::Current(n as i64))
-                .map_err(|s| EngineError::io(scratch, s))?;
-        } else {
-            out.write_all(&buf[..n])
-                .map_err(|s| EngineError::io(scratch, s))?;
-        }
-        len += n as u64;
-    }
-    // A trailing run of zeros was seeked over, not written, so the length is set.
-    out.set_len(len).map_err(|s| EngineError::io(scratch, s))
+/// Decompress `artifact` into the empty file `out`, leaving a hole wherever the image has
+/// a long run of zeros. `scratch` is the directory `out` was made in, which a failed write
+/// is reported against.
+fn decompress_sparse(artifact: &Path, out: &File, scratch: &Path) -> Result<(), EngineError> {
+    let mut sparse = SparseWriter::new(out, 0);
+    for_each_chunk(open_decoded_whole(artifact)?, |chunk| {
+        sparse.write_all(chunk)
+    })
+    .map_err(|e| e.at(artifact, scratch))?;
+    sparse.finish().map_err(|s| EngineError::io(scratch, s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::table::{BASIC_DATA_TYPE, LINUX_FS_TYPE};
+    use boot2deb_core::press::SEED_PARTLABEL;
 
     /// A compressed artifact reads back whole, and its decompressed copy has no name in
     /// the scratch directory, so a killed run leaves nothing there to clean up.
@@ -822,21 +722,6 @@ mod tests {
         assert!(sb.free_blocks > 0 && sb.free_blocks < sb.blocks);
     }
 
-    /// The type GUIDs are the specification's, written the way the table reader
-    /// renders them.
-    #[test]
-    fn the_type_guids_are_the_specifications() {
-        assert_eq!(
-            LINUX_FS_TYPE,
-            Uuid::parse_str("0fc63daf-8483-4772-8e79-3d69d8477de4").unwrap()
-        );
-        assert_eq!(
-            EFI_SYSTEM_TYPE,
-            Uuid::parse_str("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").unwrap()
-        );
-        assert_eq!(gpt::partition_types::EFI.guid, EFI_SYSTEM_TYPE);
-    }
-
     /// A raw image too short for the region asked of it is an error before any read, and
     /// a partition whose entry runs past the image is refused, not read.
     #[test]
@@ -855,8 +740,8 @@ mod tests {
                 name: "rootfs".into(),
                 first_lba: 4,
                 last_lba: 1 << 40,
-                part_type: LINUX_FS_TYPE.hyphenated().to_string(),
-                partuuid: Uuid::from_bytes([7; 16]).hyphenated().to_string(),
+                part_type: PartType::Gpt(LINUX_FS_TYPE),
+                partuuid: PartUuid::Gpt(Uuid::from_bytes([7; 16])),
                 flags: 0,
             }],
             backup: Some(Ok(())),
@@ -880,6 +765,8 @@ mod tests {
             bytes,
             part_type: PartType::Gpt(LINUX_FS_TYPE),
             bootable: true,
+            flags: 0,
+            seed: false,
         }
     }
 
@@ -951,22 +838,21 @@ mod tests {
         let path = dir.path().join("mbr.img");
         std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
         let image = RawImage::open(&path, dir.path()).unwrap();
-        let entry = |index: u32, part_type: &str, flags| TableEntry {
+        let entry = |index: u32, part_type: u8, flags| TableEntry {
             index,
             name: String::new(),
             first_lba: u64::from(index) * 100,
             last_lba: u64::from(index) * 100 + 49,
-            part_type: part_type.into(),
+            part_type: PartType::Mbr(part_type),
             partuuid: PartUuid::Mbr {
                 signature: 0xfeed_beef,
                 entry: index,
-            }
-            .to_string(),
+            },
             flags,
         };
         let table = DiskTable {
             kind: PartitionTable::Mbr,
-            entries: vec![entry(1, "0x0c", 0x80), entry(3, "0x83", 0)],
+            entries: vec![entry(1, 0x0c, 0x80), entry(3, 0x83, 0)],
             backup: None,
         };
         let at = |entry| PartUuid::Mbr {
@@ -1026,32 +912,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("seed.img");
         let seed = partition_image(&SeedKeys::default(), 7, 1_700_000_000, 2048).unwrap();
-        let check = |volume: &[u8], gpt: bool, name: &str, part_type: &str| {
+        let check = |volume: &[u8], name: &str, part_type: PartType| {
             let mut disk = vec![0u8; START as usize];
             disk.extend_from_slice(volume);
             std::fs::write(&path, disk).unwrap();
             let image = RawImage::open(&path, dir.path()).unwrap();
-            let id = if gpt {
-                PartUuid::Gpt(Uuid::from_bytes([5; 16]))
-            } else {
-                PartUuid::Mbr {
-                    signature: 1,
-                    entry: 2,
-                }
+            let (kind, id) = match part_type {
+                PartType::Gpt(_) => (
+                    PartitionTable::Gpt,
+                    PartUuid::Gpt(Uuid::from_bytes([5; 16])),
+                ),
+                PartType::Mbr(_) => (
+                    PartitionTable::Mbr,
+                    PartUuid::Mbr {
+                        signature: 1,
+                        entry: 2,
+                    },
+                ),
             };
             let table = DiskTable {
-                kind: if gpt {
-                    PartitionTable::Gpt
-                } else {
-                    PartitionTable::Mbr
-                },
+                kind,
                 entries: vec![TableEntry {
                     index: 2,
                     name: name.into(),
                     first_lba: START / SECTOR,
                     last_lba: (START + volume.len() as u64) / SECTOR - 1,
-                    part_type: part_type.into(),
-                    partuuid: id.to_string(),
+                    part_type,
+                    partuuid: id,
                     flags: 0,
                 }],
                 backup: None,
@@ -1063,31 +950,28 @@ mod tests {
             };
             check_seed(&image, &table, &ids).map_err(|e| e.to_string())
         };
-        let basic = gpt::partition_types::BASIC.guid.hyphenated().to_string();
-        assert!(check(&seed, true, SEED_PARTLABEL, &basic).is_ok());
-        assert!(check(&seed, false, "", "0x01").is_ok());
+        let basic = PartType::Gpt(BASIC_DATA_TYPE);
+        assert!(check(&seed, SEED_PARTLABEL, basic).is_ok());
+        assert!(check(&seed, "", PartType::Mbr(0x01)).is_ok());
 
         let refused = |result: Result<String, String>, why: &str| {
             let err = result.unwrap_err();
             assert!(err.contains(why), "{err}");
         };
-        refused(check(&seed, true, "seed", &basic), "finds it by");
-        refused(check(&seed, false, "", "0x0c"), "finds it by");
+        refused(check(&seed, "seed", basic), "finds it by");
+        refused(check(&seed, "", PartType::Mbr(0x0c)), "finds it by");
         refused(
-            check(&seed[..seed.len() / 2], true, SEED_PARTLABEL, &basic),
+            check(&seed[..seed.len() / 2], SEED_PARTLABEL, basic),
             "bytes, not",
         );
         refused(
-            check(&vec![0; seed.len()], true, SEED_PARTLABEL, &basic),
+            check(&vec![0; seed.len()], SEED_PARTLABEL, basic),
             "does not open as FAT",
         );
         let mut renamed = seed.clone();
         while let Some(at) = renamed.windows(8).position(|w| w == SEED_LABEL.as_bytes()) {
             renamed[at..at + 8].copy_from_slice(b"OTHER   ");
         }
-        refused(
-            check(&renamed, true, SEED_PARTLABEL, &basic),
-            "volume label",
-        );
+        refused(check(&renamed, SEED_PARTLABEL, basic), "volume label");
     }
 }

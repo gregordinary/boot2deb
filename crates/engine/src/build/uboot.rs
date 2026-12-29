@@ -717,10 +717,7 @@ fn blob_vars(argv: &mut Vec<String>, blobs: &BlobPaths) {
 /// The one place a raw payload's published name is formed, so the build path and the
 /// cache-restore path cannot disagree about what the image node will look for.
 fn publish(opts: &UbootOptions, src: &Path) -> Result<PathBuf, EngineError> {
-    let name = src
-        .file_name()
-        .expect("a payload path has a file name")
-        .to_string_lossy();
+    let name = crate::publish::file_name(src);
     build::stage_artifact_as(opts.out_dir, src, &format!("{}-{name}", opts.stem))
 }
 
@@ -809,15 +806,7 @@ fn pack_maskrom_loader(
     let b472 = std::fs::read(usb472).map_err(|source| EngineError::io(usb472, source))?;
     let bytes = crate::build::rkboot::write_maskrom_loader(chip, &b471, &b472);
     let dest = tree.join(MASKROM_LOADER);
-    let tmp = tree.join(format!(".{MASKROM_LOADER}.{}.partial", std::process::id()));
-    std::fs::write(&tmp, &bytes).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(&tmp, source)
-    })?;
-    std::fs::rename(&tmp, &dest).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(&dest, source)
-    })?;
+    crate::publish::write(&dest, &bytes)?;
     Ok(dest)
 }
 

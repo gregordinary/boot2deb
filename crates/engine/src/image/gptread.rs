@@ -1,11 +1,7 @@
 //! A strict, bounded reader for the GUID partition tables the image node writes.
 //!
-//! The writer is the `gpt` crate ([`super::gpt`]). Reading back with it is not enough for
-//! a check:
-//!
-//! - It does not verify the partition-entry array's CRC.
-//! - It asserts (panics) on an entry size other than 128.
-//! - It accepts either header when the other is damaged.
+//! The writer is [`gpt`](super::gpt). The two share the constants of the format and nothing
+//! else, so a mistake in what the writer encodes is one this reader finds.
 //!
 //! This reader checks a table against everything the specification lets a reader check,
 //! and turns every failure into a sentence:
@@ -23,19 +19,11 @@
 //! [`MAX_ENTRIES`] entries. A header that lies about its array cannot make the reader
 //! allocate more than that.
 
-use crate::press::verify::TableEntry;
+use crate::image::geometry::SECTOR;
+use crate::image::gpt::{ENTRY_SIZE, SIGNATURE};
+use crate::image::table::{PartType, PartUuid, TableEntry};
 use std::io::{Read, Seek, SeekFrom};
 use uuid::Uuid;
-
-/// The logical sector size every image this crate writes uses.
-pub(crate) const SECTOR: u64 = 512;
-
-/// The header signature.
-const SIGNATURE: &[u8; 8] = b"EFI PART";
-
-/// The only entry size the specification's readers must accept, and the one the writer
-/// uses.
-const ENTRY_SIZE: u64 = 128;
 
 /// The most entries a table may declare. The writer declares 128; the bound only keeps a
 /// corrupt header from naming an array larger than any real one.
@@ -172,7 +160,7 @@ fn read_header<R: Read + Seek>(dev: &mut R, lba: u64, len: u64) -> Result<Header
             header.current_lba
         ));
     }
-    if entry_size != ENTRY_SIZE {
+    if entry_size != ENTRY_SIZE as u64 {
         return Err(format!(
             "at LBA {lba} declares {entry_size}-byte entries, not {ENTRY_SIZE}"
         ));
@@ -195,7 +183,7 @@ fn read_header<R: Read + Seek>(dev: &mut R, lba: u64, len: u64) -> Result<Header
 /// The entry array's length in bytes.
 fn array_bytes(header: &Header) -> Result<u64, String> {
     u64::from(header.entry_count)
-        .checked_mul(ENTRY_SIZE)
+        .checked_mul(ENTRY_SIZE as u64)
         .ok_or_else(|| "entry array length overflows".to_string())
 }
 
@@ -211,7 +199,7 @@ fn read_entries<R: Read + Seek>(
         return Err("entry array fails its CRC32".into());
     }
     let mut entries = Vec::new();
-    let (rows, _) = bytes.as_chunks::<{ ENTRY_SIZE as usize }>();
+    let (rows, _) = bytes.as_chunks::<ENTRY_SIZE>();
     for (i, raw) in rows.iter().enumerate() {
         if raw.iter().all(|&b| b == 0) {
             continue;
@@ -219,8 +207,8 @@ fn read_entries<R: Read + Seek>(
         let index = u32::try_from(i + 1).expect("bounded by MAX_ENTRIES");
         let entry = TableEntry {
             index,
-            part_type: guid(&raw[0..16]).hyphenated().to_string(),
-            partuuid: guid(&raw[16..32]).hyphenated().to_string(),
+            part_type: PartType::Gpt(guid(&raw[0..16])),
+            partuuid: PartUuid::Gpt(guid(&raw[16..32])),
             first_lba: le64(raw, 32),
             last_lba: le64(raw, 40),
             flags: le64(raw, 48),
@@ -290,34 +278,13 @@ fn name(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpt::disk::LogicalBlockSize;
-    use gpt::GptConfig;
+    use crate::image::table::LINUX_FS_TYPE;
+    use crate::test_support::seeded_disk;
     use std::io::Cursor;
 
-    /// A 4 MiB disk with two partitions, written by the same `gpt` crate the image node
-    /// writes with.
+    /// A 4 MiB disk with two partitions, written by the image node's writer.
     fn disk() -> Vec<u8> {
-        let len = 4 << 20;
-        let mut dev = Cursor::new(vec![0u8; len]);
-        let mut gdisk = GptConfig::new()
-            .writable(true)
-            .logical_block_size(LogicalBlockSize::Lb512)
-            .create_from_device(&mut dev, Some(Uuid::from_bytes([0xa1; 16])))
-            .unwrap();
-        gdisk
-            .add_partition("b2d-seed", 1 << 20, gpt::partition_types::BASIC, 0, None)
-            .unwrap();
-        gdisk
-            .add_partition(
-                "rootfs",
-                2 << 20,
-                gpt::partition_types::LINUX_FS,
-                1 << 2,
-                None,
-            )
-            .unwrap();
-        gdisk.write_inplace().unwrap();
-        dev.into_inner()
+        seeded_disk(4 << 20)
     }
 
     #[test]
@@ -329,15 +296,11 @@ mod tests {
         assert_eq!(table.entries.len(), 2);
         assert_eq!(table.entries[1].name, "rootfs");
         assert_eq!(table.entries[1].flags, 1 << 2);
-        assert_eq!(
-            table.entries[1].part_type,
-            "0fc63daf-8483-4772-8e79-3d69d8477de4"
-        );
+        assert_eq!(table.entries[1].part_type, PartType::Gpt(LINUX_FS_TYPE));
         check_backup(&mut dev, len, &table).unwrap();
     }
 
-    /// A flipped byte in the entry array is a CRC failure, which the `gpt` crate does not
-    /// check.
+    /// A flipped byte in the entry array is a CRC failure.
     #[test]
     fn a_damaged_entry_array_fails_its_crc() {
         let mut bytes = disk();

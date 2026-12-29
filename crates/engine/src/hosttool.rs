@@ -1,9 +1,8 @@
 //! One contract for "is this host tool here, and which version?".
 //!
-//! Two things the engine and its tests both need, with exactly one implementation of
-//! each so they cannot drift:
+//! Two questions, with one rule for each:
 //!
-//! - **Presence** ([`have`]) is whether the probe **spawns**. A tool that rejects the
+//! - **Presence**, which decides whether a test that needs the tool runs, is whether the probe **spawns**. A tool that rejects the
 //!   version flag and exits non-zero is still present. `e2fsck --version` exits 16,
 //!   which is why this rule is written down rather than assumed. Keying presence
 //!   on exit status silently reports such a tool absent, which downgrades a real check
@@ -16,12 +15,10 @@
 
 use std::process::Command;
 
-/// True when `tool` is runnable on this host.
-///
-/// Presence is whether the probe **spawns**: a missing binary fails to exec with
-/// `ENOENT`, while a present one that rejects `--version` merely exits non-zero. The
-/// distinction is essential — see the module docs.
-pub fn have(tool: &str) -> bool {
+/// True when `tool` is runnable on this host: whether the probe **spawns**, whatever its
+/// exit status. The module docs say why.
+#[cfg(test)]
+fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok()
 }
 
@@ -29,8 +26,8 @@ pub fn have(tool: &str) -> bool {
 /// when the tool could not be spawned or printed nothing.
 ///
 /// `flag` is per-tool because the conventional spelling is not universal: GNU tools
-/// take `--version`, `e2fsck` takes `-V`. The exit status is ignored for the same
-/// reason [`have`] ignores it.
+/// take `--version`, `e2fsck` takes `-V`. The exit status is ignored, as it is for
+/// presence.
 pub fn version(tool: &str, flag: &str) -> Option<String> {
     let out = Command::new(tool).arg(flag).output().ok()?;
     // stdout first: a tool that writes to both (a banner plus a warning) should be

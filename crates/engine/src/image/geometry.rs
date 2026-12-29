@@ -9,9 +9,8 @@
 //!
 //! The only external contract is the sector size and the partition table's own
 //! reservations. A GPT reserves a primary table at the front and a backup table in the
-//! last 33 sectors. An MBR reserves the first sector and nothing at the end. The actual
-//! usable range of a GPT is re-validated by the `gpt` crate when the partition is
-//! added.
+//! last 33 sectors. An MBR reserves the first sector and nothing at the end. The
+//! [GPT writer](super::gpt) checks each partition against the usable range again.
 //!
 //! What sits ahead of the partitions is the boot method's business, and the three
 //! shapes are genuinely different. `rockchip-rkbin` writes two payloads into a *raw
@@ -32,7 +31,7 @@ use cros_kpart::SlotAttributes;
 use ferrosys::Slack;
 
 /// Disk logical block (sector) size. Every image uses 512-byte sectors, matching the
-/// raw-gap `bs`/`seek` arithmetic, the `gpt` crate's default, and the MBR's own unit.
+/// raw-gap `bs`/`seek` arithmetic and the MBR's own unit.
 pub(crate) const SECTOR: u64 = 512;
 
 /// ext4 block size the rootfs filesystem is formatted with. The filesystem is a
@@ -48,11 +47,11 @@ const MIN_ROOTFS_BYTES: u64 = EXT4_BLOCK * 8 * EXT4_BLOCK;
 /// Sectors the primary GPT reserves at the front: protective MBR (LBA 0), the
 /// GPT header (LBA 1), and the 128-entry × 128-byte partition array (32 sectors,
 /// LBA 2..33). The first usable LBA is therefore 34.
-const GPT_FRONT_SECTORS: u64 = 34;
+pub(crate) const GPT_FRONT_SECTORS: u64 = 34;
 
 /// Sectors the backup GPT reserves at the end: the mirrored 32-sector entry array
 /// plus the backup header. The last usable LBA is `total_lba - GPT_BACK_SECTORS - 1`.
-const GPT_BACK_SECTORS: u64 = 33;
+pub(crate) const GPT_BACK_SECTORS: u64 = 33;
 
 /// Sectors an MBR reserves at the front: the boot sector, whose last 66 bytes are the
 /// four primary entries and the signature. It reserves nothing at the end.

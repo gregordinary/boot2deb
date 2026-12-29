@@ -12,9 +12,9 @@
 //! same moment in every pocket's archive. A pinned build therefore cannot mix a
 //! security pocket from one day with a release pocket from another.
 //!
-//! Pure: the URL and timestamp formatting and the mode-to-mirror-list mapping do no
-//! I/O and read no clock (the caller passes `SystemTime::now()` into
-//! [`format_timestamp`]), so all of it is unit-testable.
+//! Pure: the URL formatting and the mode-to-mirror-list mapping do no I/O and read no
+//! clock, so all of it is unit-testable. A captured timestamp has the form
+//! [`format_compact`](boot2deb_core::datetime::format_compact) writes.
 
 use crate::bootstrap::PocketMirrors;
 use crate::error::EngineError;
@@ -85,19 +85,6 @@ pub fn pocket_mirrors(
         },
         _ => live(Some(snap)),
     })
-}
-
-/// Format a Unix timestamp (whole seconds) as a snapshot timestamp
-/// `YYYYMMDDTHHMMSSZ` in UTC, the form `snapshot.debian.org` and `snapshot.ubuntu.com`
-/// both take. `--save-snapshot` passes `SystemTime::now()` through
-/// here, so the captured timestamp identifies a snapshot that contains the versions the
-/// build just solved.
-///
-/// The calendar conversion is
-/// [`boot2deb_core::datetime`](boot2deb_core::datetime::format_compact) — shared with
-/// the SBOM's RFC 3339 stamp, so the two cannot disagree about what a Unix second is.
-pub fn format_timestamp(unix_secs: u64) -> String {
-    boot2deb_core::datetime::format_compact(unix_secs)
 }
 
 #[cfg(test)]
@@ -195,15 +182,5 @@ mod tests {
                 other => panic!("expected NoSnapshotArchive, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn timestamp_formats_utc_civil_date() {
-        // Unix epoch.
-        assert_eq!(format_timestamp(0), "19700101T000000Z");
-        // 2026-07-03T12:34:56Z — a known instant (verified against date -u).
-        assert_eq!(format_timestamp(1_783_082_096), "20260703T123456Z");
-        // Leap-day boundary: 2024-02-29T00:00:00Z.
-        assert_eq!(format_timestamp(1_709_164_800), "20240229T000000Z");
     }
 }

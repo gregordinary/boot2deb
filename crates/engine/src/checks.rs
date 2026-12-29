@@ -32,10 +32,10 @@
 //!   `.deb`s compile in a target-arch sandbox. The cross root and the packaging root
 //!   are the *host's* architecture and interpret nothing. A bootloader-only deliverable
 //!   therefore needs no qemu even when it builds for a foreign target.
-//! - **Image path:** `tar` and `cp`, the two POSIX tools the rootfs and image stages
-//!   invoke directly. No filesystem tooling is needed: the rootfs ext4 is formatted and
-//!   then scanned back in-process by the pure-Rust `ferrosys` formatter. `e2fsck`, when
-//!   present, runs as an optional independent cross-check.
+//! - **Image path:** no tool. The overlay trees are merged and the rootfs tarball is read
+//!   in-process, and the pure-Rust `ferrosys` formatter writes the filesystems and scans
+//!   the rootfs back. `e2fsck`, when present, runs as an optional independent cross-check.
+//! - **A build with a .NET app:** `tar`, which unpacks the SDK.
 //!
 //! Detection is a side effect (PATH scan, `/proc` + `/etc/os-release` reads, an `unshare`
 //! probe), so it lives in the engine, not `core`.
@@ -142,7 +142,6 @@ impl PkgManager {
             Pkg::Git => "git".into(),
             Pkg::E2fsprogs => "e2fsprogs".into(),
             Pkg::Tar => "tar".into(),
-            Pkg::Coreutils => "coreutils".into(),
             Pkg::QemuUser => match self {
                 PkgManager::Pacman => "qemu-user-static-binfmt".into(),
                 _ => "qemu-user-static".into(),
@@ -178,12 +177,8 @@ enum Pkg {
     QemuUser,
     /// `e2fsprogs` (`e2fsck`) — the optional `-fn` cross-check of the formatted rootfs.
     E2fsprogs,
-    /// `tar` — unpacking and verifying the rootfs tarball and a signed kernel partition.
+    /// `tar` — unpacking the .NET SDK an app compiles with.
     Tar,
-    /// `coreutils` (`cp`) — merging the layer overlay trees into the build's staging
-    /// tree. Laying that tree into the provisioned rootfs is in-process, through the
-    /// identity map the rootfs is owned under, so it needs no host tool.
-    Coreutils,
     /// `qemu-system-aarch64` — boots an arm64 image under `boot2deb try`.
     /// Fallback-only: nothing in a build invokes it.
     QemuSystemArm64,
@@ -221,18 +216,17 @@ pub struct ToolNeeds {
     pub compiles: Option<PathBuf>,
     /// The build assembles a rootfs and a disk image.
     ///
-    /// Two consequences, both keyed on this one fact. It shells out to the two POSIX
-    /// tools the image path uses directly. `cp` merges the layer overlay trees into the
-    /// build's staging tree, and `tar` verifies the rootfs tarball (and, on a
-    /// depthcharge board, extracts the signed kernel partition).
-    ///
-    /// It is also the only path that enters a **target-arch** root. The rootfs runs the
+    /// This is the only path that enters a **target-arch** root. The rootfs runs the
     /// target's maintainer scripts, and the media-accel `.deb`s compile in a
     /// target-arch sandbox. That is what makes a `qemu-user` interpreter a requirement
     /// on a host that cannot execute those binaries. A bootloader-only deliverable
-    /// assembles nothing and compiles in a host-arch cross root, so it needs none of
-    /// the three.
+    /// assembles nothing and compiles in a host-arch cross root, so it needs no
+    /// interpreter.
     pub assembles_image: bool,
+    /// The build compiles a .NET app
+    /// ([`AppBuild::DotnetDeb`](boot2deb_core::model::AppBuild::DotnetDeb)), so host `tar`
+    /// unpacks the SDK for it.
+    pub unpacks_sdk: bool,
 }
 
 /// Run every host preflight check a build actually needs, in report order.
@@ -319,27 +313,14 @@ pub fn tool_checks_on(host: HostInfo, needs: &ToolNeeds) -> Vec<Check> {
         checks.push(overlay_check(uppers));
     }
 
-    // The two POSIX tools the image path invokes directly. Both are effectively
-    // universal, which is exactly why they are easy to leave off a list built from
-    // "what did I have to install" — but `doctor`'s contract is what this build will
-    // invoke, not what is usually there, and a container image trimmed past coreutils
-    // would otherwise fail mid-rootfs rather than here.
-    if needs.assembles_image {
+    if needs.unpacks_sdk {
         checks.push(exe(
             pm,
             "tar",
             &["tar"],
-            "verify the rootfs tarball / extract the signed kernel partition",
+            "unpack the .NET SDK",
             true,
             Pkg::Tar,
-        ));
-        checks.push(exe(
-            pm,
-            "cp",
-            &["cp"],
-            "stage the layer overlay trees into the rootfs",
-            true,
-            Pkg::Coreutils,
         ));
     }
 
@@ -737,10 +718,7 @@ mod tests {
         // package that reappears in it is a host requirement that came back unannounced.
         assert_eq!(PkgManager::Apt.remedy(Pkg::Git), "sudo apt install git");
         assert_eq!(PkgManager::Dnf.remedy(Pkg::Tar), "sudo dnf install tar");
-        assert_eq!(
-            PkgManager::Pacman.remedy(Pkg::Coreutils),
-            "sudo pacman -S coreutils"
-        );
+        assert_eq!(PkgManager::Pacman.remedy(Pkg::Tar), "sudo pacman -S tar");
         assert_eq!(
             PkgManager::Brew.remedy(Pkg::E2fsprogs),
             "brew install e2fsprogs"
@@ -812,6 +790,7 @@ mod tests {
             target: Arch::Arm64,
             compiles: Some(std::env::temp_dir()),
             assembles_image: true,
+            unpacks_sdk: true,
         }
     }
 
@@ -822,6 +801,7 @@ mod tests {
             target: Arch::Armv7,
             compiles: None,
             assembles_image: true,
+            unpacks_sdk: false,
         }
     }
 
@@ -831,6 +811,7 @@ mod tests {
             target: Arch::Arm64,
             compiles: Some(std::env::temp_dir()),
             assembles_image: false,
+            unpacks_sdk: false,
         }
     }
 
@@ -881,7 +862,6 @@ mod tests {
                 "seccomp filter",
                 "unprivileged overlay",
                 "tar",
-                "cp",
                 "qemu-aarch64-static",
                 "binfmt",
                 "e2fsck",
@@ -976,27 +956,11 @@ mod tests {
     }
 
     #[test]
-    fn an_image_build_asks_for_the_two_tools_the_image_path_shells_out_to() {
-        // `doctor`'s contract is what *this build* will invoke, not what a Linux host
-        // usually has. Both are effectively universal, which is why they are the two
-        // easiest to omit — and a trimmed container image without coreutils would
-        // otherwise pass preflight and fail mid-rootfs.
-        let checks = tool_checks(&assembling_build());
-        for needed in ["tar", "cp"] {
-            assert!(
-                checks.iter().any(|c| c.name == needed && c.required),
-                "an image build must require {needed}"
-            );
-        }
-        // A u-boot-only deliverable assembles no rootfs and stages no overlay tree.
-        for absent in ["tar", "cp"] {
-            assert!(
-                !tool_checks(&bootloader_build())
-                    .iter()
-                    .any(|c| c.name == absent),
-                "{absent} is an image-path tool; a u-boot-only build should not ask for it"
-            );
-        }
+    fn only_a_build_with_a_dotnet_app_asks_for_tar() {
+        let asks = |needs: &ToolNeeds| check_names(needs).iter().any(|name| name == "tar");
+        assert!(asks(&compiling_build()));
+        assert!(!asks(&assembling_build()));
+        assert!(!asks(&bootloader_build()));
     }
 
     #[test]
@@ -1096,7 +1060,7 @@ mod tests {
         //
         // It is also the case that makes "boot2deb needs no dpkg-family host" a plain
         // claim rather than a technicality: for this recipe the whole host list is
-        // `tar`, `cp`, user namespaces, seccomp, and — on a host that cannot run armhf —
+        // user namespaces, seccomp, and — on a host that cannot run armhf —
         // qemu.
         // The tail is the two optional entries — the ext4 cross-check and the `try`
         // emulator — which block nothing.
@@ -1105,8 +1069,6 @@ mod tests {
             [
                 "user namespaces",
                 "seccomp filter",
-                "tar",
-                "cp",
                 "qemu-arm-static",
                 "binfmt",
                 "e2fsck",

@@ -368,14 +368,13 @@ build's, so `press` refuses the flag there.
   unfinished, the error says which stage to run again.
 - **The result is right.** A copied image is read back and compared with the build. A
   re-assembled one goes through the same filesystem checks as a build. Then `press` reads the
-  finished image back. The partition table, the filesystem's ID and `/etc/fstab` have to agree,
-  and every file has to match the list.
+  finished image back. The partition table, the filesystem's ID and `/etc/fstab` have to agree.
+  The list of files beside the image is read from the finished filesystem.
 - **The outputs are safe to write.** Each has to be a regular file or not exist yet. It can't be
   a symlink or a device, or one of the files that the press reads.
 
 A file only gets its name once everything has succeeded, so a press that fails or is
-interrupted never leaves half an image behind. A re-assembly that is interrupted can leave its
-unfinished filesystem in the recipe's work directory. The next re-assembly removes it.
+interrupted never leaves half an image behind.
 
 ### What a pressed image records
 

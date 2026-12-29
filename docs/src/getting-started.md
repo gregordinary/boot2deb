@@ -89,7 +89,7 @@ without a recipe, it checks only what every build needs.
 | seccomp filter | Blocking network access from the sandbox. A container's default profile can forbid it | Always |
 | `git` | Fetching sources and applying patches | The recipe compiles something |
 | Unprivileged overlay | Adding each compile step's build dependencies | The recipe compiles something |
-| `tar` and `cp` | Assembling the image | The recipe builds an image |
+| `tar` | Unpacking the .NET SDK | The recipe builds a .NET app |
 | `qemu-<arch>-static` and its binfmt handler | Running the image's own programs during the build | The recipe builds an image that your host can't run directly |
 | `e2fsck` | A second check of the finished filesystem | Optional |
 | `qemu-system-aarch64` or `qemu-system-arm` | Booting the image with [`boot2deb try`](reference/try.md) | Optional |

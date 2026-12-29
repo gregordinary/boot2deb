@@ -993,11 +993,7 @@ fn install_device_dts(
     std::fs::create_dir_all(&dt_dir).map_err(|s| EngineError::io(&dt_dir, s))?;
 
     for src in sources {
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
+        let name = crate::publish::file_name(src);
         let dest = dt_dir.join(&name);
         if dest.exists() {
             return Err(EngineError::DeviceDtsShadowsUpstream {

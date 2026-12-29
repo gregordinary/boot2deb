@@ -13,40 +13,16 @@
 //! moves it, and it is not a fault. Both reads therefore judge the primary table
 //! only, which is the one the backup is reconstructed from. An MBR has no backup.
 
+use crate::blobs::{for_each_chunk, HashWriter};
 use crate::error::EngineError;
 use crate::event::Step;
-use crate::press::write::{decompressed_prefix, WrittenImage};
-use boot2deb_core::hex;
-use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
+use crate::image::geometry::{GPT_FRONT_SECTORS, SECTOR};
+use crate::image::region::Region;
+use crate::image::TableEntry;
+use crate::press::write::{decompressed_prefix, Progress, WrittenImage};
+use sha2::Sha256;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-
-/// Sectors the primary GPT occupies (protective MBR + header + entry array), and
-/// so the prefix a table comparison needs. An MBR is the first of them.
-const GPT_PREFIX_BYTES: usize = 34 * 512;
-
-/// One partition entry as the table comparison sees it: the fields the firmware and
-/// the kernel act on, from a GPT or an MBR. The PARTUUID is deliberately included,
-/// because on depthcharge it is how the booted slot knows itself. The flags contain the
-/// boot selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableEntry {
-    /// Entry index (1-based).
-    pub index: u32,
-    /// Entry label. Empty under an MBR, which has none.
-    pub name: String,
-    /// First LBA.
-    pub first_lba: u64,
-    /// Last LBA (inclusive).
-    pub last_lba: u64,
-    /// The entry's type: a GPT type GUID, lowercase hyphenated, or an MBR type byte as
-    /// `0x` and two lowercase hex digits.
-    pub part_type: String,
-    /// The PARTUUID, as [`PartUuid`](crate::image::PartUuid) writes it.
-    pub partuuid: String,
-    /// A GPT entry's 64-bit attribute word, or an MBR entry's status byte.
-    pub flags: u64,
-}
 
 /// Re-read `written.bytes` from the start of `file` and hold them to `written.sha256`.
 /// `target` is what an error calls the file.
@@ -59,41 +35,27 @@ pub struct TableEntry {
 /// [`EngineError::ImageVerifyShortRead`] when the target hands back fewer bytes
 /// than were written. [`EngineError::ImageVerifyDigest`] when the bytes differ.
 pub fn verify_digest(
-    mut file: &std::fs::File,
+    file: &std::fs::File,
     target: &Path,
     written: &WrittenImage,
     step: &Step,
 ) -> Result<(), EngineError> {
-    file.rewind().map_err(|e| EngineError::io(target, e))?;
-    let mut hasher = Sha256::new();
-    let mut remaining = written.bytes;
-    let mut buf = vec![0u8; 4 << 20];
-    let mut last_pct = 0u8;
-    while remaining > 0 {
-        let want = buf
-            .len()
-            .min(usize::try_from(remaining).unwrap_or(buf.len()));
-        let n = file
-            .read(&mut buf[..want])
-            .map_err(|e| EngineError::io(target, e))?;
-        if n == 0 {
-            return Err(EngineError::ImageVerifyShortRead {
-                target: target.display().to_string(),
-                expected_bytes: written.bytes,
-                read_bytes: written.bytes - remaining,
-            });
-        }
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-        if let Some(pct) = ((written.bytes - remaining) * 100).checked_div(written.bytes) {
-            let pct = pct as u8;
-            if pct > last_pct {
-                last_pct = pct;
-                step.progress(pct);
-            }
-        }
+    let mut hasher = HashWriter::<Sha256>::new(std::io::sink());
+    let mut progress = Progress::new(step, written.bytes);
+    for_each_chunk(Region::new(file, 0, written.bytes), |chunk| {
+        hasher.write_all(chunk)?;
+        progress.at(hasher.bytes());
+        Ok(())
+    })
+    .map_err(|e| e.at(target, target))?;
+    let (_, (read_bytes, actual)) = hasher.finish();
+    if read_bytes != written.bytes {
+        return Err(EngineError::ImageVerifyShortRead {
+            target: target.display().to_string(),
+            expected_bytes: written.bytes,
+            read_bytes,
+        });
     }
-    let actual = hex::encode(&hasher.finalize());
     if actual != written.sha256 {
         return Err(EngineError::ImageVerifyDigest {
             target: target.display().to_string(),
@@ -113,7 +75,8 @@ pub fn verify_digest(
 /// table, which a `-boot.img` legitimately does not. The caller skips the table
 /// comparison for an artifact this refuses.
 pub fn planned_table(artifact: &Path) -> Result<Vec<TableEntry>, EngineError> {
-    let prefix = decompressed_prefix(artifact, GPT_PREFIX_BYTES)?;
+    // As much as a primary GPT takes. An MBR is the first sector of it.
+    let prefix = decompressed_prefix(artifact, (GPT_FRONT_SECTORS * SECTOR) as usize)?;
     read_table_from(
         std::io::Cursor::new(prefix),
         &artifact.display().to_string(),
@@ -201,41 +164,16 @@ mod tests {
     use super::*;
     use crate::event::Event;
     use crate::press::write::stream_image;
-    use gpt::disk::LogicalBlockSize;
-    use gpt::GptConfig;
-    use std::io::Write as _;
+    use crate::test_support::gpt_disk;
 
     fn sink() -> impl Fn(Event) {
         |_| {}
     }
 
-    /// A tiny GPT-bearing "image": sized file, real table via the gpt crate.
-    fn gpt_image(dir: &Path, name: &str, size: u64) -> std::path::PathBuf {
+    /// A 4 MiB "image" with a real table, its one partition starting at `first_lba`.
+    fn gpt_image(dir: &Path, name: &str, first_lba: u64) -> std::path::PathBuf {
         let p = dir.join(name);
-        let f = std::fs::File::create(&p).unwrap();
-        f.set_len(size).unwrap();
-        drop(f);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&p)
-            .unwrap();
-        let mut disk = GptConfig::new()
-            .writable(true)
-            .logical_block_size(LogicalBlockSize::Lb512)
-            .create_from_device(file, Some(uuid::Uuid::from_bytes([0xd0; 16])))
-            .unwrap();
-        disk.add_partition_at(
-            "rootfs",
-            1,
-            2048,
-            (size / 512) - 2048 - 33,
-            gpt::partition_types::LINUX_FS,
-            0,
-        )
-        .unwrap();
-        let mut file = disk.write().unwrap();
-        file.flush().unwrap();
+        std::fs::write(&p, gpt_disk(4 << 20, &[("rootfs", first_lba, 2048)])).unwrap();
         p
     }
 
@@ -249,13 +187,13 @@ mod tests {
     #[test]
     fn digest_verify_passes_and_catches_corruption() {
         let tmp = tempfile::tempdir().unwrap();
-        let img = gpt_image(tmp.path(), "a.img", 4 << 20);
+        let img = gpt_image(tmp.path(), "a.img", 2048);
         let dest_path = tmp.path().join("dest.img");
 
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
-        let mut dest = std::fs::File::create(&dest_path).unwrap();
-        let written = stream_image(&img, &mut dest, &dest_path, &step).unwrap();
+        let dest = std::fs::File::create(&dest_path).unwrap();
+        let written = stream_image(&img, &dest, &dest_path, &step).unwrap();
         dest.sync_all().unwrap();
         drop(dest);
         verify_at(&dest_path, &written, &step).unwrap();
@@ -277,12 +215,12 @@ mod tests {
     #[test]
     fn a_short_target_is_a_short_read() {
         let tmp = tempfile::tempdir().unwrap();
-        let img = gpt_image(tmp.path(), "a.img", 4 << 20);
+        let img = gpt_image(tmp.path(), "a.img", 2048);
         let dest_path = tmp.path().join("dest.img");
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
-        let mut dest = std::fs::File::create(&dest_path).unwrap();
-        let written = stream_image(&img, &mut dest, &dest_path, &step).unwrap();
+        let dest = std::fs::File::create(&dest_path).unwrap();
+        let written = stream_image(&img, &dest, &dest_path, &step).unwrap();
         drop(dest);
 
         // Truncate: the medium "lost" the tail.
@@ -312,16 +250,16 @@ mod tests {
     #[test]
     fn planned_and_read_back_tables_agree_even_on_a_larger_medium() {
         let tmp = tempfile::tempdir().unwrap();
-        let img = gpt_image(tmp.path(), "a.img", 4 << 20);
+        let img = gpt_image(tmp.path(), "a.img", 2048);
         let dest_path = tmp.path().join("dest.img");
 
         let sink_fn = sink();
         let step = Step::start(&sink_fn, "press");
         // A destination twice the image: the tail stays zero, like a real card.
         {
-            let mut dest = std::fs::File::create(&dest_path).unwrap();
+            let dest = std::fs::File::create(&dest_path).unwrap();
             dest.set_len(8 << 20).unwrap();
-            stream_image(&img, &mut dest, &dest_path, &step).unwrap();
+            stream_image(&img, &dest, &dest_path, &step).unwrap();
         }
         step.finish();
 
@@ -337,31 +275,8 @@ mod tests {
     #[test]
     fn a_differing_table_fails_naming_the_entry() {
         let tmp = tempfile::tempdir().unwrap();
-        let img = gpt_image(tmp.path(), "a.img", 4 << 20);
-        let other = gpt_image(tmp.path(), "b.img", 4 << 20);
-        // Rewrite b's table with a different partition start.
-        {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&other)
-                .unwrap();
-            let mut disk = GptConfig::new()
-                .writable(true)
-                .logical_block_size(LogicalBlockSize::Lb512)
-                .create_from_device(file, Some(uuid::Uuid::from_bytes([0xd0; 16])))
-                .unwrap();
-            disk.add_partition_at(
-                "rootfs",
-                1,
-                4096,
-                (4 << 20) / 512 - 4096 - 33,
-                gpt::partition_types::LINUX_FS,
-                0,
-            )
-            .unwrap();
-            disk.write().unwrap();
-        }
+        let img = gpt_image(tmp.path(), "a.img", 2048);
+        let other = gpt_image(tmp.path(), "b.img", 4096);
         let planned = planned_table(&img).unwrap();
         let read_back = read_back_table(&other).unwrap();
         let err = compare_tables("t", &planned, &read_back).unwrap_err();

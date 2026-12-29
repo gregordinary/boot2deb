@@ -212,10 +212,7 @@ pub fn cross_identity(
 /// taken. An empty stand-in work dir gives the same answer every real one would, which
 /// is what makes two machines building one lock key alike.
 fn root_identity(dir: PathBuf) -> String {
-    dir.file_name()
-        .expect("the tree name is the path's last component")
-        .to_string_lossy()
-        .into_owned()
+    crate::publish::file_name(&dir)
 }
 
 /// Compose a [`BuildEnv::packaging_id`] from the packaging root's architecture and
@@ -1303,8 +1300,7 @@ pub(crate) fn restore_pristine_tree(
 /// (a kconfig fragment) directly into an output signature — git does not
 /// pin these for us, so their bytes are hashed.
 pub(crate) fn file_fingerprint(path: &Path) -> Result<String, EngineError> {
-    let bytes = std::fs::read(path).map_err(|s| EngineError::io(path, s))?;
-    Ok(crate::blobs::sha256_hex(&bytes))
+    crate::blobs::sha256_file(path).map(|(_, sha256)| sha256)
 }
 
 /// The ordered content fingerprint of the patch series `scopes` apply from a live
@@ -1335,8 +1331,7 @@ fn patch_series_fingerprint(
             // never collides.
             out.extend(series.scope(*scope).iter().map(|entry| {
                 let label = entry.path();
-                let digest = std::fs::read(patches_root.join(label))
-                    .map(|bytes| crate::blobs::sha256_hex(&bytes))
+                let digest = file_fingerprint(&patches_root.join(label))
                     .unwrap_or_else(|_| "<unreadable>".to_string());
                 match entry.kernels() {
                     Some(range) => format!("{label}@{range}={digest}"),
@@ -1408,12 +1403,7 @@ pub(crate) const DEB_MAINTAINER: &str = "boot2deb <boot2deb@localhost>";
 /// See [`stage_artifact_as`] for the publish's atomicity contract, and for the case
 /// where the published name is not the source's.
 fn stage_artifact(out_dir: &Path, src: &Path) -> Result<PathBuf, EngineError> {
-    let file_name = src
-        .file_name()
-        .expect("artifact path has a file name")
-        .to_string_lossy()
-        .into_owned();
-    stage_artifact_as(out_dir, src, &file_name)
+    stage_artifact_as(out_dir, src, &crate::publish::file_name(src))
 }
 
 /// Copy `src` into `out_dir` (created if needed) as `file_name`, returning the
@@ -1427,24 +1417,14 @@ fn stage_artifact(out_dir: &Path, src: &Path) -> Result<PathBuf, EngineError> {
 /// same split lets the artifact cache store one copy under the canonical name and
 /// serve it to every point whose signature matches.
 ///
-/// The publish is atomic: the bytes copy into a sibling `.partial` temp on
-/// the same filesystem, then a rename moves it over `dest`. An interrupted copy leaves
-/// a `.partial` temp (swept by the cache/out_dir GC), never a truncated `.deb` at a
-/// valid name. Such a file would overwrite a previously-staged good artifact whose
-/// recorded digest then no longer matches it, and the stage that consumes it would
-/// refuse it. Two runs staging the same name use pid-distinct temps.
+/// The file is published whole ([`crate::publish::copy`]). An interrupted copy never leaves
+/// a truncated `.deb` at a valid name. Such a file would overwrite a previously-staged good
+/// artifact whose recorded digest then no longer matches it, and the stage that consumes
+/// it would refuse it.
 fn stage_artifact_as(out_dir: &Path, src: &Path, file_name: &str) -> Result<PathBuf, EngineError> {
     std::fs::create_dir_all(out_dir).map_err(|source| EngineError::io(out_dir, source))?;
     let dest = out_dir.join(file_name);
-    let tmp = out_dir.join(format!(".{file_name}.{}.partial", std::process::id()));
-    std::fs::copy(src, &tmp).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(src, source)
-    })?;
-    std::fs::rename(&tmp, &dest).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::io(&dest, source)
-    })?;
+    crate::publish::copy(src, &dest)?;
     Ok(dest)
 }
 

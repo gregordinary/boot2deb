@@ -25,10 +25,12 @@
 
 use crate::error::EngineError;
 use crate::event::Step;
+use crate::image::geometry::VolumeRegion;
+use crate::image::region::Region;
+use crate::image::ImageFile;
 use boot2deb_core::model::{BootVolume, ImageBuild};
 use ferrosys::fat::{self, FatType, FatTypeRequest, FormatOptions, PlanRequest, VolumeLabel};
 use ferrosys::{EntryKind, Metadata, SourceEntry, Timestamp};
-use std::path::Path;
 
 /// The GPT entry name of the EFI system partition.
 pub(crate) const ESP_PARTLABEL: &str = "esp";
@@ -281,50 +283,43 @@ fn file_content(volume: &[SourceEntry], path: &str) -> Option<Vec<u8>> {
         })
 }
 
-/// Format the volume's `tree` as a FAT32 volume of exactly `bytes` into `dest`.
+/// Format the volume's `tree` as a FAT32 volume that fills `partition` of `image`, and
+/// scan it there.
 ///
 /// `volume_id` is the serial the boot sector records, from the partition's PARTUUID;
 /// `time_secs` stamps the volume label entry, and is the rootfs's own format time so
-/// every timestamp on the image follows one clock. `offset_lba` is the partition's
-/// first sector, recorded as the volume's hidden sectors.
+/// every timestamp on the image follows one clock. The partition's first sector is
+/// recorded as the volume's hidden sectors. The image must read as zeros over the
+/// partition.
 ///
 /// # Errors
 ///
-/// [`EngineError::ImageGeometry`] when the volume cannot be planned or the tree contains
-/// something FAT would lose; I/O errors naming `dest`.
-#[allow(clippy::too_many_arguments)]
+/// [`EngineError::ImageGeometry`] when the volume cannot be planned or written, or the
+/// tree contains something FAT would lose.
 pub(crate) fn format(
-    dest: &Path,
+    image: ImageFile<'_>,
+    partition: &VolumeRegion,
     tree: Vec<SourceEntry>,
-    kind: BootVolume,
-    bytes: u64,
     volume_id: u32,
     time_secs: i64,
-    offset_lba: u64,
     step: &Step,
 ) -> Result<(), EngineError> {
+    let (kind, bytes) = (partition.kind, partition.bytes);
     let fail = |detail: String| EngineError::ImageGeometry { detail };
     let mut options = FormatOptions::new(volume_id, fat_time(time_secs))
         .label(VolumeLabel::new(label(kind)).expect("a constant label the format accepts"))
         .plan(plan_request(bytes));
-    options.hidden_sectors = u32::try_from(offset_lba).map_err(|_| {
+    options.hidden_sectors = u32::try_from(partition.first_lba()).map_err(|_| {
         fail(format!(
-            "the {}'s first sector ({offset_lba}) exceeds 32 bits",
-            kind.describe()
+            "the {}'s first sector ({}) exceeds 32 bits",
+            kind.describe(),
+            partition.first_lba()
         ))
     })?;
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(dest)
-        .map_err(|s| EngineError::io(dest, s))?;
-    let plan = fat::format_to(tree, bytes, options, &mut out)
+    let region = || Region::new(image.file, partition.offset, bytes);
+    let plan = fat::format_to(tree, bytes, options, region())
         .map_err(|e| fail(format!("the {} failed to format: {e}", kind.describe())))?;
-    out.sync_all().map_err(|s| EngineError::io(dest, s))?;
-    drop(out);
-    verify_clean(dest, kind)?;
+    verify_clean(region(), kind)?;
     let layout = plan.layout();
     step.log(format!(
         "formatted the {bytes}-byte {}: FAT32, {} clusters of {} bytes, serial \
@@ -336,12 +331,11 @@ pub(crate) fn format(
     Ok(())
 }
 
-/// Re-read the volume at `dest` with the crate's own reader and scan it whole. Any
+/// Re-read the `volume` just written with the crate's own reader and scan it whole. Any
 /// finding fails, as it does for the rootfs: the volume was written seconds ago by the
 /// formatter whose reader is judging it, so a disagreement is a formatter defect.
-fn verify_clean(dest: &Path, kind: BootVolume) -> Result<(), EngineError> {
-    let file = std::fs::File::open(dest).map_err(|s| EngineError::io(dest, s))?;
-    let mut reader = fat::Reader::open(file).map_err(|e| EngineError::ImageGeometry {
+fn verify_clean(volume: Region<'_>, kind: BootVolume) -> Result<(), EngineError> {
+    let mut reader = fat::Reader::open(volume).map_err(|e| EngineError::ImageGeometry {
         detail: format!("re-reading the formatted {}: {e}", kind.describe()),
     })?;
     let report = reader.scan();
@@ -396,6 +390,8 @@ mod tests {
     use boot2deb_core::model::{Loader, ResolvedBuild};
     use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
     use ferrosys::{Source, TreeBuilder};
+    use std::io::Read;
+    use std::path::Path;
 
     fn resolved(recipe: &str, loader: Option<Loader>) -> ResolvedBuild {
         let root = ConfigRoot::new(
@@ -606,7 +602,6 @@ mod tests {
     fn the_volume_is_fat32_reproducible_and_reads_back() {
         let sink = step_sink();
         let step = Step::start(&sink, "image");
-        let tmp = tempfile::tempdir().unwrap();
         let build = efi_build();
         let dtb = efi_dtb(&build);
         let mut entries = esp_tree(&dtb);
@@ -617,26 +612,26 @@ mod tests {
             &step,
         )
         .unwrap();
-        let bytes = 64 << 20;
-        let a = tmp.path().join("a.fat");
-        let b = tmp.path().join("b.fat");
-        let write = |dest: &Path, tree| {
-            format(
-                dest,
-                tree,
-                BootVolume::Esp,
-                bytes,
-                0x1234_abcd,
-                1_794_847_897,
-                32768,
-                &step,
-            )
-            .unwrap();
+        let partition = VolumeRegion {
+            kind: BootVolume::Esp,
+            offset: 16 << 20,
+            bytes: 64 << 20,
         };
-        write(&a, esp.clone());
-        write(&b, esp);
-        let (a, b) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
-        assert_eq!(a.len() as u64, bytes);
+        let write = |tree| {
+            let file = tempfile::tempfile().unwrap();
+            let image = ImageFile {
+                file: &file,
+                name: Path::new("disk.img"),
+            };
+            format(image, &partition, tree, 0x1234_abcd, 1_794_847_897, &step).unwrap();
+            let mut volume = Vec::new();
+            Region::new(&file, partition.offset, partition.bytes)
+                .read_to_end(&mut volume)
+                .unwrap();
+            volume
+        };
+        let (a, b) = (write(esp.clone()), write(esp));
+        assert_eq!(a.len() as u64, partition.bytes);
         assert_eq!(a, b, "two formats of one tree are the same bytes");
         let mut reader = fat::Reader::open(std::io::Cursor::new(a)).unwrap();
         assert_eq!(reader.layout().fat_type, FatType::Fat32);

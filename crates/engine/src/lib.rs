@@ -34,7 +34,7 @@
 //!
 //! The [`repo`] module assembles the build's `.deb`s into a local apt repo. That
 //! includes the pre-built `extra_debs` a layer or feature pulls from outside the
-//! mirror. [`extradebs`] materializes those into a content-addressed [`debstore`] and
+//! mirror. [`extradebs`] materializes those into a content-addressed [`contentstore`] and
 //! verifies them against their sha256 pins.
 //!
 //! The [`rootfs`] node bootstraps the device userland from that repo into the tarball
@@ -66,8 +66,8 @@ pub mod blobs;
 pub mod bootstrap;
 pub mod build;
 pub mod checks;
+pub mod contentstore;
 pub mod debfile;
-pub mod debstore;
 pub mod dotnet;
 pub mod error;
 pub mod event;
@@ -127,8 +127,8 @@ pub const CAGE_VERSION: &str = ferroday_cage::VERSION;
 /// Host identity + the two cross-arch facts for a given target arch.
 ///
 /// This is the coarse "can this host build this target at all" summary. The concrete
-/// tool/capability checks (`git`, user namespaces, an overlay, `qemu-user` binfmt, the
-/// image path's `tar`/`cp`, with remediation) are [`checks::tool_checks`].
+/// tool/capability checks (`git`, user namespaces, an overlay, `qemu-user` binfmt,
+/// with remediation) are [`checks::tool_checks`].
 ///
 /// Only one of the two booleans is a host *requirement*. `cross_toolchain` decides what a
 /// provisioned root is given, not what the host must have — the compiler is a package
@@ -185,8 +185,11 @@ pub(crate) mod test_support {
     use crate::event::Step;
     use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox};
     use boot2deb_core::model::ResolvedBuild;
+    use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
     use boot2deb_core::{resolve_recipe, Overrides};
+    use std::io::Cursor;
     use std::path::PathBuf;
+    use uuid::Uuid;
 
     /// A [`BuildSandbox`] for the stage options of tests that never compile.
     ///
@@ -297,6 +300,104 @@ pub(crate) mod test_support {
     /// ffmpeg's base, and the rootfs suite.
     pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
         lock_of(RK1_MEDIA_ACCEL)
+    }
+
+    /// Where [`seeded_disk`] puts the seed partition: at 1 MiB.
+    pub(crate) const SEED_FIRST_LBA: u64 = 2048;
+
+    /// A disk image `len` bytes long, all zeros but for a GPT with `parts`, each a label, a
+    /// first LBA and a length in sectors. The table is the one the image node writes. The
+    /// `rootfs` entry is the bootable one, and the seed's has the seed's type.
+    pub(crate) fn gpt_disk(len: u64, parts: &[(&str, u64, u64)]) -> Vec<u8> {
+        use crate::image::{gpt, table};
+        let specs: Vec<_> = parts
+            .iter()
+            .zip(0xb0..)
+            .map(|(&(name, first_lba, length_lba), n)| gpt::PartitionSpec {
+                name,
+                first_lba,
+                length_lba,
+                part_type: if name == SEED_PARTLABEL {
+                    table::BASIC_DATA_TYPE
+                } else {
+                    table::LINUX_FS_TYPE
+                },
+                flags: if name == "rootfs" {
+                    table::LEGACY_BIOS_BOOTABLE
+                } else {
+                    0
+                },
+                guid: Uuid::from_bytes([n; 16]),
+            })
+            .collect();
+        let mut disk = Cursor::new(vec![0u8; len as usize]);
+        gpt::write_parts(&mut disk, len, Uuid::from_bytes([0xa1; 16]), &specs).unwrap();
+        disk.into_inner()
+    }
+
+    /// A [`gpt_disk`] with the two partitions every image has: an unformatted seed, and a
+    /// rootfs over everything behind it.
+    pub(crate) fn seeded_disk(len: u64) -> Vec<u8> {
+        let seed = SEED_PARTITION_BYTES / 512;
+        let rootfs = SEED_FIRST_LBA + seed;
+        gpt_disk(
+            len,
+            &[
+                (SEED_PARTLABEL, SEED_FIRST_LBA, seed),
+                ("rootfs", rootfs, len / 512 - rootfs - 33),
+            ],
+        )
+    }
+
+    /// One canned HTTP response: the status line after `HTTP/1.1`, extra header lines, each
+    /// ending in CRLF, and the body.
+    pub(crate) type Response<'a> = (&'a str, &'a str, Vec<u8>);
+
+    /// Serve `responses` in order on an ephemeral localhost port, one connection each, and
+    /// return the URL and the server, which ends with the requests it was sent. Hermetic:
+    /// no external network.
+    pub(crate) fn serve(
+        responses: Vec<Response<'_>>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/thing", listener.local_addr().unwrap());
+        let replies: Vec<Vec<u8>> = responses
+            .into_iter()
+            .map(|(status, headers, body)| {
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\
+                     {headers}\r\n",
+                    body.len()
+                );
+                [head.into_bytes(), body].concat()
+            })
+            .collect();
+        let server = std::thread::spawn(move || {
+            replies
+                .iter()
+                .map(|reply| {
+                    let (mut connection, _) = listener.accept().unwrap();
+                    let mut request = [0u8; 4096];
+                    let read = connection.read(&mut request).unwrap_or(0);
+                    // The client may give up on a reply it has seen enough of.
+                    let _ = connection.write_all(reply);
+                    String::from_utf8_lossy(&request[..read]).into_owned()
+                })
+                .collect()
+        });
+        (url, server)
+    }
+
+    /// [`serve`] of one response, ending with the one request.
+    pub(crate) fn serve_once(
+        status: &str,
+        headers: &str,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let (url, server) = serve(vec![(status, headers, body)]);
+        let one = std::thread::spawn(move || server.join().unwrap().remove(0));
+        (url, one)
     }
 
     /// Make `dir` a git repository with one commit of everything in it, dated

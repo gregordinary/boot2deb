@@ -29,81 +29,36 @@ pub mod template;
 pub mod verify;
 pub mod write;
 
+/// A path in the rootfs tree, for a message.
+pub(crate) fn printable(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     //! The whole press path end to end: a compressed artifact with a seed
     //! partition streams into an output file, verifies, personalizes, and reads
-    //! back through the same parser the device hook mirrors.
+    //! back.
 
     use crate::event::{Event, Step};
-    use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
-    use gpt::disk::LogicalBlockSize;
-    use gpt::{partition_types, GptConfig};
+    use crate::test_support::seeded_disk;
     use std::io::Write as _;
     use std::path::Path;
 
     /// A miniature but structurally real image: GPT with `b2d-seed` + `rootfs`,
-    /// the seed FAT spliced in, xz-compressed like a build artifact.
+    /// the build's empty seed in place, xz-compressed like a build artifact.
     fn artifact(dir: &Path) -> std::path::PathBuf {
         let raw = dir.join("mini.img");
-        let size: u64 = 8 << 20;
-        let seed_first: u64 = 2048;
-        let seed_len = SEED_PARTITION_BYTES / 512;
-        {
-            let f = std::fs::File::create(&raw).unwrap();
-            f.set_len(size).unwrap();
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&raw)
-                .unwrap();
-            let mut disk = GptConfig::new()
-                .writable(true)
-                .logical_block_size(LogicalBlockSize::Lb512)
-                .create_from_device(file, Some(uuid::Uuid::from_bytes([0x11; 16])))
-                .unwrap();
-            disk.add_partition_at(
-                SEED_PARTLABEL,
-                1,
-                seed_first,
-                seed_len,
-                partition_types::BASIC,
-                0,
-            )
-            .unwrap();
-            disk.add_partition_at(
-                "rootfs",
-                2,
-                seed_first + seed_len,
-                (size / 512) - (seed_first + seed_len) - 33,
-                partition_types::LINUX_FS,
-                0,
-            )
-            .unwrap();
-            disk.write().unwrap();
-        }
-        // The built-in empty seed, exactly as the image node splices it.
-        let seed_bytes = super::seed::partition_image(
-            &super::seed::SeedKeys::default(),
-            0x0b2d_0001,
-            1_700_000_000,
-            u32::try_from(seed_first).unwrap(),
+        std::fs::write(&raw, seeded_disk(8 << 20)).unwrap();
+        super::seed::rewrite_seed(&raw, &super::seed::SeedKeys::default(), 1_700_000_000).unwrap();
+        let xz = dir.join("mini.img.xz");
+        let mut w = lzma_rust2::XzWriter::new(
+            std::fs::File::create(&xz).unwrap(),
+            lzma_rust2::XzOptions::with_preset(1),
         )
         .unwrap();
-        {
-            use std::io::{Seek, SeekFrom};
-            let mut f = std::fs::OpenOptions::new().write(true).open(&raw).unwrap();
-            f.seek(SeekFrom::Start(seed_first * 512)).unwrap();
-            f.write_all(&seed_bytes).unwrap();
-        }
-        let xz = dir.join("mini.img.xz");
-        {
-            let f = std::fs::File::create(&xz).unwrap();
-            let mut w =
-                lzma_rust2::XzWriter::new(f, lzma_rust2::XzOptions::with_preset(1)).unwrap();
-            w.write_all(&std::fs::read(&raw).unwrap()).unwrap();
-            w.finish().unwrap();
-        }
+        w.write_all(&std::fs::read(&raw).unwrap()).unwrap();
+        w.finish().unwrap();
         std::fs::remove_file(&raw).unwrap();
         xz
     }
@@ -118,8 +73,8 @@ mod tests {
         let step = Step::start(&sink, "press");
 
         // Write, exactly as a plain press does.
-        let mut f = std::fs::File::create_new(&dest).unwrap();
-        let written = super::write::stream_image(&artifact, &mut f, &dest, &step).unwrap();
+        let f = std::fs::File::create_new(&dest).unwrap();
+        let written = super::write::stream_image(&artifact, &f, &dest, &step).unwrap();
         f.sync_all().unwrap();
         assert_eq!(written.bytes, 8 << 20);
 
@@ -140,21 +95,21 @@ mod tests {
         };
         super::seed::rewrite_seed(&dest, &keys, 1_700_000_000).unwrap();
 
-        // Read back through ferrosys's FAT reader + the parser the device hook
-        // mirrors: the operator-visible file says what was asked.
-        let entry = super::verify::read_back_table(&dest)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.name == SEED_PARTLABEL)
-            .unwrap();
+        // Read back through ferrosys's FAT reader: the operator-visible file says what was
+        // asked.
         let bytes = std::fs::read(&dest).unwrap();
-        let start = usize::try_from(entry.first_lba * 512).unwrap();
-        let end = start + usize::try_from(SEED_PARTITION_BYTES).unwrap();
-        let mut reader =
-            ferrosys::fat::Reader::open(std::io::Cursor::new(bytes[start..end].to_vec())).unwrap();
+        let (start, len) = super::verify::read_back_table(&dest)
+            .unwrap()
+            .iter()
+            .find(|e| e.is_seed())
+            .unwrap()
+            .extent(bytes.len() as u64)
+            .unwrap();
+        let volume = &bytes[start as usize..(start + len) as usize];
+        let mut reader = ferrosys::fat::Reader::open(std::io::Cursor::new(volume)).unwrap();
         let node = reader.lookup(super::seed::SEED_FILE.as_bytes()).unwrap();
         let text = String::from_utf8(reader.read_data(&node).unwrap()).unwrap();
-        assert_eq!(super::seed::parse(&text), keys);
+        assert_eq!(text, super::seed::render(&keys));
         step.finish();
     }
 }

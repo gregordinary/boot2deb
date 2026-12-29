@@ -211,7 +211,7 @@ fn dead_artifacts(entries: &[StoreEntry], live: &BTreeSet<StoreKey>) -> Vec<Path
 /// The dead entries of one commit-addressed checkout cache: those named for a commit
 /// no lock pins, in directory order made deterministic by sorting.
 ///
-/// Only full-sha entries are candidates. Anything else in the store — a `.fetch-*`
+/// Only full-sha entries are candidates. Anything else in the store — a `.partial`
 /// staging dir a hard-killed clone left, or a file an operator dropped there — is not
 /// commit-addressed, so its liveness is not decidable by this rule and it is left
 /// alone. (The fetchers sweep their own stale staging dirs.)
@@ -752,7 +752,7 @@ mod tests {
         let trees = tmp.path().join("cache/verify-trees");
         // Not commit-addressed, so its liveness is not decidable by this rule: a
         // staging dir a hard-killed clone left, and a file an operator dropped in.
-        std::fs::create_dir_all(trees.join(".fetch-abc123/repo")).unwrap();
+        std::fs::create_dir_all(trees.join(".abc123.9.0.partial/repo")).unwrap();
         std::fs::write(trees.join("NOTES"), "keep me").unwrap();
         // The sibling patches cache is swept by the same rule, off the same pinned set.
         let patches = tmp.path().join("cache/patches");
@@ -777,7 +777,7 @@ mod tests {
             blobs.join(&pinned).exists(),
             "while a pinned blob commit is live"
         );
-        assert!(trees.join(".fetch-abc123").exists());
+        assert!(trees.join(".abc123.9.0.partial").exists());
         assert!(trees.join("NOTES").exists());
     }
 

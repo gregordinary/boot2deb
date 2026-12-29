@@ -24,7 +24,7 @@ The compilers and packaging tools aren't your host's either. They come from a De
 that boot2deb sets up for the build, and each build records the exact version of every
 package in it. That's why boot2deb also runs on distributions that aren't based on Debian.
 
-The host only provides a few things, such as `git`, `tar` and user namespaces. To build an
+The host only provides a few things, such as `git` and user namespaces. To build an
 image for another architecture, you also need `qemu-user`. `boot2deb doctor` checks for all
 of them, and [Getting started](getting-started.md) has the full list.
 

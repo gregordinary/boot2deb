@@ -243,8 +243,6 @@ pub fn gpu_firmware(
 /// [`EngineError::BlobMismatch`] when `bytes` do not hash to `expected`, with nothing
 /// written. An I/O error from staging or renaming the file.
 fn publish(dir: &Path, file: &str, expected: &str, bytes: &[u8]) -> Result<(), EngineError> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let actual = blobs::sha256_hex(bytes);
     if actual != expected {
         return Err(EngineError::BlobMismatch {
@@ -254,24 +252,9 @@ fn publish(dir: &Path, file: &str, expected: &str, bytes: &[u8]) -> Result<(), E
         });
     }
     let target = dir.join(file);
-    // 0o666 under the umask, the mode a plain `fs::write` gives a file, rather than a
-    // temp file's 0o600: the temp becomes the cache entry.
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{file}."))
-        .suffix(".partial")
-        .permissions(std::fs::Permissions::from_mode(0o666))
-        .tempfile_in(dir)
-        .map_err(|s| EngineError::io(dir, s))?;
-    tmp.write_all(bytes)
-        .map_err(|s| EngineError::io(tmp.path(), s))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|s| EngineError::io(tmp.path(), s))?;
-    match tmp.persist(&target) {
-        Ok(_) => Ok(()),
-        // The error contains the temp, and dropping it removes the file.
+    match crate::publish::write(&target, bytes) {
         Err(_) if cached(&target, expected) => Ok(()),
-        Err(e) => Err(EngineError::io(&target, e.error)),
+        written => written,
     }
 }
 

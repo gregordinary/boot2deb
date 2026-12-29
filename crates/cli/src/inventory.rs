@@ -10,7 +10,11 @@
 use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{DiskDigest, Inventory, InventoryFile, Stage, StageEntry};
 use boot2deb_core::{BuildPoint, ConfigRoot};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -62,9 +66,102 @@ pub(crate) fn publish(out_dir: &Path, stem: &str, entry: StageEntry) -> Result<(
     save(out_dir, stem, &inventory)
 }
 
+/// The files this run has hashed, each as it was then.
+static HASHED: Mutex<BTreeMap<PathBuf, (Stamp, String)>> = Mutex::new(BTreeMap::new());
+
+/// The smallest file worth remembering. A smaller one is hashed again in under a
+/// millisecond.
+const REMEMBERED_BYTES: u64 = 1 << 20;
+
+/// How coarse a filesystem's clock can be. Two writes this close together can leave a file
+/// with one change time.
+const CLOCK_TICK: Duration = Duration::from_millis(20);
+
+/// What a file's record says about its bytes. Every write moves the change time, and no
+/// program can set it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// The stamp of the file at `path` now.
+    fn of(path: &Path) -> Result<Self> {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("cannot read {} ({e})", path.display()))?;
+        Ok(Stamp {
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.len(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Wait until a write from now on would give the file another change time.
+    fn settle(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let changed = Duration::new(
+            u64::try_from(self.changed.0).unwrap_or(0),
+            u32::try_from(self.changed.1).unwrap_or(0),
+        );
+        if now.saturating_sub(changed) < CLOCK_TICK {
+            std::thread::sleep(CLOCK_TICK);
+        }
+    }
+}
+
+/// The byte length and lowercase-hex sha256 of the file at `path`.
+///
+/// A build publishes a multi-gigabyte file, records it, checks it before the next stage
+/// reads it, and records it again in the provenance manifest. The file is read once for
+/// all of these, as long as its stamp says nothing has written to it since. The record ends with the
+/// process: a later command trusts nothing an earlier one hashed.
+pub(crate) fn digest(path: &Path) -> Result<(u64, String)> {
+    let stamp = Stamp::of(path)?;
+    if let Some((hashed, sha256)) = lock_hashed().get(path) {
+        if *hashed == stamp {
+            return Ok((stamp.bytes, sha256.clone()));
+        }
+    }
+    let (bytes, sha256) = boot2deb_engine::blobs::sha256_file(path)?;
+    if Stamp::of(path)? == stamp {
+        remember(path, stamp, &sha256);
+    }
+    Ok((bytes, sha256))
+}
+
+/// Record that the engine wrote `bytes` bytes with this `sha256` to `path`, so that
+/// [`digest`] need not read them back.
+pub(crate) fn known(path: &Path, bytes: u64, sha256: &str) -> Result<()> {
+    let stamp = Stamp::of(path)?;
+    if stamp.bytes == bytes {
+        remember(path, stamp, sha256);
+    }
+    Ok(())
+}
+
+/// Keep the digest of the file `stamp` describes.
+fn remember(path: &Path, stamp: Stamp, sha256: &str) {
+    if stamp.bytes >= REMEMBERED_BYTES {
+        stamp.settle();
+        lock_hashed().insert(path.to_path_buf(), (stamp, sha256.to_string()));
+    }
+}
+
+/// The record itself. Another thread's panic leaves it whole, since every change to it is
+/// one insertion.
+fn lock_hashed() -> MutexGuard<'static, BTreeMap<PathBuf, (Stamp, String)>> {
+    HASHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `path` as an inventory row under `role`: its file name, size and sha256.
 pub(crate) fn hashed(path: &Path, role: &str) -> Result<InventoryFile> {
-    let (size, sha256) = boot2deb_engine::blobs::sha256_file(path)?;
+    let (size, sha256) = digest(path)?;
     Ok(InventoryFile {
         role: role.to_string(),
         file: file_name(path)?,
@@ -110,8 +207,8 @@ pub(crate) fn current<'a>(
 
 /// `file`'s path in `out_dir`, once its bytes are the ones the inventory records.
 ///
-/// Hashes the whole file. For a multi-gigabyte container that is seconds of reading,
-/// which is the price of not trusting a name.
+/// Hashes the whole file, unless this run has already ([`digest`]). For a multi-gigabyte
+/// container that is seconds of reading, which is the price of not trusting a name.
 ///
 /// # Errors
 ///
@@ -119,7 +216,7 @@ pub(crate) fn current<'a>(
 /// the record.
 pub(crate) fn verified(out_dir: &Path, file: &InventoryFile) -> Result<PathBuf> {
     let path = present(out_dir, file)?;
-    let (_, sha256) = boot2deb_engine::blobs::sha256_file(&path)?;
+    let (_, sha256) = digest(&path)?;
     if sha256 != file.sha256 {
         return Err(format!(
             "{} is not the file its build recorded (sha256 {}, recorded {}) — it was \
@@ -168,7 +265,7 @@ pub(crate) fn present(out_dir: &Path, file: &InventoryFile) -> Result<PathBuf> {
 }
 
 /// The final component of `path`, as the inventory names files.
-fn file_name(path: &Path) -> Result<String> {
+pub(crate) fn file_name(path: &Path) -> Result<String> {
     path.file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
@@ -250,6 +347,30 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not a regular file"));
+    }
+
+    /// A file is hashed once for as long as nothing writes to it: a digest the engine
+    /// returned is taken as given, and a write of the same length straight after, even one
+    /// that puts the modification time back, is seen.
+    #[test]
+    fn a_digest_is_kept_until_the_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("p-rootfs.tar");
+        let len = usize::try_from(REMEMBERED_BYTES).unwrap();
+        std::fs::write(&path, vec![1; len]).unwrap();
+        known(&path, REMEMBERED_BYTES, "from the engine").unwrap();
+        assert_eq!(digest(&path).unwrap().1, "from the engine");
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &[2], 0).unwrap();
+        file.set_modified(modified).unwrap();
+        let changed = boot2deb_engine::blobs::sha256_file(&path).unwrap();
+        assert_eq!(digest(&path).unwrap(), changed);
+
+        // A length that is not the file's is not recorded.
+        known(&path, REMEMBERED_BYTES + 1, "of another file").unwrap();
+        assert_eq!(digest(&path).unwrap(), changed);
     }
 
     /// The current entry is the one for this lock; another lock's, or none, is an error

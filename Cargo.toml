@@ -18,9 +18,8 @@ toml = "1.1"
 thiserror = "2"
 semver = "1"
 sha2 = "0.11"
-# Matches the major `gpt` exposes so its `Uuid`-typed API accepts the deterministic
-# identifiers the image node derives from the lock. (The ext4 formatter takes the raw
-# 16 bytes, so it imposes no version constraint of its own.)
+# The deterministic identifiers the image node derives from the lock: the filesystem's
+# UUID and the partition table's GUIDs.
 uuid = "1"
 clap = { version = "4", features = ["derive"] }
 # Shell completions and the man page, both rendered from the same `clap::Command` the

@@ -6,16 +6,15 @@
 //! however it ends, and [`publish`](OutputFile::publish) is what gives it a name.
 //!
 //! A filesystem without such files gets a named temporary beside the destination
-//! ([`temp_sibling`]). That one is removed when the
+//! ([`Staged`]). That one is removed when the
 //! press fails, and only a press that is killed leaves it behind.
 
 use crate::error::EngineError;
-use crate::publish::{persist, temp_sibling};
+use crate::publish::Staged;
 use rustix::fs::{AtFlags, Mode, OFlags, CWD};
 use rustix::io::Errno;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Who can read an output from the moment it exists.
@@ -44,8 +43,8 @@ pub struct OutputFile {
     file: File,
     /// The name it takes when it is published.
     dest: PathBuf,
-    /// Its temporary name, on a filesystem that needs one. Removed on drop.
-    named: Option<PathBuf>,
+    /// Its temporary name, on a filesystem that needs one.
+    named: Option<Staged>,
 }
 
 impl OutputFile {
@@ -83,18 +82,11 @@ impl OutputFile {
 
     /// [`create`](Self::create) under a temporary name.
     fn create_named(dest: &Path, access: Access) -> Result<Self, EngineError> {
-        let tmp = temp_sibling(dest);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(access.mode())
-            .open(&tmp)
-            .map_err(|s| EngineError::io(&tmp, s))?;
+        let staged = Staged::beside(dest);
         Ok(Self {
-            file,
+            file: staged.create(access.mode())?,
             dest: dest.to_path_buf(),
-            named: Some(tmp),
+            named: Some(staged),
         })
     }
 
@@ -129,28 +121,16 @@ impl OutputFile {
     /// [`EngineError::Io`] when the bytes cannot be synced or the name cannot be taken.
     /// An earlier file at the destination then stays, and this one is gone.
     pub fn publish(mut self) -> Result<(), EngineError> {
-        self.sync()?;
-        let tmp = match self.named.take() {
-            Some(tmp) => tmp,
-            None => {
-                // A link cannot replace a file, so the new one gets a name beside the
-                // destination first and is renamed over it.
-                let tmp = temp_sibling(&self.dest);
-                let open = format!("/proc/self/fd/{}", self.file.as_raw_fd());
-                rustix::fs::linkat(CWD, open, CWD, &tmp, AtFlags::SYMLINK_FOLLOW)
-                    .map_err(|e| EngineError::io(&self.dest, e.into()))?;
-                tmp
-            }
-        };
-        persist(&tmp, &self.dest)
-    }
-}
-
-impl Drop for OutputFile {
-    fn drop(&mut self) {
-        if let Some(tmp) = &self.named {
-            let _ = std::fs::remove_file(tmp);
+        if let Some(staged) = self.named.take() {
+            return staged.publish();
         }
+        // A link cannot replace a file, so the new one gets a name beside the destination
+        // first and is renamed over it.
+        let staged = Staged::beside(&self.dest);
+        let open = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        rustix::fs::linkat(CWD, open, CWD, staged.path(), AtFlags::SYMLINK_FOLLOW)
+            .map_err(|e| EngineError::io(&self.dest, e.into()))?;
+        staged.publish()
     }
 }
 

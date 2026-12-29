@@ -9,16 +9,150 @@
 //! before the table that contains them is written.
 
 use crate::error::EngineError;
-use crate::image::geometry::{BootRegion, Geometry, PartRole};
+use crate::image::geometry::{BootRegion, Geometry, PartRole, SECTOR};
 use crate::image::{gpt, gptread, mbr, ImageFile, ImageIdentity};
-use crate::press::verify::TableEntry;
 use boot2deb_core::model::PartitionTable;
+use boot2deb_core::press::SEED_PARTLABEL;
 use std::io::{Read, Seek, SeekFrom};
 use uuid::Uuid;
 
-/// The MBR entry type of the seed partition, which is how a reader finds the seed on a
-/// table without labels.
-pub(crate) const MBR_SEED_TYPE: u8 = mbr::SEED_TYPE;
+/// The GPT type GUID of a Linux filesystem partition, which the image node gives the
+/// rootfs.
+pub const LINUX_FS_TYPE: Uuid = Uuid::from_u128(0x0fc63daf_8483_4772_8e79_3d69d8477de4);
+
+/// The GPT type GUID of an EFI system partition, which firmware selects the partition by.
+pub const EFI_SYSTEM_TYPE: Uuid = Uuid::from_u128(0xc12a7328_f81f_11d2_ba4b_00a0c93ec93b);
+
+/// The GPT type GUID of a basic data partition, which the image node gives the seed:
+/// desktop systems mount a FAT volume under it.
+pub const BASIC_DATA_TYPE: Uuid = Uuid::from_u128(0xebd0a0a2_b9e5_4433_87c0_68b6b72699c7);
+
+/// The GPT type GUID of a ChromeOS kernel partition, which depthcharge selects a kernel by.
+pub const CHROMEOS_KERNEL_TYPE: Uuid = Uuid::from_u128(cros_kpart::KERNEL_TYPE_GUID);
+
+/// GPT attribute bit 2, "legacy BIOS bootable" — the flag a scanning bootloader
+/// reads to decide which partitions are boot candidates.
+///
+/// Required under `rockchip-rkbin`. U-Boot's `bootflow scan`, which is
+/// `bootcmd` on every board this builds, considers **only** partitions having
+/// this bit, and when no partition on the medium has it falls back to
+/// scanning partition 1 alone. Partition 1 is the seed, so an unmarked table is
+/// a board that gets to its prompt and finds no bootflow.
+///
+/// Set on the one partition holding what the scan must find. Under the `efi` loader
+/// that is the EFI system partition, where u-boot's EFI boot method finds the loader
+/// at the removable-media path. Otherwise it is the rootfs, which contains
+/// `/boot/extlinux/extlinux.conf`. The rootfs keeps it through the first-boot grow
+/// (`sfdisk -N` leaves fields the descriptor does not name alone), and depthcharge
+/// firmware ignores it: there the selection is the type GUID plus the ChromeOS
+/// attribute bits on the kernel slots.
+pub(crate) const LEGACY_BIOS_BOOTABLE: u64 = 1 << 2;
+
+/// An MBR entry's status byte when the entry is marked active, the MBR's "bootable".
+pub(crate) const MBR_ACTIVE: u8 = 0x80;
+
+/// A partition entry's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartType {
+    /// A GPT type GUID.
+    Gpt(Uuid),
+    /// An MBR type byte.
+    Mbr(u8),
+}
+
+impl PartType {
+    /// Whether the type is a Linux filesystem's, the type the image node gives the
+    /// rootfs: the GPT's Linux filesystem GUID or MBR type `83`.
+    #[must_use]
+    pub fn is_linux_fs(&self) -> bool {
+        *self == PartType::Gpt(LINUX_FS_TYPE) || *self == PartType::Mbr(mbr::LINUX_TYPE)
+    }
+}
+
+impl std::fmt::Display for PartType {
+    /// A GPT type GUID hyphenated, an MBR type as `0x` and two hex digits.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PartType::Gpt(guid) => write!(f, "{}", guid.hyphenated()),
+            PartType::Mbr(byte) => write!(f, "{byte:#04x}"),
+        }
+    }
+}
+
+/// One used entry of a partition table, a GPT's or an MBR's: the fields the firmware and
+/// the kernel act on.
+///
+/// The PARTUUID is one of them, because on depthcharge it is how the booted slot knows
+/// itself. The flags contain the boot selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableEntry {
+    /// Entry index (1-based).
+    pub index: u32,
+    /// Entry label. Empty under an MBR, which has none.
+    pub name: String,
+    /// First LBA.
+    pub first_lba: u64,
+    /// Last LBA (inclusive).
+    pub last_lba: u64,
+    /// The entry's type.
+    pub part_type: PartType,
+    /// The entry's PARTUUID.
+    pub partuuid: PartUuid,
+    /// A GPT entry's 64-bit attribute word, or an MBR entry's status byte.
+    pub flags: u64,
+}
+
+impl TableEntry {
+    /// The byte offset and length of the partition, which must lie inside a medium
+    /// `medium_len` bytes long. The one place an entry's sectors become bytes: whatever
+    /// reads or writes a partition gets an extent that is known to be there.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the entry when its extent is empty, does not fit an offset, or runs
+    /// past the medium's end.
+    pub fn extent(&self, medium_len: u64) -> Result<(u64, u64), String> {
+        let extent = (|| {
+            let start = self.first_lba.checked_mul(SECTOR)?;
+            let sectors = self.last_lba.checked_sub(self.first_lba)?.checked_add(1)?;
+            let bytes = sectors.checked_mul(SECTOR)?;
+            (start.checked_add(bytes)? <= medium_len).then_some((start, bytes))
+        })();
+        extent.ok_or_else(|| {
+            format!(
+                "partition {} (LBA {}..{}) runs past the image's end ({medium_len} bytes)",
+                self.index, self.first_lba, self.last_lba
+            )
+        })
+    }
+
+    /// Whether this is the seed partition, by the rule the board and `boot2deb seed` use.
+    /// In a GPT it is the [`SEED_PARTLABEL`] label. An MBR has no labels, so there it is
+    /// the type.
+    #[must_use]
+    pub fn is_seed(&self) -> bool {
+        match self.part_type {
+            PartType::Gpt(_) => self.name == SEED_PARTLABEL,
+            PartType::Mbr(byte) => byte == mbr::SEED_TYPE,
+        }
+    }
+
+    /// Whether the entry is marked bootable: a GPT entry's legacy-BIOS-bootable
+    /// attribute, or an MBR entry's active status.
+    ///
+    /// U-Boot's `bootflow scan` narrows to the partitions marked with it as soon as any
+    /// partition on the medium is. It scans partition 1 alone when none is, and
+    /// partition 1 is the seed. An unmarked boot partition is therefore a board that
+    /// gets to its prompt and finds nothing to boot, which no filesystem-level check can
+    /// see.
+    #[must_use]
+    pub fn is_bootable(&self) -> bool {
+        match self.part_type {
+            PartType::Gpt(_) => self.flags & LEGACY_BIOS_BOOTABLE != 0,
+            PartType::Mbr(_) => self.flags == u64::from(MBR_ACTIVE),
+        }
+    }
+}
 
 /// A partition's PARTUUID: the identifier the kernel matches `root=PARTUUID=`
 /// against, and `/etc/fstab` mounts by.
@@ -200,7 +334,7 @@ impl Table {
 ///
 /// A sentence naming what does not hold.
 pub(crate) fn read_primary<R: Read + Seek>(dev: &mut R, len: u64) -> Result<Table, String> {
-    let mut sector0 = [0u8; gptread::SECTOR as usize];
+    let mut sector0 = [0u8; SECTOR as usize];
     dev.seek(SeekFrom::Start(0))
         .and_then(|_| dev.read_exact(&mut sector0))
         .map_err(|e| format!("the medium's first sector cannot be read: {e}"))?;
@@ -236,6 +370,41 @@ mod tests {
         assert!("00c0ffee-3".parse::<PartUuid>().is_err());
         assert!("00c0ffe-03".parse::<PartUuid>().is_err());
         assert!("rootfs".parse::<PartUuid>().is_err());
+    }
+
+    /// The type GUIDs are the specification's, written the way it prints them.
+    #[test]
+    fn the_type_guids_are_the_specifications() {
+        for (guid, spec) in [
+            (LINUX_FS_TYPE, "0fc63daf-8483-4772-8e79-3d69d8477de4"),
+            (EFI_SYSTEM_TYPE, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
+            (BASIC_DATA_TYPE, "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"),
+            (CHROMEOS_KERNEL_TYPE, "fe3a2a5d-4f32-41a7-b725-accc3285a309"),
+        ] {
+            assert_eq!(PartType::Gpt(guid).to_string(), spec);
+        }
+    }
+
+    /// An extent is inside the medium or it is an error, whatever the entry claims.
+    #[test]
+    fn an_extent_is_held_to_the_medium() {
+        let entry = |first_lba, last_lba| TableEntry {
+            index: 3,
+            name: String::new(),
+            first_lba,
+            last_lba,
+            part_type: PartType::Mbr(0x83),
+            partuuid: PartUuid::Mbr {
+                signature: 1,
+                entry: 3,
+            },
+            flags: 0,
+        };
+        assert_eq!(entry(2, 7).extent(8 * 512), Ok((1024, 3072)));
+        for (first, last) in [(2, 8), (7, 2), (u64::MAX, u64::MAX), (0, u64::MAX)] {
+            let err = entry(first, last).extent(8 * 512).unwrap_err();
+            assert!(err.contains("partition 3"), "{err}");
+        }
     }
 
     /// A GPT partition's FAT serial is its GUID's leading bytes; the FAT volumes of one

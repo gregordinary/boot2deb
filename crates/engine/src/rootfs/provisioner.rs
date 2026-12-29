@@ -49,6 +49,7 @@ use super::{
     RootfsArtifacts, RootfsOptions,
 };
 use crate::archfetch::ArchiveFetch;
+use crate::blobs::HashWriter;
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step};
 use crate::repo::LocalDistsRepo;
@@ -61,6 +62,7 @@ use boot2deb_core::weight::PlannedWeight;
 use ferroday_cage::provision::debian::{Debian, DebianEvent, Plan, Priority, Repository};
 use ferroday_cage::provision::{self, Export};
 use ferroday_cage::IdentityMap;
+use sha2::Sha256;
 use std::path::{Path, PathBuf};
 
 /// The name of the build's own `.deb` pool as a provisioner [`Repository`].
@@ -163,9 +165,10 @@ pub fn build_rootfs(
     //    with the build tree, so it keeps each `.deb` as a reflink rather than a second
     //    copy where the filesystem can.
     let pool_dir = work.0.join("localrepo");
+    let repo_debs: Vec<PathBuf> = opts.repo_debs.iter().map(|d| d.path.clone()).collect();
     let localrepo = LocalDistsRepo::assemble(
         &pool_dir,
-        opts.repo_debs,
+        &repo_debs,
         &image.suite,
         arch,
         Some(opts.source_date_epoch),
@@ -222,8 +225,7 @@ pub fn build_rootfs(
     // output is itself replayable. It is written outside the cache branch because a
     // cache hit skips the bootstrap, not the plan — the resolve above already happened.
     let plan_out = opts.out_dir.join(format!("{}.plan", opts.stem));
-    std::fs::write(&plan_out, plan_document.as_bytes())
-        .map_err(|s| EngineError::io(&plan_out, s))?;
+    crate::publish::write(&plan_out, plan_document.as_bytes())?;
     step.log(format!(
         "wrote the plan document ({} packages, {} archive(s)) to {}",
         plan.packages.len(),
@@ -257,25 +259,28 @@ pub fn build_rootfs(
                 &customize_env,
             )?;
             step.log(format!("rootfs cache key {}", key.short()));
-            Some((RootfsStore::new(dir), key))
+            Some((RootfsStore::open(dir)?, key))
         }
         None => None,
     };
-    let hit = match &cache {
-        Some((store, key)) if !opts.refresh => store.get(key),
+    // The copy is verified as it is made, so a damaged entry is a miss and not an image.
+    let restored = match &cache {
+        Some((store, key)) if !opts.refresh => {
+            let restored = store.restore(key, &tarball, opts.manifest_out)?;
+            if restored.is_some() {
+                step.log(format!(
+                    "rootfs cache hit {} — restored, skipping bootstrap",
+                    key.short()
+                ));
+            }
+            restored
+        }
         _ => None,
     };
 
-    if let Some(hit) = hit {
-        let key = &cache.as_ref().expect("hit implies a cache").1;
-        step.log(format!(
-            "rootfs cache hit {} — restoring, skipping bootstrap",
-            key.short()
-        ));
-        std::fs::copy(&hit.tar, &tarball).map_err(|s| EngineError::io(&hit.tar, s))?;
-        std::fs::copy(&hit.manifest, opts.manifest_out)
-            .map_err(|s| EngineError::io(&hit.manifest, s))?;
+    let (tar_bytes, tar_sha256) = if let Some(digest) = restored {
         step.progress(75);
+        digest
     } else {
         step.progress(20);
         step.log(format!(
@@ -313,7 +318,7 @@ pub fn build_rootfs(
         customize(&rootfs_dir, &overlay, image, &customize_env, &step)?;
         step.progress(65);
 
-        export_rootfs_tar(&rootfs_dir, &tarball, opts.source_date_epoch, &step)?;
+        let digest = export_rootfs_tar(&rootfs_dir, &tarball, opts.source_date_epoch, &step)?;
         write_plan_manifest(&plan, opts.manifest_out, &step)?;
         step.progress(70);
 
@@ -322,12 +327,15 @@ pub fn build_rootfs(
         }
         step.progress(75);
         // `_provisioned` drops here: the staging tree is removed through the map.
-    }
+        digest
+    };
 
     step.progress(100);
     step.finish();
     Ok(RootfsArtifacts {
         tar: tarball,
+        tar_bytes,
+        tar_sha256,
         manifest: opts.manifest_out.to_path_buf(),
         plan: plan_out,
     })
@@ -709,7 +717,7 @@ fn rootfs_key(
                 .map(|record| format!("{stage}\0{record}")),
         );
     }
-    let repo_fp = rootcache::file_fingerprints(opts.repo_debs)?;
+    let repo_fp: Vec<String> = opts.repo_debs.iter().map(|d| d.sha256.clone()).collect();
     let apt_fp = apt_source_records(opts.apt_sources)?;
     let arch = build.arch.to_string();
     let customize: Vec<String> = customize_env
@@ -1233,19 +1241,17 @@ fn run_customize_cage(
 ///
 /// `source_date_epoch` is the `SOURCE_DATE_EPOCH` upper bound: each member's mtime is
 /// recorded as `min(mtime, epoch)`, pulling the bootstrap's wall-clock stamps down
-/// to the epoch.
+/// to the epoch. Returns the tar's byte length and sha256, taken as it was written.
 fn export_rootfs_tar(
     rootfs: &Path,
     tarball: &Path,
     source_date_epoch: u64,
     step: &Step,
-) -> Result<(), EngineError> {
+) -> Result<(u64, String), EngineError> {
     step.log(format!(
         "exporting ownership-preserving rootfs tar to {}",
         tarball.display()
     ));
-    let file = std::fs::File::create(tarball).map_err(|s| EngineError::io(tarball, s))?;
-    let writer = std::io::BufWriter::new(file);
     let mut export = Export::new(rootfs).identity_map(IdentityMap::Subordinate);
     // Everything under /dev is left out of the archive: the kernel mounts devtmpfs over
     // /dev at boot, so an image needs the mount point and nothing inside it. The rule
@@ -1263,9 +1269,18 @@ fn export_rootfs_tar(
     // provisioned files sit at ids the host user cannot set times on, so the encoder
     // is the one place that can pull an mtime down to the epoch.
     export = export.clamp_mtime(i64::try_from(source_date_epoch).unwrap_or(i64::MAX));
-    export.write_to(writer).map_err(|e| EngineError::Bootstrap {
-        context: "export the rootfs tar".into(),
-        message: cage_message(&e),
+    crate::publish::write_with(tarball, |file| {
+        let mut out = std::io::BufWriter::new(HashWriter::<Sha256, _>::new(file));
+        export
+            .write_to(&mut out)
+            .map_err(|e| EngineError::Bootstrap {
+                context: "export the rootfs tar".into(),
+                message: cage_message(&e),
+            })?;
+        let hasher = out
+            .into_inner()
+            .map_err(|e| EngineError::io(tarball, e.into_error()))?;
+        Ok(hasher.finish().1)
     })
 }
 

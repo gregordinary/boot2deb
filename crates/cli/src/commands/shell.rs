@@ -156,8 +156,11 @@ pub(crate) fn run(
     };
     let sink = move |e: Event| print_event_at(verbosity, &e);
     // The prebuilt libraries the build adds to the same pool.
-    let extra_debs = if stage == ShellStage::Ffmpeg {
+    let extra_debs: Vec<PathBuf> = if stage == ShellStage::Ffmpeg {
         super::build::materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?
+            .into_iter()
+            .map(|deb| deb.path)
+            .collect()
     } else {
         Vec::new()
     };

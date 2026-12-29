@@ -17,9 +17,8 @@
 //! press.
 //!
 //! The text format is `key=value` lines, with `#` comments. An unknown key applies
-//! nothing, and the device hook logs it.
-//! [`render`] and [`parse`] are the two directions, and the device hook's shell
-//! parser follows the same grammar. An absent or empty seed means "personalize
+//! nothing, and the device hook logs it. [`render`] writes the text, and the hook's shell
+//! parser is what reads it. An absent or empty seed means "personalize
 //! nothing", so an unpersonalized image behaves exactly like one pressed with
 //! no keys at all.
 
@@ -27,7 +26,7 @@ use crate::error::EngineError;
 use boot2deb_core::press::{SEED_PARTITION_BYTES, SEED_PARTLABEL};
 use ferrosys::fat::{self, FormatOptions, VolumeLabel};
 use ferrosys::{Metadata, TreeBuilder};
-use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The name the seed file has inside the FAT volume — what an operator opens.
@@ -133,50 +132,6 @@ pub fn render(keys: &SeedKeys) -> String {
     out
 }
 
-/// Parse a seed file's text, in the same grammar the device hook's shell parser
-/// follows:
-///
-/// - `key=value` per line, whitespace-trimmed.
-/// - `#` comments and blank lines skipped.
-/// - Unknown keys ignored, since a newer image can know more keys.
-/// - The last `hostname=` winning.
-#[must_use]
-pub fn parse(text: &str) -> SeedKeys {
-    let mut keys = SeedKeys::default();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("hostname=") {
-            if !v.trim().is_empty() {
-                keys.hostname = Some(v.trim().to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("authorized_key=") {
-            if !v.trim().is_empty() {
-                keys.authorized_keys.push(v.trim().to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("wifi_ssid=") {
-            if !v.trim().is_empty() {
-                keys.wifi_ssid = Some(v.trim().to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("wifi_psk=") {
-            if !v.trim().is_empty() {
-                keys.wifi_psk = Some(v.trim().to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("static_ip=") {
-            if !v.trim().is_empty() {
-                keys.static_ip = Some(v.trim().to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("static_ip_interface=") {
-            if !v.trim().is_empty() {
-                keys.static_ip_interface = Some(v.trim().to_string());
-            }
-        }
-    }
-    keys
-}
-
 /// Build the whole 1 MiB partition image: a FAT12 volume containing
 /// [`SEED_FILE`] with `keys` rendered into it.
 ///
@@ -222,9 +177,9 @@ pub fn partition_image(
 /// Regenerate the seed partition of an already-pressed image file (`boot2deb seed`,
 /// and the personalization half of `press`).
 ///
-/// This finds the seed's entry in the target's partition table. That is the
-/// [`SEED_PARTLABEL`] entry of a GPT, or the one FAT12 entry of an MBR, which has no
-/// labels. It rebuilds the partition image and writes it over the old one.
+/// This finds the seed's entry in the target's partition table
+/// ([`TableEntry::is_seed`](crate::image::TableEntry::is_seed)). It rebuilds the partition
+/// image and writes it over the old one.
 ///
 /// The volume id is derived from the entry's own PARTUUID
 /// ([`PartUuid::volume_id`](crate::image::PartUuid::volume_id)), as the build derives
@@ -235,8 +190,7 @@ pub fn partition_image(
 /// # Errors
 ///
 /// [`EngineError::ImageVerifyTable`] when the target contains no readable partition
-/// table or no seed partition (an image from before the seed existed), and I/O errors
-/// naming the target.
+/// table, no seed partition, or one that runs past its end. I/O errors name the target.
 pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<(), EngineError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -252,97 +206,89 @@ pub fn rewrite_seed(target: &Path, keys: &SeedKeys, time_secs: i64) -> Result<()
 ///
 /// As [`rewrite_seed`].
 pub fn rewrite_seed_of(
-    mut file: &std::fs::File,
+    file: &std::fs::File,
     target: &Path,
     keys: &SeedKeys,
     time_secs: i64,
 ) -> Result<(), EngineError> {
     let table = crate::press::verify::read_table_of(file, target)?;
-    let seed_type = format!("{:#04x}", crate::image::table::MBR_SEED_TYPE);
-    let entry = table
-        .iter()
-        .find(|e| e.name == SEED_PARTLABEL || (e.name.is_empty() && e.part_type == seed_type))
-        .ok_or_else(|| EngineError::ImageVerifyTable {
-            target: target.display().to_string(),
-            detail: format!(
-                "no `{SEED_PARTLABEL}` partition — this image predates the seed \
-                 partition; press a fresh one from current artifacts"
-            ),
-        })?;
-    let length_bytes = (entry.last_lba - entry.first_lba + 1) * 512;
-    if length_bytes != SEED_PARTITION_BYTES {
-        return Err(EngineError::ImageVerifyTable {
-            target: target.display().to_string(),
-            detail: format!(
-                "the `{SEED_PARTLABEL}` partition is {length_bytes} bytes, expected \
-                 {SEED_PARTITION_BYTES} — not a seed this build writes"
-            ),
-        });
+    let len = file
+        .metadata()
+        .map_err(|e| EngineError::io(target, e))?
+        .len();
+    let bad = |detail: String| EngineError::ImageVerifyTable {
+        target: target.display().to_string(),
+        detail,
+    };
+    let entry = table.iter().find(|e| e.is_seed()).ok_or_else(|| {
+        bad(format!(
+            "no `{SEED_PARTLABEL}` partition — this image predates the seed \
+             partition; press a fresh one from current artifacts"
+        ))
+    })?;
+    let (offset, bytes) = entry.extent(len).map_err(bad)?;
+    if bytes != SEED_PARTITION_BYTES {
+        return Err(bad(format!(
+            "the `{SEED_PARTLABEL}` partition is {bytes} bytes, expected \
+             {SEED_PARTITION_BYTES} — not a seed this build writes"
+        )));
     }
-    let volume_id = entry
-        .partuuid
-        .parse::<crate::image::PartUuid>()
-        .map_err(|detail| EngineError::ImageVerifyTable {
-            target: target.display().to_string(),
-            detail,
-        })?
-        .volume_id();
     let image = partition_image(
         keys,
-        volume_id,
+        entry.partuuid.volume_id(),
         time_secs,
         u32::try_from(entry.first_lba).unwrap_or(0),
     )?;
-
-    file.seek(SeekFrom::Start(entry.first_lba * 512))
-        .map_err(|e| EngineError::io(target, e))?;
-    file.write_all(&image)
-        .map_err(|e| EngineError::io(target, e))?;
-    file.sync_all().map_err(|e| EngineError::io(target, e))?;
-    Ok(())
+    file.write_all_at(&image, offset)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| EngineError::io(target, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{gpt_disk, seeded_disk, SEED_FIRST_LBA};
 
-    /// Render → parse round-trips every key, and the empty seed renders to a
-    /// file that parses back as personalizing nothing.
+    /// The text of the seed file in `partition`, as an operator's machine reads it.
+    fn seed_text(partition: &[u8]) -> String {
+        let mut reader = fat::Reader::open(std::io::Cursor::new(partition)).unwrap();
+        let node = reader.lookup(SEED_FILE.as_bytes()).unwrap();
+        String::from_utf8(reader.read_data(&node).unwrap()).unwrap()
+    }
+
+    /// Every key gets a line of its own, one per authorized key, and the empty seed is
+    /// comments alone.
     #[test]
-    fn render_and_parse_round_trip() {
+    fn a_seed_renders_one_line_per_key() {
         let keys = SeedKeys {
             hostname: Some("rk1-03".into()),
-            authorized_keys: vec![
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA opr@laptop".into(),
-                "ssh-rsa AAAAB3NzaC1yc2E backup@laptop".into(),
-            ],
+            authorized_keys: vec!["ssh-ed25519 A opr@x".into(), "ssh-rsa B b@x".into()],
             wifi_ssid: Some("lab net".into()),
             wifi_psk: Some("hunter22hunter22".into()),
             static_ip: Some("192.168.1.50/24,192.168.1.1,1.1.1.1".into()),
             static_ip_interface: Some("eth1".into()),
         };
-        assert_eq!(parse(&render(&keys)), keys);
-
-        let empty = SeedKeys::default();
-        assert!(empty.is_empty());
-        assert_eq!(parse(&render(&empty)), empty);
-    }
-
-    /// The parser survives what an operator's editor does: CRLF, stray blanks,
-    /// comments, unknown keys from a newer boot2deb — and takes the last
-    /// hostname, since the file is edited in place.
-    #[test]
-    fn the_parser_tolerates_hand_edits() {
-        let text = "# my card\r\n\r\nhostname=old\r\nhostname= rk1-05 \r\n\
-                    color=blue\nauthorized_key= ssh-ed25519 KEY a@b \nwifi_ssid= attic \r\n\
-                    static_ip= 10.0.0.9/24 \r\nstatic_ip_interface= eth1 \r\n";
-        let keys = parse(text);
-        assert_eq!(keys.hostname.as_deref(), Some("rk1-05"));
-        assert_eq!(keys.authorized_keys, vec!["ssh-ed25519 KEY a@b"]);
-        assert_eq!(keys.wifi_ssid.as_deref(), Some("attic"));
-        assert_eq!(keys.wifi_psk, None);
-        assert_eq!(keys.static_ip.as_deref(), Some("10.0.0.9/24"));
-        assert_eq!(keys.static_ip_interface.as_deref(), Some("eth1"));
+        let lines = |keys: &SeedKeys| -> Vec<String> {
+            render(keys)
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines(&keys),
+            [
+                "hostname=rk1-03",
+                "authorized_key=ssh-ed25519 A opr@x",
+                "authorized_key=ssh-rsa B b@x",
+                "wifi_ssid=lab net",
+                "wifi_psk=hunter22hunter22",
+                "static_ip=192.168.1.50/24,192.168.1.1,1.1.1.1",
+                "static_ip_interface=eth1",
+            ]
+        );
+        assert!(SeedKeys::default().is_empty());
+        assert!(lines(&SeedKeys::default()).is_empty());
     }
 
     /// The partition image is exactly the partition's size, deterministic in its
@@ -362,10 +308,7 @@ mod tests {
         let c = partition_image(&keys, 0xb2d5_eed2, 1_700_000_000, 2048).unwrap();
         assert_ne!(a, c, "the volume id reaches the bytes");
 
-        let mut reader = fat::Reader::open(std::io::Cursor::new(a.clone())).unwrap();
-        let node = reader.lookup(SEED_FILE.as_bytes()).unwrap();
-        let text = String::from_utf8(reader.read_data(&node).unwrap()).unwrap();
-        assert_eq!(parse(&text), keys);
+        assert_eq!(seed_text(&a), render(&keys));
     }
 
     /// A pre-1980 build epoch clamps to FAT's minimum rather than refusing the
@@ -387,64 +330,15 @@ mod tests {
     /// and refuses a medium without one.
     #[test]
     fn rewrite_replaces_the_partition_in_place() {
-        use gpt::disk::LogicalBlockSize;
-        use gpt::{partition_types, GptConfig};
-
         let tmp = tempfile::tempdir().unwrap();
         let disk_path = tmp.path().join("card.img");
-        let size: u64 = 8 << 20;
-        {
-            let f = std::fs::File::create(&disk_path).unwrap();
-            f.set_len(size).unwrap();
-        }
-        let seed_first: u64 = 2048; // 1 MiB
-        let seed_len = SEED_PARTITION_BYTES / 512;
-        {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&disk_path)
-                .unwrap();
-            let mut disk = GptConfig::new()
-                .writable(true)
-                .logical_block_size(LogicalBlockSize::Lb512)
-                .create_from_device(file, Some(uuid::Uuid::from_bytes([0xaa; 16])))
-                .unwrap();
-            disk.add_partition_at(
-                SEED_PARTLABEL,
-                1,
-                seed_first,
-                seed_len,
-                partition_types::BASIC,
-                0,
-            )
-            .unwrap();
-            disk.add_partition_at(
-                "rootfs",
-                2,
-                seed_first + seed_len,
-                (size / 512) - (seed_first + seed_len) - 33,
-                partition_types::LINUX_FS,
-                0,
-            )
-            .unwrap();
-            disk.write().unwrap();
-        }
-
-        // Sentinels on both sides of the seed range, to prove the write stays
-        // inside it.
-        let before = seed_first * 512 - 1;
-        let after = (seed_first + seed_len) * 512;
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&disk_path)
-                .unwrap();
-            for off in [before, after] {
-                f.seek(SeekFrom::Start(off)).unwrap();
-                f.write_all(&[0x5a]).unwrap();
-            }
-        }
+        let mut disk = seeded_disk(8 << 20);
+        let start = usize::try_from(SEED_FIRST_LBA * 512).unwrap();
+        let end = start + usize::try_from(SEED_PARTITION_BYTES).unwrap();
+        // Sentinels on both sides of the seed range, to prove the write stays inside it.
+        disk[start - 1] = 0x5a;
+        disk[end] = 0x5a;
+        std::fs::write(&disk_path, &disk).unwrap();
 
         let keys = SeedKeys {
             hostname: Some("c201-02".into()),
@@ -452,43 +346,25 @@ mod tests {
         };
         rewrite_seed(&disk_path, &keys, 1_700_000_000).unwrap();
 
-        // The seed range now parses as the FAT we asked for...
+        // The seed range now reads as the FAT volume asked for, and nothing else changed.
         let bytes = std::fs::read(&disk_path).unwrap();
-        let start = usize::try_from(seed_first * 512).unwrap();
-        let end = start + usize::try_from(SEED_PARTITION_BYTES).unwrap();
-        let mut reader =
-            fat::Reader::open(std::io::Cursor::new(bytes[start..end].to_vec())).unwrap();
-        let node = reader.lookup(SEED_FILE.as_bytes()).unwrap();
-        let text = String::from_utf8(reader.read_data(&node).unwrap()).unwrap();
-        assert_eq!(parse(&text).hostname.as_deref(), Some("c201-02"));
-
-        // ...and the neighbours were not touched.
-        assert_eq!(bytes[usize::try_from(before).unwrap()], 0x5a);
-        assert_eq!(bytes[usize::try_from(after).unwrap()], 0x5a);
+        assert_eq!(seed_text(&bytes[start..end]), render(&keys));
+        assert!(bytes[..start] == disk[..start]);
+        assert!(bytes[end..] == disk[end..]);
 
         // A disk without the partition refuses with directions.
         let bare = tmp.path().join("bare.img");
-        {
-            let f = std::fs::File::create(&bare).unwrap();
-            f.set_len(4 << 20).unwrap();
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&bare)
-                .unwrap();
-            let mut disk = GptConfig::new()
-                .writable(true)
-                .logical_block_size(LogicalBlockSize::Lb512)
-                .create_from_device(file, Some(uuid::Uuid::from_bytes([0xbb; 16])))
-                .unwrap();
-            disk.add_partition_at("rootfs", 1, 2048, 2048, partition_types::LINUX_FS, 0)
-                .unwrap();
-            disk.write().unwrap();
-        }
+        std::fs::write(&bare, gpt_disk(4 << 20, &[("rootfs", 2048, 2048)])).unwrap();
         let err = rewrite_seed(&bare, &keys, 1_700_000_000).unwrap_err();
         let EngineError::ImageVerifyTable { detail, .. } = err else {
             panic!("expected ImageVerifyTable, got {err}");
         };
         assert!(detail.contains("press a fresh one"), "{detail}");
+
+        // An image cut short inside its seed is refused rather than grown by the write.
+        let cut = tmp.path().join("cut.img");
+        std::fs::write(&cut, &disk[..end - 4096]).unwrap();
+        assert!(rewrite_seed(&cut, &keys, 1_700_000_000).is_err());
+        assert_eq!(std::fs::metadata(&cut).unwrap().len(), (end - 4096) as u64);
     }
 }

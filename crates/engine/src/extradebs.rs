@@ -12,34 +12,48 @@
 //! ([`crate::repo`]). Their integrity comes from the pin and their trust boundary
 //! from that repo, never from a `dpkg -i`.
 
-use crate::debstore::{DebStore, Entry};
+use crate::blobs::for_each_chunk;
+use crate::contentstore::{ContentKey, ContentStore, Entry, Filling};
 use crate::error::EngineError;
 use crate::event::Step;
 use boot2deb_core::hex::short;
 use boot2deb_core::model::{ExtraDeb, ExtraDebLocator};
 use boot2deb_core::ConfigRoot;
+use sha2::Sha256;
+use std::fs::File;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// The content store of `extra_debs`, keyed by the sha256 each is pinned by.
+pub type DebStore = ContentStore<Sha256>;
+
+/// What the store has the deb pinned by `sha256` under.
+fn key(sha256: &str) -> ContentKey<'_> {
+    ContentKey {
+        digest: sha256,
+        extension: "deb",
+    }
+}
 
 /// Overall timeout for one `extra_debs` HTTP fetch.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Body-size cap for one fetched `extra_deb`. A pre-built `.deb` is a
 /// package, not a disk image; 512 MiB is far above any real one, so a body over the
-/// cap is a hostile/misconfigured server, refused rather than buffered into memory.
+/// cap is a hostile/misconfigured server, refused rather than stored.
 const MAX_DEB_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Materialize every pinned deb in `pins` into `store`, returning their stored
 /// paths in `pins` order.
 ///
 /// A store hit is a file whose bytes hash to the pin, checked here every time
-/// ([`DebStore::lookup`]). Nothing later in a build compares a deb with its pin, so a
+/// ([`ContentStore::lookup`]). Nothing later in a build compares a deb with its pin, so a
 /// damaged entry is obtained again rather than used.
 ///
 /// Otherwise the deb is obtained from its locator. A `url` is fetched over HTTP(S),
 /// and a `path` is read along the config search path (`root`, so an overlay can
-/// ship it). [`DebStore::put_bytes`] then verifies it hashes to the pin before
-/// storing. A fetch or read failure is [`EngineError::ExtraDebFetch`]. A hash
+/// ship it). It is stored only if it hashes to the pin ([`ContentStore::put`]). A fetch or read failure is [`EngineError::ExtraDebFetch`]. A hash
 /// mismatch is [`EngineError::ExtraDebHashMismatch`].
 pub fn materialize(
     root: &ConfigRoot,
@@ -53,7 +67,7 @@ pub fn materialize(
         // the locator/hash shape before trusting them.
         pin.validate()?;
         let locator = pin.locator_label();
-        match store.lookup(&pin.sha256) {
+        match store.lookup(key(&pin.sha256)) {
             Entry::Verified(path) => {
                 step.log(format!(
                     "extra_deb {locator} — cached ({})",
@@ -69,17 +83,23 @@ pub fn materialize(
             )),
             Entry::Absent => {}
         }
-        let bytes = match pin.locator()? {
-            ExtraDebLocator::Url(url) => {
-                step.log(format!("extra_deb {locator} — fetching"));
-                fetch_url(url)?
-            }
-            ExtraDebLocator::Path(rel) => {
-                step.log(format!("extra_deb {locator} — reading"));
-                read_path(root, rel)?
-            }
-        };
-        let path = store.put_bytes(&bytes, &pin.sha256, &locator)?;
+        let source = pin.locator()?;
+        step.log(match source {
+            ExtraDebLocator::Url(_) => format!("extra_deb {locator} — fetching"),
+            ExtraDebLocator::Path(_) => format!("extra_deb {locator} — reading"),
+        });
+        let path = store.put(
+            key(&pin.sha256),
+            |out| match source {
+                ExtraDebLocator::Url(url) => fetch_url(url, out),
+                ExtraDebLocator::Path(rel) => read_path(root, rel, out),
+            },
+            |actual| EngineError::ExtraDebHashMismatch {
+                locator: locator.to_string(),
+                expected: pin.sha256.clone(),
+                actual,
+            },
+        )?;
         step.log(format!(
             "extra_deb {locator} — stored ({})",
             short(&pin.sha256)
@@ -89,7 +109,7 @@ pub fn materialize(
     Ok(paths)
 }
 
-/// Read a `path`-locator deb, resolved along the config search path (an overlay may
+/// Copy a `path`-locator deb into `out`, resolved along the config search path (an overlay may
 /// ship it). A missing/unreadable file is [`EngineError::ExtraDebFetch`].
 ///
 /// The `rel` string was already checked for absolute/`..` escapes by
@@ -97,7 +117,11 @@ pub fn materialize(
 /// [`materialize`]). This adds the symlink half of containment: the resolved file is
 /// canonicalized and must still lie within a config root, so a symlink planted in
 /// the tree cannot redirect the read to an arbitrary host location.
-fn read_path(root: &ConfigRoot, rel: &str) -> Result<Vec<u8>, EngineError> {
+fn read_path(
+    root: &ConfigRoot,
+    rel: &str,
+    out: &mut Filling<'_, Sha256>,
+) -> Result<(), EngineError> {
     let path = root
         .find_asset(rel)
         .unwrap_or_else(|| root.path().join(rel));
@@ -114,17 +138,21 @@ fn read_path(root: &ConfigRoot, rel: &str) -> Result<Vec<u8>, EngineError> {
             });
         }
     }
-    std::fs::read(&path).map_err(|source| EngineError::ExtraDebFetch {
+    let unreadable = |detail: String| EngineError::ExtraDebFetch {
         locator: rel.to_string(),
-        detail: format!("{}: {source}", path.display()),
-    })
+        detail,
+    };
+    let from = File::open(&path).map_err(|e| unreadable(format!("{}: {e}", path.display())))?;
+    for_each_chunk(from, |chunk| out.write_all(chunk))
+        .map_err(|e| unreadable(format!("copying {} into the store: {e}", path.display())))?;
+    Ok(())
 }
 
-/// HTTP(S) GET the full body of `url` under the shared bounded-fetch policy (size
+/// HTTP(S) GET `url` into `out` under the shared bounded-fetch policy (size
 /// cap, no TLS downgrade, bounded redirects). A cap overrun, disallowed
 /// redirect, non-2xx status, or transport failure is [`EngineError::ExtraDebFetch`].
-fn fetch_url(url: &str) -> Result<Vec<u8>, EngineError> {
-    crate::netfetch::fetch_bounded(url, MAX_DEB_BYTES, FETCH_TIMEOUT).map_err(|e| {
+fn fetch_url(url: &str, out: &mut Filling<'_, Sha256>) -> Result<(), EngineError> {
+    crate::netfetch::fetch_to(url, out, MAX_DEB_BYTES, FETCH_TIMEOUT).map_err(|e| {
         EngineError::ExtraDebFetch {
             locator: url.to_string(),
             detail: e.0,
@@ -136,50 +164,17 @@ fn fetch_url(url: &str) -> Result<Vec<u8>, EngineError> {
 mod tests {
     use super::*;
     use crate::event::Event;
-
-    /// Serve one HTTP request with `body` on an ephemeral localhost port, returning
-    /// the URL and the server thread handle. Hermetic: no external network.
-    fn serve_once(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let url = format!("http://{addr}/vendor.deb");
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                use std::io::{Read, Write};
-                // Drain the request line + headers (up to the buffer) before replying.
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
-                     Content-Type: application/octet-stream\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
-            }
-        });
-        (url, handle)
-    }
+    use crate::test_support::serve_once;
 
     fn silent_step() -> (impl Fn(Event), &'static str) {
         (|_: Event| {}, "extra-debs")
     }
 
     #[test]
-    fn fetch_url_downloads_the_body() {
-        let body = b"pretend-deb-bytes".to_vec();
-        let (url, handle) = serve_once(body.clone());
-        let got = fetch_url(&url).unwrap();
-        handle.join().unwrap();
-        assert_eq!(got, body);
-    }
-
-    #[test]
     fn materialize_from_url_stores_verifies_and_caches() {
         let body = b"an-arm64-vendor-deb".to_vec();
         let sha = crate::blobs::sha256_hex(&body);
-        let (url, handle) = serve_once(body.clone());
+        let (url, handle) = serve_once("200 OK", "", body.clone());
 
         let tmp = tempfile::tempdir().unwrap();
         let root = ConfigRoot::new(tmp.path().join("root"));
@@ -198,7 +193,7 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(std::fs::read(&out[0]).unwrap(), body);
-        assert!(matches!(store.lookup(&sha), Entry::Verified(_)));
+        assert!(matches!(store.lookup(key(&sha)), Entry::Verified(_)));
 
         // Second call is a store hit — no server is listening now, so a re-fetch
         // would fail; it must not attempt one.
@@ -227,7 +222,7 @@ mod tests {
         }];
         let out = materialize(&root, &pins, &store, &step).unwrap();
         assert_eq!(std::fs::read(&out[0]).unwrap(), bytes);
-        assert!(matches!(store.lookup(&sha), Entry::Verified(_)));
+        assert!(matches!(store.lookup(key(&sha)), Entry::Verified(_)));
 
         // A stored file whose bytes changed is obtained again, not handed to the build.
         std::fs::write(&out[0], b"TAMPERED").unwrap();
@@ -298,7 +293,7 @@ mod tests {
             EngineError::Config(boot2deb_core::ConfigError::ExtraDebUnsafePath { .. })
         ));
         assert_eq!(
-            store.lookup(&crate::blobs::sha256_hex(b"host-secret")),
+            store.lookup(key(&crate::blobs::sha256_hex(b"host-secret"))),
             Entry::Absent
         );
     }

@@ -335,13 +335,7 @@ fn build_one(
             &[("deb", staged.as_path())],
             step,
         )?;
-        step.log(format!(
-            "staged {}",
-            staged
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kmod deb")
-        ));
+        step.log(format!("staged {}", crate::publish::file_name(&staged)));
         debs.push(staged);
     } else {
         debs.push(mod_cached.expect("modules cache hit")[0].clone());
@@ -370,13 +364,7 @@ fn build_one(
                 &[("deb", staged.as_path())],
                 step,
             )?;
-            step.log(format!(
-                "staged {}",
-                staged
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("firmware deb")
-            ));
+            step.log(format!("staged {}", crate::publish::file_name(&staged)));
             debs.push(staged);
         } else {
             debs.push(fw_cached.expect("firmware cache hit")[0].clone());

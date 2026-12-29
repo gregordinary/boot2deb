@@ -84,27 +84,15 @@ pub fn fetch_series(
                 "patches: the cached checkout at {commit} is damaged, fetching it again"
             ));
         }
-        // Sweep `.fetch-*` staging dirs a hard-killed clone may have left before starting
-        // a fresh one; the patches cache outlives the work dirs that read it, so
-        // leftovers would otherwise accrue.
+        // The patches cache outlives the work dirs that read it, so what a hard-killed
+        // clone left there would otherwise accrue.
         crate::gc::sweep_stale_temps(cache_root);
-        // Stage into a temp sibling on the same filesystem, then rename atomically so
-        // `dest` only ever appears fully checked out.
-        let staging = tempfile::Builder::new()
-            .prefix(".fetch-")
-            .tempdir_in(cache_root)
-            .map_err(|source| EngineError::io(cache_root, source))?;
-        let repo_dir = staging.path().join("repo");
+        // Checked out beside `dest` and renamed, so `dest` only ever appears fully checked
+        // out, and a damaged entry goes only once its replacement is complete.
+        let staged = crate::publish::Staged::beside(&dest);
         step.log(format!("patches: fetching {url} at {commit}"));
-        clone_at_commit(url, &repo_dir, commit).map_err(failed)?;
-        // The damaged entry goes only once its replacement is complete.
-        match std::fs::remove_dir_all(&dest) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(EngineError::io(&dest, e))
-            }
-            _ => {}
-        }
-        std::fs::rename(&repo_dir, &dest).map_err(|source| EngineError::io(&dest, source))?;
+        clone_at_commit(url, staged.path(), commit).map_err(failed)?;
+        staged.publish_dir()?;
         step.log(format!("patches: checked out {commit}"));
     }
     drop(lock);

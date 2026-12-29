@@ -10,106 +10,148 @@
 //! touched the kernel.
 //!
 //! So the image node's job here is narrow. It takes the blob out of the rootfs
-//! tarball, checks that it is one *this* image can actually boot, and places it.
+//! tree, checks that it is one *this* image can actually boot, and places it.
 //! A press that gives its image a fresh identity also re-signs it under the new root
-//! ([`resign_kpart`]). It signs with the key the board's own kernel upgrades use.
+//! ([`SignedKernel::resign`]). It signs with the key the board's own kernel upgrades use.
 
 use crate::error::EngineError;
 use crate::event::Step;
-use cros_kpart::{KernelPartition, SigningKey, KEYBLOCK_MAGIC};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::press::printable;
+use cros_kpart::{KernelPartition, SigningKey};
+use ferrosys::ext::{EntryKind, SourceEntry};
 use uuid::Uuid;
 
-/// Where `depthchargectl` writes what it builds, inside the rootfs. The filename
-/// contains the kernel version, so the payload is found by glob rather than by name.
-const KPART_GLOB: &str = "./boot/depthcharge/*.img";
-
-/// The directory [`KPART_GLOB`] matches in, as the tree's own absolute path.
+/// The directory `depthchargectl` writes what it builds in. The file's name contains the
+/// kernel version, so the payload is found by its `.img` suffix rather than by name.
 const KPART_DIR: &str = "/boot/depthcharge";
 
 /// The directories `depthcharge-tools` takes its signing keys from, in its own search
 /// order. It signs with the first one that contains any of [`KEY_FILES`], which on a
 /// boot2deb image is the vboot developer key directory.
 const KEY_DIRS: [&str; 3] = [
-    "etc/depthcharge-tools",
-    "usr/share/vboot/devkeys",
-    "usr/local/share/vboot/devkeys",
+    "/etc/depthcharge-tools",
+    "/usr/share/vboot/devkeys",
+    "/usr/local/share/vboot/devkeys",
 ];
 
 /// The files that make a directory in [`KEY_DIRS`] the one `depthcharge-tools` uses:
 /// the keyblock, the private data key, and the public subkey. Only the private key is
 /// read here, because the keyblock is inside the partition already.
-const KEY_FILES: [&str; 3] = [
-    "kernel.keyblock",
-    "kernel_data_key.vbprivk",
-    "kernel_subkey.vbpubk",
-];
+const KEY_FILES: [&str; 3] = ["kernel.keyblock", PRIVATE_KEY_FILE, "kernel_subkey.vbpubk"];
 
 /// The private data key's file name, one of [`KEY_FILES`].
 const PRIVATE_KEY_FILE: &str = "kernel_data_key.vbprivk";
 
-/// Extract the signed kernel partition image from the rootfs tarball.
-///
-/// A missing payload means `depthchargectl build` did not run (or failed) inside the
-/// rootfs, which would otherwise surface as an unbootable image with an empty kernel
-/// partition — so it is a hard error naming the cause.
-pub(crate) fn extract_kpart(
-    rootfs_tar: &Path,
-    work_dir: &Path,
-    step: &Step,
-) -> Result<PathBuf, EngineError> {
-    let dir = work_dir.join("kpart");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-    }
-    std::fs::create_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
+/// The signed kernel a rootfs tree contains, and where in the tree it is.
+pub(crate) struct SignedKernel {
+    /// Its path in the tree. The kernel slot and this file contain the same bytes.
+    pub(crate) path: Vec<u8>,
+    /// The kernel, its signatures verified.
+    partition: KernelPartition,
+}
 
-    let mut tar = Command::new("tar");
-    tar.arg("--extract")
-        .arg("--file")
-        .arg(rootfs_tar)
-        .arg("--directory")
-        .arg(&dir)
-        .arg("--strip-components=3")
-        .arg("--wildcards")
-        .arg("--")
-        .arg(KPART_GLOB);
-    // A `tar` whose wildcard matches nothing exits non-zero ("Not found in archive"),
-    // which is the *same* condition as finding no payload. Its result is therefore not
-    // the answer — what was actually extracted is. The caller has already proved this
-    // tarball is a readable rootfs (`validate_tar`), so a failure here means the member
-    // is absent, and saying *that* is far more useful than relaying tar's complaint;
-    // tar's own output has already reached the event stream either way.
-    let _ = crate::build::run(tar, "tar", "extract the signed kernel partition", step);
-
-    let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|s| EngineError::io(&dir, s))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "img"))
-        .collect();
-    found.sort();
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => Err(EngineError::ArtifactMissing {
+impl SignedKernel {
+    /// The one signed kernel in the rootfs `tree`.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::ArtifactMissing`] when there is none. `depthchargectl build` did not
+    ///   run, or failed, inside the rootfs, and the image would have an empty kernel
+    ///   partition.
+    /// - [`EngineError::KpartInvalid`] when there is more than one, or the one there is does
+    ///   not verify.
+    pub(crate) fn of_tree(tree: &[SourceEntry]) -> Result<Self, EngineError> {
+        let mut found = tree.iter().filter(|entry| {
+            let name = entry
+                .path
+                .strip_prefix(KPART_DIR.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"/"));
+            matches!(entry.kind, EntryKind::File(_))
+                && name.is_some_and(|name| name.ends_with(b".img") && !name.contains(&b'/'))
+        });
+        let kernel = found.next().ok_or_else(|| EngineError::ArtifactMissing {
             what: "the signed kernel partition — `depthchargectl build` did not run in the \
                    rootfs, so this image has no kernel to boot"
                 .into(),
-            location: format!("{KPART_GLOB} in {}", rootfs_tar.display()),
-        }),
-        // More than one kernel in the image: we would have to guess which the
-        // firmware boots. The rootfs stage installs exactly one, so this means
-        // something else put a kernel there.
-        n => Err(EngineError::KpartInvalid {
-            detail: format!(
-                "the rootfs contains {n} signed kernel images under /boot/depthcharge — \
-                 exactly one kernel is expected, so which would boot is ambiguous"
-            ),
-        }),
+            location: format!("{KPART_DIR}/*.img in the rootfs"),
+        })?;
+        let others = found.count();
+        if others > 0 {
+            // Which one the firmware should boot would be a guess. The rootfs stage installs
+            // exactly one kernel, so something else put another there.
+            return Err(EngineError::KpartInvalid {
+                detail: format!(
+                    "the rootfs contains {} signed kernel images under {KPART_DIR} — exactly \
+                     one kernel is expected, so which would boot is ambiguous",
+                    others + 1
+                ),
+            });
+        }
+        let partition =
+            KernelPartition::parse(content(kernel)?).map_err(|e| EngineError::KpartInvalid {
+                detail: format!("{}: {e}", printable(&kernel.path)),
+            })?;
+        Ok(SignedKernel {
+            path: kernel.path.clone(),
+            partition,
+        })
+    }
+
+    /// Check that this is a kernel an image whose rootfs partition is `rootfs_partuuid` can
+    /// boot ([`verify_kpart`]).
+    pub(crate) fn verify(&self, rootfs_partuuid: Uuid) -> Result<(), EngineError> {
+        verify_kpart(&self.partition, rootfs_partuuid)
+    }
+
+    /// Re-sign the kernel, so its command line roots on `to` instead of `from`. The caller
+    /// checks the result with [`verify`](Self::verify) for `to`, as it does an unchanged one.
+    ///
+    /// The signing key is the one the board itself would use, read out of `tree` by
+    /// `depthcharge-tools`' own search order ([`KEY_DIRS`]). That keeps the pressed kernel
+    /// and the next on-device upgrade signed alike. A key that is not the one the kernel was
+    /// signed with is refused rather than used. Everything outside the `root=` value is
+    /// kept unchanged, `kern_guid=%U` included.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::KpartResign`] when the image contains no signing key, the command line
+    /// does not name `root=PARTUUID=<from>` exactly once, or the partition cannot be
+    /// re-signed (see [`KernelPartition::resign`]).
+    pub(crate) fn resign(
+        &mut self,
+        tree: &[SourceEntry],
+        from: Uuid,
+        to: Uuid,
+        step: &Step,
+    ) -> Result<(), EngineError> {
+        let (key_dir, key) = signing_key(tree)?;
+        let old = format!("root=PARTUUID={from}");
+        let new = format!("root=PARTUUID={to}");
+        let cmdline = self.partition.cmdline()?;
+        let count = cmdline.matches(&old).count();
+        if count != 1 {
+            return Err(EngineError::KpartResign {
+                detail: format!(
+                    "its signed command line names `{old}` {count} time(s), where the build \
+                     writes it exactly once: `{cmdline}`"
+                ),
+            });
+        }
+        let cmdline = cmdline.replace(&old, &new);
+        self.partition.resign(&cmdline, &key)?;
+        step.log(format!(
+            "re-signed the kernel partition for `{new}` with the image's own key ({key_dir})"
+        ));
+        Ok(())
+    }
+
+    /// The kernel's bytes, as a kernel slot contains them.
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.partition.into_bytes()
     }
 }
 
-/// Check that the signed payload is one *this* image can boot.
+/// Check that a signed kernel is one *this* image can boot.
 ///
 /// The cmdline is baked into the vboot signature, so it cannot be repaired after the
 /// fact — and every way it can be wrong produces the same symptom on the hardware: a
@@ -117,7 +159,6 @@ pub(crate) fn extract_kpart(
 /// is no serial console on these units). Each check below is one of those silent
 /// failures, turned into a build error:
 ///
-///  - **The vboot magic.** Proves the firmware will recognize the payload at all.
 ///  - **`root=PARTUUID=<rootfs>`.** `depthchargectl` derives root from the image's
 ///    `/etc/fstab`; this asserts the fstab it read points to the partition this image
 ///    actually writes. A mismatch is an image that boots its kernel and then cannot
@@ -129,35 +170,23 @@ pub(crate) fn extract_kpart(
 ///  - **No `PARTNROFF`.** A regression guard. `root=PARTUUID=%U/PARTNROFF=1` is the
 ///    idiom every Veyron guide uses, and it cannot work on a Debian initramfs:
 ///    initramfs-tools has no PARTNROFF support at all, so root never resolves.
-pub(crate) fn verify_kpart(kpart: &Path, rootfs_partuuid: Uuid) -> Result<(), EngineError> {
-    let bytes = std::fs::read(kpart).map_err(|s| EngineError::io(kpart, s))?;
-    verify_kpart_bytes(&bytes, rootfs_partuuid)
-}
-
-/// [`verify_kpart`] of the payload's bytes, or of a whole kernel slot that starts with
-/// them.
-pub(crate) fn verify_kpart_bytes(bytes: &[u8], rootfs_partuuid: Uuid) -> Result<(), EngineError> {
+pub(crate) fn verify_kpart(
+    kernel: &KernelPartition,
+    rootfs_partuuid: Uuid,
+) -> Result<(), EngineError> {
     let bad = |detail: String| Err(EngineError::KpartInvalid { detail });
-
-    if !bytes.starts_with(KEYBLOCK_MAGIC) {
-        return bad(format!(
-            "it does not start with the vboot keyblock magic ({}), so the firmware would \
-             not recognize it as a signed kernel",
-            String::from_utf8_lossy(KEYBLOCK_MAGIC)
-        ));
-    }
-
-    // The cmdline is stored as plain text inside the signed blob, so it is checked by
-    // scanning the bytes — the same thing the firmware and a hex editor both see.
-    let root = format!("root=PARTUUID={}", hyphenated_lower(rootfs_partuuid));
-    if !contains(bytes, root.as_bytes()) {
+    let cmdline = kernel.cmdline().map_err(|e| EngineError::KpartInvalid {
+        detail: e.to_string(),
+    })?;
+    let root = format!("root=PARTUUID={rootfs_partuuid}");
+    if !cmdline.contains(&root) {
         return bad(format!(
             "its signed command line does not contain `{root}` — depthchargectl derives root \
              from the image's /etc/fstab, so the fstab it read names a different partition \
              than the one this image writes"
         ));
     }
-    if !contains(bytes, b"kern_guid=%U") {
+    if !cmdline.contains("kern_guid=%U") {
         return bad(
             "its signed command line does not contain `kern_guid=%U`, which the firmware \
              substitutes with the booted kernel partition's PARTUUID — without it, an \
@@ -165,7 +194,7 @@ pub(crate) fn verify_kpart_bytes(bytes: &[u8], rootfs_partuuid: Uuid) -> Result<
                 .into(),
         );
     }
-    if contains(bytes, b"PARTNROFF") {
+    if cmdline.contains("PARTNROFF") {
         return bad(
             "its signed command line uses `PARTNROFF`, which initramfs-tools cannot \
              resolve — root would never be found. Use a concrete root=PARTUUID (which is \
@@ -176,208 +205,151 @@ pub(crate) fn verify_kpart_bytes(bytes: &[u8], rootfs_partuuid: Uuid) -> Result<
     Ok(())
 }
 
-/// The path `kpart` was extracted from, in the tree's own absolute form: where the
-/// rootfs contains the same signed image the kernel slot does.
-pub(crate) fn tree_path(kpart: &Path) -> Vec<u8> {
-    let name = kpart.file_name().map(|n| n.to_string_lossy().into_owned());
-    format!("{KPART_DIR}/{}", name.unwrap_or_default()).into_bytes()
-}
-
-/// Re-sign the extracted kernel partition at `kpart` in place, so its command line roots
-/// on `to` instead of `from`. The caller checks the result with [`verify_kpart`] for `to`,
-/// as it does an unchanged one.
-///
-/// The signing key is the one the board itself would use, read out of `rootfs_tar` by
-/// `depthcharge-tools`' own search order ([`KEY_DIRS`]). That keeps the pressed kernel
-/// and the next on-device upgrade signed alike. A key that is not the one the kernel was
-/// signed with is refused rather than used. Everything outside the `root=` value is
-/// kept unchanged, `kern_guid=%U` included.
-///
-/// # Errors
-///
-/// [`EngineError::KpartResign`] when the image contains no signing key, the command line
-/// does not name `root=PARTUUID=<from>` exactly once, or the partition cannot be
-/// re-signed (see [`KernelPartition::resign`]).
-pub(crate) fn resign_kpart(
-    kpart: &Path,
-    rootfs_tar: &Path,
-    work_dir: &Path,
-    from: Uuid,
-    to: Uuid,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let (key_dir, key) = extract_signing_key(rootfs_tar, work_dir, step)?;
-    let mut partition =
-        KernelPartition::parse(std::fs::read(kpart).map_err(|s| EngineError::io(kpart, s))?)?;
-    let old = format!("root=PARTUUID={}", hyphenated_lower(from));
-    let new = format!("root=PARTUUID={}", hyphenated_lower(to));
-    let cmdline = partition.cmdline()?;
-    let count = cmdline.matches(&old).count();
-    if count != 1 {
-        return Err(EngineError::KpartResign {
-            detail: format!(
-                "its signed command line names `{old}` {count} time(s), where the build \
-                 writes it exactly once: `{cmdline}`"
-            ),
-        });
-    }
-    let cmdline = cmdline.replace(&old, &new);
-    partition.resign(&cmdline, &key)?;
-    std::fs::write(kpart, partition.into_bytes()).map_err(|s| EngineError::io(kpart, s))?;
-    step.log(format!(
-        "re-signed the kernel partition for `{new}` with the image's own key (/{key_dir})"
-    ));
-    Ok(())
-}
-
-/// Extract the private kernel data key `depthcharge-tools` would sign with, from the
-/// first directory in [`KEY_DIRS`] that contains any of [`KEY_FILES`].
-///
-/// Returns the directory it came from, for the log, and the key. The extracted copy is
-/// removed once read, so the press leaves no key file in its work directory.
-fn extract_signing_key(
-    rootfs_tar: &Path,
-    work_dir: &Path,
-    step: &Step,
-) -> Result<(&'static str, SigningKey), EngineError> {
-    let dir = work_dir.join("signing-key");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-    }
-    std::fs::create_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-
-    let mut tar = Command::new("tar");
-    tar.arg("--extract")
-        .arg("--file")
-        .arg(rootfs_tar)
-        .arg("--directory")
-        .arg(&dir)
-        .arg("--");
-    for key_dir in KEY_DIRS {
-        for file in KEY_FILES {
-            tar.arg(format!("./{key_dir}/{file}"));
-        }
-    }
-    // Most of the nine names are absent from any one image, and tar exits non-zero for
-    // each. What was extracted is the answer, as in `extract_kpart`.
-    let _ = crate::build::run(tar, "tar", "extract the kernel signing key", step);
-
-    let found = KEY_DIRS
+/// The private kernel data key `depthcharge-tools` would sign with: the one in the first
+/// directory of [`KEY_DIRS`] that contains any of [`KEY_FILES`]. Returned with that
+/// directory, for the log.
+fn signing_key(tree: &[SourceEntry]) -> Result<(&'static str, SigningKey), EngineError> {
+    let file = |dir: &str, name: &str| {
+        let path = format!("{dir}/{name}").into_bytes();
+        tree.iter()
+            .find(|e| e.path == path && matches!(e.kind, EntryKind::File(_)))
+    };
+    let dir = KEY_DIRS
         .into_iter()
-        .find(|key_dir| KEY_FILES.iter().any(|f| dir.join(key_dir).join(f).exists()));
-    let result = match found {
-        None => Err(EngineError::KpartResign {
+        .find(|dir| KEY_FILES.iter().any(|name| file(dir, name).is_some()))
+        .ok_or_else(|| EngineError::KpartResign {
             detail: format!(
                 "the image contains no kernel signing key in any directory depthcharge-tools \
-                 searches (/{})",
-                KEY_DIRS.join(", /")
+                 searches ({})",
+                KEY_DIRS.join(", ")
             ),
-        }),
-        Some(key_dir) => {
-            let path = dir.join(key_dir).join(PRIVATE_KEY_FILE);
-            match std::fs::read(&path) {
-                Ok(bytes) => SigningKey::from_vbprivk(&bytes)
-                    .map(|key| (key_dir, key))
-                    .map_err(EngineError::from),
-                Err(_) => Err(EngineError::KpartResign {
-                    detail: format!(
-                        "/{key_dir} is the directory depthcharge-tools signs from, and it \
-                         holds no {PRIVATE_KEY_FILE}"
-                    ),
-                }),
-            }
-        }
+        })?;
+    let key = file(dir, PRIVATE_KEY_FILE).ok_or_else(|| EngineError::KpartResign {
+        detail: format!(
+            "{dir} is the directory depthcharge-tools signs from, and it holds no \
+             {PRIVATE_KEY_FILE}"
+        ),
+    })?;
+    Ok((dir, SigningKey::from_vbprivk(&content(key)?)?))
+}
+
+/// The bytes of the regular file `entry`.
+fn content(entry: &SourceEntry) -> Result<Vec<u8>, EngineError> {
+    let EntryKind::File(content) = &entry.kind else {
+        unreachable!("the caller matched a regular file");
     };
-    std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-    result
-}
-
-/// A UUID in the lowercase hyphenated form the kernel's `PARTUUID=` matcher and
-/// `/dev/disk/by-partuuid` both use — which is also the form `depthchargectl` reads
-/// out of `/etc/fstab` and writes into the cmdline.
-fn hyphenated_lower(uuid: Uuid) -> String {
-    uuid.hyphenated().to_string().to_ascii_lowercase()
-}
-
-/// Whether `haystack` contains `needle` — a plain substring scan over the signed
-/// blob's bytes.
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    content
+        .read()
+        .map(|bytes| bytes.into_owned())
+        .map_err(|s| EngineError::Ext4Format {
+            detail: format!("reading {}: {s}", printable(&entry.path)),
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrosys::ext::{FileContent, Metadata};
+    use ferrosys::Timestamp;
 
-    const ROOTFS_UUID: Uuid = Uuid::from_bytes([0xb2; 16]);
+    const SIGNED: &[u8] = include_bytes!("../../../cros-kpart/testdata/signed.kpart");
+    const DATA_KEY: &[u8] = include_bytes!("../../../cros-kpart/testdata/kernel_data_key.vbprivk");
 
-    /// A synthetic signed payload: the keyblock magic, then the cmdline as the
-    /// firmware would find it embedded in the blob.
-    fn kpart_bytes(cmdline: &str) -> Vec<u8> {
-        let mut v = KEYBLOCK_MAGIC.to_vec();
-        v.extend_from_slice(&[0u8; 32]); // keyblock padding
-        v.extend_from_slice(cmdline.as_bytes());
-        v.extend_from_slice(&[0u8; 32]);
-        v
-    }
+    /// The root the fixture kernel was signed for.
+    const ROOT: Uuid = Uuid::from_u128(0x0a6f3e5c_2b1d_4c8e_9f70_1a2b3c4d5e6f);
 
-    fn write(dir: &Path, cmdline: &str) -> PathBuf {
-        let p = dir.join("vmlinuz.kpart");
-        std::fs::write(&p, kpart_bytes(cmdline)).unwrap();
-        p
-    }
-
-    /// The cmdline a good build produces — exactly what was read back out of the
-    /// image that boots the hardware.
-    fn good_cmdline() -> String {
-        format!(
-            "kern_guid=%U console=tty1 rootwait ro sysctl.kernel.panic=30 root=PARTUUID={}",
-            hyphenated_lower(ROOTFS_UUID)
+    fn file(path: &str, content: &[u8]) -> SourceEntry {
+        SourceEntry::new(
+            path,
+            EntryKind::File(FileContent::Owned(content.to_vec())),
+            Metadata::new(0o644, Timestamp::from_secs(0)),
         )
     }
 
-    #[test]
-    fn accepts_the_cmdline_a_booting_image_contains() {
-        let tmp = tempfile::tempdir().unwrap();
-        let kpart = write(tmp.path(), &good_cmdline());
-        verify_kpart(&kpart, ROOTFS_UUID).unwrap();
+    /// The fixture kernel with `cmdline` in place of its own.
+    fn kernel(cmdline: &str) -> KernelPartition {
+        let mut kernel = KernelPartition::parse(SIGNED.to_vec()).unwrap();
+        let key = SigningKey::from_vbprivk(DATA_KEY).unwrap();
+        kernel.resign(cmdline, &key).unwrap();
+        kernel
     }
 
     #[test]
-    fn rejects_each_way_the_signed_cmdline_can_silently_fail_to_boot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let uuid = hyphenated_lower(ROOTFS_UUID);
-
-        // Rooting on a *different* partition than the image writes — the fstab and
-        // the GPT disagreed. This is the failure the check exists for.
+    fn a_signed_cmdline_that_would_silently_fail_to_boot_is_refused() {
+        verify_kpart(&KernelPartition::parse(SIGNED.to_vec()).unwrap(), ROOT).unwrap();
         let other = Uuid::from_bytes([0xcc; 16]);
-        let wrong_root = format!(
-            "kern_guid=%U console=tty1 ro root=PARTUUID={}",
-            hyphenated_lower(other)
-        );
-        let kpart = write(tmp.path(), &wrong_root);
-        assert!(verify_kpart(&kpart, ROOTFS_UUID).is_err());
+        for (cmdline, why) in [
+            // The fstab and the partition table disagreed.
+            (
+                format!("kern_guid=%U console=tty1 ro root=PARTUUID={other}"),
+                "does not contain `root=",
+            ),
+            (
+                "kern_guid=%U console=tty1 ro".into(),
+                "does not contain `root=",
+            ),
+            // Boots once, and on-device kernel upgrades then have no target.
+            (format!("ro root=PARTUUID={ROOT}"), "kern_guid=%U"),
+            (
+                format!("kern_guid=%U root=PARTUUID={ROOT} root=PARTUUID=%U/PARTNROFF=1"),
+                "PARTNROFF",
+            ),
+        ] {
+            let err = verify_kpart(&kernel(&cmdline), ROOT).unwrap_err();
+            assert!(err.to_string().contains(why), "{cmdline}: {err}");
+        }
+    }
 
-        // No root at all.
-        let kpart = write(tmp.path(), "kern_guid=%U console=tty1 ro");
-        assert!(verify_kpart(&kpart, ROOTFS_UUID).is_err());
+    /// The payload is the one `.img` directly in the directory `depthchargectl` writes to,
+    /// and it has to verify.
+    #[test]
+    fn a_tree_has_exactly_one_signed_kernel() {
+        let of = |files: &[(&str, &[u8])]| {
+            let tree: Vec<_> = files.iter().map(|(path, body)| file(path, body)).collect();
+            SignedKernel::of_tree(&tree).map(|k| k.path)
+        };
+        let kernel = ("/boot/depthcharge/7.4-1-armv7.img", SIGNED);
+        let beside = [
+            kernel,
+            ("/boot/depthcharge/notes.txt", b"x".as_slice()),
+            ("/boot/depthcharge/old/7.3.img", b"x"),
+            ("/boot/depthcharged/7.3.img", b"x"),
+        ];
+        assert_eq!(of(&beside).unwrap(), kernel.0.as_bytes());
+        assert!(matches!(
+            of(&beside[1..]),
+            Err(EngineError::ArtifactMissing { .. })
+        ));
+        for bad in [
+            &[kernel, ("/boot/depthcharge/7.3.img", SIGNED)][..],
+            // An unsigned kernel, and one whose signed bytes changed.
+            &[(kernel.0, b"\x1f\x8b\x08not a keyblock")],
+            &[(
+                kernel.0,
+                &[
+                    SIGNED[..SIGNED.len() - 1].to_vec(),
+                    vec![!SIGNED[SIGNED.len() - 1]],
+                ]
+                .concat(),
+            )],
+        ] {
+            assert!(matches!(of(bad), Err(EngineError::KpartInvalid { .. })));
+        }
+    }
 
-        // No kern_guid: boots once, then on-device kernel upgrades have no target.
-        let kpart = write(tmp.path(), &format!("console=tty1 ro root=PARTUUID={uuid}"));
-        assert!(verify_kpart(&kpart, ROOTFS_UUID).is_err());
-
-        // The PARTNROFF idiom, which initramfs-tools cannot resolve.
-        let kpart = write(
-            tmp.path(),
-            "kern_guid=%U console=tty1 ro root=PARTUUID=%U/PARTNROFF=1",
-        );
-        assert!(verify_kpart(&kpart, ROOTFS_UUID).is_err());
-
-        // Not a signed image at all (an unsigned kernel would be silently unbootable).
-        let unsigned = tmp.path().join("bare.img");
-        std::fs::write(&unsigned, b"\x1f\x8b\x08not a keyblock").unwrap();
-        assert!(verify_kpart(&unsigned, ROOTFS_UUID).is_err());
+    /// The key is the first directory's that has any of the three files, as
+    /// depthcharge-tools chooses it, even when that directory has no private key.
+    #[test]
+    fn the_signing_key_follows_the_boards_search_order() {
+        let devkey = file("/usr/share/vboot/devkeys/kernel_data_key.vbprivk", DATA_KEY);
+        let (dir, _) = signing_key(std::slice::from_ref(&devkey)).unwrap();
+        assert_eq!(dir, "/usr/share/vboot/devkeys");
+        let site = file("/etc/depthcharge-tools/kernel.keyblock", b"x");
+        for tree in [vec![], vec![devkey, site]] {
+            assert!(matches!(
+                signing_key(&tree),
+                Err(EngineError::KpartResign { .. })
+            ));
+        }
     }
 }

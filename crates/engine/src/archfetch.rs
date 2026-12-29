@@ -59,7 +59,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The rustls agent the `https://` half fetches through, limited to `io` for each read
 /// and write and to `request` for the whole fetch.
 ///
-/// Redirects are followed by the agent rather than by hand, and bounded for the reason
+/// Redirects are bounded for the reason
 /// `netfetch` bounds them: a mirror that redirects in a loop must fail rather than hang a
 /// build. `https_only` applies to every hop, so a redirect to `http://` is refused. That is
 /// the TLS-downgrade rule `netfetch` applies.
@@ -466,26 +466,11 @@ mod tests {
     /// request that drew it asked for the resource's own bytes.
     #[test]
     fn a_content_coded_body_is_refused_rather_than_written() {
-        use std::io::Read;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/dists/forky/Release",
-            listener.local_addr().unwrap()
+        let (url, server) = crate::test_support::serve_once(
+            "200 OK",
+            "Content-Encoding: gzip\r\n",
+            b"abcd".to_vec(),
         );
-        let server = thread::spawn(move || {
-            let (mut connection, _) = listener.accept().unwrap();
-            let mut request = [0u8; 4096];
-            let read = connection.read(&mut request).unwrap_or(0);
-            connection
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\
-                      Connection: close\r\n\r\nabcd",
-                )
-                .unwrap();
-            String::from_utf8_lossy(&request[..read]).into_owned()
-        });
 
         let agent = limited_agent(IO_TIMEOUT, REQUEST_TIMEOUT, false);
         let mut body = Vec::new();

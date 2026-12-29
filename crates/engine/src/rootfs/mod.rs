@@ -44,14 +44,23 @@ use crate::event::Step;
 use boot2deb_core::distro::{InitramfsGenerator, TimeClient};
 use boot2deb_core::model::{AptSource, ImageBuild, InitramfsCompress, ResolvedImage};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+/// One package of the build's local repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoDeb {
+    /// The `.deb` file.
+    pub path: PathBuf,
+    /// The sha256 its bytes were verified against, which the rootfs cache key contains. No
+    /// archive index vouches for these packages, so the digest is what identifies one.
+    pub sha256: String,
+}
 
 /// Filesystem inputs for the rootfs node.
 pub struct RootfsOptions<'a> {
     /// The build's `.deb`s (kernel, u-boot, MPP/RGA, ffmpeg-rk, …) — assembled
     /// into a [`LocalDistsRepo`](crate::repo::LocalDistsRepo) the bootstrap
     /// installs the accel packages from.
-    pub repo_debs: &'a [PathBuf],
+    pub repo_debs: &'a [RepoDeb],
     /// Layer `overlay/` directories to lay into the rootfs **after** every package,
     /// in merge order (base → soc → boot-method → device → features). Non-existent
     /// entries are skipped, and later entries win. That includes winning over the
@@ -274,6 +283,10 @@ pub struct RootfsArtifacts {
     /// it. The unique per-image first-boot password is spliced into the staged tree at
     /// image assembly, not into this shared, cacheable tarball.
     pub tar: PathBuf,
+    /// The tarball's length in bytes.
+    pub tar_bytes: u64,
+    /// The tarball's lowercase-hex sha256, taken as it was written.
+    pub tar_sha256: String,
     /// The solved package manifest (`name version arch sha256` per line).
     pub manifest: PathBuf,
     /// The plan document: the install set *and* the archive state it resolved against,
@@ -292,38 +305,63 @@ pub struct RootfsArtifacts {
     pub plan: PathBuf,
 }
 
-/// Copy the layer overlay trees into `staging` (each existing dir, in order, via
-/// `cp -a` so symlinks and the executable bit survive). Later layers win. The
-/// caller normalizes the merged tree's modes with [`normalize_overlay_modes`].
-///
-/// `--remove-destination` is what makes "later layers win" hold for every file a
-/// layer may legitimately ship. `cp` opens an existing destination for writing, so
-/// overriding a file an earlier layer shipped without the owner-write bit — a key, a
-/// `sudoers.d` drop-in — would fail with `Permission denied` instead of replacing it;
-/// unlinking first sidesteps the destination's mode entirely.
-///
-/// A layer's symlink is copied as a symlink and never resolved: its target is a path on
-/// the target system, and the build host is not that system. Unlinking first also means
-/// a later layer's file replaces an earlier layer's link rather than writing through
-/// it, and `cp` refuses to merge a later layer's directory into an earlier layer's link
-/// (`cannot overwrite non-directory`), so the merge itself never leaves the staging
-/// tree. Everything the rootfs stage then generates into the merged tree goes through
-/// [`place_staged`], which follows the same rule.
-fn copy_overlay_trees(
-    staging: &Path,
-    overlay_dirs: &[PathBuf],
-    step: &Step,
-) -> Result<(), EngineError> {
+/// Merge the layer overlay trees into a new `staging`, each existing one in order, so a
+/// later layer wins. The caller normalizes the merged tree's modes with
+/// [`normalize_overlay_modes`].
+fn copy_overlay_trees(staging: &Path, overlay_dirs: &[PathBuf]) -> Result<(), EngineError> {
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging).map_err(|s| EngineError::io(staging, s))?;
     for dir in overlay_dirs {
         if dir.exists() {
-            let mut cmd = Command::new("cp");
-            cmd.arg("-a")
-                .arg("--remove-destination")
-                .arg(format!("{}/.", dir.display()))
-                .arg(staging);
-            crate::build::run(cmd, "cp", &format!("stage overlay {}", dir.display()), step)?;
+            merge_layer(dir, staging)?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge one layer's tree `from` into the directory `to`.
+///
+/// A file or symlink already at the destination is unlinked first, so a layer can
+/// override one that has no owner-write bit, such as a key or a `sudoers.d` drop-in. It
+/// also means a later layer's file replaces an earlier layer's link rather than writing
+/// through it.
+///
+/// A symlink is copied as a symlink and never resolved: its target is a path on the
+/// target system, and the build host is not that system. A directory merges only into a
+/// directory, never into a link to one, so the merge does not leave the staging tree.
+/// Everything the rootfs stage then generates into the merged tree goes through
+/// [`place_staged`], which follows the same rule.
+fn merge_layer(from: &Path, to: &Path) -> Result<(), EngineError> {
+    let unlink = |dest: &Path| match std::fs::remove_file(dest) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(EngineError::io(dest, e)),
+        _ => Ok(()),
+    };
+    for entry in std::fs::read_dir(from).map_err(|s| EngineError::io(from, s))? {
+        let entry = entry.map_err(|s| EngineError::io(from, s))?;
+        let (source, dest) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().map_err(|s| EngineError::io(&source, s))?;
+        if kind.is_dir() {
+            match std::fs::create_dir(&dest) {
+                Err(e) if !dest.symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                    return Err(EngineError::io(&dest, e));
+                }
+                _ => merge_layer(&source, &dest)?,
+            }
+        } else if kind.is_symlink() {
+            unlink(&dest)?;
+            std::fs::read_link(&source)
+                .and_then(|target| std::os::unix::fs::symlink(target, &dest))
+                .map_err(|s| EngineError::io(&dest, s))?;
+        } else if kind.is_file() {
+            unlink(&dest)?;
+            // The mode comes with the bytes, which is where the execute bit is.
+            std::fs::copy(&source, &dest).map_err(|s| EngineError::io(&source, s))?;
+        } else {
+            let odd = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an overlay can contain only files, directories and symlinks",
+            );
+            return Err(EngineError::io(&source, odd));
         }
     }
     Ok(())
@@ -339,7 +377,7 @@ fn copy_overlay_trees(
 /// the developer's umask applied to git's two bits. Restating those bits is therefore
 /// the identity function on everything the repository actually expresses, while
 /// discarding the one thing it does not: under a `002` umask a checkout materializes
-/// `0664`/`0775` files and `0775` directories, and a `cp -a` into the staging tree
+/// `0664`/`0775` files and `0775` directories, and a merge into the staging tree
 /// followed by a mode-preserving copy into the rootfs would stamp a group-writable
 /// `/etc`, `/usr`, and `/boot` into every image. Under `077` it would stamp `0700`
 /// `/etc` and the image would not work at all.
@@ -398,7 +436,7 @@ fn carried_attribute(name: &[u8]) -> bool {
 /// Git records no extended attributes, so none in the tree is authored data. They come
 /// from the host: a default access control list on a directory above the checkout or the
 /// build tree, which every file created beneath it inherits, and the `user.` attributes a
-/// desktop or a download tool stamps. `cp -a` preserves both into the staging tree.
+/// desktop or a download tool stamps.
 /// [`provision::CopyIn`](ferroday_cage::provision::CopyIn) then lays each one the
 /// rootfs's root can set into the rootfs, where an access control list also narrows what
 /// the mode grants. The rootfs cache key reads the staged tree's contents and modes, and
@@ -496,9 +534,8 @@ fn restrict_root_only_files(staging: &Path) -> Result<(), EngineError> {
 /// host's *checkout* time cannot reach the rootfs any more than its umask can
 /// ([`normalize_overlay_modes`] is the same pass for the same reason).
 ///
-/// A layer's `overlay/` files are merged with `cp -a`, which preserves their times, and
-/// those times say when this working copy was cloned or last edited — a property of the
-/// machine, not of the build. They matter because the tree is laid into the rootfs by
+/// A merged file has the time of the merge, which is a property of the machine and not of
+/// the build. They matter because the tree is laid into the rootfs by
 /// [`provision::CopyIn`](ferroday_cage::provision::CopyIn), which *does* preserve times,
 /// and the tar export's clamp is `min(mtime, SOURCE_DATE_EPOCH)` — so a checkout older
 /// than the epoch would ship its own mtime and two hosts would export different bytes.
@@ -582,7 +619,7 @@ fn stage_preinstall_overlay(
     source_date_epoch: u64,
     step: &Step,
 ) -> Result<(), EngineError> {
-    copy_overlay_trees(staging, overlay_dirs, step)?;
+    copy_overlay_trees(staging, overlay_dirs)?;
     if let Some(BootConfig::Depthcharge {
         board,
         cmdline,
@@ -668,8 +705,7 @@ fn stage_preinstall_overlay(
     Ok(())
 }
 
-/// Merge the layer `overlay/` trees into `staging` (each existing dir, in order,
-/// via `cp -a` so symlinks and the executable bit survive), then write the
+/// Merge the layer `overlay/` trees into `staging` (each existing dir, in order), then write the
 /// *generated* config into it and normalize every mode and modification time
 /// ([`normalize_overlay_modes`], [`normalize_overlay_times`]) so neither the build
 /// host's umask nor its checkout time affects the image. Later layers and the generated
@@ -687,7 +723,7 @@ fn stage_overlay(
     step: &Step,
 ) -> Result<(), EngineError> {
     let ImageBuild { build, image } = ib;
-    copy_overlay_trees(staging, overlay_dirs, step)?;
+    copy_overlay_trees(staging, overlay_dirs)?;
     // Generated config, mirroring rootfs paths.
     write_staged(staging, "etc/fstab", &config::fstab(ib, &partitions))?;
     // Only written when the build declares volumes: an image with none should not
@@ -883,7 +919,7 @@ fn write_staged_exec(staging: &Path, rel: &str, content: &str) -> Result<(), Eng
 /// Create `staging/<rel>` as a symlink to `target`, replacing a file or symlink a layer
 /// placed there ([`place_staged`] states how the path is resolved).
 ///
-/// The overlay copy preserves symlinks (`cp -a`), so the link — not a copy of what it
+/// The overlay copy preserves symlinks, so the link — not a copy of what it
 /// points at — is what goes into the rootfs; the cache key fingerprints it by its target
 /// ([`crate::rootcache::dir_fingerprints`]), so re-pointing it rebuilds.
 fn symlink_staged(staging: &Path, rel: &str, target: &str) -> Result<(), EngineError> {
@@ -1205,59 +1241,6 @@ pub(crate) fn clock_wait(client: TimeClient) -> ClockWait {
             program: "/usr/bin/chronyc",
         },
     }
-}
-
-/// Members every finished rootfs tarball must contain, checked by [`validate_tar`].
-/// `etc/shadow` is written late (the account is created there), so its presence
-/// proves the archive is readable through to its end (not truncated);
-/// `etc/os-release` and `etc/fstab` confirm the archive is a real Debian rootfs
-/// rather than an unrelated or empty tar. Named without a leading `./` and matched
-/// against a listing normalized the same way, so the check states the paths as the
-/// rootfs sees them rather than as one tar writer happens to spell them.
-const REQUIRED_TAR_MEMBERS: &[&str] = &["etc/os-release", "etc/fstab", "etc/shadow"];
-
-/// Validate that `tarball` is a complete, readable rootfs archive before the image
-/// stage formats it into ext4. Lists the archive end-to-end (`tar tf`, which
-/// errors on a truncated archive) and confirms every `REQUIRED_TAR_MEMBERS` entry is
-/// present (including the still-locked `./etc/shadow`). A partial tar left by an
-/// interrupted bootstrap fails here with a "re-run rootfs" pointer. It is not silently
-/// formatted into a broken image by an `--stage image` retry whose gate only checked
-/// that the file existed.
-pub fn validate_tar(tarball: &Path) -> Result<(), EngineError> {
-    let out = Command::new("tar")
-        .arg("-tf")
-        .arg(tarball)
-        .output()
-        .map_err(|source| EngineError::CommandSpawn {
-            command: "tar".into(),
-            context: "validate rootfs tarball".into(),
-            source,
-        })?;
-    if !out.status.success() {
-        return Err(EngineError::CommandFailed {
-            command: "tar".into(),
-            context: format!("validate rootfs tarball {}", tarball.display()),
-            status: out.status.code(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    let listing = String::from_utf8_lossy(&out.stdout);
-    // The export writes `./`-prefixed members (`./etc/os-release`); strip that prefix
-    // so the comparison is against the path the rootfs sees, whatever the archive's
-    // spelling.
-    let members: std::collections::HashSet<&str> = listing
-        .lines()
-        .map(|l| l.trim().trim_start_matches("./"))
-        .collect();
-    for required in REQUIRED_TAR_MEMBERS {
-        if !members.contains(required) {
-            return Err(EngineError::ArtifactMissing {
-                what: format!("member {required} in rootfs tarball (incomplete tar?)"),
-                location: tarball.display().to_string(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Generated rootfs config files, rendered from resolved values. Pure —
@@ -1947,7 +1930,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("overlay");
         std::fs::create_dir_all(root.join("etc/boot2deb/first-boot.d")).unwrap();
-        // Group-writable throughout, as `cp -a` from a umask-002 checkout leaves it.
+        // Group-writable throughout, as a merge from a umask-002 checkout leaves it.
         let plain = root.join("etc/hostname");
         std::fs::write(&plain, "board\n").unwrap();
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o664)).unwrap();
@@ -2128,10 +2111,9 @@ mod tests {
     }
 
     /// "Later layers win" has to hold for every file a layer may legitimately ship,
-    /// including one with no owner-write bit — a key, a `sudoers.d` drop-in. `cp` opens
-    /// an existing destination for writing, so without `--remove-destination` a device
-    /// overriding such a file from its SoC layer fails the whole build with
-    /// `Permission denied`, and the layering contract silently has an exception in it.
+    /// including one with no owner-write bit — a key, a `sudoers.d` drop-in. A merge
+    /// that opened the existing destination for writing would fail with
+    /// `Permission denied` there, so the layering contract would have an exception in it.
     #[test]
     fn a_later_layer_overrides_a_read_only_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -2147,9 +2129,7 @@ mod tests {
         std::fs::write(device.join("etc/ssh/ssh_host_ed25519_key"), "device key\n").unwrap();
 
         let staging = tmp.path().join("staging");
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "overlay");
-        copy_overlay_trees(&staging, &[base, device], &step).unwrap();
+        copy_overlay_trees(&staging, &[base, device]).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(staging.join("etc/ssh/ssh_host_ed25519_key")).unwrap(),
@@ -2159,7 +2139,7 @@ mod tests {
 
     /// Every first-boot hook any layer ships must be executable.
     ///
-    /// The overlay trees are copied with `cp -a` and normalized by git's two file modes
+    /// The overlay trees are merged and normalized by git's two file modes
     /// ([`normalize_overlay_modes`]), so a hook's executable bit in the repo is its
     /// executable bit in the image, and
     /// [the runner](../../../base/overlay/usr/lib/boot2deb/first-boot)
@@ -2746,46 +2726,6 @@ mod tests {
         assert!(config::hosts("turing-rk1").contains("127.0.1.1\tturing-rk1"));
     }
 
-    /// Build a small rootfs-shaped tarball (`./`-prefixed, as the export writes) at
-    /// `tarball` from the given `members` (`archive-path`, `contents`). Returns false
-    /// if `tar` is unavailable so the caller can skip.
-    #[cfg(test)]
-    fn build_test_tar(tarball: &Path, root: &Path, members: &[(&str, &str)]) -> bool {
-        for (path, contents) in members {
-            let full = root.join(path.trim_start_matches("./"));
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(&full, contents).unwrap();
-        }
-        let mut cmd = Command::new("tar");
-        cmd.arg("-cf").arg(tarball).arg("-C").arg(root);
-        for (path, _) in members {
-            cmd.arg(path);
-        }
-        cmd.status().map(|s| s.success()).unwrap_or(false)
-    }
-
-    #[test]
-    fn validate_tar_rejects_a_tar_missing_a_required_member() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("r");
-        let tarball = tmp.path().join("rootfs.tar");
-        // Missing `./etc/shadow` — the completeness sentinel — stands in for a tar
-        // truncated by an interrupted bootstrap.
-        let members = [
-            ("./etc/os-release", "ID=debian\n"),
-            ("./etc/fstab", "LABEL=rootfs / ext4 defaults 0 1\n"),
-        ];
-        if !build_test_tar(&tarball, &root, &members) {
-            eprintln!("skipping: tar unavailable");
-            return;
-        }
-        let err = validate_tar(&tarball).unwrap_err();
-        assert!(
-            matches!(err, EngineError::ArtifactMissing { what, .. } if what.contains("etc/shadow")),
-            "expected a missing-member error naming shadow"
-        );
-    }
-
     #[test]
     fn locale_gen_pairs_each_locale_with_its_codeset() {
         // locale-gen reads `<name> <codeset>` pairs, and the codeset is not separate
@@ -3322,7 +3262,7 @@ mod tests {
                  check || exit 9\n\
                  installkernel\n"
             );
-            let out = Command::new("bash")
+            let out = std::process::Command::new("bash")
                 .args(["-c", &script, "bash"])
                 .arg(&module)
                 .env("srcmods", &srcmods)
@@ -3976,15 +3916,13 @@ mod tests {
     }
 
     /// The overlay merge never writes through an earlier layer's symlink. A later layer's
-    /// file replaces the link (`--remove-destination` unlinks it first), and a later
-    /// layer's directory over the link makes `cp` refuse, so the merge fails rather than
+    /// file replaces the link, and a later layer's directory over the link fails the merge
+    /// rather than
     /// writing into whatever the link points to on the build host.
     #[test]
     fn the_overlay_merge_never_writes_through_an_earlier_layer_s_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = Outside::new(tmp.path());
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "overlay");
         let layer = |name: &str| {
             let dir = tmp.path().join(name);
             std::fs::create_dir_all(dir.join("etc")).unwrap();
@@ -3995,7 +3933,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.sentinel(), base.join("etc/hostname")).unwrap();
         std::fs::write(device.join("etc/hostname"), "device\n").unwrap();
         let staging = tmp.path().join("file-staging");
-        copy_overlay_trees(&staging, &[base, device], &step).unwrap();
+        copy_overlay_trees(&staging, &[base, device]).unwrap();
         let merged = staging.join("etc/hostname");
         assert!(merged.symlink_metadata().unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "device\n");
@@ -4006,7 +3944,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside.dir, base.join("etc")).unwrap();
         std::fs::write(device.join("etc/sentinel"), "device\n").unwrap();
         let staging = tmp.path().join("dir-staging");
-        assert!(copy_overlay_trees(&staging, &[base, device], &step).is_err());
+        assert!(copy_overlay_trees(&staging, &[base, device]).is_err());
         outside.assert_untouched();
     }
 }

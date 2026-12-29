@@ -6,13 +6,15 @@
 //! `/etc/shadow` the password splice rewrote. Each hard link is one shared inode. The reader is
 //! ferrosys's, the same library that wrote the filesystem.
 //!
-//! Side effects: it reads an image file, and writes the manifest beside the image.
+//! Side effects: it reads an image file.
 
+use crate::blobs::HashWriter;
 use crate::error::EngineError;
-use crate::event::Step;
+use crate::image::region::Region;
 use boot2deb_core::files::{FileEntry, FileManifest, FileType, WalkedEntry};
 use ferrosys::ext::ondisk::Inode;
 use ferrosys::ext::Reader;
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -22,16 +24,20 @@ pub fn manifest_name(stem: &str) -> String {
     format!("{stem}.rootfs.uapi16")
 }
 
-/// Walk the ext4 filesystem image at `ext4` into its file manifest.
+/// Walk the ext4 filesystem in `partition` into its file manifest. `image` is what an
+/// error calls the file it is in.
 ///
 /// # Errors
 ///
-/// [`EngineError::Ext4Format`] when the image cannot be read, or contains a name or a
+/// [`EngineError::Ext4Format`] when the filesystem cannot be read, or contains a name or a
 /// time the manifest format cannot contain.
-pub fn manifest_of(ext4: &Path) -> Result<FileManifest, EngineError> {
-    let file = std::fs::File::open(ext4).map_err(|s| EngineError::io(ext4, s))?;
-    let reader = Reader::open(std::io::BufReader::new(file)).map_err(|e| read_failed(ext4, e))?;
-    walk(reader, ext4)
+pub(crate) fn manifest_of(
+    partition: Region<'_>,
+    image: &Path,
+) -> Result<FileManifest, EngineError> {
+    let reader =
+        Reader::open(std::io::BufReader::new(partition)).map_err(|e| read_failed(image, e))?;
+    walk(reader, image)
 }
 
 /// Read the rootfs file manifest back out of a finished image: the partition `part`,
@@ -152,12 +158,13 @@ fn describe<R: Read + Seek>(
     match file_type {
         FileType::Reg => {
             // The content streams through the hash rather than being held whole.
-            let mut hasher = crate::blobs::Sha256Writer::default();
-            let size = reader
+            let mut hasher = HashWriter::<Sha256>::new(std::io::sink());
+            reader
                 .read_data_to(inode, &mut hasher)
                 .map_err(|e| read_failed(source, e))?;
+            let (_, (size, sha256)) = hasher.finish();
             entry.size = size;
-            entry.sha256 = (size > 0).then(|| hasher.hex());
+            entry.sha256 = (size > 0).then_some(sha256);
         }
         FileType::Lnk => {
             let target = reader
@@ -175,22 +182,6 @@ fn describe<R: Read + Seek>(
         entry.xattrs.insert(name, x.value);
     }
     Ok(entry)
-}
-
-/// Write the file manifest of the ext4 image at `ext4` to `dest`.
-///
-/// # Errors
-///
-/// [`manifest_of`]'s errors, or [`EngineError::Io`] when `dest` cannot be written.
-pub fn write_manifest(ext4: &Path, dest: &Path, step: &Step) -> Result<(), EngineError> {
-    let manifest = manifest_of(ext4)?;
-    std::fs::write(dest, manifest.to_bytes()).map_err(|s| EngineError::io(dest, s))?;
-    step.log(format!(
-        "wrote the rootfs file manifest ({} entries) to {}",
-        manifest.entries.len() + 1,
-        dest.display()
-    ));
-    Ok(())
 }
 
 /// A read of the image that failed, named against the image.
