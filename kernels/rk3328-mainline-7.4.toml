@@ -1,12 +1,14 @@
 # kernels/rk3328-mainline-7.4.toml — mainline 7.4.x for RK3328 and RK3228H boards.
-# The SoC is upstream and this kernel applies no patch series: the tree is built as
-# linux-stable tags it. In 7.4 the RK3328 gets rkvdec decode (HEVC, H.264, VP9), hantro
-# decode (H.264, MPEG-2, VP8) and lima. A board that needs its own series adds it via
-# the device's `device_patch_series`.
+# The SoC is upstream. The rk3328-fixes series adds what the tag lacks: a fix for a
+# use-after-free in the USB 2.0 PHY driver. In 7.4 the RK3328 gets rkvdec decode (HEVC,
+# H.264, VP9), hantro decode (H.264, MPEG-2, VP8) and lima. A board that needs its own
+# series adds it via the device's `device_patch_series`.
 flavor           = "mainline"
 source           = "linux-stable"        # 7.4.x releases live in linux-stable
 track            = "7.4.y"               # the lock pins the exact tag (update --kernel-ref)
 base_defconfig   = "defconfig"           # in-tree arm64 base; fragments merge onto it
 config_fragments = ["base/debian-arm64-7.4", "base/hardening-arm64", "soc/rk3328"]
-patch_series     = []                    # pristine: the tree is built as tagged
+patch_series     = ["rk3328-fixes"]
+patches_url      = "https://github.com/gregordinary/patches.git"
+patches_ref      = "main"                # default constraint; the exact commit is pinned in the lock
 supported_socs   = ["rk3328"]

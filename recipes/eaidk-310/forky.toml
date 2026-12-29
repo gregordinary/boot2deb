@@ -1,10 +1,10 @@
 # recipes/eaidk-310/forky.toml — the EAIDK-310 base image on Debian forky.
 # A minimal image: Debian's base system, no feature, and the rk3328-mainline-7.4
-# kernel, which applies no patch series. The board's device tree is built from the
+# kernel, which applies the rk3328-fixes series. The board's device tree is built from the
 # device layer's source.
 #
-# u-boot v2026.10 builds from its generic RK3328 defconfig, unpatched, with rkbin's DDR
-# init and BL31.
+# u-boot v2026.10 builds from the board's own defconfig, which the eaidk-310-loader
+# series adds. The DDR init is u-boot's own, at 798 MHz, and the BL31 is rkbin's.
 # Constraints only; the exact resolution is written to the sibling .lock.
 device     = "eaidk-310"
 kernel     = "rk3328-mainline-7.4"       # omit -> device default_kernel
@@ -13,10 +13,11 @@ features   = []
 layout     = "combined"                  # omit -> device default_layout
 image_size = "2G"
 
-# The image boots on the board from microSD through the card's own bootloader, passes its
-# self-test, connects to the network over Ethernet, shows a console over HDMI, takes USB input
-# devices and powers off. Audible sound, USB 3.0 speed and an eMMC install are outside the claim.
+# This kernel and bootloader have not started on the board. With an unpatched kernel and
+# rkbin's DDR init, the image boots from microSD and from the eMMC, each through its own
+# bootloader. It passes its self-test, connects to the network over Ethernet, shows a
+# console over HDMI, takes USB input devices and powers off. Audible sound, USB 3.0 speed
+# and `boot2deb-install-to` are untested.
 [support]
-status = "validated"
+status = "expected"
 date   = "2026-12-28"
-commit = "037628d44800"

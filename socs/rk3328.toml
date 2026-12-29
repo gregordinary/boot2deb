@@ -25,7 +25,8 @@ caveats = [
 ]
 
 # rkbin's BL31 for both parts. No `tpl` default: rkbin has separate DDR files for the
-# RK3328 (`rk3328_ddr_*`) and the RK3228H (`rk322xh_ddr_*`), so each board names its own.
+# RK3328 (`rk3328_ddr_*`) and the RK3228H (`rk322xh_ddr_*`), so each board names its own
+# or sets `ddr_init = "u-boot"` for u-boot's own DDR init.
 # There is no BL32/OP-TEE.
 [rkbin]
 atf = "rk322xh_bl31_v1.49.elf"

@@ -6,25 +6,36 @@ id = "rk3328-mainline-7.4"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 1
+revision = 2
 config_sha256 = "1581020d641350a6c6de31913c5cffc2ab4ea91c03cd010a59ba80ab6e6f780d"
+
+[patches]
+series = ["rk3328-fixes"]
+source = "https://github.com/gregordinary/patches.git"
+ref = "main"
+commit = "d916be88f42f7c2e1fd1ce577c9257101a95072b"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
-revision = 1
-config_sha256 = "c100aa777d5f0dd6de9b83eb379773741d6a601270af42c838335ecf9e2ce809"
+revision = 2
+config_sha256 = "7a1ae3a849b30a5c741ff516a5eb6283bb4f6d1646321321494386fe5479f1ef"
+
+[uboot_patches]
+series = ["eaidk-310-loader"]
+source = "https://github.com/gregordinary/patches.git"
+ref = "main"
+commit = "d916be88f42f7c2e1fd1ce577c9257101a95072b"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
 manifest = "forky.pkgs.lock"
-source_date_epoch = 1798475323
+source_date_epoch = 1798507006
 
 [blobs]
 source = "https://github.com/rockchip-linux/rkbin.git"
 ref = "master"
 commit = "3e288fe814e059dd06833495f845cab04ac20a5c"
 atf = "rk322xh_bl31_v1.49.elf@sha256:0cd303ba98bf403ce6de8a8505c0f7c5ac82d1b96ddfa16f67b7b26255f04035"
-tpl = "rk322xh_ddr_333MHz_v1.22.bin@sha256:9145820c0e8701abe030cc9b98023ea09cf2cb564ded841f35e561c9e949f881"

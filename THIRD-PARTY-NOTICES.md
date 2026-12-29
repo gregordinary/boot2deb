@@ -23,8 +23,6 @@ lock records:
   `ROCKCHIP_TPL=`).
 - `rk322xh_bl31_v1.49.elf` — Rockchip's prebuilt BL31 for RK3328 and RK3228H, passed
   the same way.
-- `rk322xh_ddr_333MHz_v1.22.bin` — DDR init TPL for RK3228H (passed as
-  `ROCKCHIP_TPL=`).
 - `rk3576_bl31_v1.25.elf` — Rockchip's prebuilt BL31 for RK3576 (passed to the
   u-boot build as `BL31=` when the `rkbin` BL31 provider is selected).
 - `rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13.bin` — DDR init TPL for RK3576
