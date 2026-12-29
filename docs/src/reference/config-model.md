@@ -298,9 +298,9 @@ The layer contains the u-boot source and version, the offsets of the bootloader 
 [loaders](#the-loader) that u-boot can start. The bootloader goes in the space before the first
 partition. The device sets `uboot_defconfig`.
 
-The board also needs files from Rockchip: the DDR blob that sets up its RAM, and the
-[BL31](#the-bl31) if it uses Rockchip's. The SoC layer lists them, and the repository they come
-from:
+Most boards also need files from Rockchip: the DDR blob that sets up the RAM
+([some boards](#the-ddr-init) don't use it), and the [BL31](#the-bl31) if the board uses
+Rockchip's. The SoC layer lists them, and the repository they come from:
 
 ```toml
 [rkbin]
@@ -464,13 +464,35 @@ default_bl31   = "rkbin"
 A recipe selects one with `bl31 = "tfa"`. These rules apply:
 
 - A device that has no `supported_bl31` supports only `rkbin`.
-- The DDR blob always comes from Rockchip, because there is no open replacement for these SoCs.
+- It doesn't change the [DDR init](#the-ddr-init), which the device sets separately.
 - A board whose boot method does not compile u-boot cannot set `bl31`.
 - After you change it in a recipe, run `update`. `build` refuses the old lock.
 
 The version of the u-boot package includes its BL31, as in `2026.10+rkbin1.56-1` or
 `2026.10+tfa2.16.0-1`. The number at the end is its
 [revision](reproducibility.md#the-u-boot-packages-revision-and-configuration).
+
+## The DDR init
+
+The DDR init is the first code a Rockchip board runs. It sets up the RAM and the speed the RAM
+runs at. A device sets where it comes from:
+
+| `ddr_init` | Source | What the device needs |
+| --- | --- | --- |
+| `rkbin` (the default) | Rockchip's prebuilt file | `tpl` in the `[rkbin]` table of the SoC or the device |
+| `u-boot` | u-boot, compiled from source | A `uboot_defconfig` that builds u-boot's own DDR init |
+
+```toml
+# devices/<board>.toml
+ddr_init = "u-boot"
+```
+
+u-boot has its own DDR init for older SoCs, such as the RK3328. It has none for the RK3566, the
+RK3576 or the RK3588.
+
+A recipe can't change `ddr_init`, because the right one depends on the board's memory. With
+`u-boot`, a `tpl` in the device file is an error. The build also stops if the u-boot
+configuration doesn't match `ddr_init`.
 
 ## The loader
 

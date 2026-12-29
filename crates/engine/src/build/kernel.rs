@@ -1188,7 +1188,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some("a".into()),
-                tpl: "t".into(),
+                tpl: Some("t".into()),
                 bl32: None,
             }),
             kmods: vec![],

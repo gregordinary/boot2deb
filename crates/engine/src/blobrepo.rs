@@ -515,7 +515,7 @@ mod tests {
             reference: up.git_ref.clone(),
             commit: commit.to_string(),
             atf: None,
-            tpl: blobs::pin(tpl, bytes),
+            tpl: Some(blobs::pin(tpl, bytes)),
             bl32: None,
         }
     }
@@ -619,7 +619,7 @@ mod tests {
         let dir = ensure_files(
             "rkbin",
             &pin.commit,
-            &[pin.tpl.as_str()],
+            &pin.file_pins(),
             &up,
             &cache,
             &Step::start(&sink, "t"),
@@ -634,7 +634,7 @@ mod tests {
         let again = ensure_files(
             "rkbin",
             &pin.commit,
-            &[pin.tpl.as_str()],
+            &pin.file_pins(),
             &up,
             &cache,
             &Step::start(&sink, "t"),
@@ -647,7 +647,7 @@ mod tests {
         assert!(ensure_files(
             "rkbin",
             &pin.commit,
-            &[pin.tpl.as_str()],
+            &pin.file_pins(),
             &up,
             &cache,
             &Step::start(&sink, "t")
@@ -740,7 +740,7 @@ mod tests {
             ensure_files(
                 "rkbin",
                 &pin.commit,
-                &[pin.tpl.as_str()],
+                &pin.file_pins(),
                 &up,
                 &cache,
                 &Step::start(&sink, "t")

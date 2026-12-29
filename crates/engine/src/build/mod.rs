@@ -275,14 +275,6 @@ pub(crate) fn uboot_pin(lock: &Lock) -> Result<&boot2deb_core::lock::UbootPin, E
     })
 }
 
-/// The lock's rkbin blob pins, or a typed error if this build's boot method uses none.
-pub(crate) fn blob_pins(lock: &Lock) -> Result<&boot2deb_core::lock::BlobsPin, EngineError> {
-    lock.blobs.as_ref().ok_or(EngineError::MissingPin {
-        what: "blobs",
-        stage: "uboot",
-    })
-}
-
 /// Run one command inside a provisioned build root, with `work` as its working directory
 /// and `binds` the host paths it must see.
 ///

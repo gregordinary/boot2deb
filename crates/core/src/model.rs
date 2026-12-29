@@ -205,8 +205,8 @@ pub enum Soc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BootMethod {
-    /// Rockchip idbloader + `u-boot.itb` in the raw gap, with an rkbin DDR TPL and
-    /// the selected [`Bl31Provider`]'s BL31.
+    /// Rockchip idbloader + `u-boot.itb` in the raw gap, with the device's [`DdrInit`]
+    /// TPL and the selected [`Bl31Provider`]'s BL31.
     RockchipRkbin,
     /// ChromeOS depthcharge: a vboot-signed kernel FIT in a ChromeOS kernel
     /// partition, selected by GPT attribute bits. The firmware is the board's own
@@ -471,8 +471,8 @@ pub enum KernelFlavor {
 /// Where the BL31 a `rockchip-rkbin` u-boot packs into `u-boot.itb` comes from.
 ///
 /// BL31 is the EL3 runtime firmware: it brings up the secondary cores, implements PSCI, and
-/// serves the SCMI clocks Linux asks for. The DDR init TPL is a separate binary and
-/// stays an rkbin blob under either provider, since neither SoC has an open DRAM init.
+/// serves the SCMI clocks Linux asks for. The DDR init TPL is a separate program, chosen
+/// by the board's [`DdrInit`] whichever provider is selected.
 ///
 /// The provider is a build-point axis. The SoC layer states which providers exist for
 /// the part, a device states which ones it supports
@@ -486,6 +486,28 @@ pub enum Bl31Provider {
     Rkbin,
     /// Trusted Firmware-A built from source at a pinned commit ([`TfaSource`]).
     Tfa,
+}
+
+/// Where the DDR init TPL at the head of `idbloader.img` comes from.
+///
+/// The TPL is the first code the boot ROM runs. It brings up the DRAM at one fixed clock,
+/// and nothing later in a mainline boot changes that clock. Which TPL works depends on the
+/// memory parts a board has. So this is a fact of the device ([`DeviceLayer::ddr_init`]),
+/// and a recipe cannot select it.
+///
+/// u-boot's Kconfig decides which one the build packs (`CONFIG_ROCKCHIP_EXTERNAL_TPL`),
+/// and the u-boot stage refuses a configured tree that disagrees with this value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DdrInit {
+    /// Rockchip's prebuilt DDR init, fetched from the rkbin repository at a pinned commit
+    /// and verified by sha256 ([`RkbinLayer::tpl`]).
+    #[default]
+    Rkbin,
+    /// The TPL u-boot compiles from its own source, with the memory timings its
+    /// defconfig's device tree names. u-boot has one for older SoCs, the RK3328 among
+    /// them.
+    UBoot,
 }
 
 /// Implements `as_str` / [`Display`](fmt::Display) / [`FromStr`] for a config
@@ -527,6 +549,7 @@ kebab_enum!(Soc {
     Rk3288 => "rk3288", Bcm2835 => "bcm2835" });
 kebab_enum!(BootMethod {
     RockchipRkbin => "rockchip-rkbin", Depthcharge => "depthcharge", RpiFirmware => "rpi-firmware" });
+kebab_enum!(DdrInit { Rkbin => "rkbin", UBoot => "u-boot" });
 kebab_enum!(Layout { Combined => "combined", Split => "split" });
 kebab_enum!(Loader { Extlinux => "extlinux", Efi => "efi" });
 kebab_enum!(SudoPolicy { Nopasswd => "nopasswd", Password => "password" });
@@ -1946,8 +1969,9 @@ fn reject_unsafe_path(rel: &str) -> Result<(), ConfigError> {
 /// field is optional so a layer states only its deltas: the SoC supplies the
 /// defaults and a device overrides per field. Resolution merges SoC `(+)` device
 /// (device wins per field) into a resolved [`Rkbin`] and, for the `rkbin` BL31
-/// provider, a [`Bl31::Rkbin`]. `tpl` is always required, `atf` is required when the
-/// `rkbin` provider is selected, and `bl32` stays optional.
+/// provider, a [`Bl31::Rkbin`]. `tpl` is required when the device's [`DdrInit`] is
+/// `rkbin`, `atf` is required when the `rkbin` provider is selected, and `bl32` stays
+/// optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RkbinLayer {
@@ -1956,7 +1980,8 @@ pub struct RkbinLayer {
     #[serde(default)]
     pub atf: Option<String>,
     /// DDR init TPL filename. Board-memory-specific: the SoC layer supplies a
-    /// common-memory default and a board with different DRAM overrides it here.
+    /// common-memory default and a board with different DRAM overrides it here. Read only
+    /// when the device's [`DdrInit`] is `rkbin`.
     #[serde(default)]
     pub tpl: Option<String>,
     /// OP-TEE secure-payload (BL32) filename. Set on SoCs whose u-boot expects
@@ -2047,15 +2072,17 @@ pub struct GpuFirmware {
 }
 
 /// The resolved rkbin blob set a Rockchip u-boot build consumes under either BL31.
-/// That is the DDR TPL, which resolution guarantees present, an optional OP-TEE BL32,
+/// That is the DDR TPL, unless u-boot builds its own, an optional OP-TEE BL32,
 /// and the repository both are fetched from. Each file is referenced by name here and
 /// verified by sha256 against the lock. The rkbin BL31, when selected, is
 /// [`Bl31::Rkbin`] beside it, fetched from the same repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rkbin {
     /// DDR init TPL filename (board-memory-specific — a SoC default the device
-    /// layer can override).
-    pub tpl: String,
+    /// layer can override). `None` exactly when the device's [`DdrInit`] is `u-boot`,
+    /// and then omitted from the serialized form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tpl: Option<String>,
     /// OP-TEE secure-payload (BL32) filename when the boot chain needs one.
     /// `None` on BL31-only SoCs (RK3588/RK1), and then omitted from the serialized
     /// form.
@@ -2392,6 +2419,12 @@ pub struct DeviceLayer {
     /// different DRAM overrides `tpl`.
     #[serde(default)]
     pub rkbin: RkbinLayer,
+    /// Which DDR init TPL the board's bootloader starts with. Absent means `rkbin`.
+    /// Under `u-boot` the device sets no [`rkbin.tpl`](RkbinLayer::tpl), a SoC default
+    /// is not used, and [`uboot_defconfig`](Self::uboot_defconfig) has to build a TPL.
+    /// Only meaningful under `rockchip-rkbin`.
+    #[serde(default)]
+    pub ddr_init: Option<DdrInit>,
     /// Board-specific rootfs packages added to the base set. Empty for the
     /// RK1. Accumulates across [`extends`](Self::extends).
     #[serde(default)]
@@ -3740,10 +3773,36 @@ pub struct ResolvedRkbinBoot {
     /// provider is in the device's `supported_bl31`.
     pub bl31: Bl31,
     /// rkbin blob set — the SoC's defaults merged with the device's overrides.
-    /// Resolution guarantees `tpl` is present.
+    /// Resolution guarantees `tpl` is present unless the device's [`DdrInit`] is
+    /// `u-boot`.
     pub rkbin: Rkbin,
     /// Raw-gap offsets (from the boot method).
     pub offsets: Offsets,
+}
+
+impl ResolvedRkbinBoot {
+    /// Which DDR init TPL the bootloader starts with.
+    pub fn ddr_init(&self) -> DdrInit {
+        match self.rkbin.tpl {
+            Some(_) => DdrInit::Rkbin,
+            None => DdrInit::UBoot,
+        }
+    }
+
+    /// Every rkbin file this build consumes, by name, in the order the u-boot build reads
+    /// them. The order is the rkbin BL31, the DDR TPL, then the BL32, each where there is
+    /// one. Empty for a board whose BL31 and TPL are both built from source, and its lock
+    /// then has no `[blobs]` table.
+    pub fn rkbin_files(&self) -> Vec<&str> {
+        [
+            self.bl31.rkbin_file(),
+            self.rkbin.tpl.as_deref(),
+            self.rkbin.bl32.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
 /// The compressor `mkinitramfs` uses on a depthcharge board.
@@ -4483,6 +4542,21 @@ impl ResolvedBuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ddr_init_reads_and_writes_as_its_axis_name() {
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            ddr_init: DdrInit,
+        }
+        for init in DdrInit::all() {
+            let text = format!("ddr_init = \"{init}\"\n");
+            let holder: Holder = toml::from_str(&text).unwrap();
+            assert_eq!(holder.ddr_init, *init);
+            assert_eq!(toml::to_string(&holder).unwrap(), text);
+        }
+        assert_eq!(DdrInit::default(), DdrInit::Rkbin);
+    }
 
     #[test]
     fn debian_arch_maps_armv7_to_armhf() {

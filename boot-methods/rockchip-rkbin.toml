@@ -1,7 +1,7 @@
 # boot-methods/rockchip-rkbin.toml — Rockchip idbloader + u-boot.itb written to
-# the raw gap ahead of the rootfs partition, with an rkbin DDR TPL and the selected
-# BL31 (rkbin's, or Trusted Firmware-A built from source).
-description = "Rockchip idbloader + u-boot.itb in the raw gap (rkbin DDR TPL, selected BL31)"
+# the raw gap ahead of the rootfs partition, with the board's DDR TPL (rkbin's, or
+# u-boot's own) and the selected BL31 (rkbin's, or Trusted Firmware-A built from source).
+description = "Rockchip idbloader + u-boot.itb in the raw gap (the board's DDR TPL, selected BL31)"
 
 # The SoCs that boot this way. rkbin has a DDR blob for each of them.
 supported_socs = ["rk3588", "rk3576", "rk3566", "rk3328"]

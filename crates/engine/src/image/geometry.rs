@@ -838,7 +838,7 @@ mod tests {
                 file: "atf.elf".into(),
             },
             rkbin: Rkbin {
-                tpl: "tpl.bin".into(),
+                tpl: Some("tpl.bin".into()),
                 bl32: None,
                 upstream: boot2deb_core::BlobUpstream {
                     git: "https://example.invalid/rkbin.git".into(),

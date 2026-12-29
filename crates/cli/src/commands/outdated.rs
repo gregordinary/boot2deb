@@ -369,7 +369,7 @@ fn collect(root: &ConfigRoot, recipe: &str) -> Result<Vec<Pin>> {
     if let (Some(boot), Some(blobs)) = (build.rkbin_boot(), &lock.blobs) {
         let named = [
             ("atf", blobs.atf.as_ref()),
-            ("tpl", Some(&blobs.tpl)),
+            ("tpl", blobs.tpl.as_ref()),
             ("bl32", blobs.bl32.as_ref()),
         ];
         for (role, blob) in named {

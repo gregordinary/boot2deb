@@ -603,7 +603,9 @@ pub(crate) fn run(
         if let Some(atf) = &blobs.atf {
             println!("  blob atf {atf}");
         }
-        println!("  blob tpl {}", blobs.tpl);
+        if let Some(tpl) = &blobs.tpl {
+            println!("  blob tpl {tpl}");
+        }
         if let Some(bl32) = &blobs.bl32 {
             println!("  blob bl32 {bl32}");
         }

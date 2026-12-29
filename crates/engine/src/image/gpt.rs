@@ -290,7 +290,7 @@ mod tests {
             uboot_patches_ref: None,
             bl31: boot2deb_core::model::Bl31::Rkbin { file: "atf".into() },
             rkbin: Rkbin {
-                tpl: "tpl".into(),
+                tpl: Some("tpl".into()),
                 bl32: None,
                 upstream: boot2deb_core::BlobUpstream {
                     git: "https://example.invalid/rkbin.git".into(),

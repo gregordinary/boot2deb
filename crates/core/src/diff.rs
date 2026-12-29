@@ -203,7 +203,7 @@ impl SourcePin {
 pub struct BlobFacts {
     /// rkbin BL31 pin, `None` when the BL31 is built from TF-A.
     pub atf: Option<String>,
-    /// DDR TPL pin.
+    /// DDR TPL pin, `None` when u-boot builds its own.
     pub tpl: Option<String>,
     /// Optional BL32 (OP-TEE) pin.
     pub bl32: Option<String>,
@@ -448,7 +448,7 @@ impl Side {
                 sources.push(SourcePin::git("rkbin", source, reference, commit));
                 BlobFacts {
                     atf: atf.clone(),
-                    tpl: Some(tpl.clone()),
+                    tpl: tpl.clone(),
                     bl32: bl32.clone(),
                 }
             }
@@ -752,7 +752,7 @@ impl Side {
                     .as_ref()
                     .map(|b| BlobFacts {
                         atf: b.atf.clone(),
-                        tpl: Some(b.tpl.clone()),
+                        tpl: b.tpl.clone(),
                         bl32: b.bl32.clone(),
                     })
                     .unwrap_or_default(),
@@ -1918,7 +1918,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some(format!("bl31.elf@sha256:{}", "1".repeat(64))),
-                tpl: format!("ddr.bin@sha256:{}", "2".repeat(64)),
+                tpl: Some(format!("ddr.bin@sha256:{}", "2".repeat(64))),
                 bl32: None,
             }),
             kmods: vec![],
@@ -2292,7 +2292,7 @@ mod tests {
     fn a_blob_that_moved_under_a_fixed_name_shows_as_a_digest_change() {
         let left = Side::from_lock("old", &base_lock());
         let mut newer = base_lock();
-        newer.blobs.as_mut().unwrap().tpl = format!("ddr.bin@sha256:{}", "3".repeat(64));
+        newer.blobs.as_mut().unwrap().tpl = Some(format!("ddr.bin@sha256:{}", "3".repeat(64)));
         let right = Side::from_lock("new", &newer);
 
         let Section::Compared { changes, .. } = compare(&left, &right).blobs else {

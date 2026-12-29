@@ -43,20 +43,7 @@ fn check_blob_pin(pin: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Deserialize a blob pin, enforcing the `"<filename>@sha256:<hex64>"` shape at
-/// the parse boundary (the [`de_commit`] discipline): the filename is
-/// later joined into blob-dir paths and the digest compared as bytes, so a
-/// hand-edited or corrupt lock must fail here, attributably, not downstream.
-fn de_blob_pin<'de, D>(d: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let s = String::deserialize(d)?;
-    check_blob_pin(&s).map_err(|why| serde::de::Error::custom(format!("blob pin '{s}' {why}")))?;
-    Ok(s)
-}
-
-/// [`de_blob_pin`] for a non-empty list of pins naming distinct files (the GPU
+/// [`de_opt_blob_pin`] for a non-empty list of pins naming distinct files (the GPU
 /// firmware).
 fn de_blob_pins<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
@@ -85,7 +72,10 @@ pub fn blob_pin_file(pin: &str) -> &str {
     pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file)
 }
 
-/// [`de_blob_pin`] for an optional pin (the rkbin BL31, the BL32).
+/// Deserialize an optional blob pin (the rkbin BL31, the DDR TPL, the BL32), enforcing the
+/// `"<filename>@sha256:<hex64>"` shape at the parse boundary (the [`de_commit`]
+/// discipline): the filename is later joined into blob-dir paths and the digest compared as
+/// bytes, so a hand-edited or corrupt lock must fail here, attributably, not downstream.
 fn de_opt_blob_pin<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -230,9 +220,10 @@ pub struct Lock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<RootfsPin>,
     /// The rkbin commit and blob hashes. Present iff the build's boot method consumes
-    /// rkbin blobs (`rockchip-rkbin`, whose u-boot build takes the DDR TPL, and the
-    /// rkbin BL31 when that provider is selected, as make inputs). Omitted from the
-    /// committed lock otherwise.
+    /// rkbin blobs (`rockchip-rkbin`, whose u-boot build takes the DDR TPL, the rkbin
+    /// BL31 and the BL32 as make inputs, each where the build point uses it). Omitted
+    /// from the committed lock otherwise, and for a board whose TPL and BL31 are both
+    /// built from source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<BlobsPin>,
     /// The GPU firmware commit and file hashes. Present iff the build's boot method is
@@ -289,10 +280,11 @@ impl Lock {
     }
 
     /// Check what the per-field deserializers cannot: that the tables agree about the
-    /// boot firmware. A u-boot build pins its tree in `[uboot]` and its DDR TPL in
-    /// `[blobs]`, so a lock has both tables or neither. One that has them pins exactly
-    /// one BL31, the `[blobs].atf` blob or the `[tfa]` table. One that has neither pins
-    /// no BL31 and no `[uboot_patches]`. A lock with `[gpu_firmware]` boots through the
+    /// boot firmware. A u-boot build pins its tree in `[uboot]` and exactly one BL31, the
+    /// `[blobs].atf` blob or the `[tfa]` table. `[blobs]` lists at least one file. Its
+    /// `tpl` is absent where u-boot builds its own DDR init, which
+    /// is a fact of the configuration that the drift gate compares. A lock with no `[uboot]`
+    /// pins no BL31, no `[blobs]` and no `[uboot_patches]`. A lock with `[gpu_firmware]` boots through the
     /// GPU firmware and builds no u-boot.
     ///
     /// Every path that parses a lock runs this. A hand-edited lock that breaks one of
@@ -309,12 +301,15 @@ impl Lock {
             (Some(b), None) if b.atf.is_none() => {
                 Some("[blobs] pins no BL31 ([blobs].atf) and there is no [tfa] table")
             }
-            (None, Some(_)) => Some("it pins a [tfa] BL31 but no [blobs] DDR TPL to pack it with"),
+            (Some(b), _) if b.file_pins().is_empty() => Some("[blobs] pins no file"),
+            (None, Some(_)) if self.uboot.is_none() => {
+                Some("it pins a [tfa] BL31 but no [uboot] tree to pack it with")
+            }
             _ if self.gpu_firmware.is_some() && (self.blobs.is_some() || self.uboot.is_some()) => {
                 Some("it pins both [gpu_firmware] and a u-boot build")
             }
             (None, None) if self.uboot.is_some() => {
-                Some("it pins [uboot] but no [blobs] DDR TPL to pack it with")
+                Some("it pins [uboot] but no BL31 to pack with it")
             }
             (Some(_), _) if self.uboot.is_none() => {
                 Some("it pins [blobs] but no [uboot] tree to pack them with")
@@ -605,7 +600,7 @@ type UbootPackageInputs<'a> = (
     Option<(&'a str, &'a str, &'a str, &'a str)>,
     Option<&'a PatchesPin>,
     Option<&'a TfaPin>,
-    Option<(Option<&'a str>, &'a str, Option<&'a str>)>,
+    Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
 );
 
 /// [`UbootPackageInputs`] read out of `lock`.
@@ -623,7 +618,7 @@ fn uboot_package_inputs(lock: &Lock) -> UbootPackageInputs<'_> {
         lock.tfa.as_ref(),
         lock.blobs
             .as_ref()
-            .map(|b| (b.atf.as_deref(), b.tpl.as_str(), b.bl32.as_deref())),
+            .map(|b| (b.atf.as_deref(), b.tpl.as_deref(), b.bl32.as_deref())),
     )
 }
 
@@ -1048,10 +1043,15 @@ pub struct BlobsPin {
         deserialize_with = "de_opt_blob_pin"
     )]
     pub atf: Option<String>,
-    /// DDR TPL blob pin, required under either BL31 provider. Shape-enforced like
-    /// [`atf`](Self::atf).
-    #[serde(deserialize_with = "de_blob_pin")]
-    pub tpl: String,
+    /// DDR TPL blob pin, present iff the board's DDR init is rkbin's. A board whose u-boot
+    /// builds its own TPL serializes without the field. Shape-enforced like
+    /// [`atf`](Self::atf) when present.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_blob_pin"
+    )]
+    pub tpl: Option<String>,
     /// OP-TEE BL32 blob pin, present only when the build has one. Absent on
     /// BL31-only boots (RK3588/RK1), so those locks serialize without the field.
     /// Shape-enforced like [`atf`](Self::atf) when present.
@@ -1065,12 +1065,11 @@ pub struct BlobsPin {
 
 impl BlobsPin {
     /// Every file pin this table contains, in the order the u-boot build reads them. That
-    /// is the rkbin BL31 where there is one, then the DDR TPL, then the BL32 where there
-    /// is one.
+    /// is the rkbin BL31, then the DDR TPL, then the BL32, each where there is one.
     pub fn file_pins(&self) -> Vec<&str> {
         [
             self.atf.as_deref(),
-            Some(self.tpl.as_str()),
+            self.tpl.as_deref(),
             self.bl32.as_deref(),
         ]
         .into_iter()
@@ -1228,7 +1227,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some("rk3588_bl31_v1.51.elf@sha256:0000000000000000000000000000000000000000000000000000000000000000".into()),
-                tpl: "rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.19.bin@sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+                tpl: Some("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.19.bin@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()),
                 bl32: None,
             }),
             kmods: vec![],
@@ -1360,8 +1359,10 @@ mod tests {
                     "atf@sha256:0000000000000000000000000000000000000000000000000000000000000000"
                         .into(),
                 ),
-                tpl: "tpl@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                    .into(),
+                tpl: Some(
+                    "tpl@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                        .into(),
+                ),
                 bl32: None,
             }),
             kmods: vec![],
@@ -1425,17 +1426,29 @@ mod tests {
         let mut orphan = base_lock();
         orphan.blobs = None;
         orphan.tfa = Some(tfa_pin());
-        assert!(!shape(&orphan), "a TF-A BL31 with no DDR TPL");
+        assert!(shape(&orphan), "TF-A and u-boot's own TPL: no blob at all");
+        orphan.uboot = None;
+        assert!(!shape(&orphan), "a TF-A BL31 with no [uboot]");
+        // u-boot's own TPL beside the rkbin BL31.
+        let mut own_tpl = base_lock();
+        own_tpl.blobs.as_mut().unwrap().tpl = None;
+        assert!(shape(&own_tpl));
+        assert!(!own_tpl.to_toml_string().unwrap().contains("tpl ="));
+        // A table that lists nothing is not the same as no table.
+        let mut empty = own_tpl.clone();
+        empty.blobs.as_mut().unwrap().atf = None;
+        empty.tfa = Some(tfa_pin());
+        assert!(!shape(&empty), "[blobs] with no file");
         // No u-boot, no BL31: a depthcharge lock pins neither and is well formed.
         let mut none = base_lock();
         none.blobs = None;
         none.uboot = None;
         assert!(shape(&none));
         assert_eq!(none.bl31_provider(), None);
-        // The u-boot tree and its DDR TPL are pinned together or not at all.
-        let mut no_tpl = base_lock();
-        no_tpl.blobs = None;
-        assert!(!shape(&no_tpl), "[uboot] with no [blobs]");
+        // A u-boot tree is pinned with its BL31, and blobs with their tree.
+        let mut no_bl31 = base_lock();
+        no_bl31.blobs = None;
+        assert!(!shape(&no_bl31), "[uboot] with neither [blobs] nor [tfa]");
         let mut no_tree = base_lock();
         no_tree.uboot = None;
         assert!(!shape(&no_tree), "[blobs] with no [uboot]");
@@ -1510,7 +1523,7 @@ mod tests {
         lock.uboot.as_mut().unwrap().reference = "v2026.10".into();
         let blobs = lock.blobs.as_mut().unwrap();
         blobs.atf = Some(blob("rk3588_bl31_v1.56.elf", '0'));
-        blobs.tpl = blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin", '1');
+        blobs.tpl = Some(blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin", '1'));
         lock
     }
 
@@ -1543,12 +1556,12 @@ mod tests {
         // on: the DDR TPL, whether its bytes or its file moved, and the BL32.
         let ddr = |l: &mut Lock| {
             l.blobs.as_mut().unwrap().tpl =
-                blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin", '2')
+                Some(blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin", '2'))
         };
         assert_eq!(carried(&rkbin, &ddr), 4);
         assert_eq!(
             carried(&rkbin, &|l| l.blobs.as_mut().unwrap().tpl =
-                blob("rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.25.bin", '1')),
+                Some(blob("rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.25.bin", '1'))),
             4
         );
         assert_eq!(
@@ -1905,7 +1918,7 @@ mod tests {
         };
         let ddr = |l: &mut Lock| {
             l.blobs.as_mut().unwrap().tpl =
-                blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.25.bin", '2')
+                Some(blob("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.25.bin", '2'))
         };
         let mut rc = uboot_lock();
         rc.uboot.as_mut().unwrap().reference = "v2026.10-rc1".into();

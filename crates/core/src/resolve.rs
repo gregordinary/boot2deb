@@ -887,7 +887,12 @@ fn resolve_boot(
             // rkbin is layered: the SoC supplies the defaults (SoC-generic BL31, a
             // common-memory DDR TPL, and BL32 where the boot chain needs OP-TEE) and
             // the device overrides per field (typically just the DDR TPL).
-            let rkbin = resolve_rkbin(&soc.rkbin, &device.rkbin, device_name)?;
+            let rkbin = resolve_rkbin(
+                &soc.rkbin,
+                &device.rkbin,
+                device.ddr_init.unwrap_or_default(),
+                device_name,
+            )?;
             let bl31 = resolve_bl31(
                 &Bl31Inputs {
                     soc_rkbin: &soc.rkbin,
@@ -1534,14 +1539,20 @@ fn validate_kmod(k: &KmodLayer, name: &str) -> Result<(), ConfigError> {
 }
 
 /// Merge the SoC-layer rkbin defaults with the device overrides (device wins per
-/// field) and validate the result: `tpl` is required (a missing or blank one is a
-/// [`ConfigError::MissingBlob`]), `bl32` stays optional, each is a bare file name, and
+/// field) and validate the result: `tpl` is required where `ddr_init` is `rkbin` (a
+/// missing or blank one is a [`ConfigError::MissingBlob`]), `bl32` stays optional, each is
+/// a bare file name, and
 /// `upstream` is required with a usable URL, ref and relative directory
 /// ([`ConfigError::BadBlobUpstream`]), since the build fetches every blob from it. The
 /// rkbin BL31 is [`resolve_bl31`]'s, since only the `rkbin` provider reads it.
+///
+/// Where `ddr_init` is `u-boot` the result has no `tpl`. A SoC default is then passed over,
+/// since it serves the SoC's other boards, and a `tpl` the device itself names is a
+/// [`ConfigError::InvalidField`], since nothing would read it.
 fn resolve_rkbin(
     soc: &RkbinLayer,
     device: &RkbinLayer,
+    ddr_init: DdrInit,
     device_name: &str,
 ) -> Result<Rkbin, ConfigError> {
     // A blank string counts as unset (filtered per side), so an empty device
@@ -1564,8 +1575,22 @@ fn resolve_rkbin(
             why: "no layer declares one, so there is nowhere to fetch the blobs from".into(),
         })?;
     validate_blob_upstream(&upstream, "rkbin.upstream", device_name)?;
-    let tpl = require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?;
-    validate_blob_name("rkbin.tpl", &tpl)?;
+    let tpl = match (ddr_init, clean(&device.tpl)) {
+        (DdrInit::Rkbin, _) => {
+            let tpl = require(pick(&device.tpl, &soc.tpl), "rkbin.tpl")?;
+            validate_blob_name("rkbin.tpl", &tpl)?;
+            Some(tpl)
+        }
+        (DdrInit::UBoot, None) => None,
+        (DdrInit::UBoot, Some(tpl)) => {
+            return Err(ConfigError::InvalidField {
+                what: "rkbin.tpl",
+                value: tpl,
+                why: "the device sets ddr_init = \"u-boot\", so u-boot builds the TPL and \
+                      nothing reads this one",
+            })
+        }
+    };
     let bl32 = pick(&device.bl32, &soc.bl32);
     if let Some(bl32) = &bl32 {
         validate_blob_name("rkbin.bl32", bl32)?;
@@ -1872,8 +1897,8 @@ fn resolve_bl31(
 }
 
 /// Refuse a BL31 or u-boot series selection under a boot method that builds no u-boot.
-/// The device's own `default_bl31` and `default_uboot_series` count as selections, since a
-/// board that boots only through such a method has nothing to default. A device that has
+/// The device's own `default_bl31`, `default_uboot_series` and `ddr_init` count as
+/// selections, since a board that boots only through such a method has nothing to default. A device that has
 /// them for its `rockchip-rkbin` method and is resolved under another one is not refused
 /// for them alone.
 fn reject_uboot_selections(
@@ -1892,6 +1917,8 @@ fn reject_uboot_selections(
         "default_bl31"
     } else if device.default_uboot_series.is_some() && !builds_uboot {
         "default_uboot_series"
+    } else if device.ddr_init.is_some() && !builds_uboot {
+        "ddr_init"
     } else {
         return Ok(());
     };
@@ -3244,7 +3271,7 @@ mod tests {
     #[test]
     fn rkbin_upstream_is_inherited_whole_and_must_name_a_relative_dir() {
         let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-        let r = resolve_rkbin(&soc, &RkbinLayer::default(), "dev").unwrap();
+        let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
         assert_eq!(r.upstream.dir, "bin/rk35");
         // A device that takes its blobs from elsewhere replaces the table, not a field.
         let dev = RkbinLayer {
@@ -3252,7 +3279,10 @@ mod tests {
             ..RkbinLayer::default()
         };
         assert_eq!(
-            resolve_rkbin(&soc, &dev, "dev").unwrap().upstream.dir,
+            resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev")
+                .unwrap()
+                .upstream
+                .dir,
             "vendor/blobs"
         );
         // The build fetches every blob from it, so no layer declaring one is an error.
@@ -3261,7 +3291,7 @@ mod tests {
             ..soc.clone()
         };
         assert!(matches!(
-            resolve_rkbin(&bare, &RkbinLayer::default(), "dev"),
+            resolve_rkbin(&bare, &RkbinLayer::default(), DdrInit::Rkbin, "dev"),
             Err(ConfigError::BadBlobUpstream { .. })
         ));
         for bad_ref in ["", " ", "--upload-pack=x"] {
@@ -3274,7 +3304,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    resolve_rkbin(&soc, &dev, "dev"),
+                    resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev"),
                     Err(ConfigError::BadBlobUpstream { .. })
                 ),
                 "{bad_ref:?}"
@@ -3287,7 +3317,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    resolve_rkbin(&soc, &dev, "dev"),
+                    resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev"),
                     Err(ConfigError::BadBlobUpstream { .. })
                 ),
                 "{bad:?}"
@@ -3299,9 +3329,31 @@ mod tests {
     fn rkbin_inherits_soc_defaults_when_the_device_overrides_nothing() {
         // Standard-memory board: empty device block, everything from the SoC.
         let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-        let r = resolve_rkbin(&soc, &RkbinLayer::default(), "dev").unwrap();
-        assert_eq!(r.tpl, "ddr.bin");
+        let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
+        assert_eq!(r.tpl.as_deref(), Some("ddr.bin"));
         assert_eq!(r.bl32, None);
+    }
+
+    #[test]
+    fn a_u_boot_ddr_init_takes_no_rkbin_tpl() {
+        // The SoC's default serves its other boards, so it is passed over.
+        let soc = layer(Some("atf.elf"), Some("ddr.bin"), Some("optee.bin"));
+        let none = RkbinLayer::default();
+        let r = resolve_rkbin(&soc, &none, DdrInit::UBoot, "dev").unwrap();
+        assert_eq!(r.tpl, None);
+        assert_eq!(r.bl32.as_deref(), Some("optee.bin"), "BL32 is unaffected");
+        // One the device names itself would be read by nothing.
+        let dev = layer(None, Some("ddr-board.bin"), None);
+        assert!(matches!(
+            resolve_rkbin(&soc, &dev, DdrInit::UBoot, "dev"),
+            Err(ConfigError::InvalidField {
+                what: "rkbin.tpl",
+                ..
+            })
+        ));
+        // A SoC with no default is then complete too.
+        let soc = layer(Some("atf.elf"), None, None);
+        assert!(resolve_rkbin(&soc, &none, DdrInit::UBoot, "dev").is_ok());
     }
 
     #[test]
@@ -3309,8 +3361,8 @@ mod tests {
         // The device swaps only the DDR TPL (different DRAM).
         let soc = layer(Some("atf.elf"), Some("ddr-lpddr4.bin"), Some("optee.bin"));
         let dev = layer(None, Some("ddr-ddr4.bin"), None);
-        let r = resolve_rkbin(&soc, &dev, "dev").unwrap();
-        assert_eq!(r.tpl, "ddr-ddr4.bin", "device TPL wins");
+        let r = resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev").unwrap();
+        assert_eq!(r.tpl.as_deref(), Some("ddr-ddr4.bin"), "device TPL wins");
         assert_eq!(r.bl32.as_deref(), Some("optee.bin"), "BL32 inherited");
     }
 
@@ -3318,11 +3370,11 @@ mod tests {
     fn rkbin_bl32_resolves_from_either_layer_and_stays_optional() {
         // BL32 from the SoC (the RK3576 case): inherited onto a board that omits it.
         let soc = layer(Some("atf.elf"), Some("ddr.bin"), Some("optee.bin"));
-        let r = resolve_rkbin(&soc, &RkbinLayer::default(), "dev").unwrap();
+        let r = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "dev").unwrap();
         assert_eq!(r.bl32.as_deref(), Some("optee.bin"));
         // A device may still override it.
         let dev = layer(None, None, Some("optee-board.bin"));
-        let r2 = resolve_rkbin(&soc, &dev, "dev").unwrap();
+        let r2 = resolve_rkbin(&soc, &dev, DdrInit::Rkbin, "dev").unwrap();
         assert_eq!(r2.bl32.as_deref(), Some("optee-board.bin"));
     }
 
@@ -3330,7 +3382,7 @@ mod tests {
     fn rkbin_missing_required_field_is_a_typed_error() {
         // No layer supplies the TPL -> MissingBlob naming the device and field.
         let soc = layer(Some("atf.elf"), None, None);
-        let err = resolve_rkbin(&soc, &RkbinLayer::default(), "h96").unwrap_err();
+        let err = resolve_rkbin(&soc, &RkbinLayer::default(), DdrInit::Rkbin, "h96").unwrap_err();
         match err {
             ConfigError::MissingBlob { device, what } => {
                 assert_eq!(device, "h96");
@@ -3340,8 +3392,9 @@ mod tests {
         }
         // A blank override does not mask a good SoC default.
         let soc = layer(Some("atf.elf"), Some("ddr.bin"), None);
-        let blanked = resolve_rkbin(&soc, &layer(None, Some("  "), None), "h96").unwrap();
-        assert_eq!(blanked.tpl, "ddr.bin");
+        let blanked =
+            resolve_rkbin(&soc, &layer(None, Some("  "), None), DdrInit::Rkbin, "h96").unwrap();
+        assert_eq!(blanked.tpl.as_deref(), Some("ddr.bin"));
     }
 
     fn tfa() -> TfaSource {
@@ -6920,6 +6973,32 @@ mod fixture_tests {
 
             dir
         }
+    }
+
+    #[test]
+    fn a_board_with_an_open_bl31_and_ddr_init_consumes_no_rkbin_file() {
+        let tree = Tree {
+            soc_extra: "[tfa]\ngit = \"https://example.invalid/tf-a.git\"\n\
+                        ref = \"v2.16.0\"\nplat = \"rk3588\"\n",
+            device_extra: "supported_bl31 = [\"rkbin\", \"tfa\"]\ndefault_bl31 = \"rkbin\"\n\
+                           ddr_init = \"u-boot\"\n",
+            ..Default::default()
+        };
+        let dir = tree.write();
+        let device = dir.path().join("devices/dev.toml");
+        let text = fs::read_to_string(&device).unwrap();
+        fs::write(&device, text.replace("tpl = \"tpl.bin\"\n", "")).unwrap();
+        let root = ConfigRoot::new(dir.path());
+        let b = resolve_device(&root, "dev", &Overrides::default()).unwrap();
+        let boot = b.rkbin_boot().unwrap();
+        assert_eq!(boot.ddr_init(), DdrInit::UBoot);
+        assert_eq!(boot.rkbin_files(), ["atf.elf"]);
+        let tfa = Overrides {
+            bl31: Some(Bl31Provider::Tfa),
+            ..Default::default()
+        };
+        let b = resolve_device(&root, "dev", &tfa).unwrap();
+        assert!(b.rkbin_boot().unwrap().rkbin_files().is_empty());
     }
 
     #[test]

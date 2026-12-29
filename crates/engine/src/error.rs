@@ -603,6 +603,22 @@ pub enum EngineError {
         dtb: String,
     },
 
+    /// The configured u-boot packs a DDR init TPL from the other place than the device
+    /// says. u-boot ignores a TPL blob its configuration does not ask for. Building that
+    /// tree would start the board with memory settings the lock does not describe.
+    #[error(
+        "the device's DDR init is '{ddr_init}', but {defconfig} {builds} — set the device's \
+         ddr_init to match its u-boot, or CONFIG_ROCKCHIP_EXTERNAL_TPL in the defconfig"
+    )]
+    DdrInitMismatch {
+        /// The device's DDR init, as the config writes it.
+        ddr_init: &'static str,
+        /// The u-boot defconfig that was configured.
+        defconfig: String,
+        /// What that configuration does instead.
+        builds: &'static str,
+    },
+
     /// A build stage completed but an expected output artifact was not produced.
     #[error("{what} not found after build (looked in {location})")]
     ArtifactMissing {

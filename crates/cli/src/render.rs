@@ -624,7 +624,10 @@ pub(crate) fn print_build(b: &ResolvedBuild, kernel_config: Option<&str>) {
                     src.git_ref, src.plat, src.git
                 ),
             }
-            println!("rkbin tpl    : {}", boot.rkbin.tpl);
+            match &boot.rkbin.tpl {
+                Some(tpl) => println!("ddr init     : rkbin {tpl}"),
+                None => println!("ddr init     : u-boot's own TPL"),
+            }
             if let Some(bl32) = &boot.rkbin.bl32 {
                 println!("rkbin bl32   : {bl32}");
             }

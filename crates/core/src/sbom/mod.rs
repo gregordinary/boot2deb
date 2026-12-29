@@ -261,7 +261,7 @@ impl Sbom {
         // each file's hash, so both become the one kind of component.
         let mut blob_pins: Vec<(&String, &str, &str, String)> = Vec::new();
         if let Some(blobs) = &manifest.blobs {
-            let pins = [blobs.atf.as_ref(), Some(&blobs.tpl), blobs.bl32.as_ref()];
+            let pins = [blobs.atf.as_ref(), blobs.tpl.as_ref(), blobs.bl32.as_ref()];
             let about = format!("Rockchip boot blob, fetched from rkbin at {}", blobs.commit);
             for pin in pins.into_iter().flatten() {
                 blob_pins.push((pin, &blobs.source, &blobs.commit, about.clone()));

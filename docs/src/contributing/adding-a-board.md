@@ -142,6 +142,9 @@ file from the rkbin repository:
 tpl = "<the rkbin DDR file for your memory>"
 ```
 
+If u-boot can set up your board's memory itself, set `ddr_init = "u-boot"` instead. See
+[The DDR init](../reference/config-model.md#the-ddr-init).
+
 With `depthcharge`, add a `[depthcharge]` block that sets the board profile and the profiles
 the board supports. Don't set `uboot_defconfig`.
 

@@ -21,7 +21,7 @@ use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
 use boot2deb_core::lock::{Lock, TfaPin};
-use boot2deb_core::model::{Bl31, ResolvedRkbinBoot};
+use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
 use boot2deb_core::size::parse_size;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
@@ -228,7 +228,6 @@ pub fn build_uboot(
         why: "this board's boot method builds no bootloader — its firmware is its own",
     })?;
     let uboot = build::uboot_pin(lock)?;
-    let blob_pins = build::blob_pins(lock)?;
     let step = Step::start(sink, "uboot");
     let tree = tree_dir(opts.work_dir);
 
@@ -300,27 +299,26 @@ pub fn build_uboot(
     // Verify blobs against the lock and stage the verified bytes into a private
     // dir the build consumes, so `make` reads exactly what was hashed. The BL31 is
     // the rkbin blob, verified the same way, or the TF-A stage's `bl31.elf`.
-    let blobs_dir = match opts.blobs {
-        BlobSource::Fetch(cache) => crate::blobrepo::ensure_files(
+    // A build whose TPL and BL31 both come from source pins no blob and fetches none.
+    let blobs_dir = match (opts.blobs, &lock.blobs) {
+        (_, None) => PathBuf::new(),
+        (BlobSource::Fetch(cache), Some(pins)) => crate::blobrepo::ensure_files(
             "rkbin",
-            &blob_pins.commit,
-            &blob_pins.file_pins(),
+            &pins.commit,
+            &pins.file_pins(),
             &boot.rkbin.upstream,
             cache,
             &step,
         )?,
-        BlobSource::Dir(dir) => dir.to_path_buf(),
+        (BlobSource::Dir(dir), Some(_)) => dir.to_path_buf(),
     };
     let blob_stage = opts.work_dir.join("blobs");
+    let verified = |pin: &str| absolute(blobs::verify_to(&blobs_dir, pin, &blob_stage)?);
     let (atf, deb_bl31) = match &boot.bl31 {
         Bl31::Rkbin { .. } => {
-            let pin = blob_pins.atf.as_deref().ok_or(EngineError::MissingPin {
-                what: "blobs.atf",
-                stage: NODE,
-            })?;
-            let path = absolute(blobs::verify_to(&blobs_dir, pin, &blob_stage)?)?;
+            let pin = atf_pin(lock)?;
             (
-                path,
+                verified(pin)?,
                 DebBl31::Rkbin {
                     file: pin_file(pin),
                 },
@@ -347,19 +345,16 @@ pub fn build_uboot(
             (absolute(tfa.bl31.clone())?, DebBl31::Tfa { pin, license })
         }
     };
-    let tpl = absolute(blobs::verify_to(&blobs_dir, &blob_pins.tpl, &blob_stage)?)?;
-    // BL32/OP-TEE only where the boot chain has one (RK3576); BL31-only SoCs
-    // (RK3588/RK1) pin no bl32, so nothing is verified or passed.
-    let bl32 = match &blob_pins.bl32 {
-        Some(pin) => Some(absolute(blobs::verify_to(&blobs_dir, pin, &blob_stage)?)?),
-        None => None,
-    };
-    step.log(match (&deb_bl31, bl32.is_some()) {
-        (DebBl31::Rkbin { .. }, true) => "verified rkbin BL31 + TPL + BL32 against the lock",
-        (DebBl31::Rkbin { .. }, false) => "verified rkbin BL31 + TPL against the lock",
-        (DebBl31::Tfa { .. }, true) => "verified rkbin TPL + BL32 against the lock; BL31 is TF-A",
-        (DebBl31::Tfa { .. }, false) => "verified rkbin TPL against the lock; BL31 is TF-A",
-    });
+    // The TPL only where the board's DDR init is rkbin's, and BL32/OP-TEE only where the
+    // boot chain has one (RK3576). What the lock does not pin is neither verified nor
+    // passed.
+    let tpl = tpl_pin(lock).map(verified).transpose()?;
+    let bl32 = bl32_pin(lock).map(verified).transpose()?;
+    step.log(blob_summary(
+        matches!(deb_bl31, DebBl31::Rkbin { .. }),
+        tpl.is_some(),
+        bl32.is_some(),
+    ));
     step.progress(30);
 
     let blobs = BlobPaths { atf, tpl, bl32 };
@@ -371,6 +366,7 @@ pub fn build_uboot(
         binds: &binds,
     };
     configure(boot, env, &cr, &tree, &blobs, reused, &step)?;
+    check_ddr_init(&tree, boot)?;
     // Under the efi loader u-boot hands the kernel the DTB it finds on the EFI system
     // partition under its own `fdtfile`, so the name the image places it under has to
     // be that one. Said rather than refused: a board's code can set `fdtfile` at boot
@@ -471,25 +467,20 @@ pub fn output_manifest(
     // so a co-dev build never shares an output entry with a pinned one and an edited
     // patch invalidates the cached deb.
     let tree_sig = clone_manifest(lock, patches)?.signature();
-    let pins = build::blob_pins(lock)?;
     let mut b = crate::signature::SignatureBuilder::new("uboot:out", OUTPUT_STAGE_VERSION);
     b.fold_dep(&tree_sig)
         .fold_scalar("uboot_defconfig", &boot.uboot_defconfig)
         .fold_scalar("bl31", boot.bl31.provider().as_str());
     match &boot.bl31 {
         Bl31::Rkbin { .. } => {
-            let atf = pins.atf.as_deref().ok_or(EngineError::MissingPin {
-                what: "blobs.atf",
-                stage: NODE,
-            })?;
-            b.fold_scalar("blob.atf", atf);
+            b.fold_scalar("blob.atf", atf_pin(lock)?);
         }
         Bl31::Tfa(src) => {
             b.fold_dep(&crate::build::tfa::output_manifest(src, lock, env)?.signature());
         }
     }
-    b.fold_scalar("blob.tpl", &pins.tpl)
-        .fold_scalar("blob.bl32", pins.bl32.as_deref().unwrap_or(""))
+    b.fold_scalar("blob.tpl", tpl_pin(lock).unwrap_or(""))
+        .fold_scalar("blob.bl32", bl32_pin(lock).unwrap_or(""))
         .fold_scalar("device", &build.device)
         .fold_scalar("description", &build.description)
         .fold_scalar("soc", build.soc.as_str())
@@ -648,12 +639,89 @@ fn compile(
     build::run_in_root(cr, tree, &argv, &vars, "make u-boot", step)
 }
 
+/// The lock's rkbin BL31 pin, which a build on the `rkbin` provider requires.
+fn atf_pin(lock: &Lock) -> Result<&str, EngineError> {
+    lock.blobs
+        .as_ref()
+        .and_then(|b| b.atf.as_deref())
+        .ok_or(EngineError::MissingPin {
+            what: "blobs.atf",
+            stage: NODE,
+        })
+}
+
+/// The lock's rkbin DDR TPL pin, `None` where u-boot builds its own.
+fn tpl_pin(lock: &Lock) -> Option<&str> {
+    lock.blobs.as_ref()?.tpl.as_deref()
+}
+
+/// The lock's OP-TEE BL32 pin, `None` where the boot chain has none.
+fn bl32_pin(lock: &Lock) -> Option<&str> {
+    lock.blobs.as_ref()?.bl32.as_deref()
+}
+
+/// The log line that says which payloads were verified against the lock and which are
+/// built from source.
+fn blob_summary(rkbin_bl31: bool, rkbin_tpl: bool, bl32: bool) -> String {
+    let verified: Vec<&str> = [(rkbin_bl31, "BL31"), (rkbin_tpl, "TPL"), (bl32, "BL32")]
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+        .collect();
+    let mut parts = Vec::new();
+    if !verified.is_empty() {
+        parts.push(format!(
+            "verified rkbin {} against the lock",
+            verified.join(" + ")
+        ));
+    }
+    if !rkbin_bl31 {
+        parts.push("BL31 is TF-A".to_string());
+    }
+    if !rkbin_tpl {
+        parts.push("the DDR init TPL is u-boot's own".to_string());
+    }
+    parts.join("; ")
+}
+
+/// Refuse a configured tree whose DDR init TPL comes from the other place than the device
+/// says.
+///
+/// The defconfig decides it: `CONFIG_ROCKCHIP_EXTERNAL_TPL` packs the `ROCKCHIP_TPL=`
+/// blob, and `CONFIG_TPL` builds one. u-boot reads neither choice from the blob
+/// variables, so a disagreement would otherwise build without a word.
+fn check_ddr_init(tree: &Path, boot: &ResolvedRkbinBoot) -> Result<(), EngineError> {
+    let path = tree.join(".config");
+    let config = std::fs::read_to_string(&path).map_err(|s| EngineError::io(&path, s))?;
+    match ddr_init_conflict(&config, boot.ddr_init()) {
+        None => Ok(()),
+        Some(builds) => Err(EngineError::DdrInitMismatch {
+            ddr_init: boot.ddr_init().as_str(),
+            defconfig: boot.uboot_defconfig.clone(),
+            builds,
+        }),
+    }
+}
+
+/// What the u-boot `.config` text does with the DDR init TPL when that is not `ddr_init`,
+/// or `None` when the two agree.
+fn ddr_init_conflict(config: &str, ddr_init: DdrInit) -> Option<&'static str> {
+    let set = |symbol: &str| config.lines().any(|l| l.strip_suffix("=y") == Some(symbol));
+    let external = set("CONFIG_ROCKCHIP_EXTERNAL_TPL");
+    match ddr_init {
+        DdrInit::Rkbin if external => None,
+        DdrInit::Rkbin => Some("does not pack an external TPL"),
+        DdrInit::UBoot if external => Some("packs an external TPL"),
+        DdrInit::UBoot if !set("CONFIG_TPL") => Some("builds no TPL"),
+        DdrInit::UBoot => None,
+    }
+}
+
 /// The verified payloads a u-boot build consumes, as absolute paths.
 pub struct BlobPaths {
     /// BL31 image (`BL31=`): the rkbin blob or TF-A's `bl31.elf`.
     pub atf: PathBuf,
-    /// DDR init TPL (`ROCKCHIP_TPL=`).
-    pub tpl: PathBuf,
+    /// DDR init TPL (`ROCKCHIP_TPL=`), where the board's is rkbin's.
+    pub tpl: Option<PathBuf>,
     /// OP-TEE secure payload (`TEE=`), on SoCs whose boot chain has one.
     pub bl32: Option<PathBuf>,
 }
@@ -671,7 +739,9 @@ pub struct BlobPaths {
 /// having it at config time is the correct behavior, not a workaround.)
 fn blob_vars(argv: &mut Vec<String>, blobs: &BlobPaths) {
     argv.push(format!("BL31={}", blobs.atf.display()));
-    argv.push(format!("ROCKCHIP_TPL={}", blobs.tpl.display()));
+    if let Some(tpl) = &blobs.tpl {
+        argv.push(format!("ROCKCHIP_TPL={}", tpl.display()));
+    }
     if let Some(bl32) = &blobs.bl32 {
         argv.push(format!("TEE={}", bl32.display()));
     }
@@ -1105,7 +1175,6 @@ with no warranty.";
 /// binary. Pure, so it is testable.
 fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, EngineError> {
     let uboot = build::uboot_pin(lock)?;
-    let blobs = build::blob_pins(lock)?;
     let mut s = format!(
         "{pkg}\n{}\n\n\
          The payloads in this package contain the components below. Each keeps its\n\
@@ -1113,18 +1182,22 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
          U-Boot\n\
         \x20 Source:  {}\n\
         \x20 Version: {} ({})\n\
-        \x20 License: GPL-2.0+\n\n\
-         DDR init TPL, in idbloader.img\n\
-        \x20 File:    {}\n\
-        \x20 Source:  Rockchip rkbin, https://github.com/rockchip-linux/rkbin\n\
-        \x20 License: rkbin (below)\n\n",
+        \x20 License: GPL-2.0+\n\n",
         "=".repeat(pkg.len()),
         uboot.source,
         uboot.reference,
         uboot.commit,
-        pin_file(&blobs.tpl),
     );
-    if let Some(bl32) = &blobs.bl32 {
+    if let Some(tpl) = tpl_pin(lock) {
+        s.push_str(&format!(
+            "DDR init TPL, in idbloader.img\n\
+            \x20 File:    {}\n\
+            \x20 Source:  Rockchip rkbin, https://github.com/rockchip-linux/rkbin\n\
+            \x20 License: rkbin (below)\n\n",
+            pin_file(tpl)
+        ));
+    }
+    if let Some(bl32) = bl32_pin(lock) {
         s.push_str(&format!(
             "OP-TEE BL32, in u-boot.itb\n\
             \x20 File:    {}\n\
@@ -1150,12 +1223,18 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
             pin.source, pin.reference, pin.commit
         )),
     }
-    s.push_str(&format!("License: rkbin\n\n{RKBIN_TERMS}\n"));
-    if let DebBl31::Tfa { license, .. } = bl31 {
-        s.push_str("\nLicense: BSD-3-Clause (Trusted Firmware-A, docs/license.rst)\n\n");
-        s.push_str(license.trim_end());
-        s.push('\n');
+    // Each license once, for the components above that refer to it.
+    let mut licenses = Vec::new();
+    if lock.blobs.is_some() {
+        licenses.push(format!("License: rkbin\n\n{RKBIN_TERMS}\n"));
     }
+    if let DebBl31::Tfa { license, .. } = bl31 {
+        licenses.push(format!(
+            "License: BSD-3-Clause (Trusted Firmware-A, docs/license.rst)\n\n{}\n",
+            license.trim_end()
+        ));
+    }
+    s.push_str(&licenses.join("\n"));
     Ok(s)
 }
 
@@ -1377,7 +1456,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some(format!("rk3588_bl31_v1.56.elf@sha256:{}", "0".repeat(64))),
-                tpl: "t".into(),
+                tpl: Some("t".into()),
                 bl32: None,
             }),
             kmods: vec![],
@@ -1396,7 +1475,7 @@ mod tests {
         let vars = |bl32: Option<&str>| {
             let blobs = BlobPaths {
                 atf: PathBuf::from("/b/bl31.elf"),
-                tpl: PathBuf::from("/b/ddr.bin"),
+                tpl: Some(PathBuf::from("/b/ddr.bin")),
                 bl32: bl32.map(PathBuf::from),
             };
             let mut argv = Vec::new();
@@ -1669,6 +1748,61 @@ mod tests {
         // The DDR TPL is rkbin's under either provider.
         assert!(tfa.contains("DDR init TPL") && tfa.contains("License: rkbin"));
         assert!(!tfa.contains("rk3588_bl31"));
+    }
+
+    #[test]
+    fn a_build_from_source_alone_ships_no_rkbin_text_and_passes_no_tpl() {
+        let mut lock = lock_with("uc1", "pc1");
+        lock.blobs = None;
+        lock.tfa = Some(tfa_pin());
+        let pin = tfa_pin();
+        let text = copyright_text(
+            "u-boot-eaidk-310",
+            &lock,
+            &DebBl31::Tfa {
+                pin: &pin,
+                license: "BSD-3-Clause terms.\n".into(),
+            },
+        )
+        .unwrap();
+        assert!(!text.contains("rkbin"), "{text}");
+        assert!(!text.contains("DDR init TPL"), "{text}");
+        assert!(text.contains("License: GPL-2.0+") && text.contains("BSD-3-Clause terms."));
+
+        let mut argv = Vec::new();
+        blob_vars(
+            &mut argv,
+            &BlobPaths {
+                atf: PathBuf::from("/b/bl31.elf"),
+                tpl: None,
+                bl32: None,
+            },
+        );
+        assert_eq!(argv, ["BL31=/b/bl31.elf"]);
+        assert_eq!(
+            blob_summary(false, false, false),
+            "BL31 is TF-A; the DDR init TPL is u-boot's own"
+        );
+        assert_eq!(
+            blob_summary(true, true, true),
+            "verified rkbin BL31 + TPL + BL32 against the lock"
+        );
+    }
+
+    #[test]
+    fn a_ddr_init_that_disagrees_with_the_uboot_config_is_named() {
+        let external = "CONFIG_TPL=y\nCONFIG_ROCKCHIP_EXTERNAL_TPL=y\n";
+        let own = "CONFIG_TPL=y\n# CONFIG_ROCKCHIP_EXTERNAL_TPL is not set\n";
+        let none = "# CONFIG_TPL is not set\n";
+        assert_eq!(ddr_init_conflict(external, DdrInit::Rkbin), None);
+        assert_eq!(ddr_init_conflict(own, DdrInit::UBoot), None);
+        let conflict = |config, init| ddr_init_conflict(config, init).unwrap();
+        assert_eq!(
+            conflict(own, DdrInit::Rkbin),
+            "does not pack an external TPL"
+        );
+        assert_eq!(conflict(external, DdrInit::UBoot), "packs an external TPL");
+        assert_eq!(conflict(none, DdrInit::UBoot), "builds no TPL");
     }
 
     #[test]

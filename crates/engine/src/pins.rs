@@ -349,7 +349,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 })
                 .transpose()?;
             let blobs = pin_blobs(boot, opts.previous_blobs)?;
-            (Some(uboot), Some(blobs), tfa)
+            (Some(uboot), blobs, tfa)
         }
         None => (None, None, None),
     };
@@ -754,7 +754,9 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
         &mut axes,
         "rkbin blobs",
         lock.blobs.is_some(),
-        build.rkbin_boot().is_some(),
+        build
+            .rkbin_boot()
+            .is_some_and(|b| !b.rkbin_files().is_empty()),
     );
     // The GPU firmware: the repository, the ref and the file list are config, so a
     // layer that sets another release or another file must re-pin.
@@ -793,12 +795,14 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
                 presence(&mut axes, "atf blob", locked.is_some(), resolved.is_some())
             }
         }
-        diff(
-            &mut axes,
-            "tpl blob",
-            blob_pin_file(&pins.tpl),
-            &boot.rkbin.tpl,
-        );
+        match (&pins.tpl, &boot.rkbin.tpl) {
+            (Some(locked), Some(resolved)) => {
+                diff(&mut axes, "tpl blob", blob_pin_file(locked), resolved)
+            }
+            (locked, resolved) => {
+                presence(&mut axes, "tpl blob", locked.is_some(), resolved.is_some())
+            }
+        }
         match (&pins.bl32, &boot.rkbin.bl32) {
             (Some(locked), Some(resolved)) => {
                 diff(&mut axes, "bl32 blob", blob_pin_file(locked), resolved)
@@ -1089,18 +1093,16 @@ fn pin_gpu_firmware(
 /// Pin the rkbin blobs a u-boot build consumes: the commit [`blobrepo::resolve`] picks
 /// and each listed file's `"<filename>@sha256:<hex>"`, hashed from the bytes at that
 /// commit. The u-boot stage fetches and verifies exactly these
-/// ([`blobrepo::ensure_files`]).
+/// ([`blobrepo::ensure_files`]). `None` for a build that consumes no rkbin file.
 fn pin_blobs(
     boot: &boot2deb_core::model::ResolvedRkbinBoot,
     previous: Option<&BlobsPin>,
-) -> Result<BlobsPin, EngineError> {
+) -> Result<Option<BlobsPin>, EngineError> {
     let up = &boot.rkbin.upstream;
-    let atf = boot.bl31.rkbin_file();
-    let bl32 = boot.rkbin.bl32.as_deref();
-    let names: Vec<&str> = [atf, Some(boot.rkbin.tpl.as_str()), bl32]
-        .into_iter()
-        .flatten()
-        .collect();
+    let names = boot.rkbin_files();
+    if names.is_empty() {
+        return Ok(None);
+    }
     let keep = previous
         .filter(|p| p.source == up.git && p.reference == up.git_ref)
         .map(|p| p.commit.as_str());
@@ -1113,14 +1115,14 @@ fn pin_blobs(
             .map(|(f, bytes)| blobs::pin(f, bytes))
             .expect("blobrepo::resolve returns every file it was asked for")
     };
-    Ok(BlobsPin {
+    Ok(Some(BlobsPin {
         source: up.git.clone(),
         reference: up.git_ref.clone(),
         commit: fetched.commit.clone(),
-        atf: atf.map(pin_of),
-        tpl: pin_of(&boot.rkbin.tpl),
-        bl32: bl32.map(pin_of),
-    })
+        atf: boot.bl31.rkbin_file().map(pin_of),
+        tpl: boot.rkbin.tpl.as_deref().map(pin_of),
+        bl32: boot.rkbin.bl32.as_deref().map(pin_of),
+    }))
 }
 
 #[cfg(test)]
@@ -1540,7 +1542,11 @@ mod tests {
                     .bl31
                     .rkbin_file()
                     .map(|f| format!("{f}@sha256:{}", "0".repeat(64))),
-                tpl: format!("{}@sha256:{}", boot.rkbin.tpl, "1".repeat(64)),
+                tpl: boot
+                    .rkbin
+                    .tpl
+                    .as_ref()
+                    .map(|f| format!("{f}@sha256:{}", "1".repeat(64))),
                 bl32: None,
             }),
             None,       // gpu_firmware
@@ -1615,9 +1621,10 @@ mod tests {
                     "a.elf@sha256:0000000000000000000000000000000000000000000000000000000000000000"
                         .into(),
                 ),
-                tpl:
+                tpl: Some(
                     "t.bin@sha256:1111111111111111111111111111111111111111111111111111111111111111"
                         .into(),
+                ),
                 bl32: None,
             }),
             kmods: vec![],
@@ -1795,7 +1802,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some("rk3588_bl31_v1.51.elf@sha256:2222222222222222222222222222222222222222222222222222222222222222".into()),
-                tpl: "rk3588_ddr_v1.19.bin@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                tpl: Some("rk3588_ddr_v1.19.bin@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into()),
                 bl32: None,
             }),
             None,       // gpu_firmware
@@ -2166,7 +2173,7 @@ mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: boot.bl31.rkbin_file().map(|f| format!("{f}@sha256:aa")),
-                tpl: format!("{}@sha256:bb", boot.rkbin.tpl),
+                tpl: boot.rkbin.tpl.as_ref().map(|f| format!("{f}@sha256:bb")),
                 bl32: boot.rkbin.bl32.as_ref().map(|f| format!("{f}@sha256:cc")),
             }),
             kmods: vec![],

@@ -636,7 +636,7 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
     }) = blobs
     {
         v.pin("blob atf", atf.clone());
-        v.pin("blob tpl", Some(tpl.clone()));
+        v.pin("blob tpl", tpl.clone());
         v.pin("blob bl32", bl32.clone());
     }
     // The GPU firmware likewise, one axis per file, keyed by its name.
@@ -1183,7 +1183,7 @@ source_date_epoch = 1790347034
                 "tf-a v2.16.0 (tc) -> v2.16.0 (other)",
             ),
             (
-                |l| l.blobs.as_mut().unwrap().tpl = "tpl@sha256:2".into(),
+                |l| l.blobs.as_mut().unwrap().tpl = Some("tpl@sha256:2".into()),
                 "blob tpl tpl@sha256:1 -> tpl@sha256:2",
             ),
             (

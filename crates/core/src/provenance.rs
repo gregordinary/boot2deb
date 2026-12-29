@@ -1331,8 +1331,9 @@ pub struct BlobsProvenance {
     /// rkbin BL31 blob pin, present only when the BL31 provider is `rkbin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atf: Option<String>,
-    /// DDR TPL blob pin.
-    pub tpl: String,
+    /// DDR TPL blob pin, present only when the board's DDR init is rkbin's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpl: Option<String>,
     /// OP-TEE BL32 blob pin, present only when the build has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bl32: Option<String>,
@@ -2192,7 +2193,7 @@ pub(crate) mod tests {
                 reference: "master".into(),
                 commit: "c".repeat(40),
                 atf: Some("atf@sha256:0".into()),
-                tpl: "tpl@sha256:1".into(),
+                tpl: Some("tpl@sha256:1".into()),
                 bl32: None,
             }),
             kmods: vec![],
