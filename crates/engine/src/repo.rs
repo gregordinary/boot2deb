@@ -15,7 +15,7 @@
 //! provisioner's own index reader. This side therefore needs no external tool, and
 //! the writer and the reader cannot disagree about the layout.
 
-use crate::error::{cage_message, EngineError};
+use crate::error::EngineError;
 use crate::event::Step;
 use ferroday_cage::provision::debian::{Pool, Repository};
 use std::path::{Path, PathBuf};
@@ -91,10 +91,9 @@ pub(crate) fn trusted_pool(suite: &str, url: &str, name: &str) -> Result<Reposit
         .trust_unsigned(true)
         .name(name)
         .build()
-        .map_err(|source| EngineError::Bootstrap {
-            context: format!("configure the {name} .deb pool at {url}"),
-            message: cage_message(&source),
-        })
+        .map_err(EngineError::bootstrap(format!(
+            "configure the {name} .deb pool at {url}"
+        )))
 }
 
 impl LocalDistsRepo {
@@ -160,12 +159,11 @@ impl LocalDistsRepo {
             // reading of one that did.
             pool = pool.date(i64::try_from(epoch).unwrap_or(i64::MAX));
         }
-        let fail = |e: ferroday_cage::provision::debian::DebianError| EngineError::Bootstrap {
-            context: format!("publish the local .deb pool at {}", dir.display()),
-            message: cage_message(&e),
-        };
-        pool.publish(debs).map_err(fail)?;
-        let mirror_url = pool.mirror_url().map_err(fail)?;
+        let publishing = format!("publish the local .deb pool at {}", dir.display());
+        let mirror_url = pool
+            .publish(debs)
+            .and_then(|_| pool.mirror_url())
+            .map_err(EngineError::bootstrap(publishing))?;
 
         Ok(LocalDistsRepo {
             dir: dir.to_path_buf(),

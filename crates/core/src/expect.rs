@@ -440,6 +440,8 @@ fn line(what: &str, value: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExpectScope {
+    /// From the architecture layer: true of every board with that kind of CPU.
+    Arch,
     /// From the SoC layer: true of every board on the part.
     Soc,
     /// From the boot-method layer: the boot artifacts that method installs.
@@ -460,6 +462,7 @@ impl ExpectScope {
     /// The scope as the generated filename and renderings spell it.
     pub fn as_str(self) -> &'static str {
         match self {
+            ExpectScope::Arch => "arch",
             ExpectScope::Soc => "soc",
             ExpectScope::BootMethod => "boot-method",
             ExpectScope::Loader => "loader",

@@ -20,7 +20,7 @@
 
 use crate::archfetch::ArchiveFetch;
 use crate::bootstrap::Archive;
-use crate::error::{cage_message, EngineError};
+use crate::error::EngineError;
 use crate::rootfs::{feature_repositories, AptRepo};
 use boot2deb_core::model::ImageBuild;
 use ferroday_cage::provision::debian::{
@@ -229,7 +229,9 @@ pub fn check(
     for repo in feature_repositories(apt_sources)? {
         builder = builder.repository(repo);
     }
-    let mut debian = builder.build().map_err(failed(&configure))?;
+    let mut debian = builder
+        .build()
+        .map_err(EngineError::bootstrap(&configure))?;
     let availability = available(&mut debian, names)?;
     let closure = if availability.is_complete() {
         Some(closure(&mut debian)?)
@@ -242,19 +244,11 @@ pub fn check(
     })
 }
 
-/// The `Bootstrap` error a provisioner failure becomes, naming what was being done.
-fn failed(context: &str) -> impl FnOnce(DebianError) -> EngineError + '_ {
-    move |e| EngineError::Bootstrap {
-        context: context.to_string(),
-        message: cage_message(&e),
-    }
-}
-
 /// Which of `names` the archives `debian` is configured with offer.
 fn available(debian: &mut Debian, names: &[String]) -> Result<AvailabilityReport, EngineError> {
     let available = debian
         .available()
-        .map_err(failed("read the archive package indexes"))?;
+        .map_err(EngineError::bootstrap("read the archive package indexes"))?;
     let mut report = AvailabilityReport {
         present: Vec::new(),
         provided: Vec::new(),
@@ -337,7 +331,11 @@ fn closure(debian: &mut Debian) -> Result<ClosureReport, EngineError> {
         // The resolver's own refusal, already collected above as events. One that named
         // nothing is raised: as a report it would read as a set that closes.
         Err(DebianError::Resolve { .. }) if !refusals.is_empty() || !conflicts.is_empty() => None,
-        Err(other) => return Err(failed("resolve the recipe's package set")(other)),
+        Err(other) => {
+            return Err(EngineError::bootstrap("resolve the recipe's package set")(
+                other,
+            ))
+        }
     };
     Ok(ClosureReport {
         installed,

@@ -267,7 +267,7 @@ pub fn ensure_tree(
 ///
 /// # Errors
 ///
-/// [`EngineError::PatchesFetch`] when the commit cannot be fetched, with its URL. Patches
+/// [`EngineError::Fetch`] when the commit cannot be fetched, with its URL. Patches
 /// are never skipped, so the operator retries or passes a checkout with `--patches-path`.
 pub fn fetch_series(
     url: &str,
@@ -285,9 +285,9 @@ pub fn fetch_series(
     let entry = Entry::new(&pin, Reach::Branch, cache_root);
     let failed = |e: EngineError| match e {
         e @ EngineError::CommandSpawn { .. } => e,
-        e => EngineError::PatchesFetch {
-            url: url.to_string(),
-            commit: commit.to_string(),
+        e => EngineError::Fetch {
+            what: format!("the patches at {commit}"),
+            from: url.to_string(),
             detail: e.to_string(),
         },
     };
@@ -727,10 +727,7 @@ mod tests {
         std::fs::remove_dir_all(entry.join(".git")).unwrap();
         f.drop_origin();
         let failed = f.series().unwrap_err();
-        assert!(
-            matches!(failed, EngineError::PatchesFetch { .. }),
-            "{failed}"
-        );
+        assert!(matches!(failed, EngineError::Fetch { .. }), "{failed}");
         assert!(patch.exists());
     }
 
@@ -756,10 +753,7 @@ mod tests {
         let failed = f
             .with(|step| fetch_series(&f.url, &dangling, &f.cache(), step))
             .unwrap_err();
-        assert!(
-            matches!(failed, EngineError::PatchesFetch { .. }),
-            "{failed}"
-        );
+        assert!(matches!(failed, EngineError::Fetch { .. }), "{failed}");
         assert!(!f.cache().join(&dangling).exists());
     }
 

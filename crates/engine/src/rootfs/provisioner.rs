@@ -177,44 +177,37 @@ pub fn build_rootfs(
     //    manifest, so it is taken up front, before the cache is even consulted. The
     //    progress sink is bound per call, so its borrow of `step` lasts one run and
     //    never outlives the provisioner into the logging below.
-    let (plan, plan_document) =
-        match opts.pinned_plan {
-            Some(path) => read_pinned_plan(path, &step)?,
-            None => {
-                let mut sink_fn = |event: DebianEvent<'_>| forward_bootstrap_event(&step, event);
-                let mut resolver = build_debian(
-                    ib,
-                    opts,
-                    localrepo.file_url(),
-                    feature_repositories(opts.apt_sources)?,
-                    &deb_cache,
-                    &preinstall,
-                    None,
-                )?;
-                step.log("resolving the rootfs package plan (ferroday-cage provisioner)");
-                let plan = resolver.observe(&mut sink_fn).resolve().map_err(|e| {
-                    EngineError::Bootstrap {
-                        context: "resolve the rootfs plan".into(),
-                        message: cage_message(&e),
-                    }
-                })?;
-                drop(resolver);
-                step.log(format!(
-                    "resolved {} packages ({} pocket(s), {} local .deb(s))",
-                    plan.packages.len(),
-                    opts.archive.pockets.len(),
-                    opts.repo_debs.len()
-                ));
-                let document =
-                    published_plan(&plan)
-                        .to_document()
-                        .map_err(|e| EngineError::Bootstrap {
-                            context: "render the rootfs plan document".into(),
-                            message: cage_message(&e),
-                        })?;
-                (plan, document)
-            }
-        };
+    let (plan, plan_document) = match opts.pinned_plan {
+        Some(path) => read_pinned_plan(path, &step)?,
+        None => {
+            let mut sink_fn = |event: DebianEvent<'_>| forward_bootstrap_event(&step, event);
+            let mut resolver = build_debian(
+                ib,
+                opts,
+                localrepo.file_url(),
+                feature_repositories(opts.apt_sources)?,
+                &deb_cache,
+                &preinstall,
+                None,
+            )?;
+            step.log("resolving the rootfs package plan (ferroday-cage provisioner)");
+            let plan = resolver
+                .observe(&mut sink_fn)
+                .resolve()
+                .map_err(EngineError::bootstrap("resolve the rootfs plan"))?;
+            drop(resolver);
+            step.log(format!(
+                "resolved {} packages ({} pocket(s), {} local .deb(s))",
+                plan.packages.len(),
+                opts.archive.pockets.len(),
+                opts.repo_debs.len()
+            ));
+            let document = published_plan(&plan)
+                .to_document()
+                .map_err(EngineError::bootstrap("render the rootfs plan document"))?;
+            (plan, document)
+        }
+    };
     // The plan document is published beside the tar whether the plan was resolved or
     // replayed, so every build's artifact set has the same shape and a replay's own
     // output is itself replayable. It is written outside the cache branch because a
@@ -303,12 +296,8 @@ pub fn build_rootfs(
             Some(plan.clone()),
         )?;
         let mut bootstrap_sink = |event: DebianEvent<'_>| forward_bootstrap_event(&step, event);
-        provision::ensure(&rootfs_dir, &mut installer.observe(&mut bootstrap_sink)).map_err(
-            |e| EngineError::Bootstrap {
-                context: "provision the rootfs".into(),
-                message: cage_message(&e),
-            },
-        )?;
+        provision::ensure(&rootfs_dir, &mut installer.observe(&mut bootstrap_sink))
+            .map_err(EngineError::bootstrap("provision the rootfs"))?;
         let _provisioned = ProvisionedRoot::new(rootfs_dir.clone());
         step.progress(55);
 
@@ -616,10 +605,10 @@ fn build_debian(
         b = b.repository(repo);
     }
 
-    b.build().map_err(|e| EngineError::Bootstrap {
-        context: format!("configure the {} {} bootstrap", build.arch, image.suite),
-        message: cage_message(&e),
-    })
+    b.build().map_err(EngineError::bootstrap(format!(
+        "configure the {} {} bootstrap",
+        build.arch, image.suite
+    )))
 }
 
 /// Build a signed [`Repository`] per resolved feature apt source (e.g. Jellyfin),
@@ -646,10 +635,10 @@ pub(crate) fn feature_repositories(
                 .keyring(&repo.keyring)
                 .name(&repo.source.name)
                 .build()
-                .map_err(|e| EngineError::Bootstrap {
-                    context: format!("configure feature repository {}", repo.source.name),
-                    message: cage_message(&e),
-                })
+                .map_err(EngineError::bootstrap(format!(
+                    "configure feature repository {}",
+                    repo.source.name
+                )))
         })
         .collect()
 }
@@ -800,10 +789,9 @@ fn customize(
     let report = provision::CopyIn::new(overlay, rootfs)
         .identity_map(IdentityMap::Subordinate)
         .run()
-        .map_err(|e| EngineError::Bootstrap {
-            context: "lay the customize overlay into the rootfs".into(),
-            message: cage_message(&e),
-        })?;
+        .map_err(EngineError::bootstrap(
+            "lay the customize overlay into the rootfs",
+        ))?;
     // A device node or socket the copy could not create is not something these trees
     // hold — they are git-tracked config, and the runtime supplies its own `/dev` — so
     // a non-empty list means the staged tree gained something unexpected, and a rootfs
@@ -1221,10 +1209,7 @@ fn export_rootfs_tar(
         let mut out = std::io::BufWriter::new(HashWriter::<Sha256, _>::new(file));
         export
             .write_to(&mut out)
-            .map_err(|e| EngineError::Bootstrap {
-                context: "export the rootfs tar".into(),
-                message: cage_message(&e),
-            })?;
+            .map_err(EngineError::bootstrap("export the rootfs tar"))?;
         let hasher = out
             .into_inner()
             .map_err(|e| EngineError::io(tarball, e.into_error()))?;

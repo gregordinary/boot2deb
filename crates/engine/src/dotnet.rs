@@ -105,7 +105,7 @@ struct Pinned<'a> {
 
 /// Fetch `pin` into `store`, replacing a damaged file there, and return the stored path.
 /// A body that does not hash to the pin stores nothing and is
-/// [`EngineError::DotnetHashMismatch`].
+/// [`EngineError::HashMismatch`].
 fn fetch(
     store: &ContentStore<Sha512>,
     pin: &Pinned<'_>,
@@ -122,16 +122,15 @@ fn fetch(
         pin.key,
         |out| {
             crate::netfetch::fetch_to(pin.url, out, pin.max_bytes, pin.timeout).map_err(|e| {
-                EngineError::DotnetFetch {
+                EngineError::Fetch {
                     what: pin.what.to_string(),
-                    url: pin.url.to_string(),
+                    from: pin.url.to_string(),
                     detail: e.0,
                 }
             })
         },
-        |actual| EngineError::DotnetHashMismatch {
-            what: pin.what.to_string(),
-            url: pin.url.to_string(),
+        |actual| EngineError::HashMismatch {
+            what: format!("{} from {}", pin.what, pin.url),
             expected: pin.key.digest.to_string(),
             actual,
         },
@@ -580,10 +579,7 @@ mod tests {
         };
         let err = fetch(&cache.downloads, &pin(&url), &step).unwrap_err();
         server.join().unwrap();
-        assert!(
-            matches!(err, EngineError::DotnetHashMismatch { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, EngineError::HashMismatch { .. }), "{err}");
         assert_eq!(cache.downloads.lookup(key(&sha512, "nupkg")), Entry::Absent);
 
         let path = seed(&cache.downloads, b"pinned", "nupkg");
@@ -594,7 +590,7 @@ mod tests {
             .unwrap());
         assert!(matches!(
             fetch(&cache.downloads, &pin("not-a-url"), &step),
-            Err(EngineError::DotnetFetch { .. })
+            Err(EngineError::Fetch { .. })
         ));
     }
 

@@ -59,9 +59,3 @@ plat = "rk3568"
 check  = "driver-bound"
 device = "fdea0400.video-codec"
 driver = "hantro-vpu"
-
-# A power-domain or bus fault that leaves a block dead while the boot looks clean.
-# Either spelling in the kernel log is a failed boot.
-[[expect]]
-check   = "no-dmesg-match"
-pattern = "SError|Synchronous External Abort"

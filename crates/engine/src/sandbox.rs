@@ -125,7 +125,7 @@ pub use base::{
 };
 
 use crate::build;
-use crate::error::{cage_message, EngineError};
+use crate::error::EngineError;
 use crate::event::{Step, Stream};
 use crate::lockfile::LockFile;
 use boot2deb_core::provenance::{
@@ -619,10 +619,10 @@ impl BuildSandbox for RootlessSandbox {
                 spec.stage,
             )?);
         }
-        let mut debian = builder.build().map_err(|source| EngineError::Bootstrap {
-            context: format!("configure the {} build root", spec.stage),
-            message: cage_message(&source),
-        })?;
+        let mut debian = builder.build().map_err(EngineError::bootstrap(format!(
+            "configure the {} build root",
+            spec.stage
+        )))?;
 
         // The increment's own resolution reports the plan it is about to install, the
         // same way the base bootstrap does — so the record describes the set the build
@@ -640,10 +640,11 @@ impl BuildSandbox for RootlessSandbox {
         let layer = debian
             .observe(&mut sink)
             .stage_layer(base.path(), &upper)
-            .map_err(|source| EngineError::Bootstrap {
-                context: format!("stage the {} build root at {}", spec.stage, upper.display()),
-                message: cage_message(&source),
-            })?;
+            .map_err(EngineError::bootstrap(format!(
+                "stage the {} build root at {}",
+                spec.stage,
+                upper.display()
+            )))?;
         // The staged tree is checked against its own declared dependencies before any
         // compile runs in it. `stage_layer` installs what the resolver chose, and the
         // resolver reads the base's already-installed set — so a base older than the
@@ -901,10 +902,7 @@ pub fn reclaim_tree(path: &Path, lock: PublicationLock) -> Result<(), EngineErro
     provision::Remove::new(path)
         .remove_lock(lock == PublicationLock::Take)
         .run()
-        .map_err(|source| EngineError::Bootstrap {
-            context: format!("remove {}", path.display()),
-            message: cage_message(&source),
-        })
+        .map_err(EngineError::bootstrap(format!("remove {}", path.display())))
 }
 
 /// Create `dir`, or change it, so that only its owner can enter it.

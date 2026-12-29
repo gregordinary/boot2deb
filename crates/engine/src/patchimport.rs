@@ -26,13 +26,14 @@ const MAX_PATCH_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// A `patchwork.kernel.org` mbox URL and a saved `.patch` file both flow through
 /// here. The caller handles stdin (`-`). A transport or HTTP failure, and an
-/// unreadable file, are [`EngineError::PatchImportFetch`].
+/// unreadable file, are [`EngineError::Fetch`].
 pub fn fetch(source: &str) -> Result<Vec<u8>, EngineError> {
     if source.starts_with("http://") || source.starts_with("https://") {
         fetch_url(source)
     } else {
-        std::fs::read(source).map_err(|e| EngineError::PatchImportFetch {
-            source_ref: source.to_string(),
+        std::fs::read(source).map_err(|e| EngineError::Fetch {
+            what: "the patch".into(),
+            from: source.to_string(),
             detail: e.to_string(),
         })
     }
@@ -42,8 +43,9 @@ pub fn fetch(source: &str) -> Result<Vec<u8>, EngineError> {
 /// cap, no TLS downgrade, bounded redirects).
 fn fetch_url(url: &str) -> Result<Vec<u8>, EngineError> {
     crate::netfetch::fetch_bounded(url, MAX_PATCH_BYTES, FETCH_TIMEOUT).map_err(|e| {
-        EngineError::PatchImportFetch {
-            source_ref: url.to_string(),
+        EngineError::Fetch {
+            what: "the patch".into(),
+            from: url.to_string(),
             detail: e.0,
         }
     })

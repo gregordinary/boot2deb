@@ -53,8 +53,8 @@ const MAX_DEB_BYTES: u64 = 512 * 1024 * 1024;
 ///
 /// Otherwise the deb is obtained from its locator. A `url` is fetched over HTTP(S),
 /// and a `path` is read along the config search path (`root`, so an overlay can
-/// ship it). It is stored only if it hashes to the pin ([`ContentStore::put`]). A fetch or read failure is [`EngineError::ExtraDebFetch`]. A hash
-/// mismatch is [`EngineError::ExtraDebHashMismatch`].
+/// ship it). It is stored only if it hashes to the pin ([`ContentStore::put`]). A fetch or read failure is [`EngineError::Fetch`]. A hash
+/// mismatch is [`EngineError::HashMismatch`].
 pub fn materialize(
     root: &ConfigRoot,
     pins: &[ExtraDeb],
@@ -94,8 +94,8 @@ pub fn materialize(
                 ExtraDebLocator::Url(url) => fetch_url(url, out),
                 ExtraDebLocator::Path(rel) => read_path(root, rel, out),
             },
-            |actual| EngineError::ExtraDebHashMismatch {
-                locator: locator.to_string(),
+            |actual| EngineError::HashMismatch {
+                what: format!("extra_deb {locator}"),
                 expected: pin.sha256.clone(),
                 actual,
             },
@@ -110,7 +110,7 @@ pub fn materialize(
 }
 
 /// Copy a `path`-locator deb into `out`, resolved along the config search path (an overlay may
-/// ship it). A missing/unreadable file is [`EngineError::ExtraDebFetch`].
+/// ship it). A missing/unreadable file is [`EngineError::Fetch`].
 ///
 /// The `rel` string was already checked for absolute/`..` escapes by
 /// [`ExtraDeb::validate`](boot2deb_core::model::ExtraDeb::validate) (re-run in
@@ -132,14 +132,16 @@ fn read_path(
                 .unwrap_or(false)
         });
         if !contained {
-            return Err(EngineError::ExtraDebFetch {
-                locator: rel.to_string(),
+            return Err(EngineError::Fetch {
+                what: "extra_deb".into(),
+                from: rel.to_string(),
                 detail: format!("{} resolves outside the config root", path.display()),
             });
         }
     }
-    let unreadable = |detail: String| EngineError::ExtraDebFetch {
-        locator: rel.to_string(),
+    let unreadable = |detail: String| EngineError::Fetch {
+        what: "extra_deb".into(),
+        from: rel.to_string(),
         detail,
     };
     let from = File::open(&path).map_err(|e| unreadable(format!("{}: {e}", path.display())))?;
@@ -150,11 +152,12 @@ fn read_path(
 
 /// HTTP(S) GET `url` into `out` under the shared bounded-fetch policy (size
 /// cap, no TLS downgrade, bounded redirects). A cap overrun, disallowed
-/// redirect, non-2xx status, or transport failure is [`EngineError::ExtraDebFetch`].
+/// redirect, non-2xx status, or transport failure is [`EngineError::Fetch`].
 fn fetch_url(url: &str, out: &mut Filling<'_, Sha256>) -> Result<(), EngineError> {
     crate::netfetch::fetch_to(url, out, MAX_DEB_BYTES, FETCH_TIMEOUT).map_err(|e| {
-        EngineError::ExtraDebFetch {
-            locator: url.to_string(),
+        EngineError::Fetch {
+            what: "extra_deb".into(),
+            from: url.to_string(),
             detail: e.0,
         }
     })
@@ -251,7 +254,7 @@ mod tests {
         }];
         assert!(matches!(
             materialize(&root, &bad_pin, &store, &step).unwrap_err(),
-            EngineError::ExtraDebHashMismatch { .. }
+            EngineError::HashMismatch { .. }
         ));
 
         // A path that does not exist → fetch/read error.
@@ -263,7 +266,7 @@ mod tests {
         }];
         assert!(matches!(
             materialize(&root, &missing, &store, &step).unwrap_err(),
-            EngineError::ExtraDebFetch { .. }
+            EngineError::Fetch { .. }
         ));
     }
 

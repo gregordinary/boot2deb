@@ -108,7 +108,7 @@ pub fn resolve(
 ///
 /// - [`EngineError::BlobPinMalformed`] for a pin not in `"<file>@sha256:<hex>"` form.
 /// - [`EngineError::BlobFileMissing`] when the commit lacks a listed file.
-/// - [`EngineError::BlobMismatch`] when the fetched bytes differ from the pin.
+/// - [`EngineError::HashMismatch`] when the fetched bytes differ from the pin.
 /// - [`EngineError::CommitUnreachable`] when the repository does not have the commit.
 /// - A git or I/O error from the fetch or the cache write.
 pub fn ensure_files(
@@ -236,13 +236,13 @@ pub fn gpu_firmware(
 ///
 /// # Errors
 ///
-/// [`EngineError::BlobMismatch`] when `bytes` do not hash to `expected`, with nothing
+/// [`EngineError::HashMismatch`] when `bytes` do not hash to `expected`, with nothing
 /// written. An I/O error from staging or renaming the file.
 fn publish(dir: &Path, file: &str, expected: &str, bytes: &[u8]) -> Result<(), EngineError> {
     let actual = blobs::sha256_hex(bytes);
     if actual != expected {
-        return Err(EngineError::BlobMismatch {
-            filename: file.to_string(),
+        return Err(EngineError::HashMismatch {
+            what: format!("blob {file}"),
             expected: expected.to_string(),
             actual,
         });
@@ -657,7 +657,7 @@ mod tests {
                 &cache,
                 &Step::start(&sink, "t")
             ),
-            Err(EngineError::BlobMismatch { .. })
+            Err(EngineError::HashMismatch { .. })
         ));
         // Nothing unverified is left for a later build to trust.
         assert!(!cache.join(&c).join("ddr.bin").exists());
@@ -719,7 +719,7 @@ mod tests {
         let expected = blobs::sha256_hex(b"what the lock expects");
         assert!(matches!(
             publish(tmp.path(), "ddr.bin", &expected, b"something else"),
-            Err(EngineError::BlobMismatch { .. })
+            Err(EngineError::HashMismatch { .. })
         ));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }

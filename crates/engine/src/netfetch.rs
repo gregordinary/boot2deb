@@ -72,9 +72,8 @@ pub(crate) fn content_coding<B>(response: &ureq::http::Response<B>) -> Option<St
     (!coding.is_empty() && !coding.eq_ignore_ascii_case("identity")).then_some(coding)
 }
 
-/// A bounded-fetch failure. Callers map the message into their own typed error
-/// ([`ExtraDebFetch`](crate::error::EngineError::ExtraDebFetch) /
-/// [`PatchImportFetch`](crate::error::EngineError::PatchImportFetch)).
+/// A bounded-fetch failure. The caller knows what it was fetching, so it turns the message
+/// into the [`Fetch`](crate::error::EngineError::Fetch) error.
 #[derive(Debug)]
 pub struct FetchError(pub String);
 

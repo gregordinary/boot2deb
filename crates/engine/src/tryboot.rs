@@ -51,7 +51,7 @@
 //! errors that quote it. The password a forced change sets is `try`'s own, drawn at
 //! random for the run.
 
-use crate::error::{cage_message, EngineError};
+use crate::error::EngineError;
 use crate::event::{EventSink, Step, Stream};
 use crate::image::ImageIdentity;
 use crate::rootfs::{initramfs_modules_drop_in, initrd_report, provisioned_dir, ProvisionedRoot};
@@ -300,12 +300,9 @@ pub fn fixture_kernel(
         &cache,
     )?;
     let mut sink = |event: DebianEvent<'_>| forward_bootstrap_event(step, event);
-    provision::ensure(&root, &mut debian.observe(&mut sink)).map_err(|source| {
-        EngineError::Bootstrap {
-            context: format!("provision the {arch} {} fixture root", spec.archive.suite()),
-            message: cage_message(&source),
-        }
-    })?;
+    provision::ensure(&root, &mut debian.observe(&mut sink)).map_err(EngineError::bootstrap(
+        format!("provision the {arch} {} fixture root", spec.archive.suite()),
+    ))?;
     let _provisioned = ProvisionedRoot::new(root.clone());
     check_fixture_initrd(&root, step)?;
 
@@ -560,14 +557,11 @@ fn fixture_provisioner(
                 .chain(firmware),
         );
     let b = spec.archive.configure(b, spec.components, spec.keyring)?;
-    b.build().map_err(|source| EngineError::Bootstrap {
-        context: format!(
-            "configure the {} {} fixture bootstrap",
-            spec.arch.debian_arch(),
-            spec.archive.suite()
-        ),
-        message: cage_message(&source),
-    })
+    b.build().map_err(EngineError::bootstrap(format!(
+        "configure the {} {} fixture bootstrap",
+        spec.arch.debian_arch(),
+        spec.archive.suite()
+    )))
 }
 
 /// One `try` run: what to boot, as what, and how patient to be.

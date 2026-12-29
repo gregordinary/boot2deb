@@ -12,7 +12,7 @@
 //! its kernel comes from the same archive state.
 
 use crate::archfetch::ArchiveFetch;
-use crate::error::{cage_message, EngineError};
+use crate::error::EngineError;
 use boot2deb_core::distro::{Pocket, ResolvedDistro};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
 use ferroday_cage::provision::debian::{DebianBuilder, Repository};
@@ -168,10 +168,10 @@ impl Archive {
             if let Some(snapshot) = &pocket.snapshot_fallback {
                 repo = repo.snapshot_fallback(snapshot);
             }
-            let repo = repo.build().map_err(|e| EngineError::Bootstrap {
-                context: format!("configure the {} pocket", pocket.suite),
-                message: cage_message(&e),
-            })?;
+            let repo = repo.build().map_err(EngineError::bootstrap(format!(
+                "configure the {} pocket",
+                pocket.suite
+            )))?;
             builder = builder.repository(repo);
         }
         Ok(builder)
@@ -240,7 +240,7 @@ pub(crate) fn https_archive(suite: &str) -> (Archive, Vec<String>) {
 pub(crate) fn assert_fetches_https(debian: &mut ferroday_cage::provision::debian::Debian) {
     let said = match debian.resolve() {
         Ok(_) => panic!("nothing listens at the mirror"),
-        Err(e) => cage_message(&e),
+        Err(e) => crate::error::cage_message(&e),
     };
     assert!(said.contains("over https"), "{said}");
 }
@@ -363,7 +363,7 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             if let Err(e) = builder.build() {
-                panic!("{mode:?}: {}", cage_message(&e));
+                panic!("{mode:?}: {}", crate::error::cage_message(&e));
             }
         }
     }

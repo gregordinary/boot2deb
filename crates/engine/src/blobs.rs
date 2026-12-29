@@ -207,7 +207,7 @@ pub fn pin(filename: &str, bytes: &[u8]) -> String {
 /// # Errors
 ///
 /// A malformed pin is [`EngineError::BlobPinMalformed`]. A hash mismatch is
-/// [`EngineError::BlobMismatch`], and stages nothing.
+/// [`EngineError::HashMismatch`], and stages nothing.
 pub fn verify_to(dir: &Path, expected_pin: &str, stage_dir: &Path) -> Result<PathBuf, EngineError> {
     let (filename, expected_hex) =
         split_blob_pin(expected_pin).ok_or_else(|| EngineError::BlobPinMalformed {
@@ -217,8 +217,8 @@ pub fn verify_to(dir: &Path, expected_pin: &str, stage_dir: &Path) -> Result<Pat
     let bytes = std::fs::read(&path).map_err(|source| EngineError::io(&path, source))?;
     let actual = sha256_hex(&bytes);
     if actual != expected_hex {
-        return Err(EngineError::BlobMismatch {
-            filename: filename.to_string(),
+        return Err(EngineError::HashMismatch {
+            what: format!("blob {filename}"),
             expected: expected_hex.to_string(),
             actual,
         });
@@ -323,7 +323,7 @@ mod tests {
         let bad = pin("blob.bin", b"different");
         assert!(matches!(
             verify_to(tmp.path(), &bad, &stage),
-            Err(EngineError::BlobMismatch { .. })
+            Err(EngineError::HashMismatch { .. })
         ));
     }
 

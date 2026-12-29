@@ -162,8 +162,8 @@ mod tests {
                 out.write_all(bytes).unwrap();
                 Ok(())
             },
-            |actual| EngineError::ExtraDebHashMismatch {
-                locator: "x".into(),
+            |actual| EngineError::HashMismatch {
+                what: "x".into(),
                 expected: key.digest.into(),
                 actual,
             },
@@ -223,7 +223,7 @@ mod tests {
         let store = ContentStore::<Sha256>::open(tmp.path()).unwrap();
         let pinned = sha256_hex(b"the-pinned-deb");
         let err = put(&store, deb(&pinned), b"tampered-bytes").unwrap_err();
-        let EngineError::ExtraDebHashMismatch { actual, .. } = err else {
+        let EngineError::HashMismatch { actual, .. } = err else {
             panic!("{err}");
         };
         assert_eq!(actual, sha256_hex(b"tampered-bytes"));

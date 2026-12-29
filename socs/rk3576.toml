@@ -129,7 +129,3 @@ path  = "/dev/dri/renderD128"
 [[expect]]
 check = "devnode"
 path  = "/dev/video0"
-
-[[expect]]
-check   = "no-dmesg-match"
-pattern = "SError|Synchronous External Abort"

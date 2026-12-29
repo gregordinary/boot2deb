@@ -242,6 +242,52 @@ const RUST: &[Rule] = &[
         in_tests: false,
     },
     Rule {
+        job: "accept a config key in two shapes",
+        construct: &["deserialize_any"],
+        homes: &["crates/core/src/shorthand.rs"],
+        call: "`shorthand::deserialize`, whose errors keep the inner one",
+        in_tests: false,
+    },
+    Rule {
+        job: "choose the part of a series that a pin applies",
+        construct: &["patch_scopes("],
+        homes: &[
+            "crates/core/src/pins.rs",
+            "crates/engine/src/build/mod.rs",
+            "crates/engine/src/pins.rs",
+            // Counts the patches of each pin for a message.
+            "crates/cli/src/config.rs",
+        ],
+        call: "`build::SourceTree` to apply it, `pins::applied_series` to record it",
+        in_tests: false,
+    },
+    Rule {
+        job: "report a provisioner's failure",
+        construct: &["EngineError::Bootstrap {"],
+        homes: &[
+            "crates/engine/src/error.rs",
+            // Failures with no provisioner error under them.
+            "crates/engine/src/rootfs/provisioner.rs",
+            "crates/engine/src/sandbox.rs",
+            "crates/engine/src/sandbox/base.rs",
+        ],
+        call: "`EngineError::bootstrap`, which keeps the error's causes",
+        in_tests: false,
+    },
+    Rule {
+        job: "serve files over HTTP in a test",
+        construct: &["TcpListener::bind("],
+        homes: &[
+            "crates/engine/src/lib.rs",
+            // Servers that stall, refuse or repeat.
+            "crates/engine/src/archfetch.rs",
+            "crates/engine/src/git/fetch.rs",
+            "crates/engine/src/sources.rs",
+        ],
+        call: "`test_support` in the engine's lib.rs",
+        in_tests: true,
+    },
+    Rule {
         job: "build a record fixture",
         construct: &["fn named_pin(", "fn image_of(", "fn pair_of("],
         homes: &["crates/core/src/testsupport.rs"],
@@ -371,10 +417,10 @@ fn breaches(rules: &[Rule], sources: &[(String, String)], comment: &str) -> Vec<
                     unused.retain(|h| h != path);
                 } else {
                     out.push(format!(
-                        "{path}:{}: use {} to {}",
+                        "{path}:{}: to {}, use {}",
                         n + 1,
-                        rule.call,
-                        rule.job
+                        rule.job,
+                        rule.call
                     ));
                 }
             }
@@ -532,7 +578,7 @@ fn the_checker_reports_a_copy_and_a_stale_home() {
     assert_eq!(
         breaches(&[rule(&["b.rs"])], &sources, "//"),
         [
-            "a.rs:1: use `helper` to do it",
+            "a.rs:1: to do it, use `helper`",
             "b.rs no longer contains what the rule to do it allows there: remove it from the rule"
         ]
     );

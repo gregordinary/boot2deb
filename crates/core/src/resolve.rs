@@ -621,7 +621,7 @@ fn resolve_initramfs_generator(
 }
 
 /// Every layer's `[[expect]]` checks, one [`ExpectationGroup`] per **declaring** layer:
-/// SoC, boot method, loader, device, kernel, features in selection order, then each kmod
+/// architecture, SoC, boot method, loader, device, kernel, features in selection order, then each kmod
 /// in the device's order.
 ///
 /// Groups are per layer, not flattened, because the layer is both the unit of authorship
@@ -644,6 +644,11 @@ fn declared_expectations(
         expect: expect.to_vec(),
     };
     let mut groups = vec![
+        group(
+            ExpectScope::Arch,
+            hw.soc.arch.as_str().to_string(),
+            &hw.arch.expect,
+        ),
         group(ExpectScope::Soc, hw.device.soc.to_string(), &hw.soc.expect),
         group(
             ExpectScope::BootMethod,

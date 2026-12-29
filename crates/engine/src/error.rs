@@ -411,15 +411,29 @@ pub enum EngineError {
         commit: String,
     },
 
-    /// A blob's sha256 did not match the lock pin, whether fetched from rkbin or read
-    /// from a `--blobs-dir`. The u-boot build refuses to consume it.
-    #[error("blob {filename} hash mismatch: lock has {expected}, found {actual}")]
-    BlobMismatch {
-        /// Blob filename from the pin.
-        filename: String,
-        /// Hash recorded in the lock.
+    /// Something the build needs could not be read from where it is kept: a download
+    /// failed, or a local file was missing or unreadable. The build reads only what the lock
+    /// pins, so this stops it. Nothing is dropped, and nothing else is used in its place.
+    #[error("failed to fetch {what} from {from}: {detail}")]
+    Fetch {
+        /// What was being fetched, such as `.NET SDK 10.0.401`.
+        what: String,
+        /// The URL or path it was to come from.
+        from: String,
+        /// What went wrong: the HTTP status, or the transport, size-cap or I/O error.
+        detail: String,
+    },
+
+    /// Fetched or stored bytes do not have the digest the lock pins. The server sent
+    /// something else, or a local copy changed. The digest is the content's identity, so
+    /// the bytes are refused.
+    #[error("{what} hash mismatch: the lock pins {expected}, got {actual}")]
+    HashMismatch {
+        /// What was read, with the place it came from where that helps.
+        what: String,
+        /// The digest the lock pins.
         expected: String,
-        /// Hash of the bytes found.
+        /// The digest of the bytes found.
         actual: String,
     },
 
@@ -896,60 +910,6 @@ pub enum EngineError {
         detail: String,
     },
 
-    /// A pre-built `extra_debs` deb could not be obtained from its
-    /// locator — an HTTP fetch failed or an on-disk `path` was unreadable/missing.
-    /// The build reads only the lock's pins, so an unfetchable pinned deb is a hard
-    /// error, never a silently dropped package.
-    #[error("failed to obtain extra_deb from {locator}: {detail}")]
-    ExtraDebFetch {
-        /// The locator that could not be obtained (URL or path).
-        locator: String,
-        /// What went wrong (HTTP status / transport / I/O detail).
-        detail: String,
-    },
-
-    /// A fetched/read `extra_debs` deb's bytes did not hash to the pinned sha256.
-    /// The URL served different bytes than were pinned, or the local file changed.
-    /// The sha256 is the content identity, so a mismatch is a verification failure,
-    /// never a silent swap.
-    #[error("extra_deb {locator} hash mismatch: lock pins {expected}, got {actual}")]
-    ExtraDebHashMismatch {
-        /// The locator whose bytes mismatched.
-        locator: String,
-        /// The sha256 the lock pins.
-        expected: String,
-        /// The sha256 of the obtained bytes.
-        actual: String,
-    },
-
-    /// A pinned .NET input — the SDK tarball or a NuGet package — could not be fetched
-    /// from its URL. The build reads only the pins, so an unfetchable one is a hard
-    /// error. It never becomes a restore that goes to the network for something else.
-    #[error("failed to fetch {what} from {url}: {detail}")]
-    DotnetFetch {
-        /// What was being fetched (`.NET SDK 10.0.401`, `NuGet package skiasharp 3.119.0`).
-        what: String,
-        /// The URL it was fetched from.
-        url: String,
-        /// What went wrong (HTTP status, transport or size-cap detail).
-        detail: String,
-    },
-
-    /// A fetched .NET input's bytes did not hash to its pinned sha512. The server
-    /// handed back different bytes than were pinned, which is a verification failure,
-    /// never a silent swap.
-    #[error("{what} from {url} hash mismatch: pinned sha512 {expected}, got {actual}")]
-    DotnetHashMismatch {
-        /// What was fetched.
-        what: String,
-        /// The URL it came from.
-        url: String,
-        /// The sha512 in the pin.
-        expected: String,
-        /// The sha512 of the bytes received.
-        actual: String,
-    },
-
     /// An app's SDK is pinned for no tarball this build host can run: its
     /// `sdk.sha512` table has no entry for the host's Debian architecture.
     #[error(
@@ -1005,22 +965,6 @@ pub enum EngineError {
         missing: &'static str,
     },
 
-    /// The `patches` repo could not be auto-fetched at the lock-pinned commit,
-    /// because a fetch failed (offline, a bad URL, or a pinned commit that no branch
-    /// leads to). Patches are never silently
-    /// skipped, so an unfetchable series is a hard error. The message gives the
-    /// fetch URL and pinned commit, so the user can retry or point `--patches-path`
-    /// at a local checkout.
-    #[error("failed to fetch patches from {url} at {commit}: {detail}")]
-    PatchesFetch {
-        /// The clone URL that was attempted.
-        url: String,
-        /// The lock-pinned `patches.commit` being materialized.
-        commit: String,
-        /// What went wrong.
-        detail: String,
-    },
-
     /// No `patches` source could be resolved: no local checkout at
     /// `--patches-path` / `../patches`, no `--patches-url`, and the lock's pin
     /// records no repo either. The message contains the exact commit so the user can
@@ -1044,16 +988,6 @@ pub enum EngineError {
     PatchesNoSource {
         /// The lock-pinned `patches.commit` the series would be fetched at.
         commit: String,
-    },
-
-    /// A patch handed to `patch import` could not be obtained from its source
-    /// — an HTTP fetch failed or a local file was unreadable/missing.
-    #[error("failed to read patch from {source_ref}: {detail}")]
-    PatchImportFetch {
-        /// The source that could not be read (URL or path).
-        source_ref: String,
-        /// What went wrong (HTTP status / transport / I/O detail).
-        detail: String,
     },
 
     /// A destination label handed to `patch import` (via `--as`) escapes the
@@ -1186,6 +1120,18 @@ impl EngineError {
         EngineError::Io {
             path: path.display().to_string(),
             source,
+        }
+    }
+
+    /// The [`Bootstrap`](EngineError::Bootstrap) error a provisioner failure becomes, for
+    /// `map_err`. `context` states what the provisioner was asked to do.
+    pub(crate) fn bootstrap<E: std::error::Error + 'static>(
+        context: impl Into<String>,
+    ) -> impl FnOnce(E) -> Self {
+        let context = context.into();
+        move |e| EngineError::Bootstrap {
+            context,
+            message: cage_message(&e),
         }
     }
 }

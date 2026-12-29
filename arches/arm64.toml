@@ -2,3 +2,9 @@
 kernel_arch   = "arm64"                  # ARCH= for kbuild
 kbuild_image  = "arch/arm64/boot/Image"  # KBUILD_IMAGE
 cross_compile = "aarch64-linux-gnu-"     # used only when host arch != arm64
+
+# A power-domain or bus fault that leaves a block dead while the boot looks clean. Either
+# spelling in the kernel log is a failed boot.
+[[expect]]
+check   = "no-dmesg-match"
+pattern = "SError|Synchronous External Abort"

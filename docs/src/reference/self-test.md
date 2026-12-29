@@ -61,6 +61,7 @@ The build writes each layer's checks to a file of their own in
 
 | File | Source |
 |---|---|
+| `arch-arm64.checks` | `arches/arm64.toml` |
 | `boot-method-rockchip-rkbin.checks` | `boot-methods/rockchip-rkbin.toml` |
 | `device-h96-max-m9.checks` | `devices/h96-max-m9.toml` |
 | `feature-media-accel-v4l2.checks` | `features/media-accel-v4l2.toml` |

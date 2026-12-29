@@ -597,6 +597,10 @@ pub struct ArchLayer {
     /// `CROSS_COMPILE` prefix, used only when the host arch differs from the
     /// target. Ignored on native builds.
     pub cross_compile: String,
+    /// Runtime checks every board of this architecture must pass on the booted image
+    /// (`[[expect]]`), such as the spelling its kernel gives a bus fault.
+    #[serde(default)]
+    pub expect: Vec<crate::expect::Expectation>,
 }
 
 /// An explicit git source: a clone URL plus a default ref (branch/tag/commit),
