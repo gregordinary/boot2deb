@@ -15,14 +15,16 @@
 
 use crate::blobs;
 use crate::build::{
-    self, stage_artifact, tfa, ApplyScope, Archiver, BuildEnv, CloneMode, ClonePinned,
-    ControlStanza, Keys, NodeKind, PatchSource,
+    self, stage_artifact, tfa, ApplyScope, Archiver, BuildEnv, ControlStanza, Keys, NodeKind,
+    PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git::PinnedTree;
 use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
 use crate::signature::SignatureBuilder;
+use crate::srcfetch::place_tree;
 use boot2deb_core::kconfig::{KernelConfig, Value};
 use boot2deb_core::lock::{blob_pin_file, GitPin, Lock};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
@@ -277,17 +279,13 @@ pub fn build_uboot(
         "u-boot",
         &step,
         || {
-            build::clone_pinned(
-                &ClonePinned {
-                    source: opts.source,
-                    reference: &uboot.reference,
-                    commit: &uboot.commit,
-                    mode: CloneMode::Shallow,
-                    tree: &tree,
-                    what: "u-boot",
-                },
-                &step,
-            )
+            let pin = PinnedTree {
+                what: "u-boot",
+                url: opts.source,
+                reference: &uboot.reference,
+                commit: &uboot.commit,
+            };
+            place_tree(&pin, env.source_cache.as_deref(), &tree, &step)
         },
         || {
             build::apply_series_scope(

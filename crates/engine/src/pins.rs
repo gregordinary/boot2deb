@@ -12,6 +12,7 @@ use crate::blobs;
 use crate::error::EngineError;
 use crate::git;
 use crate::package_inputs;
+use crate::sources::RemoteRefs;
 use boot2deb_core::hex::short;
 use boot2deb_core::lock::{
     AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, Lock, NugetPin,
@@ -40,6 +41,9 @@ pub struct UpdateOptions<'a> {
     /// `ref`. The caller seeds it from the previous lock (inheritance) or a
     /// `--userspace-ref` flag, the same rule the out-of-tree modules follow.
     pub userspace_refs: &'a [(String, String)],
+    /// The refs of the upstreams the build is pinned from. The caller makes it, so that
+    /// what it reports about the new pins comes from the listings that resolved them.
+    pub remotes: &'a RemoteRefs,
     /// ffmpeg base (V4L2) ref to pin (defaults to the SoC layer's `ffmpeg.base`).
     pub ffmpeg_base_ref: &'a str,
     /// ffmpeg Rockchip provenance-tree ref to pin (defaults to the SoC layer's
@@ -246,7 +250,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         .and_then(|i| i.kernel.compiled())
         .map(|k| -> Result<KernelPin, EngineError> {
             let source = kernel_source_url(&k.source)?;
-            let commit = git::resolve_ref(&source, opts.kernel_ref)?;
+            let commit = opts.remotes.resolve(&source, opts.kernel_ref)?;
             Ok(KernelPin {
                 id: k.id.clone(),
                 source,
@@ -271,7 +275,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
             let uboot = UbootPin {
                 source: boot.uboot_source.clone(),
                 reference: boot2deb_core::sources::normalize_ref(opts.uboot_ref),
-                commit: git::resolve_ref(&boot.uboot_source, opts.uboot_ref)?,
+                commit: opts.remotes.resolve(&boot.uboot_source, opts.uboot_ref)?,
                 // The first revision of this upstream version. The caller moves it on
                 // from the previous lock's with `Lock::follow`.
                 revision: 1,
@@ -285,7 +289,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                     Ok(GitPin {
                         source: src.git.clone(),
                         reference: boot2deb_core::sources::normalize_ref(opts.tfa_ref),
-                        commit: git::resolve_ref(&src.git, opts.tfa_ref)?,
+                        commit: opts.remotes.resolve(&src.git, opts.tfa_ref)?,
                     })
                 })
                 .transpose()?;
@@ -318,7 +322,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 .find(|(name, _)| name == &t.name)
                 .map(|(_, r)| r.as_str())
                 .unwrap_or(&t.git_ref);
-            let pin = git_pin(&t.git, reference)?;
+            let pin = git_pin(opts.remotes, &t.git, reference)?;
             Ok(PackagePin {
                 name: t.name.clone(),
                 source: pin.source,
@@ -335,11 +339,11 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
             Ok(FfmpegPins {
                 revision: 1,
                 inputs_sha256: String::new(),
-                base: git_pin(&f.base.git, opts.ffmpeg_base_ref)?,
+                base: git_pin(opts.remotes, &f.base.git, opts.ffmpeg_base_ref)?,
                 rockchip: f
                     .rockchip
                     .as_ref()
-                    .map(|s| git_pin(&s.git, opts.ffmpeg_rockchip_ref))
+                    .map(|s| git_pin(opts.remotes, &s.git, opts.ffmpeg_rockchip_ref))
                     .transpose()?,
             })
         })
@@ -358,7 +362,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 .find(|(name, _)| name == &k.name)
                 .map(|(_, r)| r.as_str())
                 .unwrap_or(&k.git_ref);
-            let pin = git_pin(&k.git, reference)?;
+            let pin = git_pin(opts.remotes, &k.git, reference)?;
             Ok(PackagePin {
                 name: k.name.clone(),
                 source: pin.source,
@@ -379,7 +383,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         .unwrap_or(&[])
         .iter()
         .map(|a| -> Result<AppPin, EngineError> {
-            let pin = git_pin(&a.git, &a.git_ref)?;
+            let pin = git_pin(opts.remotes, &a.git, &a.git_ref)?;
             let patches = (!a.patch_series.is_empty()).then(|| PatchesPin {
                 series: a.patch_series.clone(),
                 source: a
@@ -396,7 +400,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
             });
             let dotnet = match &a.build {
                 AppBuild::DotnetDeb(d) => {
-                    let packaging = git_pin(&d.packaging.git, &d.packaging.git_ref)?;
+                    let packaging = git_pin(opts.remotes, &d.packaging.git, &d.packaging.git_ref)?;
                     let nuget = opts.nuget.resolve(
                         a,
                         &AppTreePins {
@@ -450,11 +454,11 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
 /// — canonicalized to lowercase so `reference` and `commit` agree and classify
 /// as a bare commit; a branch/tag name is kept verbatim and peeled to its
 /// commit via `ls-remote`.
-fn git_pin(url: &str, reference: &str) -> Result<GitPin, EngineError> {
+fn git_pin(remotes: &RemoteRefs, url: &str, reference: &str) -> Result<GitPin, EngineError> {
     Ok(GitPin {
         source: url.to_string(),
         reference: boot2deb_core::sources::normalize_ref(reference),
-        commit: git::resolve_ref(url, reference)?,
+        commit: remotes.resolve(url, reference)?,
     })
 }
 
@@ -1028,6 +1032,7 @@ mod tests {
     }
     use super::*;
     use crate::test_support::rk1_build;
+    use crate::testrepo::TestRepo;
     use boot2deb_core::model::ResolvedBoot;
     use boot2deb_core::testsupport::{image_of, named_pin};
 
@@ -1097,26 +1102,11 @@ mod tests {
         );
     }
 
-    /// `git init` plus one commit, returning its HEAD.
+    /// Make `dir` a repository with one commit and return the commit.
     fn commit_one(dir: &Path) -> String {
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "t@t"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(dir.join("series"), "x").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "one"]);
-        crate::git::rev_parse_head(dir).unwrap()
+        let repo = TestRepo::init(dir);
+        repo.write("series", "x");
+        repo.commit("one")
     }
 
     #[test]
@@ -1126,25 +1116,7 @@ mod tests {
         // before any upstream ref resolution, which keeps this test offline.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
-        let git = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(repo)
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success(),
-                "git {args:?} failed"
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(repo.join("committed"), "x").unwrap();
-        git(&["add", "committed"]);
-        git(&["commit", "-qm", "c"]);
+        commit_one(repo);
         std::fs::write(repo.join("imported.patch"), "not committed").unwrap();
 
         let build = rk1_build();
@@ -1153,6 +1125,7 @@ mod tests {
             uboot_ref: "unused",
             tfa_ref: "",
             userspace_refs: &[],
+            remotes: &RemoteRefs::default(),
             ffmpeg_base_ref: "unused",
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],
@@ -1203,6 +1176,7 @@ mod tests {
             uboot_ref: "unused",
             tfa_ref: "",
             userspace_refs: &[],
+            remotes: &RemoteRefs::default(),
             ffmpeg_base_ref: "unused",
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],
@@ -1393,6 +1367,7 @@ mod tests {
             uboot_ref: "v2026.04",
             tfa_ref: "",
             userspace_refs: &[],
+            remotes: &RemoteRefs::default(),
             ffmpeg_base_ref: "v4l2-request-n8.1",
             ffmpeg_rockchip_ref: "8.1",
             kmod_refs: &[],
@@ -1647,6 +1622,7 @@ mod tests {
             uboot_ref: "unused",
             tfa_ref: "",
             userspace_refs: &[],
+            remotes: &RemoteRefs::default(),
             ffmpeg_base_ref: "unused",
             ffmpeg_rockchip_ref: "unused",
             kmod_refs: &[],

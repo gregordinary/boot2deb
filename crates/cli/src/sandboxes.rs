@@ -233,6 +233,7 @@ pub(crate) fn build_env(
         // that is the target's architecture has a native compiler and no prefix.
         cross_compile: (host_deb_arch != Some(target)).then(|| build.cross_compile.clone()),
         jobs,
+        source_cache: None,
     }
 }
 

@@ -55,6 +55,18 @@ pub(crate) fn predict(
     build: &ResolvedBuild,
     opts: &PredictOptions,
 ) -> Result<Vec<NodePlan>> {
+    predict_in(root, lock, build, opts, &build_env(lock, build)?)
+}
+
+/// [`predict`] under an environment the caller has: a running build's own, which its
+/// `--snapshot` can make a different one.
+pub(crate) fn predict_in(
+    root: &ConfigRoot,
+    lock: &Lock,
+    build: &ResolvedBuild,
+    opts: &PredictOptions,
+    env: &BuildEnv,
+) -> Result<Vec<NodePlan>> {
     // The kernel's *output* signature folds the board's device-tree sources, so an edited
     // board `.dts` is an artifact-cache miss.
     let device_dts = device_dts_paths(root, build)?;
@@ -64,7 +76,6 @@ pub(crate) fn predict(
     // The kmod tree signatures fold the board's local compat patches, so resolve them
     // too — an edited shim must be reported as a rebuild, not a reuse.
     let kmod_local_patches = kmod_local_patches(root, build)?;
-    let env = build_env(lock, build)?;
     let pf = boot2deb_engine::preflight(build.arch);
     let host_deb_arch = pf.host.debian_arch();
 
@@ -87,7 +98,7 @@ pub(crate) fn predict(
         device_dts: &device_dts,
         kmod_local_patches: &kmod_local_patches,
         build,
-        env: &env,
+        env,
         fragments: &fragments,
         artifact_store: opts.artifact_store.as_deref(),
         // An app's key folds the SDK tarball this host runs. A host with no Debian
@@ -324,10 +335,13 @@ fn scope_note(nodes: &[NodePlan], cache_disabled: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boot2deb_engine::build::NodeKind;
 
     fn node(name: &str, artifact: ArtifactStatus) -> NodePlan {
         NodePlan {
             node: name.into(),
+            kind: NodeKind::Kernel,
+            sources: Vec::new(),
             tree: PathBuf::from("/w").join(name),
             status: NodeStatus::Reuse,
             artifact,

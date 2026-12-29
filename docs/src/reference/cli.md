@@ -68,7 +68,7 @@ with it, and errors are still plain text on stderr.
 | `verify-config` | The verdict, and each `CONFIG_*` symbol that differs |
 | `verify-packages` | The packages found, provided and missing, and the result of the dependency check |
 | `verify-image` | For each build, every check with its verdict |
-| `verify-sources` | The durability of each pin |
+| `verify-sources` | For each recipe, the durability of each pin |
 | `diff` | Every section. Changed patch files are under `patch_files` |
 | `outdated` | Each pin with its status |
 | `affected` | The changed paths, and the builds or claims that they affect |
@@ -392,20 +392,24 @@ eMMC or SPI on its own. A build's file names replace the `/` in its name with `-
 
 ### Caches
 
-A build saves time with four caches:
+A build saves time with five caches:
 
 | Cache | What it saves | When it is used |
 | --- | --- | --- |
 | Artifact cache, `<root>/cache/artifacts` | Compiled packages | Every input is the same: sources, patches, config and build environment |
 | [Build roots](reproducibility.md#build-roots), `<root>/cache/sandbox` | Installed compilers | The archive still has the same versions of their packages |
 | Package cache, `<root>/cache/provisioner-debs` | Downloaded `.deb` files | The archive still offers the same file |
+| Source cache, `<root>/cache/sources` | Downloaded sources | The lock pins the same commit |
 | Root filesystem cache, in the work directory | The installed packages | The package versions and account settings are the same |
 
-Every recipe shares the first three, and `clean <recipe>` leaves them in place. The build
+Every recipe shares the first four, and `clean <recipe>` leaves them in place. The build
 checks the sha256 of each file that it takes from the artifact cache. If a file is damaged or missing,
 the build compiles the package again and replaces the stored copy.
 
 The root filesystem cache never contains the first-boot password.
+
+The build downloads the sources that it needs to compile before the first step, all at the same
+time. The timing summary shows this as `fetch`.
 
 [`why-rebuild`](#rebuild-planning-and-cleanup) shows what the artifact cache can supply. To
 build without the caches, pass `--no-artifact-cache` or `--refresh-rootfs`.
@@ -537,7 +541,8 @@ so you can use them in CI.
 | Is a finished image complete and consistent? | `verify-image` | A finished build |
 
 `verify-patches` and `verify-config` download any source tree they need and keep it in
-`<root>/cache`. The kernel is large, so pass `--kernel-src` if you have a checkout of it.
+`<root>/cache/sources`, where builds use it too. The kernel is large, so pass `--kernel-src`
+if you have a checkout of it.
 
 ### verify-patches
 
@@ -680,9 +685,11 @@ reports that and stops. It then checks these things:
 boot2deb verify-sources turing-rk1/forky
 ```
 
-`verify-sources` asks each upstream whether it still has the commit in the lock:
+`verify-sources` asks each upstream whether it still has the commit in the lock. You can give
+it several recipes. A pin that they share is checked once:
 
 ```
+turing-rk1/forky
   kernel       durable   v7.4 @ 87b69755cfd3
                tag v7.4
   patches      ephemeral main @ 22821f8eeb92
@@ -1029,12 +1036,12 @@ All recipes share the caches in `<root>/cache`. These selectors do not take a re
 one:
 
 ```sh
-boot2deb clean --verify-trees --artifacts --kconfig --dry-run
+boot2deb clean --sources --artifacts --kconfig --dry-run
 ```
 
 | Selector | What it removes |
 | --- | --- |
-| `--verify-trees` | Downloaded sources, patches and firmware that no lock uses |
+| `--sources` | Downloaded sources, patches and firmware that no lock uses |
 | `--artifacts` | Compiled packages that no lock uses |
 | `--sandbox` | [Build roots](reproducibility.md#build-roots) that no lock uses |
 | `--packages` | The `.deb` files that were downloaded to make roots and images |

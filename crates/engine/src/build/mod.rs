@@ -75,6 +75,11 @@ pub struct BuildEnv {
     /// in the provenance manifest instead. A difference between two images from one
     /// lock can be seen there without being paid for on every cache lookup.
     pub jobs: Option<usize>,
+    /// The machine's commit-addressed source cache ([`crate::srcfetch`]), which each
+    /// stage copies its tree from. `None` fetches straight into the work directory.
+    ///
+    /// Not in any signature: a tree is its commit, wherever the commit came from.
+    pub source_cache: Option<PathBuf>,
     /// Identity of the **cross root** that compiles the kernel, u-boot and the
     /// out-of-tree modules ([`cross_identity`]). It is folded into those three stages'
     /// Tier-2 output signatures, so an artifact built with one compiler is not restored
@@ -472,137 +477,6 @@ pub fn run(
     }
 }
 
-/// git's low-speed stall-abort thresholds for network transfers: a
-/// transfer averaging under [`GIT_STALL_BYTES_PER_SEC`] bytes/second for
-/// [`GIT_STALL_SECS`] seconds is aborted by git, so a stalled mirror/remote fails
-/// the operation instead of hanging `build`/`update` indefinitely. Stall-based
-/// rather than a fixed wall-clock cap, so a legitimately slow-but-progressing clone
-/// (a large kernel history) still completes.
-const GIT_STALL_BYTES_PER_SEC: &str = "1000";
-/// Seconds a transfer may stay under [`GIT_STALL_BYTES_PER_SEC`] before git aborts it.
-const GIT_STALL_SECS: &str = "60";
-
-/// Apply git's http low-speed stall abort to a network-facing git `Command` — the
-/// clone/fetch operations that talk to a remote. Must be called on a fresh
-/// [`git::command`] before the subcommand args, since `-c` config
-/// is only honored ahead of the subcommand. Set both as `-c` config (git's own
-/// transport) and via `GIT_HTTP_LOW_SPEED_*` env (read by the `git-remote-https`
-/// helper). Local git ops (init/checkout/rev-parse/cat-file) touch no remote and are
-/// left unbounded.
-pub(crate) fn bound_git_network(cmd: &mut Command) {
-    cmd.args([
-        "-c",
-        &format!("http.lowSpeedLimit={GIT_STALL_BYTES_PER_SEC}"),
-    ])
-    .args(["-c", &format!("http.lowSpeedTime={GIT_STALL_SECS}")])
-    .env("GIT_HTTP_LOW_SPEED_LIMIT", GIT_STALL_BYTES_PER_SEC)
-    .env("GIT_HTTP_LOW_SPEED_TIME", GIT_STALL_SECS);
-}
-
-/// Total clone attempts before a transient failure is fatal (initial try + retries).
-const CLONE_ATTEMPTS: u32 = 4;
-
-/// Shallow-clone `source` at `reference` into `tree`, retrying transient failures.
-///
-/// Git hosts flake, and a shallow clone can die mid-transfer on an HTTP 5xx, an RPC
-/// desync, or a dropped connection. A *transient* failure is retried (up to a small
-/// fixed attempt count) with an increasing backoff. A *non-transient* one (an unknown
-/// ref, auth failure, a missing `git`) fails immediately without wasting retries.
-///
-/// A failed clone leaves a partial checkout that would make the next `git clone`
-/// refuse a non-empty target, so the partial `tree` is removed between attempts. That
-/// is safe because callers only clone into a fresh path, and an existing tree is
-/// reused rather than re-cloned. On the final failure the underlying [`EngineError`] is
-/// returned unchanged, so the real cause is still surfaced.
-pub fn clone_shallow(
-    source: &str,
-    reference: &str,
-    tree: &Path,
-    step: &Step,
-) -> Result<(), EngineError> {
-    reject_optionlike("source", source)?;
-    reject_optionlike("ref", reference)?;
-    let ctx = format!("clone {source} @ {reference}");
-    for attempt in 1..=CLONE_ATTEMPTS {
-        let mut clone = crate::git::command(None);
-        bound_git_network(&mut clone);
-        clone
-            // `--end-of-options` stops a `source`/`tree` beginning with `-` from
-            // being read as a flag; the value guards above reject the same up front.
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                reference,
-                "--end-of-options",
-            ])
-            .arg(source)
-            .arg(tree);
-        match run(clone, "git", &ctx, step) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let last = attempt == CLONE_ATTEMPTS;
-                if last || !is_transient_clone_error(&e) {
-                    return Err(e);
-                }
-                step.log(format!(
-                    "clone attempt {attempt}/{CLONE_ATTEMPTS} failed transiently ({}); retrying",
-                    error_summary(&e)
-                ));
-                // Clear the partial checkout so the retry can clone into a fresh path.
-                let _ = std::fs::remove_dir_all(tree);
-                std::thread::sleep(std::time::Duration::from_secs(2u64.pow(attempt)));
-            }
-        }
-    }
-    unreachable!("the final attempt returns Err rather than looping")
-}
-
-/// Whether a failed clone looks like a retryable network/transport hiccup rather
-/// than a permanent error (bad ref, auth, missing `git`). Classifies on the
-/// captured stderr — pure, so the marker set is unit-testable without a network.
-fn is_transient_clone_error(e: &EngineError) -> bool {
-    let EngineError::CommandFailed { stderr, .. } = e else {
-        // A spawn failure (e.g. `git` not installed) is not going to fix itself.
-        return false;
-    };
-    let s = stderr.to_ascii_lowercase();
-    /// Substrings that mark a transport-layer failure git can recover from on a retry.
-    const MARKERS: &[&str] = &[
-        "rpc failed",
-        "http 5",            // 500/502/503/504 from the git host
-        "returned error: 5", // curl's rendering of an HTTP 5xx
-        "early eof",
-        "unexpected disconnect",
-        "remote end hung up",
-        "transfer closed",
-        "could not resolve host",
-        "couldn't connect",
-        "failed to connect",
-        "connection timed out",
-        "connection reset",
-        "gnutls_handshake",
-        "ssl_error",
-        "ssl connect error",
-        "expected 'acknowledgments'", // truncated protocol-v2 response
-    ];
-    MARKERS.iter().any(|m| s.contains(m))
-}
-
-/// The last non-empty stderr line of a failed command, for a one-line retry log.
-fn error_summary(e: &EngineError) -> String {
-    match e {
-        EngineError::CommandFailed { stderr, .. } => stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .to_string(),
-        other => other.to_string(),
-    }
-}
-
 /// Read `reader` line by line, sending each line (newline stripped) on `tx`.
 /// Stops on EOF, read error, or a closed channel.
 ///
@@ -632,222 +506,6 @@ fn forward<R: Read>(reader: R, stream: Stream, tx: Sender<(Stream, String)>) {
     }
 }
 
-/// Fetch `source` at `reference` into a fresh `dir`, check out the exact commit,
-/// and verify it is `commit` — the same "build reads only the lock" guarantee the
-/// kernel/u-boot stages enforce, for sources pinned by commit rather than
-/// tag (the userspace/ffmpeg trees).
-///
-/// `git init` + `fetch --depth 1 <source> <reference>` works uniformly whether
-/// `source` is a URL or a local checkout and whether `reference` is a branch, tag,
-/// or (reachable) commit, so one path serves the from-URL and fast local-clone
-/// cases. `what` labels the tree for a [`EngineError::CommitMismatch`]. On any
-/// failure the partial `dir` is removed, so a caller's `dir.exists()` reuse check
-/// only ever sees a completed fetch.
-pub(crate) fn fetch_commit(
-    source: &str,
-    reference: &str,
-    commit: &str,
-    what: &str,
-    dir: &Path,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let result = fetch_commit_inner(source, reference, commit, what, dir, step);
-    if result.is_err() {
-        // Don't leave a half-fetched tree that a reuse check would trust.
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    result
-}
-
-fn fetch_commit_inner(
-    source: &str,
-    reference: &str,
-    commit: &str,
-    what: &str,
-    dir: &Path,
-    step: &Step,
-) -> Result<(), EngineError> {
-    reject_optionlike("source", source)?;
-    reject_optionlike("ref", reference)?;
-    std::fs::create_dir_all(dir).map_err(|source| EngineError::io(dir, source))?;
-    // A local source given as a relative path must be absolutized: `git -C <dir>`
-    // resolves it relative to `<dir>`, not our CWD. A URL is left untouched.
-    let resolved = resolve_local_source(source);
-    let mut init = crate::git::command(None);
-    init.arg("-C").arg(dir).args(["init", "-q"]);
-    run(init, "git", &format!("init {}", dir.display()), step)?;
-
-    // Fetch the *exact* locked commit first: a shallow fetch of the reference only
-    // gets its current tip, so once upstream moves past the pin the ref's history no longer
-    // includes the locked commit. A shallow fetch-by-sha works for a local
-    // source, an advertised ref tip, or a server honoring SHA1-in-want.
-    if try_fetch_commit(dir, &resolved, commit) {
-        let mut checkout = crate::git::command(None);
-        // `git checkout --detach <commit>` takes a revision, not a pathspec, so it
-        // must NOT be given `--end-of-options`: in detach mode git classifies
-        // everything after that marker as a pathspec and rejects it ("--detach does
-        // not take a path argument"). The commit is a lock-resolved hex SHA — never
-        // option-like — and checkout has no injectable remote-exec option (that
-        // vector is fetch/clone's --upload-pack, still guarded), so this is safe.
-        checkout
-            .arg("-C")
-            .arg(dir)
-            .args(["checkout", "-q", "--detach", commit]);
-        run(checkout, "git", &format!("checkout {commit}"), step)?;
-    } else {
-        // The server would not serve the bare commit shallowly: it lacks the commit, or
-        // it serves only what it advertises. (GitHub serves any commit it still has by
-        // id, so it reaches this arm only for one it lacks.) The lock records
-        // `reference == commit` for these sources, so there is no lighter
-        // advertised ref to shallow-fetch. Fetch the full history of every branch and
-        // tag so the pinned commit is reachable as an ancestor, then check it out.
-        // This is the cost of a from-URL build of a historical pin with no local
-        // checkout; a source override naming one takes the shallow path above instead.
-        // The gix patch-fetch fetches full history for the same reason.
-        let mut fetch = crate::git::command(None);
-        bound_git_network(&mut fetch);
-        // `--end-of-options` keeps the source/refspec positionals from being read as
-        // flags (defence in depth over the value guards above).
-        fetch
-            .arg("-C")
-            .arg(dir)
-            .args(["fetch", "--tags", "--end-of-options"])
-            .arg(&resolved)
-            .arg("+refs/heads/*:refs/remotes/origin/*");
-        run(
-            fetch,
-            "git",
-            &format!("fetch (full history) {resolved}"),
-            step,
-        )?;
-        // Even a full history may not contain the pin if its upstream branch was
-        // rebased/force-pushed/deleted (the commit is orphaned upstream). Detect that
-        // here and report it actionably, rather than letting `checkout` fail with a
-        // cryptic "reference is not a tree". A probe that itself errored (bad repo,
-        // git failure) surfaces as a git error with its stderr, not a false
-        // "unreachable" verdict.
-        match probe_object(dir, commit) {
-            ObjectProbe::Present => {}
-            ObjectProbe::Absent => {
-                return Err(EngineError::CommitUnreachable {
-                    what: what.to_string(),
-                    url: source.to_string(),
-                    commit: commit.to_string(),
-                });
-            }
-            ObjectProbe::Errored(detail) => {
-                return Err(EngineError::GitFailed {
-                    context: format!("probe for {commit} after full-history fetch of {source}"),
-                    status: None,
-                    stderr: detail,
-                });
-            }
-        }
-        let mut checkout = crate::git::command(None);
-        checkout
-            .arg("-C")
-            .arg(dir)
-            .args(["checkout", "-q", "--detach", commit]);
-        run(checkout, "git", &format!("checkout {commit}"), step)?;
-    }
-
-    // `rev-parse HEAD` emits lowercase; canonicalize the pin the same way so a
-    // sha that entered the lock uppercased (e.g. a hand-edited lock) still matches
-    // by object identity rather than raising a spurious mismatch.
-    let head = git::rev_parse_head(dir)?;
-    let expected = boot2deb_core::sources::normalize_ref(commit);
-    if head != expected {
-        return Err(EngineError::CommitMismatch {
-            what: what.to_string(),
-            expected,
-            actual: head,
-        });
-    }
-    Ok(())
-}
-
-/// Outcome of [`probe_object`]'s reachability check, distinguishing a commit that is
-/// genuinely absent from a probe that could not run. Collapsing both to a
-/// single `false` would make a git/repo error surface as `CommitUnreachable`
-/// — a misdiagnosis — so the classifier keeps them apart.
-#[derive(Debug)]
-pub(crate) enum ObjectProbe {
-    /// The commit object is present in the repo.
-    Present,
-    /// The probe ran cleanly and the object is not in the repo (`git cat-file -e` exit
-    /// non-zero with no error output — its designed "absent" signal).
-    Absent,
-    /// The probe itself failed — git could not be run, or errored for a reason other
-    /// than a missing object (bad repo, malformed rev). Contains the stderr/spawn detail
-    /// so the caller can report it faithfully instead of as an absence.
-    Errored(String),
-}
-
-/// Probe whether the object `commit` is present in the repo at `dir`
-/// (`git cat-file -e <commit>`), used after a full-history fetch to distinguish
-/// "orphaned upstream" from a checkout that would otherwise fail cryptically.
-///
-/// Returns the three-way [`ObjectProbe`] rather than a bare `bool`. The plain
-/// (unpeeled) form is deliberate: `git cat-file -e <sha>` exits **1 with empty stderr**
-/// when the object is simply absent, but exits **128 with a `fatal:` message** on a
-/// real error (a broken repo, an unreadable object db) — so an empty stderr means
-/// [`ObjectProbe::Absent`] and a non-empty one means [`ObjectProbe::Errored`]. (The
-/// `^{commit}`-peeled form instead prints `fatal: Not a valid object name` on a
-/// genuine absence, which would masquerade as an error.) The pin is a full commit sha,
-/// so object-presence is equivalent to commit-presence here; a spawn failure is also
-/// `Errored`.
-pub(crate) fn probe_object(dir: &Path, commit: &str) -> ObjectProbe {
-    match crate::git::command(None)
-        .arg("-C")
-        .arg(dir)
-        .args(["cat-file", "-e", commit])
-        .output()
-    {
-        Ok(o) if o.status.success() => ObjectProbe::Present,
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                ObjectProbe::Absent
-            } else {
-                ObjectProbe::Errored(stderr.to_string())
-            }
-        }
-        Err(e) => ObjectProbe::Errored(format!(
-            "could not run git cat-file in {}: {e}",
-            dir.display()
-        )),
-    }
-}
-
-/// Attempt a shallow fetch of the exact `commit` from `source`; `true` on success.
-/// Quiet by design — a failure is an expected fallback (a server may forbid
-/// fetch-by-sha), not an error to stream, so the reference path can take over.
-fn try_fetch_commit(dir: &Path, source: &str, commit: &str) -> bool {
-    let mut cmd = crate::git::command(None);
-    bound_git_network(&mut cmd);
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["fetch", "--depth", "1", "--end-of-options", source, commit])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Reject a `git` source/ref that begins with `-`, so it can never be read as a
-/// command-line option (`--upload-pack=<cmd>` is remote code execution). `what`
-/// labels the argument for the error. Pure, so the guard is unit-testable.
-pub(crate) fn reject_optionlike(what: &'static str, value: &str) -> Result<(), EngineError> {
-    if value.starts_with('-') {
-        Err(EngineError::UnsafeGitArgument {
-            what,
-            value: value.to_string(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
 /// Reject a config-derived `make` target (a defconfig name) that GNU make would
 /// read as something other than a target: a leading `-` is parsed as an option,
 /// and an embedded `=` is a variable assignment (`CC=<cmd>` injects an arbitrary
@@ -866,49 +524,6 @@ pub(crate) fn reject_unsafe_make_target(
     } else {
         Ok(())
     }
-}
-
-/// Resolve a clone source: an existing local path (possibly relative to the
-/// caller's CWD) is canonicalized to absolute so `git -C <dir> fetch` finds it; a
-/// URL (or a non-existent path) is returned unchanged for git to interpret.
-pub(crate) fn resolve_local_source(source: &str) -> String {
-    let p = Path::new(source);
-    if p.exists() {
-        std::fs::canonicalize(p)
-            .map(|abs| abs.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| source.to_string())
-    } else {
-        source.to_string()
-    }
-}
-
-/// How a pinned source tree is obtained by [`clone_pinned`].
-pub(crate) enum CloneMode {
-    /// `git clone --depth 1 --branch <ref>` with transient-failure retry
-    /// ([`clone_shallow`]), for tag/branch-pinned sources (kernel, u-boot). The
-    /// resulting HEAD is verified against the pin afterwards.
-    Shallow,
-    /// `git init` + `fetch --depth 1 <ref>` ([`fetch_commit`]), for a
-    /// commit-reachable reference (the ffmpeg base). The fetch verifies the commit
-    /// itself.
-    Fetch,
-}
-
-/// The inputs for [`clone_pinned`]: where to obtain a source tree from, and how.
-pub(crate) struct ClonePinned<'a> {
-    /// Clone source (git URL or local path).
-    pub source: &'a str,
-    /// The ref the pin resolved from (tag/branch/commit-reachable ref).
-    pub reference: &'a str,
-    /// The exact commit the tree must sit at (`lock.<source>.commit`).
-    pub commit: &'a str,
-    /// How to obtain the tree.
-    pub mode: CloneMode,
-    /// Destination tree path, which does not exist yet.
-    pub tree: &'a Path,
-    /// Label for a [`EngineError::CommitMismatch`] (e.g. `"kernel"`, `"u-boot"`,
-    /// `"ffmpeg base"`).
-    pub what: &'a str,
 }
 
 /// A resolved `patches` checkout together with the pin and series it supplies.
@@ -943,42 +558,6 @@ pub struct PatchSource<'a> {
 /// do the files on disk rather than the pinned commit identify the patches.
 pub(crate) fn dev_patches<'a>(patches: Option<PatchSource<'a>>) -> Option<&'a Path> {
     patches.filter(|p| p.dev).map(|p| p.root)
-}
-
-/// Clone or fetch the pinned source into `tree` and verify it sits at the locked commit.
-///
-/// A failure can leave a partial tree. [`reuse_or_refresh_tree`], which every caller
-/// runs under, removes it.
-pub(crate) fn clone_pinned(spec: &ClonePinned, step: &Step) -> Result<(), EngineError> {
-    match spec.mode {
-        CloneMode::Shallow => {
-            clone_shallow(spec.source, spec.reference, spec.tree, step)?;
-            // The build reads only the lock: a clone that resolves to a different
-            // commit is a hard error, not a silently different tree. Normalize
-            // the expected side like the `Fetch` arm does, so both arms accept
-            // the same pin spellings (an uppercase-hex hand edit is the same
-            // object that git prints in lowercase).
-            let head = git::rev_parse_head(spec.tree)?;
-            let expected = boot2deb_core::sources::normalize_ref(spec.commit);
-            if head != expected {
-                return Err(EngineError::CommitMismatch {
-                    what: spec.what.to_string(),
-                    expected,
-                    actual: head,
-                });
-            }
-        }
-        // fetch_commit verifies the commit itself.
-        CloneMode::Fetch => fetch_commit(
-            spec.source,
-            spec.reference,
-            spec.commit,
-            spec.what,
-            spec.tree,
-            step,
-        )?,
-    }
-    Ok(())
 }
 
 /// The inputs for [`apply_series_scope`]: an already-checked-out `tree` plus the
@@ -1170,20 +749,21 @@ pub(crate) fn store_stage_outputs(
 }
 
 /// Tier-1 gate shared by the compile stages: keep the source tree at `tree` only when it
-/// is stamped with `man`'s signature. Otherwise discard it, materialize it again and
-/// stamp it. Returns `true` when the tree was reused — a stage whose configure step must
+/// is stamped with `man`'s signature. Otherwise bring it to its new inputs and stamp it.
+/// Returns `true` when the tree was reused — a stage whose configure step must
 /// clean a previously-built tree keys on it.
 ///
-/// `fetch` fills an absent `tree` with the pinned source, and `apply` puts the build's
-/// patches on it. They are separate because a changed patch series leaves the fetched
-/// half valid.
+/// `fetch` leaves the pinned source in `tree`, and `apply` puts the build's patches on it.
+/// `fetch` finds a stale tree where it is, since [`place_tree`](crate::srcfetch) resets one
+/// that has the pinned commit in seconds. That is the ordinary case after a change to a
+/// patch series. A `fetch` that cannot start from what is there removes it first.
 ///
 /// **A tree is stamped or absent, never half made.** The stamp goes before the tree it
-/// describes, and a failed `fetch` or `apply` takes the tree with it. So neither an
+/// describes is touched, and a failed `fetch` or `apply` takes the tree with it. So neither an
 /// interrupted run nor a failing patch can leave a tree beside a stamp that is not its
 /// own, and no stage or fetcher cleans up after itself.
 ///
-/// A lock or patch bump changes the signature, so a stale tree is rebuilt
+/// A lock or patch bump changes the signature, so a stale tree is refreshed
 /// rather than silently reused; the compile steps re-run regardless, so the
 /// signature covers only the tree-shaping fetch/patch inputs.
 pub(crate) fn reuse_or_refresh_tree(
@@ -1204,15 +784,14 @@ pub(crate) fn reuse_or_refresh_tree(
     }
     if tree.exists() {
         step.log(format!(
-            "{what} tree at {} is stale (inputs changed) — rebuilding",
+            "{what} tree at {} is stale (inputs changed) — refreshing",
             tree.display()
         ));
     }
     crate::signature::remove_manifest(tree)?;
-    remove_tree(tree)?;
     if let Err(e) = fetch().and_then(|()| apply()) {
         // The cause is what the caller needs. A tree this cannot remove is unstamped,
-        // so the next run discards it.
+        // so the next run refreshes it.
         let _ = remove_tree(tree);
         return Err(e);
     }
@@ -1745,177 +1324,8 @@ mod tests {
     use super::*;
     use crate::event::{Event, StepOutcome};
     use crate::test_support::null_step;
+    use crate::testrepo::TestRepo;
     use std::cell::RefCell;
-
-    fn clone_failure(stderr: &str) -> EngineError {
-        EngineError::CommandFailed {
-            command: "git".into(),
-            context: "clone".into(),
-            status: Some(128),
-            stderr: stderr.into(),
-        }
-    }
-
-    #[test]
-    fn transient_clone_errors_are_retried() {
-        // The stderr a mid-transfer clone failure actually leaves behind.
-        assert!(is_transient_clone_error(&clone_failure(
-            "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502"
-        )));
-        assert!(is_transient_clone_error(&clone_failure(
-            "fatal: expected 'acknowledgments'"
-        )));
-        // Other common transport hiccups.
-        assert!(is_transient_clone_error(&clone_failure(
-            "fatal: unable to access '…': Failed to connect to host port 443: Connection timed out"
-        )));
-        assert!(is_transient_clone_error(&clone_failure(
-            "fatal: the remote end hung up unexpectedly"
-        )));
-    }
-
-    #[test]
-    fn permanent_clone_errors_fail_fast() {
-        assert!(!is_transient_clone_error(&clone_failure(
-            "fatal: Remote branch v9.9.9 not found in upstream origin"
-        )));
-        assert!(!is_transient_clone_error(&clone_failure(
-            "fatal: Authentication failed for 'https://…'"
-        )));
-        // A spawn failure (git missing) is never transient.
-        assert!(!is_transient_clone_error(&EngineError::CommandSpawn {
-            command: "git".into(),
-            context: "clone".into(),
-            source: std::io::Error::from(std::io::ErrorKind::NotFound),
-        }));
-    }
-
-    #[test]
-    fn clone_shallow_clones_a_tagged_local_repo() {
-        // Exercise the real clone subprocess (happy path) against a local repo,
-        // no network. Set up a source with one commit tagged `v1`, then
-        // clone_shallow it at that tag into a fresh dir.
-        let base = std::env::temp_dir().join(format!("boot2deb-clone-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let src = base.join("src");
-        let dst = base.join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        let git = |args: &[&str]| {
-            let ok = Command::new("git")
-                .current_dir(&src)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "git {args:?} failed");
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(src.join("f"), "hi").unwrap();
-        git(&["add", "f"]);
-        git(&["commit", "-qm", "c"]);
-        git(&["tag", "v1"]);
-
-        let log = RefCell::new(Vec::new());
-        let sink = |e: Event| log.borrow_mut().push(e);
-        let step = Step::start(&sink, "t");
-        clone_shallow(src.to_str().unwrap(), "v1", &dst, &step).unwrap();
-
-        assert_eq!(std::fs::read_to_string(dst.join("f")).unwrap(), "hi");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn fetch_commit_checks_out_the_exact_sha_via_the_fetch_by_commit_path() {
-        // A local repo whose HEAD *is* the pinned commit: `try_fetch_commit` succeeds
-        // (the sha is an advertised tip), so `fetch_commit` takes the
-        // fetch-exact-commit path and must check it out detached — the path that
-        // regressed when `--end-of-options` was wrongly passed to
-        // `git checkout --detach` (git then treats the sha as a rejected pathspec).
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "git {args:?} failed");
-        };
-        git(&src, &["init", "-q"]);
-        git(&src, &["config", "user.email", "t@boot2deb"]);
-        git(&src, &["config", "user.name", "t"]);
-        std::fs::write(src.join("f"), "hi").unwrap();
-        git(&src, &["add", "f"]);
-        git(&src, &["commit", "-qm", "c"]);
-        let sha = crate::git::rev_parse_head(&src).unwrap();
-
-        let step = null_step();
-        // reference == commit, as the userspace/ffmpeg pins are recorded in the lock.
-        fetch_commit(src.to_str().unwrap(), &sha, &sha, "mpp", &dst, &step).unwrap();
-
-        assert_eq!(crate::git::rev_parse_head(&dst).unwrap(), sha);
-        assert_eq!(std::fs::read_to_string(dst.join("f")).unwrap(), "hi");
-    }
-
-    #[test]
-    fn fetch_commit_reports_an_orphaned_pin_after_the_full_history_fallback() {
-        // A pin that the source does not hold (its upstream branch was deleted, so
-        // the commit is orphaned): the shallow fetch-by-sha fails, the full-history
-        // fallback fetches every ref but still cannot reach it, and the reachability
-        // probe turns that into a clear CommitUnreachable rather than a cryptic
-        // "reference is not a tree" from checkout. Modelled with a real repo the
-        // fetch can read but that lacks the requested (bogus) commit.
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "git {args:?} failed");
-        };
-        git(&src, &["init", "-q", "-b", "main"]);
-        git(&src, &["config", "user.email", "t@boot2deb"]);
-        git(&src, &["config", "user.name", "t"]);
-        std::fs::write(src.join("f"), "hi").unwrap();
-        git(&src, &["add", "f"]);
-        git(&src, &["commit", "-qm", "c"]);
-
-        // A well-formed SHA the source does not contain (an orphaned/never-present pin).
-        let orphan = "0123456789abcdef0123456789abcdef01234567";
-        let step = null_step();
-        let err = fetch_commit(
-            src.to_str().unwrap(),
-            orphan,
-            orphan,
-            "userspace mpp",
-            &dst,
-            &step,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("with --userspace-src,"), "{err}");
-        match err {
-            EngineError::CommitUnreachable { what, commit, .. } => {
-                assert_eq!(what, "userspace mpp");
-                assert_eq!(commit, orphan);
-            }
-            other => panic!("expected CommitUnreachable, got {other:?}"),
-        }
-        // The failed fetch leaves no half-populated tree a reuse check would trust.
-        assert!(!dst.exists());
-    }
 
     #[test]
     fn run_normalizes_timezone_and_locale() {
@@ -2044,8 +1454,9 @@ mod tests {
         // `reuse_or_refresh_tree` for `man`, with a fetch that writes one file.
         let refresh = |man: &SignatureManifest, apply: &dyn Fn() -> Result<(), EngineError>| {
             let fetch = || {
-                ran.set(ran.get() + 1);
-                assert!(!tree.exists(), "a stale tree goes before the fetch");
+                let run = ran.replace(ran.get() + 1);
+                // A stale tree is there to be reset, with no stamp to vouch for it.
+                assert_eq!(tree.join("f").exists(), run == 1 || run == 2);
                 assert!(!crate::signature::stamp_path(&tree).exists());
                 std::fs::create_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))?;
                 std::fs::write(tree.join("f"), "fetched").map_err(|s| EngineError::io(&tree, s))
@@ -2223,50 +1634,6 @@ mod tests {
     }
 
     #[test]
-    fn shallow_clone_accepts_an_uppercase_hex_pin() {
-        // Both clone arms must accept the same pin spellings: the Fetch arm
-        // normalizes the expected commit before comparing, so the Shallow arm's
-        // check has to as well — an uppercase-hex hand edit is the same object.
-        let tmp = tempfile::tempdir().unwrap();
-        let origin = tmp.path().join("origin");
-        std::fs::create_dir_all(&origin).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&origin)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "t@t"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(origin.join("f"), "x").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "base"]);
-        git(&["tag", "v1"]);
-        let commit = git(&["rev-parse", "HEAD"]).to_uppercase();
-
-        let tree = tmp.path().join("tree");
-        let step = null_step();
-        let spec = ClonePinned {
-            source: origin.to_str().unwrap(),
-            reference: "v1",
-            commit: &commit,
-            mode: CloneMode::Shallow,
-            tree: &tree,
-            what: "test",
-        };
-        clone_pinned(&spec, &step).expect("uppercase pin must match the same object");
-    }
-
-    #[test]
     fn purge_stage_debs_removes_only_matching_prefixes() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -2297,26 +1664,10 @@ mod tests {
         // A real local git repo, no network: commit once, then check the pin.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
-        let git = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(repo)
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success(),
-                "git {args:?} failed"
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(repo.join("f"), "hi").unwrap();
-        git(&["add", "f"]);
-        git(&["commit", "-qm", "c"]);
-        let head = git::rev_parse_head(repo).unwrap();
+        let fixture = TestRepo::init(repo);
+        let git = |args: &[&str]| fixture.git(args);
+        fixture.write("f", "hi");
+        let head = fixture.commit("c");
 
         let step = null_step();
 
@@ -2350,9 +1701,8 @@ mod tests {
 
         // A checkout ahead of the pin (a commit past it) is told to re-pin with
         // `update`, not to re-checkout — that would discard the new commit.
-        std::fs::write(repo.join("f"), "newer").unwrap();
-        git(&["add", "f"]);
-        git(&["commit", "-qm", "newer"]);
+        fixture.write("f", "newer");
+        let newer_head = fixture.commit("newer");
         let msg = verify_patches_pin(repo, &head, false, &step)
             .unwrap_err()
             .to_string();
@@ -2364,8 +1714,6 @@ mod tests {
             msg.contains("boot2deb update"),
             "ahead remedy points at update: {msg}"
         );
-        let newer_head = git::rev_parse_head(repo).unwrap();
-
         // A stale checkout (HEAD behind the pin) is told to check out the pin.
         git(&["checkout", "-q", head.as_str()]);
         let msg = verify_patches_pin(repo, &newer_head, false, &step)
@@ -2408,27 +1756,9 @@ mod tests {
         verify_patches_pin(repo, &newer_head, true, &step).unwrap();
     }
 
-    /// `git init` + one commit of whatever `dir` already contains, returning its HEAD.
+    /// Commit whatever `dir` contains, making it a repository, and return the commit.
     fn commit_all(dir: &Path) -> String {
-        let git = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(dir)
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success(),
-                "git {args:?} failed"
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "base", "--allow-empty"]);
-        git::rev_parse_head(dir).unwrap()
+        TestRepo::init(dir).commit("base")
     }
 
     /// A committed `patches` checkout holding one series manifest, returned with its
@@ -2488,65 +1818,6 @@ mod tests {
             err.to_string().contains("does not target u-boot v2027.04"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn probe_object_distinguishes_present_absent_and_errored() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        if !git(&["init", "-q"]).status.success() {
-            eprintln!("skipping probe_object test: git unavailable");
-            return;
-        }
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(repo.join("f"), "hi").unwrap();
-        git(&["add", "f"]);
-        git(&["commit", "-qm", "c"]);
-        let head = git::rev_parse_head(&repo).unwrap();
-
-        // The real HEAD commit is present.
-        assert!(matches!(probe_object(&repo, &head), ObjectProbe::Present));
-        // A well-formed but nonexistent sha is a clean absence, not an error —
-        // this is what drives CommitUnreachable/Orphaned.
-        let absent = "0123456789abcdef0123456789abcdef01234567";
-        assert!(matches!(probe_object(&repo, absent), ObjectProbe::Absent));
-        // A dir that is not a git repo is an errored probe, containing git's message —
-        // never misreported as an absence.
-        let notrepo = tmp.path().join("notrepo");
-        std::fs::create_dir(&notrepo).unwrap();
-        match probe_object(&notrepo, &head) {
-            ObjectProbe::Errored(detail) => assert!(!detail.is_empty()),
-            other => panic!("expected Errored for a non-repo, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reject_optionlike_guards_git_positionals() {
-        // A benign URL/path/ref passes.
-        assert!(
-            reject_optionlike("source", "https://git.u-boot-project.org/u-boot/u-boot.git").is_ok()
-        );
-        assert!(reject_optionlike("source", "../linux").is_ok());
-        assert!(reject_optionlike("ref", "v7.1.1").is_ok());
-        // An option-looking source/ref is refused (the --upload-pack RCE vector).
-        assert!(matches!(
-            reject_optionlike("source", "--upload-pack=touch /tmp/pwn"),
-            Err(EngineError::UnsafeGitArgument { .. })
-        ));
-        assert!(matches!(
-            reject_optionlike("ref", "-o"),
-            Err(EngineError::UnsafeGitArgument { .. })
-        ));
     }
 
     #[test]

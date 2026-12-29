@@ -350,6 +350,7 @@ pub(crate) fn identity() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boot2deb_engine::testrepo::{git, TestRepo};
 
     #[test]
     fn only_certain_mismatches_are_stale() {
@@ -489,22 +490,6 @@ mod tests {
         );
     }
 
-    /// Run git in `dir`, asserting success, and return trimmed stdout.
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     /// A scratch boot2deb source checkout at one commit, and that commit at the stamp's
     /// width. Its `.gitignore` ignores `target/` at the root, as the real one does, and
     /// `*.gen.rs` anywhere, to stand for an ignored file under the source paths.
@@ -516,11 +501,7 @@ mod tests {
         std::fs::write(repo.join("crates/cli/src/main.rs"), "mod builder;\n").unwrap();
         std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "/target\n*.gen.rs\n**/*.rs.bk\n").unwrap();
-        git(repo, &["init", "-q"]);
-        git(repo, &["config", "user.email", "t@boot2deb"]);
-        git(repo, &["config", "user.name", "t"]);
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-qm", "one"]);
+        TestRepo::init(repo).commit("one");
         let head = git(
             repo,
             &["rev-parse", &format!("--short={STAMP_WIDTH}"), "HEAD"],
@@ -622,11 +603,7 @@ mod tests {
         let repo = tmp.path();
         std::fs::create_dir_all(repo.join("devices")).unwrap();
         std::fs::write(repo.join("devices/board.toml"), "x").unwrap();
-        git(repo, &["init", "-q"]);
-        git(repo, &["config", "user.email", "t@boot2deb"]);
-        git(repo, &["config", "user.name", "t"]);
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-qm", "one"]);
+        TestRepo::init(repo).commit("one");
         let root = ConfigRoot::new(repo);
         let clean = config_stamp(&root).expect("a checkout");
         assert_eq!(clean.changes, Some(false));
@@ -652,11 +629,7 @@ mod tests {
         let repo = tmp.path();
         std::fs::create_dir_all(repo.join("devices/board/overlay/etc")).unwrap();
         std::fs::write(repo.join("devices/board.toml"), "x").unwrap();
-        git(repo, &["init", "-q"]);
-        git(repo, &["config", "user.email", "t@boot2deb"]);
-        git(repo, &["config", "user.name", "t"]);
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-qm", "one"]);
+        TestRepo::init(repo).commit("one");
         let root = ConfigRoot::new(repo);
 
         std::fs::write(repo.join("notes.txt"), "x").unwrap();

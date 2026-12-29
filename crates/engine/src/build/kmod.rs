@@ -27,9 +27,11 @@ use crate::build::{self, Archiver, BuildEnv, ControlStanza, NodeKind};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::git;
+use crate::git::PinnedTree;
 use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, CompileRoot, PackagingSandbox};
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
+use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::{KmodFirmware, ResolvedKmod};
 use boot2deb_core::{ImageBuild, ResolvedBuild};
@@ -259,14 +261,13 @@ fn build_one(
         &format!("kmod {}", k.name),
         step,
         || {
-            build::fetch_commit(
-                source,
-                &pin.reference,
-                &pin.commit,
-                &format!("kmod {}", k.name),
-                &driver_tree,
-                step,
-            )
+            let pin = PinnedTree {
+                what: &format!("kmod {}", k.name),
+                url: source,
+                reference: &pin.reference,
+                commit: &pin.commit,
+            };
+            place_tree(&pin, env.source_cache.as_deref(), &driver_tree, step)
         },
         || apply_patches(k, local_patches, &driver_tree, step),
     )?;

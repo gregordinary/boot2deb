@@ -197,8 +197,10 @@ pub(crate) enum Command {
     /// Read-only: `git ls-remote` plus a timeout-bounded ancestry check, no build,
     /// no checkout, no hardware.
     VerifySources {
-        /// Recipe whose lock contains the source pins (e.g. turing-rk1/forky).
-        recipe: String,
+        /// Recipes whose locks contain the source pins (e.g. turing-rk1/forky). A pin
+        /// that several of them share is probed once.
+        #[arg(required = true, value_name = "RECIPE")]
+        recipes: Vec<String>,
     },
     /// Curate the patch series. Subcommand: `import`.
     Patch {
@@ -387,7 +389,7 @@ pub(crate) enum Command {
     Clean {
         /// Recipe whose build scratch to remove (e.g. turing-rk1/forky). Optional
         /// when every selector given is root-scoped (`--artifacts`,
-        /// `--verify-trees`, `--kconfig`, `--all-caches`), since those name a shared
+        /// `--sources`, `--kconfig`, `--all-caches`), since those name a shared
         /// store rather than one recipe's work dir.
         recipe: Option<String>,
         #[command(flatten)]
@@ -858,7 +860,7 @@ pub(crate) struct CleanArgs {
     /// What stays is the newest one for each package set, architecture and archive that
     /// some lock's build asks for. A root in use by another run is kept. Every build sets
     /// up the roots it lacks, so this only reclaims space. Root-scoped. Pass the same
-    /// `--overlay` flags a build uses, for the reason given under `--verify-trees`.
+    /// `--overlay` flags a build uses, for the reason given under `--sources`.
     #[arg(long, conflicts_with = "all_caches")]
     pub(crate) sandbox: bool,
     /// Remove the downloaded `.deb`s (`<root>/cache/provisioner-debs`) that base roots,
@@ -875,21 +877,22 @@ pub(crate) struct CleanArgs {
     ///
     /// Root-scoped. A lock whose keys cannot be computed aborts the sweep, since a
     /// narrower live set deletes entries that are still read. Pass the same `--overlay`
-    /// flags a build uses, for the reason given under `--verify-trees`. `--all-caches`
+    /// flags a build uses, for the reason given under `--sources`. `--all-caches`
     /// empties the store outright.
     #[arg(long, conflicts_with = "all_caches")]
     pub(crate) artifacts: bool,
-    /// Prune the auto-fetched source checkouts (`<root>/cache/verify-trees`, the
+    /// Prune the auto-fetched source checkouts (`<root>/cache/sources`, the
     /// `patches` checkouts beside them, and the fetched rkbin and GPU firmware blobs in
     /// `<root>/cache/blobs`) down to what is still pinned. A checkout is
     /// commit-addressed, so one whose commit no `recipes/*/*.lock` pins can only be
     /// re-fetched, never reconstructed from, and is dead. Root-scoped. Pinned
-    /// checkouts stay, and `--all-caches` is what takes those too. Pass the same
+    /// checkouts stay, with the submodules they record, and `--all-caches` is what takes
+    /// those too. Pass the same
     /// `--overlay` flags a build of these recipes uses. The pinned set is read from the
     /// search paths, so a sweep that omits an overlay calls its checkouts dead. The run
     /// reports how many locks it read, which is what makes a narrow set visible.
     #[arg(long, conflicts_with = "all_caches")]
-    pub(crate) verify_trees: bool,
+    pub(crate) sources: bool,
     /// Remove `verify-config`'s scratch tree (`<root>/cache/kconfig`), one work dir
     /// per recipe holding a kbuild output dir. Pure scratch, since the next
     /// `verify-config` makes it again. Root-scoped.

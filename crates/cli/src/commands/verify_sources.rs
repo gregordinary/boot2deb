@@ -7,35 +7,142 @@
 
 use crate::config::git_pins;
 use boot2deb_core::hex::short;
+use boot2deb_core::lock::Lock;
 use boot2deb_core::{BuildPoint, ConfigRoot};
-use boot2deb_engine::sources;
+use boot2deb_engine::sources::{Durability, RemoteRefs};
 use serde_json::json;
 
-/// Run `verify-sources <recipe>`.
+/// One pin to probe, as its row in the lock states it.
+struct Probe {
+    /// The axis every command prints the pin under.
+    axis: String,
+    /// The repository the pin was taken from.
+    url: String,
+    /// What the pin is called upstream.
+    reference: String,
+    /// The exact commit.
+    commit: String,
+}
+
+/// The pins of `lock` to probe, in the lock's order.
+fn probes(lock: &Lock) -> Vec<Probe> {
+    git_pins(lock)
+        .into_iter()
+        .filter_map(|pin| {
+            Some(Probe {
+                axis: pin.kind.label(),
+                url: pin.source?,
+                reference: pin.reference,
+                commit: pin.commit?,
+            })
+        })
+        .collect()
+}
+
+/// Run `verify-sources <recipe>...`.
+///
+/// Every lock is read before the first probe, so one that cannot be read ends the run
+/// at once. The pins of all of them are then probed together.
 pub(crate) fn run(
     root: &ConfigRoot,
-    recipe: &str,
+    recipes: &[String],
     json_out: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let lock = root.lock(&BuildPoint::parse(recipe)?)?;
-    let pins = git_pins(&lock);
+    let mut surveys = Vec::with_capacity(recipes.len());
+    for recipe in recipes {
+        let lock = root.lock(&BuildPoint::parse(recipe)?)?;
+        let probes = probes(&lock);
+        surveys.push((recipe, lock, probes));
+    }
+    let pins: Vec<_> = surveys
+        .iter()
+        .flat_map(|(_, _, probes)| probes)
+        .map(|p| (p.url.as_str(), p.reference.as_str(), p.commit.as_str()))
+        .collect();
+    if !json_out && !pins.is_empty() {
+        println!(
+            "probing {} source pin(s) of {} recipe(s) against their upstreams (read-only)",
+            pins.len(),
+            recipes.len()
+        );
+    }
+    let remotes = RemoteRefs::expecting(pins.iter().map(|(url, ..)| url.to_string()));
+    let mut verdicts = remotes.probe_all(&pins).into_iter();
+
+    let mut documents = Vec::with_capacity(surveys.len());
+    let (mut orphaned, mut undurable) = (0, 0);
+    for (recipe, lock, probes) in &surveys {
+        let verdicts: Vec<Durability> = verdicts.by_ref().take(probes.len()).collect();
+        let count = |f: fn(&Durability) -> bool| verdicts.iter().filter(|d| f(d)).count();
+        let lost = count(|d| matches!(d, Durability::Orphaned(_)));
+        let weak = count(|d| !d.is_durable()) - lost;
+        orphaned += lost;
+        undurable += weak;
+        if json_out {
+            documents.push(json!({
+                "recipe": recipe,
+                "pins": probes.iter().zip(&verdicts).map(|(p, d)| json!({
+                    "axis": p.axis,
+                    "url": p.url,
+                    // Full commit, not the display abbreviation: a consumer comparing pins
+                    // needs the value, and a human reading a document can still skim it.
+                    "reference": p.reference,
+                    "commit": p.commit,
+                    "durability": d.label(),
+                    "detail": d.detail(),
+                })).collect::<Vec<_>>(),
+                "orphaned": lost,
+                "undurable": weak,
+                "result": if lost > 0 { "fail" } else { "pass" },
+            }));
+        } else {
+            print_survey(recipe, lock, probes, &verdicts);
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "recipes": documents,
+                "orphaned": orphaned,
+                "undurable": undurable,
+                "result": if orphaned > 0 { "fail" } else { "pass" },
+            }))?
+        );
+    }
+    if orphaned > 0 {
+        return Err(format!(
+            "{orphaned} source pin(s) are ORPHANED — no branch or tag of their repository has \
+             the commit. Re-pin via `boot2deb update` to a durable tag, or point the source at a mirror that \
+             holds the commit (the config `git` field / a `--<pkg>-src` build override). A build \
+             from these pins needs a local checkout of the source."
+        )
+        .into());
+    }
+    if json_out || pins.is_empty() {
+        // The counts are already in the document; a trailing prose line would put
+        // plain text on the stream a caller is parsing.
+        return Ok(());
+    }
+    println!();
+    if undurable > 0 {
+        println!(
+            "{undurable} pin(s) are not durable tags (ephemeral or unconfirmed). They build today \
+             but may rot upstream; pin release tags for long-term reproducibility."
+        );
+    } else {
+        println!("all source pins are durable tags.");
+    }
+    Ok(())
+}
+
+/// Print one recipe's pins and what was found out about each.
+fn print_survey(recipe: &str, lock: &Lock, probes: &[Probe], verdicts: &[Durability]) {
     // A recipe can pin nothing from git: a distro kernel comes from the mirror and a
     // board whose firmware is its own builds no bootloader. There is then no upstream
     // to rot, which is a stronger guarantee than "all pins are durable" — so say so
     // rather than reporting on an empty set.
-    if pins.is_empty() {
-        if json_out {
-            // The empty-set case is still a pass with zero pins, not a special
-            // document: a consumer counting orphans reads the same shape either way.
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "recipe": recipe, "pins": [], "orphaned": 0, "undurable": 0,
-                    "result": "pass",
-                }))?
-            );
-            return Ok(());
-        }
+    if probes.is_empty() {
         match &lock.rootfs {
             Some(r) => println!(
                 "{recipe} fetches nothing from git (its kernel is a distro package and its boot \
@@ -48,91 +155,22 @@ pub(crate) fn run(
                  source pins that can rot upstream."
             ),
         }
-        return Ok(());
+        return;
     }
-    if !json_out {
-        println!(
-            "probing {} source pins for {recipe} against their upstreams (read-only)\n",
-            pins.len()
-        );
-    }
-    let mut orphaned = 0usize;
-    let mut undurable = 0usize;
-    let mut rows = Vec::with_capacity(pins.len());
-    for pin in &pins {
-        let Some((url, commit)) = pin.git() else {
-            continue;
-        };
-        let (axis, reference) = (pin.kind.label(), pin.reference.as_str());
-        let d = sources::probe(url, reference, commit);
+    println!("\n{recipe}");
+    for (p, d) in probes.iter().zip(verdicts) {
         // Show the ref only when it is a name; a bare-commit pin's ref is the commit.
-        let ref_display = if reference == commit {
-            "(bare commit)".to_string()
+        let reference = if p.reference == p.commit {
+            "(bare commit)"
         } else {
-            reference.to_string()
+            &p.reference
         };
-        if json_out {
-            rows.push(json!({
-                "axis": axis,
-                "url": url,
-                // Full commit, not the display abbreviation: a consumer comparing pins
-                // needs the value, and a human reading a document can still skim it.
-                "reference": reference,
-                "commit": commit,
-                "durability": d.label(),
-                "detail": d.detail(),
-            }));
-        } else {
-            println!(
-                "  {:<12} {:<9} {} @ {}",
-                axis,
-                d.label(),
-                ref_display,
-                short(commit)
-            );
-            println!("               {}", d.detail());
-        }
-        match d {
-            sources::Durability::Orphaned(_) => orphaned += 1,
-            sources::Durability::Durable(_) => {}
-            _ => undurable += 1,
-        }
-    }
-    if json_out {
         println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "recipe": recipe,
-                "pins": rows,
-                "orphaned": orphaned,
-                "undurable": undurable,
-                "result": if orphaned > 0 { "fail" } else { "pass" },
-            }))?
+            "  {:<12} {:<9} {reference} @ {}",
+            p.axis,
+            d.label(),
+            short(&p.commit)
         );
-    } else {
-        println!();
+        println!("               {}", d.detail());
     }
-    if orphaned > 0 {
-        return Err(format!(
-            "{orphaned} source pin(s) are ORPHANED — no branch or tag of their repository has \
-             the commit. Re-pin via `boot2deb update` to a durable tag, or point the source at a mirror that \
-             holds the commit (the config `git` field / a `--<pkg>-src` build override). A build \
-             from these pins needs a local checkout of the source."
-        )
-        .into());
-    }
-    if json_out {
-        // The counts are already in the document; a trailing prose line would put
-        // plain text on the stream a caller is parsing.
-        return Ok(());
-    }
-    if undurable > 0 {
-        println!(
-            "{undurable} pin(s) are not durable tags (ephemeral or unconfirmed). They build today \
-             but may rot upstream; pin release tags for long-term reproducibility."
-        );
-    } else {
-        println!("all source pins are durable tags.");
-    }
-    Ok(())
 }

@@ -19,7 +19,7 @@
 //! - `--sandbox`, the base roots, pruned to what some lock's build uses.
 //! - `--packages`, the `.deb`s the provisioner downloaded.
 //! - `--artifacts`, the Tier-2 artifact store, pruned to what some lock uses.
-//! - `--verify-trees`, the auto-fetched source checkouts and firmware blobs, pruned to
+//! - `--sources`, the auto-fetched source checkouts and firmware blobs, pruned to
 //!   what some lock pins.
 //! - `--kconfig`, `verify-config`'s scratch tree.
 //! - `--all-caches`, the whole durable cache tree.
@@ -39,12 +39,13 @@
 //! checkout in use is kept and reported, and `--all-caches` is refused. `--dry-run` takes
 //! no lock.
 //!
-//! `--verify-trees`, `--artifacts` and `--sandbox` prune *within* a store rather than
+//! `--sources`, `--artifacts` and `--sandbox` prune *within* a store rather than
 //! removing it, because all three stores are addressed by something a lock decides:
 //!
-//! - The three fetch caches (verify trees, `patches` checkouts, firmware blobs) are
+//! - The three fetch caches (sources, `patches` checkouts, firmware blobs) are
 //!   commit-addressed. An entry whose commit no lock in the config tree pins can only
-//!   be re-fetched, never read back from, and is dead.
+//!   be re-fetched, never read back from, and is dead. A submodule's commit is recorded
+//!   by the source that has it, and stays with that source.
 //! - The artifact store is addressed by each node's output signature. An entry whose
 //!   key no lock's build predicts ([`live_artifacts`]) is never restored, and is dead.
 //! - A base root is named for what a build asks the archive for. One whose name no lock's
@@ -62,7 +63,7 @@ use super::why_rebuild::{predict, PredictOptions};
 use crate::args::CleanArgs;
 use crate::config::{
     artifact_cache, base_roots_dir, blob_cache, cache_dir, kconfig_cache, lock_files,
-    package_cache, patches_cache, verify_trees_cache,
+    package_cache, patches_cache, sources_cache,
 };
 use crate::fsutil::dir_size;
 use crate::render::human_size;
@@ -76,7 +77,7 @@ use boot2deb_engine::lockfile::LockFile;
 use boot2deb_engine::sandbox::{
     base_roots, unused_base_roots, Claim, PackageCache, PublicationLock,
 };
-use boot2deb_engine::srcfetch::tree_lock_path;
+use boot2deb_engine::srcfetch::{submodule_commits, tree_lock_path};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -231,6 +232,23 @@ fn dead_artifacts(entries: &[StoreEntry], live: &BTreeSet<StoreKey>) -> Vec<Path
         .filter(|e| e.key.as_ref().is_none_or(|k| !live.contains(k)))
         .map(|e| e.dir.clone())
         .collect()
+}
+
+/// `pinned`, with the commits that the pinned sources in the cache at `sources` record for
+/// their submodules. A build fetches a submodule at that commit, and no lock states it.
+///
+/// # Errors
+///
+/// A cached source that git cannot read.
+fn with_submodules(
+    sources: &Path,
+    pinned: BTreeSet<String>,
+) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let mut kept = pinned.clone();
+    for commit in &pinned {
+        kept.extend(submodule_commits(sources, commit)?);
+    }
+    Ok(kept)
 }
 
 /// The dead entries of one commit-addressed checkout cache: those named for a commit
@@ -396,7 +414,7 @@ pub(crate) fn run(
     let root_scoped = args.sandbox
         || args.packages
         || args.artifacts
-        || args.verify_trees
+        || args.sources
         || args.kconfig
         || args.all_caches;
     // With no selector at all the target is the whole work dir, which is work-scoped.
@@ -490,7 +508,7 @@ pub(crate) fn run(
         let (live, locks) = live_artifacts(root)?;
         let entries = artstore::entries(&artifact_cache(root))?;
         let dead = dead_artifacts(&entries, &live);
-        // Said before any removal, for the reason the `--verify-trees` count is: a sweep
+        // Said before any removal, for the reason the `--sources` count is: a sweep
         // run without the `--overlay` flags a build uses reads fewer locks.
         println!(
             "  {} of {} artifact entr{} reached by {locks} lock(s) across {} config root(s)",
@@ -504,7 +522,7 @@ pub(crate) fn run(
     if args.kconfig {
         targets.push((kconfig_cache(root), None));
     }
-    if args.verify_trees {
+    if args.sources {
         // Resolved before anything is removed: a lock that will not parse must abort
         // the whole run, not leave it half-swept.
         let (pinned, locks) = pinned_commits(root)?;
@@ -516,13 +534,10 @@ pub(crate) fn run(
             pinned.len(),
             root.search_paths().len()
         );
-        for store in [
-            verify_trees_cache(root),
-            patches_cache(root),
-            blob_cache(root),
-        ] {
+        let kept = with_submodules(&sources_cache(root), pinned)?;
+        for store in [sources_cache(root), patches_cache(root), blob_cache(root)] {
             targets.extend(
-                unpinned_checkouts(&store, &pinned)
+                unpinned_checkouts(&store, &kept)
                     .into_iter()
                     .map(|checkout| (checkout, None)),
             );
@@ -533,7 +548,7 @@ pub(crate) fn run(
     // kept until this run ends, so none of them is taken into use while it is removed.
     let mut tree_locks = Vec::new();
     let mut shared = None;
-    if !args.dry_run && args.verify_trees {
+    if !args.dry_run && args.sources {
         let locks = lock_checkouts(targets.iter().map(|(target, _)| target))?;
         targets.retain(|(target, _)| !locks.busy.contains(target));
         for busy in &locks.busy {
@@ -543,7 +558,7 @@ pub(crate) fn run(
     }
     if !args.dry_run && args.all_caches && cache_dir(root).exists() {
         let mut checkouts = Vec::new();
-        for store in [verify_trees_cache(root), patches_cache(root)] {
+        for store in [sources_cache(root), patches_cache(root)] {
             checkouts.extend(unpinned_checkouts(&store, &BTreeSet::new()));
         }
         let locks = lock_checkouts(&checkouts)?;
@@ -590,6 +605,7 @@ mod tests {
     use crate::testsupport::repo_root;
     use crate::workdir::mark_work_dir;
     use boot2deb_engine::sandbox::BaseRoot;
+    use boot2deb_engine::testrepo::TestRepo;
 
     /// A stamped work dir with one overlay upper, as a build that was killed leaves it.
     fn stamped_work_dir() -> tempfile::TempDir {
@@ -615,7 +631,7 @@ mod tests {
             sandbox: false,
             packages: false,
             artifacts: false,
-            verify_trees: false,
+            sources: false,
             kconfig: false,
             all_caches: false,
             dry_run: false,
@@ -632,9 +648,9 @@ mod tests {
     }
 
     /// A root-scoped invocation with one cache selector.
-    fn cache_args(verify_trees: bool, kconfig: bool, all_caches: bool) -> CleanArgs {
+    fn cache_args(sources: bool, kconfig: bool, all_caches: bool) -> CleanArgs {
         CleanArgs {
-            verify_trees,
+            sources,
             kconfig,
             all_caches,
             ..no_args()
@@ -852,7 +868,7 @@ mod tests {
         )
         .unwrap();
         for commit in [pinned, dead] {
-            let tree = tmp.path().join("cache/verify-trees").join(commit);
+            let tree = tmp.path().join("cache/sources").join(commit);
             std::fs::create_dir_all(&tree).unwrap();
             std::fs::write(tree.join("Makefile"), "x").unwrap();
         }
@@ -939,11 +955,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_trees_prunes_the_unpinned_and_keeps_the_pinned() {
+    fn sources_prunes_the_unpinned_and_keeps_the_pinned() {
         let pinned = "a".repeat(40);
         let dead = "b".repeat(40);
         let tmp = config_root_with_checkouts(&pinned, &dead);
-        let trees = tmp.path().join("cache/verify-trees");
+        let trees = tmp.path().join("cache/sources");
         // Not commit-addressed, so its liveness is not decidable by this rule: a
         // staging dir a hard-killed clone left, and a file an operator dropped in.
         std::fs::create_dir_all(trees.join(".abc123.9.0.partial/repo")).unwrap();
@@ -975,6 +991,33 @@ mod tests {
         assert!(trees.join("NOTES").exists());
     }
 
+    /// No lock states the commit of a submodule, so the cached source that records it is
+    /// what keeps it, and only while a lock pins that source.
+    #[test]
+    fn sources_keeps_the_submodules_of_a_pinned_source() {
+        let sources = tempfile::tempdir().unwrap();
+        let link = |byte: &str| byte.repeat(40);
+        let cached = |submodule: &str| {
+            let staging = sources.path().join("staging");
+            let repo = TestRepo::init(&staging);
+            let entry = format!("160000,{submodule},contrib/dtc");
+            repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+            repo.git(&["commit", "-qm", "source"]);
+            let commit = repo.head();
+            std::fs::rename(&staging, sources.path().join(&commit)).unwrap();
+            commit
+        };
+        let (live, dead) = (cached(&link("c")), cached(&link("d")));
+        for submodule in [link("c"), link("d")] {
+            std::fs::create_dir(sources.path().join(submodule)).unwrap();
+        }
+        let pinned = BTreeSet::from([live, link("e")]);
+        let kept = with_submodules(sources.path(), pinned).unwrap();
+        let mut swept = [dead, link("d")].map(|commit| sources.path().join(commit));
+        swept.sort();
+        assert_eq!(unpinned_checkouts(sources.path(), &kept), swept);
+    }
+
     /// The smallest whole lock that pins u-boot at `commit`.
     fn uboot_lock(commit: &str) -> String {
         let (blobs, sha) = ("e".repeat(40), "9".repeat(64));
@@ -987,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_trees_counts_a_lock_in_any_root_and_at_either_depth() {
+    fn sources_counts_a_lock_in_any_root_and_at_either_depth() {
         // Liveness is a property of the whole config tree, so an overlay's lock keeps a
         // checkout just as a shipped one does — and a stray top-level `recipes/*.lock`
         // counts too, since the sweep reads lock *files* rather than the recipe
@@ -1007,7 +1050,7 @@ mod tests {
             uboot_lock(&toplevel_pin),
         )
         .unwrap();
-        let trees = tmp.path().join("cache/verify-trees");
+        let trees = tmp.path().join("cache/sources");
         std::fs::create_dir_all(trees.join(&toplevel_pin)).unwrap();
 
         let root =
@@ -1020,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_trees_reads_past_the_solved_package_manifests() {
+    fn sources_reads_past_the_solved_package_manifests() {
         // A `<recipe>.pkgs.lock` sits beside the lock it belongs to and shares the
         // extension, but contains `name version arch sha256` lines rather than TOML. Read
         // as a lock it is a parse error, which under the abort rule would make the
@@ -1041,12 +1084,12 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!tmp.path().join("cache/verify-trees").join(&dead).exists());
-        assert!(tmp.path().join("cache/verify-trees").join(&pinned).exists());
+        assert!(!tmp.path().join("cache/sources").join(&dead).exists());
+        assert!(tmp.path().join("cache/sources").join(&pinned).exists());
     }
 
     #[test]
-    fn verify_trees_aborts_rather_than_sweep_on_an_unreadable_lock() {
+    fn sources_aborts_rather_than_sweep_on_an_unreadable_lock() {
         // The safety property the whole selector rests on: a pinned set that is
         // *narrower* than the truth deletes a live checkout. A lock that will not parse
         // means the set cannot be known, so nothing is removed — not even the entries
@@ -1068,7 +1111,7 @@ mod tests {
 
         assert!(err.to_string().contains("trixie.lock"), "{err}");
         assert!(
-            tmp.path().join("cache/verify-trees").join(&dead).exists(),
+            tmp.path().join("cache/sources").join(&dead).exists(),
             "nothing is removed when the pinned set is unknown"
         );
     }
@@ -1096,7 +1139,7 @@ mod tests {
 
     #[test]
     fn all_caches_takes_the_pinned_checkouts_and_every_sibling_store() {
-        // The contrast that makes `--verify-trees` worth having: liveness stops
+        // The contrast that makes `--sources` worth having: liveness stops
         // mattering, and the whole tree goes.
         let pinned = "a".repeat(40);
         let tmp = config_root_with_checkouts(&pinned, &"b".repeat(40));

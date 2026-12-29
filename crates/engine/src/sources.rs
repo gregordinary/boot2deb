@@ -18,24 +18,31 @@
 //!   The bounded ancestry check can time out on a huge-history repo (the FFmpeg base)
 //!   that does not serve the commit by id either. Reported, never hung on.
 //!
-//! The classification of `git ls-remote` output ([`classify_refs`]) is pure and
-//! unit-tested. The network (the `ls-remote` and the bounded ancestry fetch) is the
-//! side-effecting shell. This never mutates anything and never resolves "latest". It
-//! is diagnostic only, alongside `verify-sources` and `update`'s pin-time warning.
+//! Each remote is asked for its refs once per run ([`RemoteRefs`]). Resolving a ref to
+//! the commit an `update` pins, that command's durability warning, and this probe all
+//! read the same answer.
+//!
+//! The classification of a listing ([`classify_refs`]) is pure and unit-tested. The
+//! network (the `ls-remote` and the bounded ancestry fetch) is the side-effecting shell.
+//! It never mutates anything and never writes a lock.
 
-use std::io::Read;
+use crate::error::EngineError;
+use crate::git;
+use boot2deb_core::sources::{is_full_sha, normalize_ref};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-/// Wall-clock cap on the `git ls-remote` ref-advertisement probe.
-const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Wall-clock cap on the cheap fetch-by-sha reachability attempt (one commit).
-const FETCH_BY_SHA_TIMEOUT: Duration = Duration::from_secs(30);
-/// Wall-clock cap on the full-history ancestry fetch — bounded so a huge-history
-/// repo (the FFmpeg base) reports `skipped` rather than hanging. Also the cap on
-/// `update`'s ref resolution ([`crate::git::resolve_ref`]).
-pub(crate) const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a remote has to list its refs, and to give the history of them. A
+/// huge-history repository (the FFmpeg base) is then reported as `skipped` rather than
+/// waited for.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a remote has to give one commit by its id.
+const BY_ID_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most remotes asked at the same time.
+pub const MAX_AT_ONCE: usize = 8;
 
 /// The re-fetch durability of a source pin, from a network probe of its configured
 /// URL. `detail` contains the human explanation (which tag/branch, or
@@ -192,9 +199,9 @@ pub fn parse_ls_remote(stdout: &str) -> Vec<LsRef> {
 }
 
 /// The cheap, ls-remote-only durability signal for `update`'s pin-time warning.
-/// One round-trip per source, and no ancestry fetch, so `update`, which resolves
-/// several sources, stays fast. The deep reachability check is `verify-sources`'
-/// [`probe`] job.
+/// It needs no request beyond the listing that resolved the ref
+/// ([`RemoteRefs::pin_warning`]). `verify-sources` makes the full reachability check
+/// ([`RemoteRefs::probe_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinWarning {
     /// The commit is a tag target — durable, no warning.
@@ -211,163 +218,199 @@ pub enum PinWarning {
     Skipped(String),
 }
 
-/// Run `git ls-remote <url>` bounded by [`LS_REMOTE_TIMEOUT`] and parse its refs.
-/// `Err` contains a human skip reason (network error / timeout / option-like URL).
-fn run_ls_remote(url: &str) -> Result<Vec<LsRef>, String> {
-    // A URL beginning with `-` could be read as an option by git; refuse it.
-    crate::build::reject_optionlike("source", url).map_err(|e| e.to_string())?;
-    match run_bounded(ls_remote_cmd(url), LS_REMOTE_TIMEOUT) {
-        Bounded::Ok(out) if out.status.success() => {
-            Ok(parse_ls_remote(&String::from_utf8_lossy(&out.stdout)))
+/// `f` of every item, up to [`MAX_AT_ONCE`] at a time, in the order of `items`.
+///
+/// For requests to upstream servers. A request waits for its answer and computes little,
+/// so the bound protects the servers rather than this machine.
+///
+/// # Panics
+///
+/// When `f` does.
+pub fn at_once<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<OnceLock<R>> = items.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..items.len().min(MAX_AT_ONCE) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let _ = results[i].set(f(item));
+            });
         }
-        Bounded::Ok(out) => Err(format!(
-            "ls-remote failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .next()
-                .unwrap_or("unknown error")
-                .trim()
-        )),
-        Bounded::TimedOut => Err(format!(
-            "ls-remote exceeded {}s",
-            LS_REMOTE_TIMEOUT.as_secs()
-        )),
-        Bounded::Spawn(e) => Err(format!("could not run git: {e}")),
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().expect("every item was taken"))
+        .collect()
+}
+
+/// The refs `url` advertises, from one `git ls-remote` with [`ANSWER_TIMEOUT`] to answer.
+fn ls_remote(url: &str, limit: Duration) -> Result<Vec<LsRef>, String> {
+    // A URL that starts with `-` could be read as an option by git.
+    git::reject_optionlike("source", url).map_err(|e| e.to_string())?;
+    let mut cmd = git::network_command(None);
+    cmd.args(["ls-remote", "--end-of-options", url]);
+    let out = git::within(cmd, &format!("ls-remote {url}"), limit).map_err(reason)?;
+    Ok(parse_ls_remote(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Why git failed, as the one line a survey's row has room for.
+fn reason(error: EngineError) -> String {
+    match error {
+        EngineError::CommandFailed { stderr, .. } if !stderr.is_empty() => {
+            stderr.lines().next().unwrap_or_default().to_string()
+        }
+        other => other.to_string(),
     }
 }
 
-/// The refs `url` advertises — one bounded `git ls-remote`, parsed.
+/// What one remote answered when asked for its refs.
+type Listing = Arc<OnceLock<Result<Vec<LsRef>, String>>>;
+
+/// The refs of the git remotes a command reads, each listed once.
 ///
-/// The whole network cost of both read-only surveys over a remote. `verify-sources`
-/// incurs it through [`probe`], which can then follow up with an ancestry fetch.
-/// `outdated` incurs it here once per *URL*, and compares every pin that uses that
-/// URL against the one advertisement. Several recipes commonly share a kernel or
-/// patches repo.
+/// A command asks one remote about several pins, and `update` asks about each pin twice:
+/// to resolve it, and for its durability. The first question lists a remote's refs and
+/// the rest are lookups.
 ///
-/// # Errors
-///
-/// A human skip reason — a network error, the probe's 30-second timeout, or a
-/// URL that could be read as a git option. Never a typed error: a survey reports the
-/// reason in the row and moves on to the next remote.
-pub fn advertised_refs(url: &str) -> Result<Vec<LsRef>, String> {
-    run_ls_remote(url)
+/// A remote that does not answer is not asked again either. Every question about it has
+/// the same error, so a dead server costs one timeout and not one per pin.
+#[derive(Debug, Default)]
+pub struct RemoteRefs {
+    listings: Mutex<BTreeMap<String, Listing>>,
+    /// Set once the expected remotes have been asked.
+    asked: OnceLock<()>,
 }
 
-/// The files directly under `dir` at the head of `reference` in `url`, and the commit
-/// that head was listed at.
-///
-/// One bounded, depth-1 fetch that asks for no file contents (`--filter=blob:none`),
-/// then a local `ls-tree`. So the cost is a commit and its trees, whatever the files
-/// weigh. For the Rockchip firmware repository that is well under a megabyte. A server
-/// without partial-clone support sends the blobs of that one commit too, which is
-/// slower but gives the same answer.
-///
-/// # Errors
-///
-/// A human skip reason: a network error, or the fetch's 60-second timeout. A URL or ref
-/// that reads as a git option is refused too, and so is a directory the branch does
-/// not have. Never a typed error: a survey reports the reason in the row and
-/// continues.
-pub fn tree_listing(
-    url: &str,
-    reference: &str,
-    dir: &str,
-) -> Result<(String, Vec<String>), String> {
-    crate::build::reject_optionlike("source", url).map_err(|e| e.to_string())?;
-    crate::build::reject_optionlike("ref", reference).map_err(|e| e.to_string())?;
-    let tmp = tempfile::tempdir().map_err(|e| format!("could not create a scratch dir: {e}"))?;
-    let repo = tmp.path();
-    let first_line = |o: &Output| {
-        String::from_utf8_lossy(&o.stderr)
-            .lines()
-            .next()
-            .unwrap_or("unknown error")
-            .trim()
-            .to_string()
-    };
-    match run_bounded(git_init_cmd(repo), FETCH_BY_SHA_TIMEOUT) {
-        Bounded::Ok(o) if o.status.success() => {}
-        _ => return Err("could not init a scratch repo for the listing".into()),
+impl RemoteRefs {
+    /// With the remotes the command is going to ask about. The first question asks all of
+    /// them at once. A remote that is not among them is asked when a question needs it.
+    pub fn expecting(urls: impl IntoIterator<Item = String>) -> Self {
+        let listings = urls.into_iter().map(|url| (url, Listing::default()));
+        RemoteRefs {
+            listings: Mutex::new(listings.collect()),
+            asked: OnceLock::new(),
+        }
     }
-    let mut fetch = crate::git::command(None);
-    crate::build::bound_git_network(&mut fetch);
-    fetch
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "fetch",
-            "--quiet",
-            "--depth",
-            "1",
-            "--filter=blob:none",
-            "--end-of-options",
-        ])
-        .arg(url)
-        .arg(reference);
-    match run_bounded(fetch, HISTORY_TIMEOUT) {
-        Bounded::Ok(o) if o.status.success() => {}
-        Bounded::Ok(o) => return Err(format!("fetch failed: {}", first_line(&o))),
-        Bounded::TimedOut => return Err(format!("fetch exceeded {}s", HISTORY_TIMEOUT.as_secs())),
-        Bounded::Spawn(e) => return Err(format!("could not run git: {e}")),
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Listing>> {
+        self.listings.lock().expect("no holder of the map panics")
     }
-    let local = |args: &[&str]| -> Result<String, String> {
-        let mut cmd = crate::git::command(None);
-        cmd.arg("-C").arg(repo).args(args);
-        match run_bounded(cmd, FETCH_BY_SHA_TIMEOUT) {
-            Bounded::Ok(o) if o.status.success() => {
-                Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+
+    /// The listing of `url`, from the remote unless it has been asked before.
+    fn listing(&self, url: &str) -> Listing {
+        self.asked.get_or_init(|| {
+            let expected: Vec<_> = self.known().clone().into_iter().collect();
+            at_once(&expected, |(url, listing)| {
+                listing.get_or_init(|| ls_remote(url, ANSWER_TIMEOUT));
+            });
+        });
+        let listing = self.known().entry(url.to_string()).or_default().clone();
+        listing.get_or_init(|| ls_remote(url, ANSWER_TIMEOUT));
+        listing
+    }
+
+    /// The refs `url` advertises.
+    ///
+    /// # Errors
+    ///
+    /// The reason the remote gave no answer, as one line for a survey to report in its
+    /// row. It is a network failure, the time limit, or a URL git could read as an option.
+    pub fn advertised(&self, url: &str) -> Result<Vec<LsRef>, String> {
+        let listing = self.listing(url);
+        listing.get().expect("`listing` fills the cell").clone()
+    }
+
+    /// The commit `reference` leads to in `url`, for a lock to pin.
+    ///
+    /// The ref is a tag or a branch, and a tag wins over a branch of the same name. An
+    /// annotated tag gives the commit it is on. A full commit id is returned as it is, in
+    /// lowercase and with no question to the remote. Lowercase is the form git prints, so
+    /// a build can compare the pin with a checkout's `HEAD`.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::RefNotFound`] when the remote has no such tag or branch, and
+    /// [`EngineError::CommandFailed`] when it did not answer.
+    pub fn resolve(&self, url: &str, reference: &str) -> Result<String, EngineError> {
+        if is_full_sha(reference) {
+            return Ok(normalize_ref(reference));
+        }
+        let refs = self
+            .advertised(url)
+            .map_err(|stderr| EngineError::CommandFailed {
+                command: "git".into(),
+                context: format!("ls-remote {url} for {reference}"),
+                status: None,
+                stderr,
+            })?;
+        pick_commit(&refs, reference).ok_or_else(|| EngineError::RefNotFound {
+            url: url.to_string(),
+            reference: reference.to_string(),
+        })
+    }
+
+    /// Classify a pin's durability from the refs alone, for `update`'s warning.
+    pub fn pin_warning(&self, url: &str, reference: &str, commit: &str) -> PinWarning {
+        let refs = match self.advertised(url) {
+            Ok(refs) => refs,
+            Err(reason) => return PinWarning::Skipped(reason),
+        };
+        match classify_refs(&refs, reference, commit) {
+            RefVerdict::TagTarget(_) => PinWarning::Durable,
+            RefVerdict::BranchTip(branch) => PinWarning::Ephemeral(branch),
+            RefVerdict::NotAdvertised { .. } => PinWarning::Unadvertised,
+        }
+    }
+
+    /// The durability of one pin against its configured `url`.
+    ///
+    /// The listing settles a tag's commit and a branch's tip. A commit that is neither
+    /// is put through a bounded ancestry check: a fetch of every ref's history, and a
+    /// fetch of the commit by its id. That tells a commit a branch still leads to from an
+    /// orphaned one. A repository with too much history to fetch is reported on its by-id
+    /// answer.
+    fn probe(&self, url: &str, reference: &str, commit: &str) -> Durability {
+        let refs = match self.advertised(url) {
+            Ok(refs) => refs,
+            Err(reason) => return Durability::Skipped(reason),
+        };
+        match classify_refs(&refs, reference, commit) {
+            RefVerdict::TagTarget(tag) => Durability::Durable(format!("tag {tag}")),
+            RefVerdict::BranchTip(branch) => {
+                Durability::Ephemeral(format!("tip of branch {branch} (pin a tag for durability)"))
             }
-            Bounded::Ok(o) => Err(first_line(&o)),
-            _ => Err("git did not answer".into()),
+            RefVerdict::NotAdvertised { ref_branch } => {
+                ancestry_probe(url, reference, commit, ref_branch)
+            }
         }
-    };
-    let commit = local(&["rev-parse", "FETCH_HEAD"])?.trim().to_string();
-    let prefix = format!("{}/", dir.trim_end_matches('/'));
-    let names: Vec<String> = local(&["ls-tree", "--name-only", "FETCH_HEAD", "--", &prefix])?
-        .lines()
-        .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
-        .collect();
-    if names.is_empty() {
-        return Err(format!("{reference} has no files under {dir}/"));
     }
-    Ok((commit, names))
-}
 
-/// Classify a pin's durability cheaply (ls-remote only) for `update`'s warning.
-pub fn pin_warning(url: &str, reference: &str, commit: &str) -> PinWarning {
-    let refs = match run_ls_remote(url) {
-        Ok(refs) => refs,
-        Err(reason) => return PinWarning::Skipped(reason),
-    };
-    match classify_refs(&refs, reference, commit) {
-        RefVerdict::TagTarget(_) => PinWarning::Durable,
-        RefVerdict::BranchTip(branch) => PinWarning::Ephemeral(branch),
-        RefVerdict::NotAdvertised { .. } => PinWarning::Unadvertised,
+    /// The durability of every pin, in the order of `pins`: `(url, reference, commit)`.
+    ///
+    /// Recipes share most of their pins, so each distinct one is probed once, and several
+    /// at the same time. No remote is changed and no lock is written.
+    pub fn probe_all(&self, pins: &[(&str, &str, &str)]) -> Vec<Durability> {
+        let distinct: Vec<_> = pins.iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let verdicts = at_once(&distinct, |(url, reference, commit)| {
+            self.probe(url, reference, commit)
+        });
+        let verdicts: BTreeMap<_, _> = distinct.into_iter().zip(verdicts).collect();
+        pins.iter().map(|pin| verdicts[pin].clone()).collect()
     }
 }
 
-/// Probe one pin's durability against its configured `url`.
-///
-/// One `ls-remote` classifies tag/tip cheaply. A commit that is neither is put
-/// through a bounded ancestry check. That is a timeout-bounded fetch of every ref's
-/// history, and a fetch of the commit by its id. A reachable-but-untagged commit is thereby told from
-/// an orphaned one, while a huge-history repo is reported on its by-id answer rather than
-/// hung on.
-/// Never mutates the configured remote and never writes the lock.
-pub fn probe(url: &str, reference: &str, commit: &str) -> Durability {
-    let refs = match run_ls_remote(url) {
-        Ok(refs) => refs,
-        Err(reason) => return Durability::Skipped(reason),
-    };
-    match classify_refs(&refs, reference, commit) {
-        RefVerdict::TagTarget(tag) => Durability::Durable(format!("tag {tag}")),
-        RefVerdict::BranchTip(branch) => {
-            Durability::Ephemeral(format!("tip of branch {branch} (pin a tag for durability)"))
-        }
-        RefVerdict::NotAdvertised { ref_branch } => {
-            ancestry_probe(url, reference, commit, ref_branch)
-        }
-    }
+/// The commit of `reference` in a remote's listing: the peeled line of an annotated tag
+/// before the tag object, and a tag before a branch of the same name.
+fn pick_commit(refs: &[LsRef], reference: &str) -> Option<String> {
+    [
+        format!("refs/tags/{reference}^{{}}"),
+        format!("refs/tags/{reference}"),
+        format!("refs/heads/{reference}"),
+    ]
+    .iter()
+    .find_map(|name| refs.iter().find(|r| r.name == *name))
+    .map(|r| r.sha.clone())
 }
 
 /// The bounded ancestry check for a commit no ref advertises: list the history of every
@@ -382,55 +425,38 @@ fn ancestry_probe(
     let Ok(tmp) = tempfile::tempdir() else {
         return Durability::Skipped("could not create a scratch dir for the ancestry probe".into());
     };
-    let init = |dir: &Path| {
-        std::fs::create_dir(dir).is_ok()
-            && matches!(run_bounded(git_init_cmd(dir), FETCH_BY_SHA_TIMEOUT), Bounded::Ok(o) if o.status.success())
-    };
     // A repository each: the by-id fetch is shallow, and it must not find the commit in
     // what the history fetch left behind.
     let (history_repo, by_id_repo) = (tmp.path().join("history"), tmp.path().join("by-id"));
-    if !init(&history_repo) || !init(&by_id_repo) {
-        return Durability::Skipped("could not init a scratch repo for the ancestry probe".into());
+    for dir in [&history_repo, &by_id_repo] {
+        let made = std::fs::create_dir(dir)
+            .map_err(|e| EngineError::io(dir, e))
+            .and_then(|()| git::checked(Some(dir), &["init", "-q"], "init a scratch repository"));
+        if let Err(e) = made {
+            return Durability::Skipped(reason(e));
+        }
     }
-    let reached = history_contains(&history_repo, url, commit);
+    let reached = history_contains(&history_repo, url, commit).map_err(reason);
     let served_by_id = reached != Ok(true)
-        && matches!(
-            run_bounded(fetch_by_sha_cmd(&by_id_repo, url, commit), FETCH_BY_SHA_TIMEOUT),
-            Bounded::Ok(o) if o.status.success()
-        );
-    let ref_gone = ref_branch.is_none() && !boot2deb_core::sources::is_full_sha(reference);
+        && git::within(
+            git::by_id_command(&by_id_repo, url, commit),
+            "fetch the commit by its id",
+            BY_ID_TIMEOUT,
+        )
+        .is_ok();
+    let ref_gone = ref_branch.is_none() && !is_full_sha(reference);
     ancestry_verdict(reached, served_by_id, ref_gone.then_some(reference))
 }
 
 /// Whether any branch or tag of `url` reaches `commit`, from a bounded fetch of all their
-/// commits into the empty repository `dir`. `Err` is the human reason it is not known.
-fn history_contains(dir: &Path, url: &str, commit: &str) -> Result<bool, String> {
-    let step = |cmd: Command, what: &str| match run_bounded(cmd, HISTORY_TIMEOUT) {
-        Bounded::Ok(o) if o.status.success() => Ok(o),
-        Bounded::Ok(o) => Err(format!(
-            "{what} failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .next()
-                .unwrap_or("unknown error")
-                .trim()
-        )),
-        Bounded::TimedOut => Err(format!(
-            "{what} exceeded {}s (huge-history repo)",
-            HISTORY_TIMEOUT.as_secs()
-        )),
-        Bounded::Spawn(e) => Err(format!("could not run git: {e}")),
-    };
-    step(fetch_history_cmd(dir, url), "history fetch")?;
-    // Listed, not looked up: this is a partial clone, so git answers a lookup of an
-    // object it lacks by asking the remote for it by id.
-    let mut list = crate::git::command(None);
-    list.arg("-C").arg(dir).args(["rev-list", "--all"]);
-    let commits = step(list, "history listing")?;
-    let wanted = boot2deb_core::sources::normalize_ref(commit);
-    Ok(String::from_utf8_lossy(&commits.stdout)
-        .lines()
-        .any(|c| c == wanted))
+/// commits into the empty repository `dir`.
+fn history_contains(dir: &Path, url: &str, commit: &str) -> Result<bool, EngineError> {
+    git::within(
+        git::commits_command(dir, url),
+        "fetch the history",
+        ANSWER_TIMEOUT,
+    )?;
+    git::refs_reach(dir, commit)
 }
 
 /// The verdict on a commit no ref advertises. Pure, so every combination is testable
@@ -476,160 +502,10 @@ fn ancestry_verdict(
     }
 }
 
-/// `git ls-remote --end-of-options <url>` (all advertised refs, peeled tags
-/// included by default).
-fn ls_remote_cmd(url: &str) -> Command {
-    let mut cmd = crate::git::command(None);
-    crate::build::bound_git_network(&mut cmd);
-    cmd.args(["ls-remote", "--end-of-options"]).arg(url);
-    cmd
-}
-
-/// `git -C <dir> init -q`.
-fn git_init_cmd(dir: &Path) -> Command {
-    let mut cmd = crate::git::command(None);
-    cmd.arg("-C").arg(dir).args(["init", "-q"]);
-    cmd
-}
-
-/// `git -C <dir> fetch --depth 1 <url> <commit>` — a shallow fetch of one commit.
-fn fetch_by_sha_cmd(dir: &Path, url: &str, commit: &str) -> Command {
-    let mut cmd = crate::git::command(None);
-    crate::build::bound_git_network(&mut cmd);
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["fetch", "--quiet", "--depth", "1", "--end-of-options"])
-        .arg(url)
-        .arg(commit);
-    cmd
-}
-
-/// `git -C <dir> fetch --tags --filter=tree:0 <url> +refs/heads/*:refs/remotes/origin/*`
-/// — the commits of every branch and tag and nothing under them, for the ancestry check.
-/// A server without partial-clone support sends the whole history instead.
-fn fetch_history_cmd(dir: &Path, url: &str) -> Command {
-    let mut cmd = crate::git::command(None);
-    crate::build::bound_git_network(&mut cmd);
-    cmd.arg("-C")
-        .arg(dir)
-        .args([
-            "fetch",
-            "--quiet",
-            "--tags",
-            "--filter=tree:0",
-            "--end-of-options",
-        ])
-        .arg(url)
-        .arg("+refs/heads/*:refs/remotes/origin/*");
-    cmd
-}
-
-/// The outcome of a wall-clock-bounded subprocess.
-pub(crate) enum Bounded {
-    /// The process completed within the deadline; its captured output.
-    Ok(Output),
-    /// The deadline elapsed and the process was killed.
-    TimedOut,
-    /// The process could not be spawned.
-    Spawn(std::io::Error),
-}
-
-/// Run `command` with a wall-clock `timeout`, killing it (and reporting
-/// [`Bounded::TimedOut`]) if it overruns. stdout/stderr are drained on scoped
-/// threads so a chatty child cannot deadlock on a full pipe, and are returned on
-/// completion. This is what keeps the ancestry probe from hanging on a huge repo
-/// — `git` has no native transfer timeout that bounds every stall.
-///
-/// The child runs in its **own process group** so that on timeout the whole group
-/// is `SIGKILL`ed: `git` fetches over a `git-remote-https` child that inherits the
-/// captured pipes, and killing only `git` would leave that helper holding the pipe
-/// open — the reader threads would block on it and the "timeout" would not return.
-/// Killing the group closes every write end, so the readers hit EOF and join.
-pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Bounded {
-    use std::os::unix::process::CommandExt;
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    // New process group led by the child (pgid == child pid), so a group kill on
-    // timeout stops git's transport helpers too.
-    command.process_group(0);
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => return Bounded::Spawn(e),
-    };
-    let pgid = rustix::process::Pid::from_child(&child);
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-    let deadline = Instant::now() + timeout;
-
-    std::thread::scope(|scope| {
-        let out_h = scope.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let err_h = scope.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
-        // Poll for exit until the deadline, then kill the whole group. The reader
-        // threads drain the pipes throughout and hit EOF once every group member
-        // (git + its transport helper) is gone.
-        let mut timed_out = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        kill_group(pgid);
-                        // Reap the killed child so its status is collected (the
-                        // reader threads then finish as the pipes close).
-                        let status = child.wait();
-                        timed_out = true;
-                        break status.unwrap_or_else(|_| exit_placeholder());
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => break exit_placeholder(),
-            }
-        };
-        let stdout = out_h.join().unwrap_or_default();
-        let stderr = err_h.join().unwrap_or_default();
-        if timed_out {
-            Bounded::TimedOut
-        } else {
-            Bounded::Ok(Output {
-                status,
-                stdout,
-                stderr,
-            })
-        }
-    })
-}
-
-/// `SIGKILL` an entire process group by its leader pid. Best-effort — an already-exited
-/// group yields `ESRCH`, harmless.
-///
-/// The group is addressed by a [`Pid`](rustix::process::Pid), which cannot be zero, so
-/// this cannot reach `kill(0)` and signal boot2deb's own group.
-fn kill_group(pgid: rustix::process::Pid) {
-    let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-}
-
-/// A placeholder failing exit status for the unreachable-in-practice case where
-/// `wait` itself errors after a kill.
-///
-/// Constructed from the raw wait status rather than by running a failing command: this
-/// is the error path of a probe that has already lost its child, and it must not
-/// depend on being able to spawn one more process to say so. `1 << 8` is the wait
-/// encoding of "exited normally with code 1" — the low byte is the terminating
-/// signal, the next the exit code.
-fn exit_placeholder() -> std::process::ExitStatus {
-    std::os::unix::process::ExitStatusExt::from_raw(1 << 8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testrepo::TestRepo;
 
     fn r(sha: &str, name: &str) -> LsRef {
         LsRef {
@@ -741,48 +617,6 @@ abc1230000000000000000000000000000000000\trefs/heads/master\n";
     }
 
     #[test]
-    fn run_bounded_captures_output_and_enforces_the_deadline() {
-        // A fast command completes and its output is captured.
-        let mut c = Command::new("sh");
-        c.args(["-c", "echo hi; echo err >&2"]);
-        match run_bounded(c, Duration::from_secs(5)) {
-            Bounded::Ok(out) => {
-                assert!(out.status.success());
-                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
-                assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
-            }
-            _ => panic!("expected completion"),
-        }
-        // A slow command is killed at the deadline rather than hanging.
-        let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 30"]);
-        let start = Instant::now();
-        assert!(matches!(
-            run_bounded(slow, Duration::from_millis(300)),
-            Bounded::TimedOut
-        ));
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "should not wait for the full sleep"
-        );
-    }
-
-    #[test]
-    fn the_exit_placeholder_is_a_plain_failure() {
-        // It stands in for a status `wait` could not report, so it must read as an
-        // ordinary non-zero exit — not a signal death, which callers classify
-        // differently — and it must be computed, not spawned: this is the path where
-        // the probe has already lost a child.
-        let status = exit_placeholder();
-        assert!(!status.success());
-        assert_eq!(status.code(), Some(1));
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&status),
-            None::<i32>
-        );
-    }
-
-    #[test]
     fn a_commit_no_ref_reaches_is_an_orphan_even_where_the_server_gives_it_out() {
         let verdict = |reached, served| ancestry_verdict(reached, served, None);
         assert_eq!(verdict(Ok(true), false).label(), "ephemeral");
@@ -802,91 +636,112 @@ abc1230000000000000000000000000000000000\trefs/heads/master\n";
             .contains("the pinned ref 'develop' is gone"));
     }
 
+    /// A history of `past`, then a commit no branch has any more, then the tip.
     #[test]
-    fn probe_tells_a_past_commit_from_one_its_server_only_serves_by_id() {
+    fn a_probe_tells_a_past_commit_from_one_its_server_only_serves_by_id() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("origin");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["-c", "user.name=t", "-c", "user.email=t@boot2deb"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        // GitHub's behavior: any commit it stores, by id, and partial clones.
-        git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        git(&["config", "uploadpack.allowFilter", "true"]);
-        let commit = |message: &str| {
-            git(&["commit", "-q", "--allow-empty", "-m", message]);
-            git(&["rev-parse", "HEAD"])
-        };
-        let past = commit("past");
-        let dropped = commit("dropped");
-        git(&["reset", "-q", "--hard", &past]);
-        commit("tip");
+        let origin = TestRepo::init(tmp.path());
+        origin.serve_any_commit();
+        let past = origin.commit("past");
+        let dropped = origin.commit("dropped");
+        origin.git(&["reset", "-q", "--hard", &past]);
+        let tip = origin.commit("tip");
+        origin.git(&["tag", "v1"]);
 
-        let url = format!("file://{}", repo.display());
-        assert_eq!(probe(&url, "main", &past).label(), "ephemeral");
-        let orphan = probe(&url, "main", &dropped);
-        assert_eq!(orphan.label(), "ORPHANED", "{}", orphan.detail());
-        assert!(orphan.detail().contains("still serves it by id"));
-        let absent = probe(&url, "main", &"0123456789".repeat(4));
-        assert_eq!(absent.label(), "ORPHANED", "{}", absent.detail());
-        assert!(absent.detail().contains("only in a local checkout"));
+        let url = origin.url();
+        let absent = "0123456789".repeat(4);
+        let pins = [&past, &dropped, &past, &absent, &tip].map(|c| (url.as_str(), "main", &**c));
+        let verdicts = RemoteRefs::default().probe_all(&pins);
+        let labels: Vec<_> = verdicts.iter().map(Durability::label).collect();
+        let expected = ["ephemeral", "ORPHANED", "ephemeral", "ORPHANED", "durable"];
+        assert_eq!(labels, expected, "{verdicts:?}");
+        assert!(verdicts[1].detail().contains("still serves it by id"));
+        assert!(verdicts[3].detail().contains("only in a local checkout"));
     }
 
     #[test]
-    fn probe_skips_an_optionlike_url() {
-        // Defence in depth: a URL that looks like a git option is refused, not run.
-        let d = probe("--upload-pack=touch /tmp/x", "v1", "0".repeat(40).as_str());
-        assert_eq!(d.label(), "skipped");
+    fn a_probe_skips_an_optionlike_url() {
+        let commit = "0".repeat(40);
+        let pin = ("--upload-pack=touch /tmp/x", "v1", commit.as_str());
+        let verdicts = RemoteRefs::default().probe_all(&[pin]);
+        assert_eq!(verdicts[0].label(), "skipped");
     }
 
     #[test]
-    fn tree_listing_names_the_files_of_one_directory_at_the_listed_commit() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("rkbin");
-        std::fs::create_dir_all(repo.join("bin/rk35/nested")).unwrap();
-        let git = |args: &[&str]| {
-            Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        if !git(&["init", "-q"]).status.success() {
-            eprintln!("skipping tree_listing test: git unavailable");
-            return;
-        }
-        git(&["config", "user.email", "t@boot2deb"]);
-        git(&["config", "user.name", "t"]);
-        for f in [
-            "bin/rk35/rk3588_bl31_v1.56.elf",
-            "bin/rk35/nested/x",
-            "bin/other.bin",
-        ] {
-            std::fs::write(repo.join(f), "blob").unwrap();
-        }
-        git(&["add", "."]);
-        git(&["commit", "-qm", "c"]);
-        let head = crate::git::rev_parse_head(&repo).unwrap();
+    fn a_ref_resolves_to_its_tags_commit_before_a_branch() {
+        let object = "1111111111111111111111111111111111111111";
+        let commit = "c9acdc466e9aa96352f658b9276aa8a45b8e817d";
+        let branch = "abc1230000000000000000000000000000000000";
+        let refs = [
+            r(branch, "refs/heads/v7.1.1"),
+            r(branch, "refs/heads/main"),
+            r(object, "refs/tags/v7.1.1"),
+            r(commit, "refs/tags/v7.1.1^{}"),
+            r(object, "refs/tags/light"),
+            // Not a ref of the names above, though each ends as one does.
+            r(object, "refs/pull/1/main"),
+            r(object, "refs/heads/feature/other"),
+        ];
+        assert_eq!(pick_commit(&refs, "v7.1.1").as_deref(), Some(commit));
+        assert_eq!(pick_commit(&refs, "light").as_deref(), Some(object));
+        assert_eq!(pick_commit(&refs, "main").as_deref(), Some(branch));
+        assert_eq!(pick_commit(&refs, "other"), None);
+    }
 
-        let url = format!("file://{}", repo.display());
-        let (commit, names) = tree_listing(&url, "HEAD", "bin/rk35").unwrap();
-        assert_eq!(commit, head);
-        // Entries of that directory only: a subdirectory is a name, its files are not.
-        assert_eq!(names, ["nested", "rk3588_bl31_v1.56.elf"]);
-        assert!(tree_listing(&url, "HEAD", "bin/rk99")
-            .unwrap_err()
-            .contains("no files under"));
-        assert!(tree_listing("--upload-pack=touch /tmp/x", "HEAD", "bin").is_err());
-        assert!(tree_listing(&url, "--upload-pack=touch /tmp/x", "bin").is_err());
+    #[test]
+    fn a_remote_is_listed_once_however_many_questions_are_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = TestRepo::init(tmp.path());
+        let first = origin.commit("first");
+        origin.git(&["tag", "-a", "-m", "release", "v1"]);
+        let url = origin.url();
+        let remotes = RemoteRefs::expecting([url.clone()]);
+        assert_eq!(remotes.resolve(&url, "v1").unwrap(), first);
+
+        // The answers are the listing's, although the remote is gone.
+        std::fs::remove_dir_all(tmp.path().join(".git")).unwrap();
+        assert_eq!(remotes.resolve(&url, "main").unwrap(), first);
+        assert_eq!(remotes.pin_warning(&url, "v1", &first), PinWarning::Durable);
+        assert!(matches!(
+            remotes.resolve(&url, "v2"),
+            Err(EngineError::RefNotFound { .. })
+        ));
+        // A remote nobody announced is asked when it is needed.
+        let unknown = RemoteRefs::expecting([]).resolve(&url, "main");
+        assert!(matches!(unknown, Err(EngineError::CommandFailed { .. })));
+    }
+
+    #[test]
+    fn a_full_commit_id_resolves_to_its_lowercase_form_without_network() {
+        let upper = "C9ACDC466E9AA96352F658B9276AA8A45B8E817D";
+        let resolved = RemoteRefs::default().resolve("unused://url", upper);
+        assert_eq!(resolved.unwrap(), upper.to_lowercase());
+    }
+
+    #[test]
+    fn a_remote_that_never_answers_is_given_up_on() {
+        // The connection is accepted by the listener's backlog and nothing is ever sent,
+        // over a transport git's http low-speed abort does not cover.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://{}/r.git", silent.local_addr().unwrap());
+        let start = std::time::Instant::now();
+        let why = ls_remote(&url, Duration::from_secs(1)).unwrap_err();
+        assert!(why.contains("no answer within 1s"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn items_are_answered_in_their_order_and_no_more_than_the_limit_at_once() {
+        let running = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..3 * MAX_AT_ONCE).collect();
+        let doubled = at_once(&items, |n| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            std::thread::sleep(Duration::from_millis(2));
+            running.fetch_sub(1, Ordering::SeqCst);
+            (now <= MAX_AT_ONCE, n * 2)
+        });
+        let expected: Vec<_> = items.iter().map(|n| (true, n * 2)).collect();
+        assert_eq!(doubled, expected);
+        assert!(at_once(&[], |n: &usize| *n).is_empty());
     }
 }

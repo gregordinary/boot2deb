@@ -5,32 +5,50 @@
 //! repository) the commit is emitted empty and the crate version alone identifies the
 //! builder.
 
+use git_command::{command, tracked_changes, untracked_files};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+// The engine's own `git` command and tree reads. A build script cannot link the engine,
+// so it compiles the one file. The engine uses more of it than this script does.
+#[allow(dead_code)]
+#[path = "../engine/src/git/command.rs"]
+mod git_command;
 
 include!("source_paths.rs");
 
 fn main() {
+    let root = workspace_root();
+    // Only this checkout's own repository names this source. `git` walks upward to the
+    // nearest `.git`, so a source tree unpacked inside some other checkout would
+    // otherwise be stamped with that checkout's commit and dirty state. `.git` is a
+    // directory in a clone and a file in a linked worktree, and both are this tree's own.
+    let own_repository = root.join(".git").exists();
+
     // Re-stamp whenever HEAD moves, so an incremental rebuild reflects the current
-    // checkout. The crate dir is crates/cli; the repo's .git sits two levels up.
-    //
-    // Cargo reads a watched path that does not exist as changed, so where these are
-    // absent it re-runs this script, and recompiles the crate, on every build. That
-    // happens in a source tarball with no .git, and in a linked worktree, whose .git is
-    // a file. The stamp stays correct in both, which is what matters; watching only the
-    // markers that exist would leave a worktree's stamp at whatever commit it first saw.
-    //
-    // The reflog is the essential one: `.git/HEAD`'s *contents* change only on a
+    // checkout. The reflog is the essential file: `HEAD`'s *contents* change only on a
     // branch switch — an ordinary commit moves `refs/heads/<branch>` and leaves HEAD
-    // naming the same ref — while `.git/logs/HEAD` gains a line on every commit, amend,
-    // checkout and reset. The index is watched too, since staging alone changes what
-    // `git diff HEAD` reports and so flips the dirty flag below.
-    for marker in [
-        "../../.git/logs/HEAD",
-        "../../.git/HEAD",
-        "../../.git/index",
-    ] {
-        println!("cargo:rerun-if-changed={marker}");
+    // naming the same ref — while `logs/HEAD` gains a line on every commit, amend,
+    // checkout and reset.
+    //
+    // Git says where the two are, since a linked worktree has its own outside the tree.
+    // Cargo reads a watched path that does not exist as changed and re-runs this script on
+    // every build. That is right for a repository that keeps no reflog, where nothing else
+    // shows a commit. A source tarball has neither file, and watches neither.
+    //
+    // The index is not watched, since staging changes no answer below: a new file that is
+    // staged stops being untracked and starts to differ from `HEAD`.
+    let markers = own_repository
+        .then(|| {
+            git(
+                &root,
+                &["rev-parse", "--git-path", "logs/HEAD", "--git-path", "HEAD"],
+            )
+        })
+        .flatten()
+        .unwrap_or_default();
+    // Relative to `root` in a clone and absolute in a worktree. `join` handles both.
+    for marker in markers.lines().map(|path| root.join(path)) {
+        println!("cargo:rerun-if-changed={}", marker.display());
     }
     // Re-stamp on every edit to the sources as well. Cargo scans a directory
     // recursively, so a change anywhere under crates/, a new file included, re-runs
@@ -40,12 +58,7 @@ fn main() {
         println!("cargo:rerun-if-changed=../../{path}");
     }
 
-    let root = workspace_root();
-    // Only this checkout's own repository names this source. `git` walks upward to the
-    // nearest `.git`, so a source tree unpacked inside some other checkout would
-    // otherwise be stamped with that checkout's commit and dirty state. `.git` is a
-    // directory in a clone and a file in a linked worktree, and both are this tree's own.
-    let commit = if root.join(".git").exists() {
+    let commit = if own_repository {
         git(&root, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_default()
     } else {
         String::new()
@@ -58,7 +71,10 @@ fn main() {
     let state = if commit.is_empty() {
         SourceState::Unknown
     } else {
-        SourceState::of(tracked_changes(&root), untracked_files(&root).as_deref())
+        SourceState::of(
+            tracked_changes(&root, &SOURCE_PATHS),
+            untracked_files(&root, &SOURCE_PATHS).as_deref(),
+        )
     };
 
     println!("cargo:rustc-env=BOOT2DEB_GIT_COMMIT={commit}");
@@ -75,52 +91,10 @@ fn workspace_root() -> PathBuf {
 /// Run `git <args>` in `dir` and return trimmed stdout, or `None` if git is absent,
 /// errors, or prints nothing (e.g. the build tree is not a git checkout).
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = command(Some(dir)).args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (!s.is_empty()).then_some(s)
-}
-
-/// Whether tracked content under SOURCE_PATHS differs from HEAD, staged or not.
-/// `git diff --quiet` exits 1 for differences and 0 for none. Anything else, such as
-/// 128 for "not a repository" or a git that will not spawn, is `None`.
-fn tracked_changes(root: &Path) -> Option<bool> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--quiet", "HEAD", "--"])
-        .args(SOURCE_PATHS)
-        .output()
-        .ok()?;
-    match out.status.code() {
-        Some(0) => Some(false),
-        Some(1) => Some(true),
-        _ => None,
-    }
-}
-
-/// Every file under SOURCE_PATHS that git does not track, ignored ones included, or
-/// `None` when git fails.
-fn untracked_files(root: &Path) -> Option<Vec<String>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--others", "-z", "--"])
-        .args(SOURCE_PATHS)
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        out.stdout
-            .split(|&b| b == 0)
-            .filter(|f| !f.is_empty())
-            .map(|f| String::from_utf8_lossy(f).into_owned())
-            .collect()
-    })
 }

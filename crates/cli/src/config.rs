@@ -17,9 +17,10 @@ use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_device, resolve_recipe, BuildPoint, ConfigRoot, RangeMatch};
 use boot2deb_engine::build::{kernel, uboot};
 use boot2deb_engine::event::Step;
+use boot2deb_engine::git::PinnedTree;
 use boot2deb_engine::rootfs;
 use boot2deb_engine::srcfetch::CachedTree;
-use boot2deb_engine::{image, patchfetch, pins, EngineError, EventSink};
+use boot2deb_engine::{image, pins, srcfetch, EngineError, EventSink};
 use std::path::{Path, PathBuf};
 
 /// Every lookup here fails with a message for the operator, not a type the caller
@@ -679,20 +680,20 @@ pub(crate) fn artifact_cache(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("artifacts")
 }
 
-/// The durable, shared cache of auto-fetched verify checkouts (`<root>/cache/verify-trees`),
-/// commit-addressed by [`boot2deb_engine::srcfetch::ensure_tree`]. Sibling to the
-/// patches and artifact caches; it outlives every recipe work dir and is reused across
-/// recipes and verify runs. `clean --verify-trees` prunes it to the checkouts the locks
-/// still pin, and `clean --all-caches` takes it entire.
-pub(crate) fn verify_trees_cache(root: &ConfigRoot) -> PathBuf {
-    cache_dir(root).join("verify-trees")
+/// The machine's cache of git sources (`<root>/cache/sources`), one repository per
+/// pinned commit ([`boot2deb_engine::srcfetch`]). A build copies the trees it compiles
+/// from here, and the verify gates patch the trees in it. It outlives every recipe work
+/// dir and is shared by every recipe. `clean --sources` prunes it to the commits the
+/// locks still pin, and `clean --all-caches` takes it entire.
+pub(crate) fn sources_cache(root: &ConfigRoot) -> PathBuf {
+    cache_dir(root).join("sources")
 }
 
 /// The commit-addressed cache of fetched firmware blobs (`<root>/cache/blobs`): the
 /// rkbin files and the GPU firmware, filled by
 /// [`boot2deb_engine::blobrepo::ensure_files`]. Keyed on the lock's `[blobs]` or
-/// `[gpu_firmware]` commit, so `clean --verify-trees` sweeps it by the same liveness
-/// rule as [`verify_trees_cache`].
+/// `[gpu_firmware]` commit, so `clean --sources` sweeps it by the same liveness
+/// rule as [`sources_cache`].
 pub(crate) fn blob_cache(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("blobs")
 }
@@ -700,7 +701,7 @@ pub(crate) fn blob_cache(root: &ConfigRoot) -> PathBuf {
 /// The commit-addressed cache of auto-fetched `patches` checkouts
 /// (`<root>/cache/patches`), filled by [`resolve_patches_source`] when no local
 /// checkout is co-located. Keyed on the lock's `[patches] commit`, so it is swept by
-/// the same liveness rule as [`verify_trees_cache`].
+/// the same liveness rule as [`sources_cache`].
 pub(crate) fn patches_cache(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("patches")
 }
@@ -717,22 +718,18 @@ pub(crate) fn kconfig_cache(root: &ConfigRoot) -> PathBuf {
     cache_dir(root).join("kconfig")
 }
 
-/// Auto-fetch a pinned source tree for verification, wrapping
-/// [`boot2deb_engine::srcfetch::ensure_tree`] in a build step so the fetch streams.
+/// The tree of `pin` for a verify gate to patch, from the [source cache](sources_cache),
+/// wrapping [`srcfetch::ensure_tree`] in a build step so the fetch streams.
 /// Shared by the two gates that materialize a tree they were not handed:
 /// `verify-patches` and `verify-config`. The caller has the tree to itself while it keeps
 /// the returned value, and must not ask for the same commit again until it drops it.
 pub(crate) fn fetch_verify_tree(
-    source: &str,
-    reference: &str,
-    commit: &str,
-    what: &str,
-    cache_root: &Path,
+    pin: &PinnedTree,
+    root: &ConfigRoot,
     sink: &dyn EventSink,
 ) -> Result<CachedTree> {
     let step = Step::start(sink, "fetch-source");
-    let tree =
-        boot2deb_engine::srcfetch::ensure_tree(source, reference, commit, what, cache_root, &step)?;
+    let tree = srcfetch::ensure_tree(pin, &sources_cache(root), &step)?;
     step.finish();
     Ok(tree)
 }
@@ -830,7 +827,7 @@ pub(crate) fn resolve_patches_source(
         })?;
     let cache_root = patches_cache(root);
     let step = Step::start(sink, "patches");
-    let dir = patchfetch::fetch_series(url, &pin.commit, &cache_root, &step)?;
+    let dir = srcfetch::fetch_series(url, &pin.commit, &cache_root, &step)?;
     step.finish();
     Ok((PatchesCheckout::Cached(dir), false))
 }
@@ -853,6 +850,7 @@ mod tests {
     use super::*;
     use crate::testsupport::{repo_root, repo_root_path};
     use boot2deb_core::testsupport::image_of;
+    use boot2deb_engine::testrepo::TestRepo;
 
     /// Every committed lock is exactly what `update` writes for its pins, and so is
     /// every app's NuGet sidecar beside one. Both files say "do not hand-edit", and this
@@ -1217,21 +1215,7 @@ mod tests {
         // stays hermetic; reaching a hit at all is what today's kernel-only fallback
         // could not do.
         let seed = root.path().join("cache/patches/seed");
-        std::fs::create_dir_all(&seed).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&seed)
-                .args(["-c", "user.name=t", "-c", "user.email=t@boot2deb"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "series"]);
-        pin.commit = git(&["rev-parse", "HEAD"]);
+        pin.commit = TestRepo::init(&seed).commit("series");
         let cached = seed.with_file_name(&pin.commit);
         std::fs::rename(&seed, &cached).unwrap();
         let sink = |_: boot2deb_engine::Event| {};

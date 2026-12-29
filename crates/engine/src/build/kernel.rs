@@ -22,14 +22,16 @@
 
 use crate::build::{
     self, deb_names, file_fingerprint, nodes, pick_deb, stage_artifact, ApplyScope, BuildEnv,
-    CloneMode, ClonePinned, NodeKind, PatchSource, ScratchDir,
+    NodeKind, PatchSource, ScratchDir,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git::PinnedTree;
 use crate::kconfig;
 use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot};
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
+use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{KernelPin, Lock};
 use boot2deb_core::model::ResolvedCompiledKernel;
 use boot2deb_core::series::Scope;
@@ -558,15 +560,13 @@ impl<'a> Stage<'a> {
             NODE,
             step,
             || {
-                let spec = ClonePinned {
-                    source: opts.source,
+                let source = PinnedTree {
+                    what: NODE,
+                    url: opts.source,
                     reference: &pin.reference,
                     commit: &pin.commit,
-                    mode: CloneMode::Shallow,
-                    tree: &self.tree,
-                    what: NODE,
                 };
-                build::clone_pinned(&spec, step)
+                place_tree(&source, self.env.source_cache.as_deref(), &self.tree, step)
             },
             || {
                 remove_record(&state_path(opts.work_dir))?;

@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The git fixtures (testrepo.rs), for the CLI's tests.
+testsupport = []
+
 [dependencies]
 boot2deb-core.workspace = true
 # The ChromeOS kernel partition: slot attributes, and the signed kernel a press re-signs
@@ -86,20 +90,8 @@ tempfile.workspace = true
 # listings `patch import` and `outdated` read. TLS through rustls against the bundled
 # webpki roots, never the host's certificate store; blocking, no async runtime.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-# In-process clone of the `patches` repo at the lock-pinned commit, so a build with
-# no local checkout auto-fetches the series. Blocking HTTP/S transport over reqwest +
-# rustls (no libcurl, no OpenSSL), plus `worktree-mutation` for the detached checkout
-# of the exact pinned commit into the cache. reqwest's rustls takes its cryptography
-# from aws-lc-rs, which builds C with `cc`, and verifies against the host's
-# certificate store.
-gix = { version = "0.91", default-features = false, features = [
-    "sha1",
-    "blocking-network-client",
-    "blocking-http-transport-reqwest-rust-tls",
-    "worktree-mutation",
-] }
-# Safe syscall wrappers for the engine's direct host calls: the `verify-sources` probe's
-# process-group kill, the build's umask, the overlay's symlink-preserving timestamps and
+# Safe syscall wrappers for the engine's direct host calls: the bounded `git`'s
+# wait and process-group kill, the build's umask, the overlay's symlink-preserving timestamps and
 # extended-attribute strip, and the `shell` session's standard streams and their
 # starting window size. The session's relay itself is ferroday-cage's. Already in the
 # tree under ferroday-cage and ferrosys with these features on. 1.1.6 is the floor: the

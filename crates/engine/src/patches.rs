@@ -209,97 +209,27 @@ fn indent(s: &str) -> String {
         .join("\n")
 }
 
-/// One tree in a [`verify_series`] run: what to apply, where, and at what version.
-///
-/// The target is set per tree rather than being one label for the whole run
-/// because a verify spans two independent axes. The kernel-family trees are checked
-/// at the kernel tag, and the `uboot` tree at the u-boot tag. A single target would
-/// have to misreport one of them.
-pub struct VerifyTree<'a> {
-    /// Tree label for messages (`"kernel"`, `"ffmpeg"`, `"uboot"`, …).
-    pub label: &'a str,
-    /// The ordered patch labels, already narrowed to the version under test.
-    pub series: &'a [&'a str],
-    /// The checkout to apply them to.
-    pub checkout: &'a Path,
-    /// What that checkout is at (`"rk3588-mainline-7.1 @ v7.1.1"`), for messages.
-    pub target: &'a str,
-}
-
-/// Verify a set of [`VerifyTree`]s.
-///
-/// The caller selects which trees to exercise, for example only `kernel` before the
-/// ffmpeg/MPP checkouts exist. The caller pairs each
-/// [`SeriesIdentity`](boot2deb_core::PatchSeries) series (already filtered to the
-/// version under test) with the checkout to verify it against.
-///
-/// Returns the per-tree verified counts in order, plus every failure collected
-/// across all trees. Under [`OnFailure::Stop`] it hard-errors on the first tree
-/// that fails. Under [`OnFailure::KeepGoing`] it visits every tree and the failure
-/// list is the report.
-pub fn verify_series(
-    patches_root: &Path,
-    trees: &[VerifyTree<'_>],
-    on_failure: OnFailure,
-) -> Result<ProfileReport, EngineError> {
-    let mut report = Vec::new();
-    let mut failures = Vec::new();
-    for t in trees {
-        let (n, failed) = verify_tree(
-            patches_root,
-            t.series,
-            t.checkout,
-            t.label,
-            t.target,
-            on_failure,
-        )?;
-        report.push((t.label.to_string(), n));
-        failures.extend(failed);
-    }
-    Ok((report, failures))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testrepo::{git, TestRepo};
     use std::fs;
-    use std::process::Command;
-
-    /// Run git in `dir`, asserting success (test helper).
-    fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
 
     /// Init a repo with an identity and one committed file.
     fn init_repo(dir: &Path, file: &str, contents: &str) {
-        fs::create_dir_all(dir).unwrap();
-        git_in(dir, &["init", "-q", "-b", "main"]);
-        git_in(dir, &["config", "user.email", "t@t"]);
-        git_in(dir, &["config", "user.name", "t"]);
-        fs::write(dir.join(file), contents).unwrap();
-        git_in(dir, &["add", file]);
-        git_in(dir, &["commit", "-q", "-m", "base"]);
+        let repo = TestRepo::init(dir);
+        repo.write(file, contents);
+        repo.commit("base");
     }
 
     /// Produce a one-commit `git format-patch` for a change to `file`, leaving the
     /// repo back at its base commit. Returns the patch file path.
     fn make_patch(repo: &Path, file: &str, new_contents: &str, out: &Path) -> PathBuf {
-        let base = git_in(repo, &["rev-parse", "HEAD"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
         fs::write(repo.join(file), new_contents).unwrap();
-        git_in(repo, &["commit", "-q", "-a", "-m", "change"]);
-        git_in(repo, &["format-patch", "-1", "-o", out.to_str().unwrap()]);
-        git_in(repo, &["reset", "--hard", &base]);
+        git(repo, &["commit", "-q", "-a", "-m", "change"]);
+        git(repo, &["format-patch", "-1", "-o", out.to_str().unwrap()]);
+        git(repo, &["reset", "--hard", &base]);
         // format-patch calls it 0001-change.patch.
         out.join("0001-change.patch")
     }
@@ -318,7 +248,7 @@ mod tests {
             .iter()
             .map(|name| {
                 let repo = tmp.path().join(name);
-                git_in(
+                git(
                     tmp.path(),
                     &[
                         "clone",
@@ -335,7 +265,7 @@ mod tests {
                 );
                 // A committer date taken from the clock would differ by this second.
                 std::thread::sleep(std::time::Duration::from_millis(1100));
-                git_in(&repo, &["rev-parse", "HEAD"])
+                git(&repo, &["rev-parse", "HEAD"])
             })
             .collect();
         assert_eq!(heads[0], heads[1]);
@@ -386,7 +316,7 @@ mod tests {
         assert_eq!(failures[0].tree, "kernel");
         assert!(!failures[0].detail.is_empty());
         // Still a pure verify: the skipped am left nothing behind.
-        assert_eq!(git_in(&src, &["status", "--porcelain"]), "");
+        assert_eq!(git(&src, &["status", "--porcelain"]), "");
     }
 
     #[test]
@@ -405,7 +335,7 @@ mod tests {
         fs::create_dir_all(patches.join("good")).unwrap();
         fs::rename(&p, patches.join(&label)).unwrap();
 
-        let before = git_in(&src, &["rev-parse", "HEAD"]);
+        let before = git(&src, &["rev-parse", "HEAD"]);
         let (n, failed) = verify_tree(
             &patches,
             &[&label],
@@ -418,8 +348,8 @@ mod tests {
         assert_eq!(n, 1);
         assert!(failed.is_empty());
         // Pure verify: HEAD unchanged and worktree clean.
-        assert_eq!(git_in(&src, &["rev-parse", "HEAD"]), before);
-        assert_eq!(git_in(&src, &["status", "--porcelain"]), "");
+        assert_eq!(git(&src, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&src, &["status", "--porcelain"]), "");
     }
 
     #[test]
@@ -437,16 +367,16 @@ mod tests {
         fs::create_dir_all(patches.join("good")).unwrap();
         fs::rename(&p, patches.join(&label)).unwrap();
 
-        let before = git_in(&src, &["rev-parse", "HEAD"]);
+        let before = git(&src, &["rev-parse", "HEAD"]);
         let n = apply_tree(&patches, &[&label], &src, "kernel", "test @ base").unwrap();
         assert_eq!(n, 1);
         // Unlike verify, apply advances HEAD and leaves the change in the tree.
-        assert_ne!(git_in(&src, &["rev-parse", "HEAD"]), before);
+        assert_ne!(git(&src, &["rev-parse", "HEAD"]), before);
         assert_eq!(
             fs::read_to_string(src.join("hello.txt")).unwrap(),
             "alpha\nBETA\ngamma\n"
         );
-        assert_eq!(git_in(&src, &["status", "--porcelain"]), "");
+        assert_eq!(git(&src, &["status", "--porcelain"]), "");
     }
 
     #[test]
@@ -465,7 +395,7 @@ mod tests {
         fs::create_dir_all(patches.join("bad")).unwrap();
         fs::rename(&p, patches.join(&label)).unwrap();
 
-        let before = git_in(&src, &["rev-parse", "HEAD"]);
+        let before = git(&src, &["rev-parse", "HEAD"]);
         let err = verify_tree(
             &patches,
             &[&label],
@@ -483,8 +413,8 @@ mod tests {
             other => panic!("expected PatchDoesNotApply, got {other:?}"),
         }
         // Even on failure the worktree is restored.
-        assert_eq!(git_in(&src, &["rev-parse", "HEAD"]), before);
-        assert_eq!(git_in(&src, &["status", "--porcelain"]), "");
+        assert_eq!(git(&src, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&src, &["status", "--porcelain"]), "");
     }
 
     #[test]

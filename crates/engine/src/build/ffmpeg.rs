@@ -26,16 +26,18 @@
 use crate::build::elf;
 use crate::build::userspace;
 use crate::build::{
-    self, pick_deb, stage_artifact, ApplyScope, Archiver, BuildEnv, CloneMode, ClonePinned,
-    ControlStanza, Keys, NodeKind, PatchSource,
+    self, pick_deb, stage_artifact, ApplyScope, Archiver, BuildEnv, ControlStanza, Keys, NodeKind,
+    PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::git;
+use crate::git::PinnedTree;
 use crate::package_inputs::Inputs;
 use crate::repo::LocalDistsRepo;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot};
 use crate::signature::SignatureBuilder;
+use crate::srcfetch::place_tree;
 use boot2deb_core::debdep::groups;
 use boot2deb_core::lock::{FfmpegPins, Lock, PackagePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
@@ -642,17 +644,13 @@ pub fn build_ffmpeg(
         "ffmpeg",
         &step,
         || {
-            build::clone_pinned(
-                &ClonePinned {
-                    source: opts.base_src,
-                    reference: &pins.base.reference,
-                    commit: &pins.base.commit,
-                    mode: CloneMode::Fetch,
-                    tree: &tree,
-                    what: "ffmpeg base",
-                },
-                &step,
-            )
+            let pin = PinnedTree {
+                what: "ffmpeg base",
+                url: opts.base_src,
+                reference: &pins.base.reference,
+                commit: &pins.base.commit,
+            };
+            place_tree(&pin, env.source_cache.as_deref(), &tree, &step)
         },
         // The series' ffmpeg scope: the materialized nyanmisaka graft and the NV15 fix.
         || {

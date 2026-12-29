@@ -29,9 +29,11 @@ use crate::build::{
 use crate::dotnet::{dotnet_env, read_packages_folder, DotnetCache};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git::PinnedTree;
 use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, SandboxRun};
 use crate::signature::SignatureBuilder;
+use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{AppPin, DotnetPins, GitPin, Lock, NugetPin, PatchesPin};
 use boot2deb_core::model::{dotnet_rid, App, AppBuild, Arch};
 use boot2deb_core::nuget::NugetManifest;
@@ -252,15 +254,23 @@ struct TreeSource<'a> {
 
 /// Fetch the packaging tree into `tree`, lay the app's tree at its `source_dir`, and
 /// apply both of the series' app scopes, gated on the app's ref.
-fn prepare_tree(src: &TreeSource, tree: &Path, step: &Step) -> Result<(), EngineError> {
-    build::fetch_commit(
-        &src.packaging.source,
-        &src.packaging.reference,
-        &src.packaging.commit,
-        &format!("app {} packaging", src.name),
-        tree,
-        step,
-    )?;
+///
+/// It starts from nothing: a tree with the app's laid inside it cannot be reset to take
+/// the packaging's patches again.
+fn prepare_tree(
+    src: &TreeSource,
+    cache: Option<&Path>,
+    tree: &Path,
+    step: &Step,
+) -> Result<(), EngineError> {
+    build::remove_tree(tree)?;
+    let packaging = PinnedTree {
+        what: &format!("app {} packaging", src.name),
+        url: &src.packaging.source,
+        reference: &src.packaging.reference,
+        commit: &src.packaging.commit,
+    };
+    place_tree(&packaging, cache, tree, step)?;
     let target = format!("{} @ {}", src.name, src.app.reference);
     let apply = |tree: &Path, scope: Scope| {
         let spec = ApplyScope {
@@ -276,17 +286,15 @@ fn prepare_tree(src: &TreeSource, tree: &Path, step: &Step) -> Result<(), Engine
     // packaging has a submodule, which reads as a modification once it is there.
     apply(tree, Scope::AppPackaging)?;
     let app_dir = tree.join(src.source_dir);
+    let app = PinnedTree {
+        what: &format!("app {}", src.name),
+        url: &src.app.source,
+        reference: &src.app.reference,
+        commit: &src.app.commit,
+    };
     // The packaging tree has the app's tree as a submodule, so its checkout leaves
-    // an empty directory where the app's tree goes.
-    build::remove_tree(&app_dir)?;
-    build::fetch_commit(
-        &src.app.source,
-        &src.app.reference,
-        &src.app.commit,
-        &format!("app {}", src.name),
-        &app_dir,
-        step,
-    )?;
+    // an empty directory where the app's tree goes. This replaces it.
+    place_tree(&app, cache, &app_dir, step)?;
     apply(&app_dir, Scope::App)
 }
 
@@ -440,7 +448,7 @@ pub fn build_app(
         &keys.tree,
         name,
         &step,
-        || prepare_tree(&src, &tree, &step),
+        || prepare_tree(&src, env.source_cache.as_deref(), &tree, &step),
         || Ok(()),
     )?;
     let app_dir = tree.join(&app_build.source_dir);
@@ -560,6 +568,9 @@ pub struct ResolveNuget<'a> {
     pub work_dir: &'a Path,
     /// The SDK and NuGet caches.
     pub dotnet: &'a DotnetCache,
+    /// The machine's source cache ([`BuildEnv::source_cache`]). The build of the lock
+    /// being written reads both trees from it.
+    pub source_cache: Option<&'a Path>,
 }
 
 /// Restore a `dotnet-deb` app's packages from its pinned trees with the network. What
@@ -611,6 +622,7 @@ pub fn resolve_nuget(
             source_dir: &build.source_dir,
             patches,
         },
+        spec.source_cache,
         &tree,
         &step,
     )?;

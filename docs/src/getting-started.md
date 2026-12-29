@@ -14,7 +14,7 @@ recipe name. The [glossary](reference/glossary.md) explains terms such as *recip
 
 - **A Linux host, x86_64 or arm64.** Debian and Ubuntu are the main targets, and Fedora and
   Arch work too. On macOS, you can run the read-only commands but not a build.
-- **Rust 1.95 or newer**, from [rustup](https://rustup.rs). The version your distribution
+- **Rust 1.91 or newer**, from [rustup](https://rustup.rs). The version your distribution
   packages can be too old.
 - **A C compiler.** Cargo uses it to link the `boot2deb` binary, and nothing else needs it.
   On Debian or Ubuntu:

@@ -51,27 +51,6 @@ pub enum EngineError {
         unmet: Vec<String>,
     },
 
-    /// `git` could not be spawned at all (not installed, not on `PATH`).
-    #[error("failed to run git ({context}): {source}")]
-    GitSpawn {
-        /// What the engine was trying to do.
-        context: String,
-        /// Underlying spawn error.
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// `git` ran but exited non-zero for something other than a patch conflict.
-    #[error("git {context} failed{}: {stderr}", exit_suffix(*.status))]
-    GitFailed {
-        /// What the engine was trying to do (e.g. `ls-remote linux-stable`).
-        context: String,
-        /// Process exit code, if the process was not signalled.
-        status: Option<i32>,
-        /// Captured stderr (trimmed).
-        stderr: String,
-    },
-
     /// A clone source or git ref looks like a command-line option, starting with
     /// `-`. Passing it to `git` as a positional could then be read as a flag.
     /// A `source = "--upload-pack=<cmd>"` reaching `git fetch` is command execution.
@@ -240,9 +219,8 @@ pub enum EngineError {
         detail: String,
     },
 
-    /// A streamed build subprocess — `make`, `merge_config.sh`, or a `git`
-    /// clone/fetch run through [`build::run`](crate::build::run) — could not be
-    /// spawned (not installed / not on `PATH`).
+    /// A subprocess, such as `make`, `merge_config.sh` or `git`, could not be spawned:
+    /// it is not installed, or not on `PATH`.
     #[error("failed to run {command} ({context}): {source}")]
     CommandSpawn {
         /// The program that failed to start (e.g. `make`).
@@ -378,16 +356,16 @@ pub enum EngineError {
         source: std::io::Error,
     },
 
-    /// A build subprocess ran but exited non-zero.
+    /// A subprocess ran but exited non-zero, or was stopped at its time limit.
     #[error("{command} failed{} ({context}): {stderr}", exit_suffix(*.status))]
     CommandFailed {
         /// The program that failed (e.g. `make`).
         command: String,
         /// What the engine was trying to do (e.g. `make defconfig`).
         context: String,
-        /// Process exit code, if the process was not signalled.
+        /// Process exit code. `None` for a process that a signal ended.
         status: Option<i32>,
-        /// Captured stderr (trimmed).
+        /// Captured stderr (trimmed), or the limit that stopped the process.
         stderr: String,
     },
 
@@ -505,22 +483,8 @@ pub enum EngineError {
         unusable: Vec<String>,
     },
 
-    /// A checkout resolved to a different commit than the lock pins. The build
-    /// reads only the lock, so a source that does not match it is a hard error
-    /// rather than a silently different artifact.
-    #[error("{what} checkout is at {actual}, but the lock pins {expected}")]
-    CommitMismatch {
-        /// What was being checked out (e.g. `kernel`, `u-boot`).
-        what: String,
-        /// Commit the lock pins.
-        expected: String,
-        /// Commit the checkout is actually at.
-        actual: String,
-    },
-
-    /// A pinned commit could not be obtained from the source. It is neither
-    /// shallow-fetchable by SHA nor reachable from any branch or tag after a
-    /// full-history fetch. This happens when the upstream branch it was on has been
+    /// A pinned commit could not be obtained from the source. The server refused it by
+    /// its id, and no branch or tag leads to it in the complete history. This happens when the upstream branch it was on has been
     /// rebased, force-pushed, or deleted. Only a local checkout (or a durable mirror)
     /// still has it, and the fetch mechanism cannot conjure a commit the remote no
     /// longer advertises.
@@ -1019,8 +983,8 @@ pub enum EngineError {
     },
 
     /// The `patches` repo could not be auto-fetched at the lock-pinned commit,
-    /// because a clone/checkout via `gix` failed (offline, a bad URL, or the pinned
-    /// commit not reachable from the fetched history). Patches are never silently
+    /// because a fetch failed (offline, a bad URL, or a pinned commit that no branch
+    /// leads to). Patches are never silently
     /// skipped, so an unfetchable series is a hard error. The message gives the
     /// fetch URL and pinned commit, so the user can retry or point `--patches-path`
     /// at a local checkout.
@@ -1030,7 +994,7 @@ pub enum EngineError {
         url: String,
         /// The lock-pinned `patches.commit` being materialized.
         commit: String,
-        /// What went wrong (gix transport / object / checkout detail).
+        /// What went wrong.
         detail: String,
     },
 
@@ -1213,7 +1177,7 @@ pub(crate) fn cage_message(error: &(dyn std::error::Error + 'static)) -> String 
     ferroday_cage::ErrorChain::new(error).to_string()
 }
 
-/// Render `" (exit N)"` for the `GitFailed` message, or `""` when signalled.
+/// Render `" (exit N)"` for a failed command's message, or `""` when signalled.
 fn exit_suffix(status: Option<i32>) -> String {
     match status {
         Some(code) => format!(" (exit {code})"),

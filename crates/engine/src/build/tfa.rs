@@ -17,8 +17,10 @@
 use crate::build::{self, BuildEnv, Keys, NodeKind};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git::PinnedTree;
 use crate::sandbox::{BuildRootSpec, BuildSandbox};
 use crate::signature::SignatureBuilder;
+use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{GitPin, Lock};
 use boot2deb_core::model::TfaSource;
 use boot2deb_core::ResolvedBuild;
@@ -135,7 +137,7 @@ pub fn build_tfa(
         &keys.tree,
         "TF-A",
         &step,
-        || clone_verified(opts.source, pin, &src.submodules, &tree, &step),
+        || fetch_tree(opts.source, pin, &src.submodules, env, &tree, &step),
         || Ok(()),
     )?;
     step.progress(20);
@@ -268,49 +270,38 @@ fn collect(tree: &Path, plat: &str, outputs: &Path) -> Result<TfaArtifacts, Engi
     Ok(TfaArtifacts { bl31, license })
 }
 
-/// Shallow-clone the pinned TF-A ref, verify the clone is the locked commit, and fetch
-/// the `submodules` the build reads. A failure removes the partial tree, so a later
-/// run never reuses it.
+/// Bring `tree` to the pinned TF-A commit, with the `submodules` the build reads.
 ///
 /// Each submodule is checked out at the commit the TF-A tree records for it, so the
 /// TF-A commit content-addresses the whole tree and the lock needs no pin of its own
 /// for them. Fetched from the URL TF-A's `.gitmodules` gives, whatever `source` is.
-fn clone_verified(
+fn fetch_tree(
     source: &str,
     pin: &GitPin,
     submodules: &[String],
+    env: &BuildEnv,
     tree: &Path,
     step: &Step,
 ) -> Result<(), EngineError> {
-    let result = (|| {
-        build::clone_shallow(source, &pin.reference, tree, step)?;
-        let head = crate::git::rev_parse_head(tree)?;
-        let expected = boot2deb_core::sources::normalize_ref(&pin.commit);
-        if head != expected {
-            return Err(EngineError::CommitMismatch {
-                what: "TF-A".to_string(),
-                expected,
-                actual: head,
-            });
-        }
-        if !submodules.is_empty() {
-            let mut cmd = crate::git::command(Some(tree));
-            build::bound_git_network(&mut cmd);
-            cmd.args(["submodule", "update", "--init", "--depth", "1", "--"])
-                .args(submodules);
-            build::run(
-                cmd,
-                "git",
-                &format!("fetch TF-A submodules {}", submodules.join(", ")),
-                step,
-            )?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(tree);
+    let cache = env.source_cache.as_deref();
+    let pin = PinnedTree {
+        what: "TF-A",
+        url: source,
+        reference: &pin.reference,
+        commit: &pin.commit,
+    };
+    place_tree(&pin, cache, tree, step)?;
+    for path in submodules {
+        let (url, commit) = crate::git::submodule(tree, path)?;
+        let pin = PinnedTree {
+            what: &format!("TF-A submodule {path}"),
+            url: &url,
+            reference: &commit,
+            commit: &commit,
+        };
+        place_tree(&pin, cache, &tree.join(path), step)?;
     }
-    result
+    Ok(())
 }
 
 /// The cache keys of `bl31.elf` and the license text.

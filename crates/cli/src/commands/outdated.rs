@@ -26,7 +26,7 @@
 //!
 //! The network cost is one probe per distinct *listing*, not per pin. The shipped
 //! recipes share a kernel repo, a patches repo and a firmware directory. A survey of
-//! the whole tree is therefore a handful of round-trips. Each listing is compared by
+//! the whole tree is therefore a handful of round-trips, made at the same time. Each listing is compared by
 //! [`boot2deb_core::outdated`], which is pure — all the deciding is there, and this
 //! module fetches and prints.
 
@@ -40,7 +40,8 @@ use boot2deb_core::outdated::{
 };
 use boot2deb_core::pins::{BlobRole, PinKind};
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
-use boot2deb_engine::sources::{advertised_refs, tree_listing, LsRef};
+use boot2deb_engine::blobrepo::RemoteTree;
+use boot2deb_engine::sources::{at_once, LsRef, RemoteRefs};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -138,12 +139,9 @@ impl Source {
     fn listing(&self) -> Option<Listing> {
         match self {
             Source::Git { url, .. } => Some(Listing::Refs(url.clone())),
-            Source::TreeFile {
-                url,
-                reference,
-                dir,
-                ..
-            } => Some(Listing::Tree(url.clone(), reference.clone(), dir.clone())),
+            Source::TreeFile { url, reference, .. } => {
+                Some(Listing::Tree(url.clone(), reference.clone()))
+            }
             Source::PoolDeb { url } => Some(Listing::Index(dir_of(url).to_string())),
             Source::DotnetSdk { version } => dotnet_channel(version).map(Listing::Releases),
             Source::Unsurveyed { .. } => None,
@@ -156,9 +154,9 @@ impl Source {
 enum Listing {
     /// A git remote's ref advertisement.
     Refs(String),
-    /// The files of one directory at the head of a git repository's branch: the URL,
-    /// the branch, the directory.
-    Tree(String, String, String),
+    /// The head of a git repository's branch, whatever directories of it are read: the
+    /// URL and the branch.
+    Tree(String, String),
     /// An HTTP directory index, by the directory's URL.
     Index(String),
     /// A .NET channel's release metadata, by channel (`10.0`).
@@ -169,8 +167,8 @@ enum Listing {
 enum Fetched {
     /// The advertised refs.
     Refs(Vec<LsRef>),
-    /// The commit a tree was listed at, and its file names.
-    Tree(String, Vec<String>),
+    /// A branch's head, whose directories list their files.
+    Tree(RemoteTree),
     /// File names, from an index or of SDK versions.
     Names(Vec<String>),
 }
@@ -194,10 +192,10 @@ fn dir_of(url: &str) -> &str {
 /// row that reads it.
 fn fetch(listing: &Listing) -> std::result::Result<Fetched, String> {
     match listing {
-        Listing::Refs(url) => advertised_refs(url).map(Fetched::Refs),
-        Listing::Tree(url, reference, dir) => {
-            tree_listing(url, reference, dir).map(|(commit, names)| Fetched::Tree(commit, names))
-        }
+        Listing::Refs(url) => RemoteRefs::default().advertised(url).map(Fetched::Refs),
+        Listing::Tree(url, reference) => RemoteTree::fetch(url, reference)
+            .map(Fetched::Tree)
+            .map_err(|e| e.to_string()),
         Listing::Index(dir) => {
             let body = boot2deb_engine::netfetch::fetch_bounded(
                 &format!("{dir}/"),
@@ -242,9 +240,21 @@ fn judge(source: &Source, fetched: Option<&std::result::Result<Fetched, String>>
             let view: Vec<_> = refs.iter().map(LsRef::as_remote_ref).collect();
             compare(reference, commit, &view)
         }
-        (Source::TreeFile { file, .. }, Some(Ok(Fetched::Tree(at, listed)))) => {
-            compare_file(file, &names(listed), Some(at))
-        }
+        (
+            Source::TreeFile {
+                reference,
+                dir,
+                file,
+                ..
+            },
+            Some(Ok(Fetched::Tree(tree))),
+        ) => match tree.files(dir) {
+            Ok(listed) if listed.is_empty() => Upgrade::Unknown {
+                why: format!("{reference} has no files under {dir}/"),
+            },
+            Ok(listed) => compare_file(file, &names(&listed), Some(tree.commit())),
+            Err(e) => Upgrade::Unknown { why: e.to_string() },
+        },
         (Source::PoolDeb { url }, Some(Ok(Fetched::Names(listed)))) => {
             compare_deb(file_of(url), &names(listed))
         }
@@ -313,13 +323,9 @@ pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Resu
             targets.len() - unreadable.len(),
         );
     }
-    let fetched: BTreeMap<Listing, std::result::Result<Fetched, String>> = listings
-        .into_iter()
-        .map(|listing| {
-            let result = fetch(&listing);
-            (listing, result)
-        })
-        .collect();
+    let results = at_once(&listings, fetch);
+    let fetched: BTreeMap<Listing, std::result::Result<Fetched, String>> =
+        listings.into_iter().zip(results).collect();
 
     let rows: Vec<Row> = pins
         .into_iter()
@@ -618,6 +624,7 @@ fn print_json(rows: &[Row], unreadable: &[(String, String)]) -> Result<()> {
 mod tests {
     use super::*;
     use boot2deb_core::outdated::Newer;
+    use boot2deb_engine::testrepo::TestRepo;
 
     /// A row containing `upgrade`, for the rendering tests.
     fn row(reference: &str, upgrade: Upgrade) -> Row {
@@ -873,15 +880,36 @@ mod tests {
             dir: "bin/rk35".into(),
             file: "rk3588_bl31_v1.51.elf".into(),
         };
-        let listed = Ok(Fetched::Tree(
-            "c".repeat(40),
-            vec!["rk3588_bl31_v1.56.elf".into()],
-        ));
+        // A directory with a newer blob's name is not a newer blob, and a second directory
+        // of one repository is listed out of the same fetch.
+        let tmp = tempfile::tempdir().unwrap();
+        let rkbin = TestRepo::init(tmp.path());
+        rkbin.serve_any_commit();
+        rkbin.write("bin/rk35/rk3588_bl31_v1.56.elf", "blob");
+        rkbin.write("bin/rk35/rk3588_bl31_v1.99.elf/x", "blob");
+        rkbin.write("bin/rk33/rk3399_bl31_v1.36.elf", "blob");
+        let head = rkbin.commit("release");
+        let listed = fetch(&Listing::Tree(rkbin.url(), "main".into()));
         let Upgrade::Behind { latest, .. } = judge(&blob, Some(&listed)) else {
             panic!("expected behind");
         };
         assert_eq!(latest.tag, "rk3588_bl31_v1.56.elf");
-        assert_eq!(latest.commit, Some("c".repeat(40)));
+        assert_eq!(latest.commit, Some(head));
+        let elsewhere = |dir: &str, file: &str| Source::TreeFile {
+            url: "u".into(),
+            reference: "main".into(),
+            dir: dir.into(),
+            file: file.into(),
+        };
+        let current = judge(
+            &elsewhere("bin/rk33", "rk3399_bl31_v1.36.elf"),
+            Some(&listed),
+        );
+        assert_eq!(current.label(), "current");
+        let Upgrade::Unknown { why } = judge(&elsewhere("bin/rk99", "x"), Some(&listed)) else {
+            panic!("expected unknown");
+        };
+        assert_eq!(why, "main has no files under bin/rk99/");
 
         // A listing that could not be read is unknown, naming where it was read from.
         let failed: std::result::Result<Fetched, String> = Err("timed out".into());

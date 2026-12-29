@@ -2,7 +2,7 @@
 //! (and, on request, Mali) `.deb`s from the locked source pins, inside a
 //! target-arch [`BuildSandbox`].
 //!
-//! Each package is fetched at its exact locked commit (`build::fetch_commit`),
+//! Each package is fetched at its exact locked commit (`srcfetch::place_tree`),
 //! then `dpkg-buildpackage` runs in the sandbox with the tsukumijima forks'
 //! gcc-14 warning relaxations. The produced `.deb`s (`librockchip-mpp1`,
 //! `librga2`, their `-dev`s, …) are staged out. `ffmpeg-rk` later build-depends on
@@ -16,9 +16,11 @@
 use crate::build::{self, deb_names, stage_artifact, BuildEnv, Keys, NodeKind, PatchSource};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::git::PinnedTree;
 use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot};
 use crate::signature::SignatureBuilder;
+use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::UserspaceTree;
 use boot2deb_core::series::Scope;
@@ -312,14 +314,13 @@ fn build_one(
         pkg.name(),
         step,
         || {
-            build::fetch_commit(
-                pkg.source,
-                &pkg.pin.reference,
-                &pkg.pin.commit,
-                &format!("userspace {}", pkg.name()),
-                &tree,
-                step,
-            )
+            let pin = PinnedTree {
+                what: &format!("userspace {}", pkg.name()),
+                url: pkg.source,
+                reference: &pkg.pin.reference,
+                commit: &pkg.pin.commit,
+            };
+            place_tree(&pin, env.source_cache.as_deref(), &tree, step)
         },
         || {
             if !pkg.tree.patched {

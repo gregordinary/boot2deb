@@ -21,6 +21,7 @@ serde_json.workspace = true
 [dev-dependencies]
 # Record fixtures shared with the core tests.
 boot2deb-core = { workspace = true, features = ["testsupport"] }
+boot2deb-engine = { workspace = true, features = ["testsupport"] }
 tempfile.workspace = true
 
 [lints]

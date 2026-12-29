@@ -14,27 +14,26 @@
 //!   commit-addressed cache and refuses any whose hash differs from its pin.
 //!   [`gpu_firmware`] is that half for a Raspberry Pi's boot volume, which also stages
 //!   the verified files for the rootfs stage.
+//! - [`RemoteTree`] is `outdated`'s half. It lists the directories of a ref's head.
 //!
 //! Both repositories are large: rkbin contains every Rockchip SoC's firmware, and
-//! Raspberry Pi's firmware repository every kernel module it has shipped. Both halves
+//! Raspberry Pi's firmware repository every kernel module it has shipped. They
 //! therefore fetch the commit depth-1 with no file contents (`--filter=blob:none`),
 //! which costs a commit and its trees. They then read only the listed files, which git
 //! fetches one object at a time. A server without partial-clone support sends the
 //! whole commit instead: slower, same bytes.
 //!
 //! Linux side effects: `git` subprocesses in a scratch repository and writes under the
-//! cache root. Every network call is bounded against a stalled transfer, as every
-//! other git fetch of the engine is.
+//! cache root.
 
 use crate::blobs;
-use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
+use crate::git::{self, Contents, PinnedTree, Reach};
 use boot2deb_core::hex::short;
 use boot2deb_core::lock::{split_blob_pin, Lock};
 use boot2deb_core::model::{BlobUpstream, ResolvedBuild};
 use std::path::{Path, PathBuf};
-use std::process::Output;
 
 /// The commit `update` pins and the listed files' bytes at it, in the order asked for.
 #[derive(Debug)]
@@ -56,33 +55,38 @@ pub struct Resolved {
 /// naming the old file. A `keep` commit the repository has dropped falls through to the
 /// head too: the hashes are recomputed from whichever commit is pinned.
 ///
-/// Dropped means the server refused the commit by its id, and the ref's whole history,
-/// fetched to ask, lacks it. A fetch that failed for any other reason says nothing about
+/// Dropped means the server refused the commit by its id, and the whole history of its
+/// branches and tags, fetched to ask, lacks it. A fetch that failed for any other reason says nothing about
 /// the commit, so it is an error. The pin never moves because the network did not answer.
 ///
 /// # Errors
 ///
 /// [`EngineError::BlobFileMissing`] when the pinned commit lacks a listed file: the
 /// layer lists a file the repository has deleted, or misspells one.
-/// [`EngineError::GitFailed`] or [`EngineError::GitSpawn`] when the fetch fails.
+/// [`EngineError::CommandFailed`] or [`EngineError::CommandSpawn`] when the fetch fails.
 pub fn resolve(
     upstream: &BlobUpstream,
     keep: Option<&str>,
     files: &[&str],
 ) -> Result<Resolved, EngineError> {
+    let step = &Step::start(&|_| {}, "blobs");
     let scratch = Scratch::new()?;
     if let Some(commit) = keep {
-        if scratch.fetch_commit(upstream, commit)?
-            && scratch.missing(commit, &upstream.dir, files)?.is_empty()
-        {
-            return scratch.read_all(upstream, commit, files);
+        match scratch.fetch(upstream, commit, step) {
+            Ok(()) => {
+                if scratch.missing(commit, &upstream.dir, files)?.is_empty() {
+                    return scratch.read_all(upstream, commit, files, step);
+                }
+            }
+            Err(EngineError::CommitUnreachable { .. }) => {}
+            Err(e) => return Err(e),
         }
     }
-    let head = scratch.fetch(&upstream.git, &upstream.git_ref, &["--depth", "1"])?;
+    let head = scratch.fetch_head(&upstream.git, &upstream.git_ref, step)?;
     if let Some(file) = scratch.missing(&head, &upstream.dir, files)?.first() {
         return Err(missing(upstream, &head, file));
     }
-    scratch.read_all(upstream, &head, files)
+    scratch.read_all(upstream, &head, files, step)
 }
 
 /// Make the files `pins` name, each `"<file>@sha256:<hex>"` at `commit`, available
@@ -105,6 +109,7 @@ pub fn resolve(
 /// - [`EngineError::BlobPinMalformed`] for a pin not in `"<file>@sha256:<hex>"` form.
 /// - [`EngineError::BlobFileMissing`] when the commit lacks a listed file.
 /// - [`EngineError::BlobMismatch`] when the fetched bytes differ from the pin.
+/// - [`EngineError::CommitUnreachable`] when the repository does not have the commit.
 /// - A git or I/O error from the fetch or the cache write.
 pub fn ensure_files(
     label: &str,
@@ -145,22 +150,13 @@ pub fn ensure_files(
         short(commit)
     ));
     let scratch = Scratch::new()?;
-    if !scratch.fetch_commit(upstream, commit)? {
-        return Err(EngineError::GitFailed {
-            context: format!("fetch commit {commit} from {}", upstream.git),
-            status: None,
-            stderr: format!(
-                "the server does not serve it by id, and it is not in the history of {}",
-                upstream.git_ref
-            ),
-        });
-    }
+    scratch.fetch(upstream, commit, step)?;
     let names: Vec<&str> = absent.iter().map(|(f, _)| *f).collect();
     if let Some(file) = scratch.missing(commit, &upstream.dir, &names)?.first() {
         return Err(missing(upstream, commit, file));
     }
     for (file, expected) in absent {
-        let bytes = scratch.read(commit, &upstream.dir, file)?;
+        let bytes = scratch.read(commit, &upstream.dir, file, step)?;
         publish(&dest, file, expected, &bytes)?;
     }
     step.log(format!("{label}: verified and cached at {}", short(commit)));
@@ -273,18 +269,48 @@ fn missing(upstream: &BlobUpstream, commit: &str, file: &str) -> EngineError {
     }
 }
 
-/// Whether `error` is a server's answer that it does not serve the commit asked for by
-/// id, rather than a fetch that failed on the way. The three are git's own texts: from a
-/// server that lacks the commit or hides it, and from the client when the server's
-/// protocol only serves what it advertises.
-fn refused_by_id(error: &EngineError) -> bool {
-    matches!(error, EngineError::GitFailed { stderr, .. }
-        if ["not our ref", "unadvertised object", "couldn't find remote ref"]
-            .iter()
-            .any(|refusal| stderr.contains(refusal)))
+/// The head of one ref of a repository, whose directories can be listed.
+///
+/// It costs one depth-1 fetch that asks for no file contents. For the Rockchip firmware
+/// repository that is well under a megabyte. A server without partial-clone support sends
+/// the files of that one commit too, which is slower but gives the same answer.
+#[derive(Debug)]
+pub struct RemoteTree {
+    scratch: Scratch,
+    commit: String,
 }
 
-/// A throwaway partial-clone repository the fetches land in. Removed on drop.
+impl RemoteTree {
+    /// Fetch the head of `reference` in `url`.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::CommandFailed`] when the fetch fails, and
+    /// [`EngineError::UnsafeGitArgument`] for a URL or ref git would read as an option.
+    pub fn fetch(url: &str, reference: &str) -> Result<Self, EngineError> {
+        let scratch = Scratch::new()?;
+        let commit = scratch.fetch_head(url, reference, &Step::start(&|_| {}, "blobs"))?;
+        Ok(RemoteTree { scratch, commit })
+    }
+
+    /// The commit the ref was at.
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// The names of the files directly under `dir`, without its subdirectories. Empty
+    /// when the commit has no such directory. No network is used.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::CommandFailed`] when git cannot read the fetched tree.
+    pub fn files(&self, dir: &str) -> Result<Vec<String>, EngineError> {
+        git::list_files(self.scratch.tmp.path(), &self.commit, dir)
+    }
+}
+
+/// A throwaway partial-clone repository that the fetches write to. Removed on drop.
+#[derive(Debug)]
 struct Scratch {
     tmp: tempfile::TempDir,
 }
@@ -295,126 +321,53 @@ impl Scratch {
             .prefix("boot2deb-blobs-")
             .tempdir()
             .map_err(|s| EngineError::io(&std::env::temp_dir(), s))?;
-        let scratch = Scratch { tmp };
-        scratch.git(
-            &["init", "-q"],
-            "init a scratch repository for blobs",
-            false,
-        )?;
-        Ok(scratch)
+        let context = "init a scratch repository for blobs";
+        git::checked(Some(tmp.path()), &["init", "-q"], context)?;
+        Ok(Scratch { tmp })
     }
 
-    /// Run `git` in the scratch repository. `network` bounds a stalled transfer, for
-    /// the commands that fetch: `fetch` itself and the reads that fill in a blob.
-    fn git(&self, args: &[&str], context: &str, network: bool) -> Result<Output, EngineError> {
-        let mut cmd = crate::git::command(Some(self.tmp.path()));
-        if network {
-            build::bound_git_network(&mut cmd);
-        }
-        let out = cmd
-            .args(args)
-            .output()
-            .map_err(|source| EngineError::GitSpawn {
-                context: context.to_string(),
-                source,
-            })?;
-        if out.status.success() {
-            Ok(out)
-        } else {
-            Err(EngineError::GitFailed {
-                context: context.to_string(),
-                status: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            })
-        }
+    /// Fetch the head of `reference` with no file contents and return its commit.
+    fn fetch_head(&self, url: &str, reference: &str, step: &Step) -> Result<String, EngineError> {
+        git::fetch_ref(self.tmp.path(), url, reference, Contents::Trees, step)
     }
 
-    /// Fetch `rev` of `url` with no file contents and return the commit it refers to.
-    fn fetch(&self, url: &str, rev: &str, extra: &[&str]) -> Result<String, EngineError> {
-        build::reject_optionlike("source", url)?;
-        build::reject_optionlike("ref", rev)?;
-        let mut args = vec!["fetch", "--quiet", "--filter=blob:none"];
-        args.extend_from_slice(extra);
-        args.extend_from_slice(&["--end-of-options", url, rev]);
-        self.git(&args, &format!("fetch {rev} from {url}"), true)?;
-        let out = self.git(
-            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-            "read the fetched blob commit",
-            false,
-        )?;
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    /// Fetch exactly `commit`, or answer `false` when the repository does not have it. A
-    /// server that serves a commit by its id (GitHub does) takes one depth-1 fetch. One
-    /// that does not is asked for the whole history of the upstream's ref, still without
-    /// file contents, and the commit has to be in it.
-    ///
-    /// `false` needs both halves to be conclusive: a refusal by the server, and a
-    /// complete history without the commit. Any other failure is returned as the error
-    /// it is.
-    fn fetch_commit(&self, upstream: &BlobUpstream, commit: &str) -> Result<bool, EngineError> {
-        let by_id = match self.fetch(&upstream.git, commit, &["--depth", "1"]) {
-            Ok(_) => return Ok(true),
-            Err(e) => e,
+    /// Fetch `commit` of `upstream` with no file contents.
+    fn fetch(&self, upstream: &BlobUpstream, commit: &str, step: &Step) -> Result<(), EngineError> {
+        let pin = PinnedTree {
+            what: "firmware",
+            url: &upstream.git,
+            reference: &upstream.git_ref,
+            commit,
         };
-        self.fetch(&upstream.git, &upstream.git_ref, &[])?;
-        // Listed, not looked up: a lookup of a commit this partial clone lacks makes git
-        // ask the remote for it, so its failure could be the network's again.
-        let history = self.git(
-            &["rev-list", "FETCH_HEAD"],
-            &format!("list the history of {}", upstream.git_ref),
-            false,
-        )?;
-        if String::from_utf8_lossy(&history.stdout)
-            .lines()
-            .any(|c| c == commit)
-        {
-            Ok(true)
-        } else if refused_by_id(&by_id) {
-            Ok(false)
-        } else {
-            Err(by_id)
-        }
+        git::fetch_commit(self.tmp.path(), &pin, Reach::Served, Contents::Trees, step)
     }
 
     /// The names in `files` that `commit` has no regular file for under `dir`, in the
-    /// order given. Read from the fetched trees, so no file content is fetched.
+    /// order given.
     fn missing<'f>(
         &self,
         commit: &str,
         dir: &str,
         files: &[&'f str],
     ) -> Result<Vec<&'f str>, EngineError> {
-        let prefix = format!("{}/", dir.trim_end_matches('/'));
-        let out = self.git(
-            &["ls-tree", "--end-of-options", commit, "--", &prefix],
-            &format!("list {prefix} at {commit}"),
-            false,
-        )?;
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let present: std::collections::BTreeSet<&str> = listing
-            .lines()
-            .filter_map(|line| {
-                // `<mode> <type> <object>\t<path>`: only regular files are blobs to pin.
-                let (meta, path) = line.split_once('\t')?;
-                (meta.split(' ').nth(1) == Some("blob")).then_some(path)
-            })
-            .filter_map(|path| path.strip_prefix(&prefix))
-            .collect();
+        let present = git::list_files(self.tmp.path(), commit, dir)?;
         Ok(files
             .iter()
             .copied()
-            .filter(|f| !present.contains(f))
+            .filter(|f| !present.iter().any(|p| p == f))
             .collect())
     }
 
     /// The bytes of `dir/file` at `commit`. git fetches the one object on demand.
-    fn read(&self, commit: &str, dir: &str, file: &str) -> Result<Vec<u8>, EngineError> {
-        let path = format!("{commit}:{}/{file}", dir.trim_end_matches('/'));
-        Ok(self
-            .git(&["cat-file", "blob", &path], &format!("read {path}"), true)?
-            .stdout)
+    fn read(
+        &self,
+        commit: &str,
+        dir: &str,
+        file: &str,
+        step: &Step,
+    ) -> Result<Vec<u8>, EngineError> {
+        let path = format!("{}/{file}", dir.trim_end_matches('/'));
+        git::read_blob(self.tmp.path(), commit, &path, step)
     }
 
     /// Read every file, which [`missing`](Self::missing) has already found present.
@@ -423,10 +376,11 @@ impl Scratch {
         upstream: &BlobUpstream,
         commit: &str,
         files: &[&str],
+        step: &Step,
     ) -> Result<Resolved, EngineError> {
         let files = files
             .iter()
-            .map(|f| Ok((f.to_string(), self.read(commit, &upstream.dir, f)?)))
+            .map(|f| Ok((f.to_string(), self.read(commit, &upstream.dir, f, step)?)))
             .collect::<Result<_, EngineError>>()?;
         Ok(Resolved {
             commit: commit.to_string(),
@@ -439,53 +393,28 @@ impl Scratch {
 mod tests {
     use super::*;
     use crate::event::Event;
+    use crate::testrepo::TestRepo;
     use boot2deb_core::lock::{BlobsPin, GpuFirmwarePin};
-    use std::process::Command;
 
-    /// Run git in `dir`, asserting success, and return trimmed stdout.
-    fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    /// An rkbin-shaped origin: `bin/rk35/` holding the given files, one commit per
-    /// call to [`commit`]. It serves partial clones and commits by id, as GitHub does.
-    fn origin(dir: &Path) -> BlobUpstream {
-        std::fs::create_dir_all(dir.join("bin/rk35")).unwrap();
-        git_in(dir, &["init", "-q", "-b", "master"]);
-        git_in(dir, &["config", "user.email", "t@t"]);
-        git_in(dir, &["config", "user.name", "t"]);
-        git_in(dir, &["config", "uploadpack.allowFilter", "true"]);
-        git_in(dir, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        BlobUpstream {
-            git: format!("file://{}", dir.display()),
-            git_ref: "master".into(),
+    /// An rkbin-shaped origin, whose files [`commit`] puts in `bin/rk35/`.
+    fn origin(dir: &Path) -> (TestRepo, BlobUpstream) {
+        let repo = TestRepo::init(dir);
+        repo.serve_any_commit();
+        let upstream = BlobUpstream {
+            git: repo.url(),
+            git_ref: "main".into(),
             dir: "bin/rk35".into(),
-        }
+        };
+        (repo, upstream)
     }
 
     /// Replace the origin's `bin/rk35/` with `files` and commit; return the commit.
-    fn commit(dir: &Path, files: &[(&str, &[u8])]) -> String {
-        let rk35 = dir.join("bin/rk35");
-        std::fs::remove_dir_all(&rk35).unwrap();
-        std::fs::create_dir_all(&rk35).unwrap();
+    fn commit(repo: &TestRepo, files: &[(&str, &[u8])]) -> String {
+        let _ = std::fs::remove_dir_all(repo.path().join("bin/rk35"));
         for (name, bytes) in files {
-            std::fs::write(rk35.join(name), bytes).unwrap();
+            repo.write(&format!("bin/rk35/{name}"), bytes);
         }
-        std::fs::write(dir.join("README"), files.len().to_string()).unwrap();
-        git_in(dir, &["add", "-A"]);
-        git_in(dir, &["commit", "-q", "-m", "release"]);
-        git_in(dir, &["rev-parse", "HEAD"])
+        repo.commit("release")
     }
 
     fn lock_pin(up: &BlobUpstream, commit: &str, tpl: &str, bytes: &[u8]) -> BlobsPin {
@@ -500,24 +429,25 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_that_failed_on_the_way_is_not_the_repository_lacking_the_commit() {
-        let failed = |stderr: &str| EngineError::GitFailed {
-            context: "fetch".into(),
-            status: Some(128),
-            stderr: stderr.into(),
-        };
-        assert!(refused_by_id(&failed(
-            "fatal: remote error: upload-pack: not our ref 0123"
-        )));
-        assert!(refused_by_id(&failed(
-            "error: Server does not allow request for unadvertised object 0123"
-        )));
-        for network in [
-            "fatal: unable to access 'https://example.com/': Could not resolve host: example.com",
-            "error: RPC failed; curl 28 Operation too slow",
-            "fatal: early EOF",
-        ] {
-            assert!(!refused_by_id(&failed(network)), "{network}");
+    fn a_remote_tree_lists_the_files_of_one_directory_at_the_refs_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (o, up) = origin(tmp.path());
+        o.write("bin/other.bin", "blob");
+        let files: [(&str, &[u8]); 2] = [("nested/x", b"x"), ("rk3588_bl31_v1.56.elf", b"y")];
+        let head = commit(&o, &files);
+        // The commit is the one an annotated tag is on, not the tag's own object.
+        o.git(&["tag", "-a", "-m", "release", "v1"]);
+
+        let tree = RemoteTree::fetch(&up.git, "v1").unwrap();
+        assert_eq!(tree.commit(), head);
+        assert_eq!(tree.files("bin/rk35").unwrap(), ["rk3588_bl31_v1.56.elf"]);
+        assert_eq!(tree.files("bin/").unwrap(), ["other.bin"]);
+        assert!(tree.files("bin/rk99").unwrap().is_empty());
+        for (url, reference) in [("--upload-pack=x", "v1"), (&up.git, "--upload-pack=x")] {
+            assert!(matches!(
+                RemoteTree::fetch(url, reference),
+                Err(EngineError::UnsafeGitArgument { .. })
+            ));
         }
     }
 
@@ -531,7 +461,7 @@ mod tests {
         let keep = "0123456789".repeat(4);
         assert!(matches!(
             resolve(&up, Some(&keep), &["ddr_v1.bin"]),
-            Err(EngineError::GitFailed { .. })
+            Err(EngineError::CommandFailed { .. })
         ));
     }
 
@@ -539,14 +469,14 @@ mod tests {
     fn update_keeps_a_commit_that_still_has_every_file_and_moves_when_it_does_not() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("rkbin");
-        let up = origin(&o);
+        let (repo, up) = origin(&o);
         let first = commit(
-            &o,
+            &repo,
             &[("bl31_v1.elf", b"bl31 one"), ("ddr_v1.bin", b"ddr one")],
         );
         // rkbin replaces a blob's old version when it publishes a new one.
         let second = commit(
-            &o,
+            &repo,
             &[("bl31_v2.elf", b"bl31 two"), ("ddr_v1.bin", b"ddr one")],
         );
 
@@ -587,9 +517,12 @@ mod tests {
     fn ensure_files_fetches_verifies_caches_and_then_stays_offline() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("rkbin");
-        let up = origin(&o);
-        let first = commit(&o, &[("ddr.bin", b"ddr"), ("other.bin", b"not asked for")]);
-        commit(&o, &[("ddr2.bin", b"newer")]);
+        let (repo, up) = origin(&o);
+        let first = commit(
+            &repo,
+            &[("ddr.bin", b"ddr"), ("other.bin", b"not asked for")],
+        );
+        commit(&repo, &[("ddr2.bin", b"newer")]);
         let cache = tmp.path().join("cache");
         let sink = |_e: Event| {};
         let pin = lock_pin(&up, &first, "ddr.bin", b"ddr");
@@ -641,7 +574,7 @@ mod tests {
     fn gpu_firmware_stages_the_files_the_soc_names_in_its_order() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("firmware");
-        let up = origin(&o);
+        let (repo, up) = origin(&o);
         let mut build = boot2deb_core::resolve_recipe(
             &crate::test_support::repo_root(),
             "raspberrypi-zero-w/forky",
@@ -661,7 +594,7 @@ mod tests {
             let mut all: Vec<(&str, &[u8])> =
                 files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
             all.push(("start_x.elf", b"not named"));
-            commit(&o, &all)
+            commit(&repo, &all)
         };
         files.reverse();
         let mut lock = crate::test_support::rk1_lock();
@@ -710,8 +643,8 @@ mod tests {
     fn ensure_files_refuses_bytes_that_differ_from_the_pin() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("rkbin");
-        let up = origin(&o);
-        let c = commit(&o, &[("ddr.bin", b"what upstream has")]);
+        let (repo, up) = origin(&o);
+        let c = commit(&repo, &[("ddr.bin", b"what upstream has")]);
         let cache = tmp.path().join("cache");
         let sink = |_e: Event| {};
         let pin = lock_pin(&up, &c, "ddr.bin", b"what the lock expects");
@@ -795,15 +728,13 @@ mod tests {
     fn a_missing_file_and_a_subdirectory_of_the_same_name_are_both_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let o = tmp.path().join("rkbin");
-        let up = origin(&o);
-        commit(&o, &[("ddr.bin", b"ddr")]);
-        std::fs::create_dir_all(o.join("bin/rk35/sub.bin")).unwrap();
-        std::fs::write(o.join("bin/rk35/sub.bin/x"), b"x").unwrap();
-        git_in(&o, &["add", "-A"]);
-        git_in(&o, &["commit", "-q", "-m", "a directory named like a blob"]);
-        let head = git_in(&o, &["rev-parse", "HEAD"]);
+        let (repo, up) = origin(&o);
+        commit(&repo, &[("ddr.bin", b"ddr")]);
+        repo.write("bin/rk35/sub.bin/x", b"x");
+        let head = repo.commit("a directory named like a blob");
+        let sink = |_: Event| {};
         let scratch = Scratch::new().unwrap();
-        scratch.fetch_commit(&up, &head).unwrap();
+        scratch.fetch(&up, &head, &Step::start(&sink, "t")).unwrap();
         assert_eq!(
             scratch
                 .missing(&head, "bin/rk35", &["ddr.bin", "sub.bin", "gone.bin"])

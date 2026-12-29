@@ -44,6 +44,7 @@ mod config;
 mod fsutil;
 mod inventory;
 mod nextstep;
+mod prefetch;
 mod prompt;
 mod recipelock;
 mod render;
@@ -165,7 +166,7 @@ fn run(
         Command::VerifyImage { recipes, out_dir } => {
             commands::verify_image::run(root, &recipes, out_dir, json)
         }
-        Command::VerifySources { recipe } => commands::verify_sources::run(root, &recipe, json),
+        Command::VerifySources { recipes } => commands::verify_sources::run(root, &recipes, json),
         Command::Patch { action } => match action {
             PatchAction::Import { source, args } => commands::patch::import(root, &source, args),
         },

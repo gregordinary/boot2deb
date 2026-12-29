@@ -6,7 +6,7 @@
 //! between them. That is the difference between deciding a `validated` claim
 //! survives a bump and skipping the question.
 //!
-//! Read entirely out of the object store ([`git::show_file`], [`git::blob_id`]). It
+//! Read entirely out of the object store with git (`git show`, `git diff`). It
 //! therefore works for historical pins without a checkout at either of them, and
 //! without disturbing a checkout at one.
 //!
@@ -123,6 +123,17 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
     };
     let reordered = reordered(&before, &after);
     let (before, after) = (patch_paths(&before), patch_paths(&after));
+    // Listed at both ends: a file git calls different is a patch that was rewritten under
+    // an unchanged name — the case a membership comparison alone would call unchanged.
+    let shared: Vec<String> = after
+        .iter()
+        .filter(|p| before.contains(p))
+        .cloned()
+        .collect();
+    let differing = match git::paths_differing(repo, from, to, &shared) {
+        Ok(differing) => differing,
+        Err(e) => return unavailable(e.to_string()),
+    };
     SeriesDelta::Compared {
         series: series.to_string(),
         added: after
@@ -135,14 +146,9 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
             .filter(|p| !after.contains(p))
             .cloned()
             .collect(),
-        // Listed at both ends: equal object ids are equal bytes, so an id that moved
-        // is a patch that was rewritten under an unchanged name — the case a
-        // membership comparison alone would call unchanged.
-        modified: after
-            .iter()
-            .filter(|p| before.contains(p))
-            .filter(|p| git::blob_id(repo, from, p) != git::blob_id(repo, to, p))
-            .cloned()
+        modified: shared
+            .into_iter()
+            .filter(|p| differing.contains(p))
             .collect(),
         reordered,
     }
@@ -179,8 +185,8 @@ fn reordered(before: &PatchSeries, after: &PatchSeries) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testrepo::git;
     use std::path::PathBuf;
-    use std::process::Command;
 
     /// A throwaway `patches` repo with two commits, so the delta is exercised against
     /// real object-store reads rather than a stub of them.
@@ -194,23 +200,6 @@ mod tests {
         fn repo(&self) -> PathBuf {
             self.dir.path().to_path_buf()
         }
-    }
-
-    fn git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     fn write(repo: &Path, rel: &str, body: &str) {

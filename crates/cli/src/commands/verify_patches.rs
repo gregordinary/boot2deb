@@ -25,13 +25,13 @@
 //! lock pins.
 
 use crate::args::VerifyArgs;
-use crate::config::{fetch_verify_tree, resolve_patches_source, verify_trees_cache};
+use crate::config::{fetch_verify_tree, resolve_patches_source};
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
 use boot2deb_engine::event::Event;
-use boot2deb_engine::patches::VerifyTree;
+use boot2deb_engine::git::PinnedTree;
 use boot2deb_engine::{patches, pins};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -128,7 +128,6 @@ pub(crate) fn run(
     if let Some(drift) = pins::patches_drift(patches_root, &checkout_pin.commit)? {
         eprintln!("warning: {drift} — verifying the working tree's series, not the pinned one");
     }
-    let cache_root = verify_trees_cache(root);
 
     // Unreachable entries across every series either axis selects — a warning rather
     // than an error, because a dead entry breaks nothing; it is only clutter, and a
@@ -162,26 +161,26 @@ pub(crate) fn run(
         let checkout = match &tree.checkout {
             Checkout::Given(path) => path,
             Checkout::Pinned(src) => {
-                cached = fetch_verify_tree(
-                    &src.source,
-                    &src.reference,
-                    &src.commit,
-                    &src.what,
-                    &cache_root,
-                    &sink,
-                )?;
+                let pin = PinnedTree {
+                    what: &src.what,
+                    url: &src.source,
+                    reference: &src.reference,
+                    commit: &src.commit,
+                };
+                cached = fetch_verify_tree(&pin, root, &sink)?;
                 cached.path()
             }
         };
         let series: Vec<&str> = tree.series.iter().map(String::as_str).collect();
-        let one = VerifyTree {
-            label: &tree.label,
-            series: &series,
+        let (applied, failed) = patches::verify_tree(
+            patches_root,
+            &series,
             checkout,
-            target: &tree.target,
-        };
-        let (applied, failed) = patches::verify_series(patches_root, &[one], on_failure)?;
-        report.extend(applied);
+            &tree.label,
+            &tree.target,
+            on_failure,
+        )?;
+        report.push((tree.label.clone(), applied));
         failures.extend(failed);
     }
     if json_out {

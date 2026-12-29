@@ -10,7 +10,8 @@ use crate::args::{BuildArgs, StageArg};
 use crate::artifacts::{check_packages, installed_by_name, published_packages};
 use crate::config::{
     apt_source_keyrings, device_dts_paths, extra_debs_store, fragment_paths, kmod_local_patches,
-    overlay_dirs, preflight_config, resolve_patches_source, OverlayStage, PatchesCheckout,
+    overlay_dirs, preflight_config, resolve_patches_source, sources_cache, OverlayStage,
+    PatchesCheckout,
 };
 use crate::fsutil::absolutize;
 use crate::render::{
@@ -799,7 +800,7 @@ fn run_point(
     // The host-arch roots' archive, which is not always the build's own.
     let host_archive = crate::sandboxes::host_archive(&resolved, &archive)?;
     // The identities every node's key folds, from the constructor a prediction uses.
-    let build_env = crate::sandboxes::build_env(
+    let mut build_env = crate::sandboxes::build_env(
         &resolved,
         Some(host_deb_arch),
         &archive,
@@ -807,6 +808,7 @@ fn run_point(
         &toolchain,
         args.jobs,
     );
+    build_env.source_cache = Some(sources_cache(root));
     // Started before the first step, so its total covers the work outside every step.
     let timeline = Timeline::new();
     // Every artifact the stages announce, for the provenance manifest's `[[outputs]]`.
@@ -1084,6 +1086,9 @@ fn run_point(
     } else {
         Vec::new()
     };
+
+    let trees = (work_dir.as_path(), artifact_store.clone());
+    crate::prefetch::run(root, (&lock, &resolved), &args, trees, &build_env, &sink)?;
 
     // The build graph, in order. Every node is here — including the ones this build does
     // not have, which contain `applies: false` and the sentence that says why.

@@ -84,7 +84,6 @@ pub mod netfetch;
 pub mod package_inputs;
 pub mod patchdelta;
 pub mod patches;
-pub mod patchfetch;
 pub mod patchimport;
 pub mod pins;
 pub mod plan;
@@ -101,6 +100,8 @@ pub mod signature;
 pub mod snapshot;
 pub mod sources;
 pub mod srcfetch;
+#[cfg(any(test, feature = "testsupport"))]
+pub mod testrepo;
 pub mod toolchain;
 pub mod tryboot;
 
@@ -283,6 +284,7 @@ pub(crate) mod test_support {
         crate::build::BuildEnv {
             cross_compile: Some("aarch64-linux-gnu-".into()),
             jobs: None,
+            source_cache: None,
             toolchain_id: "cross-a".into(),
             sandbox_id: "target-a".into(),
             packaging_id: "packaging-a".into(),
@@ -409,22 +411,6 @@ pub(crate) mod test_support {
     /// Make `dir` a git repository with one commit of everything in it, dated
     /// `epoch`, and return that commit.
     pub(crate) fn git_repo(dir: &std::path::Path, epoch: u64) -> String {
-        let date = format!("{epoch} +0000");
-        let git = |args: &[&str]| {
-            let out = crate::git::command(Some(dir))
-                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .env("GIT_COMMITTER_DATE", &date)
-                .env("GIT_AUTHOR_DATE", &date)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
-        };
-        git(&["init", "-q"]);
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
-        git(&["rev-parse", "HEAD"])
+        crate::testrepo::TestRepo::init(dir).commit_at("base", epoch)
     }
 }

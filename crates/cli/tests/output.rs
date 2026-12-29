@@ -4,6 +4,7 @@
 //! whose lock pins small local repositories in place of its upstreams. Nothing here
 //! reaches the network.
 
+use boot2deb_engine::testrepo::{git, TestRepo};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -15,30 +16,11 @@ fn shipped() -> PathBuf {
         .unwrap()
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@boot2deb"])
-        .args(args)
-        .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 /// A repository at `dir` with one commit of `file`; returns the commit.
 fn repository(dir: &Path, file: &str, text: &str) -> String {
-    std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
-    std::fs::write(dir.join(file), text).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "base"]);
-    git(dir, &["rev-parse", "HEAD"])
+    let repo = TestRepo::init(dir);
+    repo.write(file, text);
+    repo.commit("base")
 }
 
 /// `lock` with the value of each `key` in table `[table]` replaced.

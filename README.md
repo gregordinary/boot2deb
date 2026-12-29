@@ -104,7 +104,7 @@ These steps build the base Turing RK1 image.
 
 - An x86_64 or arm64 Linux host. Debian and Ubuntu are the main targets, and Fedora and
   Arch work too.
-- Rust 1.95 or newer, from [rustup.rs](https://rustup.rs).
+- Rust 1.91 or newer, from [rustup.rs](https://rustup.rs).
 - A C compiler, which Cargo uses to link the `boot2deb` binary. On Debian or Ubuntu:
 
   ```sh

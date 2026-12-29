@@ -44,6 +44,7 @@ use crate::error::EngineError;
 use crate::signature::{self, RecordChange, SignatureManifest};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{ResolvedBuild, UserspaceTree};
+use boot2deb_core::pins::PinKind;
 use std::path::{Path, PathBuf};
 
 /// The Tier-2 artifact-cache verdict for one node: whether the next `build` restores
@@ -82,6 +83,10 @@ pub enum NodeStatus {
 pub struct NodePlan {
     /// The build node (e.g. `kernel`, `userspace:mpp`, `ffmpeg`).
     pub node: String,
+    /// The stage the node belongs to.
+    pub kind: NodeKind,
+    /// The lock's pins whose sources `tree` contains, its own first. An app has two.
+    pub sources: Vec<PinKind>,
     /// The stamped source tree the Tier-1 decision applies to.
     pub tree: PathBuf,
     /// What `build` will do with `tree`.
@@ -105,6 +110,8 @@ impl NodePlan {
     /// beside `tree`, and ask the artifact store for every one of its `outputs`, each a
     /// store node with its key. The compile is skipped only when all of them are there.
     fn evaluate(
+        kind: NodeKind,
+        sources: Vec<PinKind>,
         tree: PathBuf,
         current: &SignatureManifest,
         outputs: &[(String, &SignatureManifest)],
@@ -135,6 +142,8 @@ impl NodePlan {
         };
         NodePlan {
             node: outputs[0].0.clone(),
+            kind,
+            sources,
             tree,
             status,
             artifact,
@@ -216,8 +225,9 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
     let store = inputs
         .artifact_store
         .and_then(|root| ArtifactStore::open(root).ok());
-    let one = |node: String, tree: PathBuf, keys: &Keys| {
-        NodePlan::evaluate(tree, &keys.tree, &[(node, &keys.output)], store.as_ref())
+    let one = |kind: NodeKind, sources, node: String, tree: PathBuf, keys: &Keys| {
+        let outputs = [(node, &keys.output)];
+        NodePlan::evaluate(kind, sources, tree, &keys.tree, &outputs, store.as_ref())
     };
     let kernel_keys = || kernel::keys(build, lock, inputs.fragments, inputs.device_dts, dev, env);
 
@@ -227,6 +237,8 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
             NodeKind::Kernel => {
                 let keys = kernel_keys()?;
                 plan.push(NodePlan::evaluate(
+                    node.kind,
+                    vec![PinKind::Kernel],
                     kernel::tree_dir(work),
                     &keys.tree,
                     &[(kernel::NODE.into(), &keys.output)],
@@ -244,6 +256,8 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
                         outputs.push((kmod::firmware_node_name(&k.name), firmware));
                     }
                     plan.push(NodePlan::evaluate(
+                        node.kind,
+                        vec![PinKind::Kmod(k.name.clone())],
                         kmod::stage_dir(work).join(&k.name),
                         &keys.tree,
                         &outputs,
@@ -253,16 +267,30 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
             }
             NodeKind::Tfa => {
                 let keys = tfa::keys(build, lock, env)?;
-                plan.push(one(tfa::NODE.into(), tfa::tree_dir(work), &keys));
+                plan.push(one(
+                    node.kind,
+                    vec![PinKind::Tfa],
+                    tfa::NODE.into(),
+                    tfa::tree_dir(work),
+                    &keys,
+                ));
             }
             NodeKind::Uboot => {
                 let keys = uboot::keys(build, lock, dev, env)?;
-                plan.push(one(uboot::NODE.into(), uboot::tree_dir(work), &keys));
+                plan.push(one(
+                    node.kind,
+                    vec![PinKind::Uboot],
+                    uboot::NODE.into(),
+                    uboot::tree_dir(work),
+                    &keys,
+                ));
             }
             NodeKind::Userspace => {
                 for (tree, pin) in userspace::pinned(lock, inputs.userspace) {
                     let keys = userspace::keys(lock, tree, pin, inputs.userspace, dev, arch, env)?;
                     plan.push(one(
+                        node.kind,
+                        vec![PinKind::Userspace(tree.name.clone())],
                         userspace::node_name(&tree.name),
                         userspace::stage_dir(work).join(&tree.name),
                         &keys,
@@ -274,12 +302,23 @@ pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
                     .map_err(|why| node.kind.not_applicable(why))?;
                 let selection = ffmpeg::Selection::of(image, inputs.userspace);
                 let keys = ffmpeg::keys(lock, &selection, dev, arch, env)?;
-                plan.push(one(ffmpeg::NODE.into(), ffmpeg::tree_dir(work), &keys));
+                plan.push(one(
+                    node.kind,
+                    vec![PinKind::FfmpegBase],
+                    ffmpeg::NODE.into(),
+                    ffmpeg::tree_dir(work),
+                    &keys,
+                ));
             }
             NodeKind::App => {
                 for app in build.image.iter().flat_map(|i| &i.apps) {
                     let keys = app::keys(lock, app, dev, arch, inputs.host_arch, env)?;
                     plan.push(one(
+                        node.kind,
+                        vec![
+                            PinKind::App(app.name.clone()),
+                            PinKind::AppPackaging(app.name.clone()),
+                        ],
                         app::node_name(&app.name),
                         app::tree_dir(work, &app.name),
                         &keys,

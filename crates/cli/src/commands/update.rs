@@ -133,6 +133,7 @@ impl pins::NugetResolver for AppNuget<'_> {
                 host_arch: self.host_deb_arch,
                 work_dir: &self.work_dir,
                 dotnet: &self.dotnet,
+                source_cache: Some(&crate::config::sources_cache(self.root)),
             },
             &self.cross,
             &sink,
@@ -490,7 +491,12 @@ pub(crate) fn run(
     };
     let kernel_config = kernel_config_sha256(root, &build)?;
     let kmod_patches = kmod_local_patches(root, &build)?;
+    // The previous lock's sources are the ones the new lock will pin, unless the config
+    // has moved one. Listed at once, and read again for the durability warnings below.
+    let expected = prev.iter().flat_map(git_pins).filter_map(|pin| pin.source);
+    let remotes = sources::RemoteRefs::expecting(expected);
     let opts = pins::UpdateOptions {
+        remotes: &remotes,
         kernel_ref: &kernel_ref,
         uboot_ref: &uboot_ref,
         tfa_ref: &tfa_ref,
@@ -571,8 +577,8 @@ pub(crate) fn run(
     // Source-pin durability: flag, at pin time, any source that did not
     // resolve to a durable release tag — an ephemeral branch tip, or a commit
     // advertised by no ref (which may exist only in a local checkout and is then not
-    // reproducible from upstream). Cheap: one `git ls-remote` per source against its
-    // *configured* URL, no ancestry fetch; `verify-sources` does the deep reachability
+    // reproducible from upstream). Cheap: read from the listing of its *configured* URL
+    // that resolved the pin, no ancestry fetch; `verify-sources` does the deep reachability
     // probe. Advisory — never blocks the lock write (the onus is on whoever pins a
     // non-durable source).
     let mut flagged = false;
@@ -581,7 +587,7 @@ pub(crate) fn run(
             continue;
         };
         let axis = &pin.kind;
-        match sources::pin_warning(url, &pin.reference, commit) {
+        match remotes.pin_warning(url, &pin.reference, commit) {
             sources::PinWarning::Durable => {}
             sources::PinWarning::Ephemeral(branch) => {
                 flagged = true;

@@ -7,15 +7,14 @@
 //! auto-fetched and patched for the caller, so the gate works on a fresh clone.
 
 use crate::args::ConfigArgs;
-use crate::config::{
-    fetch_verify_tree, fragment_paths, resolve_patches_source, verify_trees_cache,
-};
+use crate::config::{fetch_verify_tree, fragment_paths, resolve_patches_source};
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::Overrides;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, SeriesSet};
 use boot2deb_engine::event::{Event, Step};
+use boot2deb_engine::git::PinnedTree;
 use boot2deb_engine::sandbox::RootlessSandbox;
 use boot2deb_engine::srcfetch::CachedTree;
 use boot2deb_engine::{kconfig, pins, EventSink};
@@ -156,14 +155,13 @@ pub(crate) fn run(
                 Some(s) => s,
                 None => pins::kernel_source_url(&kernel.source)?,
             };
-            let tree = fetch_verify_tree(
-                &url,
-                &kernel_pin.reference,
-                &kernel_pin.commit,
-                "kernel",
-                &verify_trees_cache(root),
-                &sink,
-            )?;
+            let pin = PinnedTree {
+                what: "kernel",
+                url: &url,
+                reference: &kernel_pin.reference,
+                commit: &kernel_pin.commit,
+            };
+            let tree = fetch_verify_tree(&pin, root, &sink)?;
             if let Some((patches_root, series)) = series {
                 let target = format!("{} @ {}", kernel_pin.id, kernel_pin.reference);
                 let step = Step::start(&sink, "apply-patches");
