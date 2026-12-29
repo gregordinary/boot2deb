@@ -12,6 +12,7 @@ use crate::blobs;
 use crate::error::EngineError;
 use crate::git;
 use crate::package_inputs;
+use boot2deb_core::hex::short;
 use boot2deb_core::lock::{
     AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
     NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
@@ -153,8 +154,8 @@ pub fn check_kernel_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engi
                 axes: vec![format!(
                     "kernel configuration (base defconfig, config fragments, board \
                      device-tree sources): lock '{}' vs config tree '{}'",
-                    &pin.config_sha256[..12],
-                    &digest[..digest.len().min(12)]
+                    short(&pin.config_sha256),
+                    short(digest)
                 )],
             })
         }
@@ -208,8 +209,8 @@ pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engin
                 axes: vec![format!(
                     "u-boot configuration (defconfig, offsets, board identity, TF-A \
                      platform): lock '{}' vs config tree '{}'",
-                    &pin.config_sha256[..12],
-                    &digest[..digest.len().min(12)]
+                    short(&pin.config_sha256),
+                    short(digest)
                 )],
             })
         }

@@ -12,12 +12,13 @@
 //! unit-tested without I/O.
 
 use crate::error::EngineError;
+use boot2deb_core::hex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Lowercase-hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    hex::encode(&Sha256::digest(bytes))
 }
 
 /// The byte length and lowercase-hex sha256 of the file at `path`, streamed through the
@@ -42,7 +43,7 @@ pub(crate) struct Sha256Writer(Sha256);
 impl Sha256Writer {
     /// Lowercase hex of the digest of everything written.
     pub(crate) fn hex(self) -> String {
-        hex(&self.0.finalize())
+        hex::encode(&self.0.finalize())
     }
 }
 
@@ -55,16 +56,6 @@ impl std::io::Write for Sha256Writer {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Lowercase hex of a digest's bytes.
-pub(crate) fn hex(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Format a lock pin for a blob: `"<filename>@sha256:<hex>"`.

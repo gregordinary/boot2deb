@@ -18,6 +18,7 @@
 
 use crate::build::{self, app, ffmpeg, userspace};
 use crate::error::EngineError;
+use boot2deb_core::hex::short;
 use boot2deb_core::lock::{
     AppPin, DotnetPins, FfmpegPins, KmodPin, Lock, NugetPin, PatchesPin, UserspacePin,
 };
@@ -120,8 +121,8 @@ pub fn check(
         .map(|((what, locked), (_, now))| {
             format!(
                 "what the {what} is built from: lock '{}' vs config tree '{}'",
-                &locked[..12],
-                &now[..12]
+                short(locked),
+                short(now)
             )
         })
         .collect();

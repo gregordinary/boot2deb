@@ -24,8 +24,9 @@
 
 use crate::builder::SOURCE_PATHS;
 use crate::config::{build_inputs, lock_files};
-use crate::render::{print_columns, short};
+use crate::render::print_columns;
 use boot2deb_core::affected::{is_toml_input, toml_equivalent, touched, under_any};
+use boot2deb_core::hex::short;
 use boot2deb_core::model::{Support, SupportStatus};
 use boot2deb_core::ConfigRoot;
 use serde_json::json;

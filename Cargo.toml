@@ -37,3 +37,20 @@ boot2deb-engine = { path = "crates/engine" }
 # exception to review. `forbid` also refuses a module-level `allow`.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# These crates do nearly all the work of a test run: they compress, hash, format
+# filesystems and unpack packages. Optimized, the engine's unit tests take a fifth of the
+# time they take at `opt-level = 0`, for one slower compile of each crate.
+[profile.dev.package]
+crc32fast = { opt-level = 3 }
+ferroday-cage = { opt-level = 3 }
+ferrosys = { opt-level = 3 }
+ferrotape = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+lzma-rust2 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+ruzstd = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+
+[profile.release]
+strip = true

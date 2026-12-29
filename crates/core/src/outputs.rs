@@ -20,6 +20,7 @@
 //! flashed from. A later build of that lock can therefore prove it made the same image.
 
 use crate::files::FilesDiff;
+use crate::hex::short;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -418,12 +419,6 @@ impl CommittedOutputs {
     }
 }
 
-/// The first twelve hex digits of a digest, the width a report shows. A value that is
-/// not hex, from a hand-edited record, is shown whole.
-fn short(hash: &str) -> &str {
-    hash.get(..12).unwrap_or(hash)
-}
-
 /// A sentence naming how many paths of an image differ, with the first few. A path added
 /// or removed is named before one that changed, since it says more about what moved.
 fn files_detail(diff: &FilesDiff) -> String {
@@ -684,7 +679,6 @@ mod tests {
             .collect();
         assert_eq!(moved, ["kernel.deb"]);
         assert!(record.check("aarch64", &again).is_none());
-        assert_eq!(short("é"), "é");
     }
 
     /// The committed text opens with its banner, round-trips, and recording a second host

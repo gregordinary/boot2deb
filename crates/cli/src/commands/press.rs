@@ -69,6 +69,7 @@ use crate::args::{PressArgs, SeedKeyArgs};
 use crate::fsutil::absolutize;
 use crate::render::{emit_credential, print_event_at, Verbosity};
 use boot2deb_core::credential::credential_name;
+use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{role, Inventory, InventoryFile, Stage, StageEntry};
 use boot2deb_core::model::{Layout, Overrides, PasswordRecord, PasswordSourceKind};
 use boot2deb_core::press::{roles, ArtifactRole};
@@ -1362,11 +1363,6 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// The first 12 hex digits of a digest, for messages.
-fn short(hex: &str) -> &str {
-    hex.get(..12).unwrap_or(hex)
 }
 
 /// The wall clock, for the seed FAT's timestamp — per-unit data, not a

@@ -69,15 +69,42 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cache cargo registry and target
+      # The runner's stable Rust moves without a change in this repository, and a cache is
+      # saved only when its key misses. The compiler is therefore part of the key: artifacts
+      # another compiler wrote are rebuilt from cold, and would be on every run.
+      #
+      # There is no `restore-keys` fallback. An older cache would add its dead dependency
+      # artifacts to every cache saved after it.
+      - name: Identify the compiler
+        run: echo "RUSTC_KEY=$(rustc -Vv | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+      - name: Cache cargo registry and dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ env.RUSTC_KEY }}-${{ hashFiles('Cargo.lock') }}
+      # The lints and the docs run ahead of the tests, and the tests run whether or not they
+      # passed, so one run reports both.
+      #
+      # `--all-targets` so test and example code is linted too, not just the libs.
+      # The toolchain is not pinned, so a new stable can add a lint and fail this on
+      # an unrelated change; fix the lint or add a scoped `#[allow]` with a reason.
+      - name: Lint, warning-clean
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # `core` and `engine` contain `#![warn(missing_docs)]`; denying warnings here
+      # is what makes an undocumented public item, or a broken intra-doc link, a
+      # build failure instead of a note nobody reads.
+      #
+      # The second pass covers private items, whose broken links the first does not read.
+      # Only the first sees a public item link to a private one, so both run.
+      - name: Build the docs, warning-clean
+        run: |
+          cargo doc --locked --no-deps --workspace
+          cargo doc --locked --no-deps --workspace --document-private-items
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       # Ubuntu 23.10 and later restrict unprivileged user namespaces through
       # AppArmor, and the runner image is Ubuntu. Under the restriction `unshare`
       # still succeeds, so nothing fails until the sandbox performs the first
@@ -101,6 +128,7 @@ jobs:
       # present, so a skip here is a coverage regression (a changed runner image, a
       # network policy) and must fail rather than pass quietly. It has happened before.
       - name: Run tests
+        if: success() || failure()
         run: cargo test --locked --workspace
         env:
           BOOT2DEB_REQUIRE_HOST_TOOLS: "1"
@@ -121,23 +149,14 @@ jobs:
           pipx run check-jsonschema \
             --schemafile https://raw.githubusercontent.com/CycloneDX/specification/1.6/schema/bom-1.6.schema.json \
             target/sbom/cyclonedx.json
-      # `--all-targets` so test and example code is linted too, not just the libs.
-      # The toolchain is not pinned, so a new stable can add a lint and fail this on
-      # an unrelated change; fix the lint or add a scoped `#[allow]` with a reason.
-      - name: Lint, warning-clean
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # `core` and `engine` contain `#![warn(missing_docs)]`; denying warnings here
-      # is what makes an undocumented public item, or a broken intra-doc link, a
-      # build failure instead of a note nobody reads.
-      #
-      # The second pass covers private items, whose broken links the first does not read.
-      # Only the first sees a public item link to a private one, so both run.
-      - name: Build the docs, warning-clean
+      # The cache is saved after the last step, so what is deleted here is not in it: the
+      # output of the workspace's own crates, which every commit changes, the rendered docs,
+      # and the packaging root the tests provision.
+      - name: Keep only dependencies in the cache
+        if: success() || failure()
         run: |
-          cargo doc --locked --no-deps --workspace
-          cargo doc --locked --no-deps --workspace --document-private-items
-        env:
-          RUSTDOCFLAGS: "-D warnings"
+          cargo clean --locked -p cros-kpart -p boot2deb-core -p boot2deb-engine -p boot2deb-cli
+          rm -rf target/doc target/test-roots target/sbom
 
   # An MSRV nobody builds is a guess. `rust-version` in the workspace manifest is a
   # promise to anyone on an older toolchain; this job is what keeps it true, failing
@@ -154,6 +173,14 @@ jobs:
           echo "Declared MSRV: $msrv"
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
           rustup toolchain install "$msrv" --profile minimal --no-self-update
+      - name: Cache cargo registry and dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: msrv-${{ runner.os }}-${{ env.MSRV }}-${{ hashFiles('Cargo.lock') }}
       - name: Build at the declared MSRV
         run: cargo "+$MSRV" check --locked --workspace --all-targets
 

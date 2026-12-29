@@ -34,6 +34,7 @@
 //! writes the document.
 
 use crate::error::ConfigError;
+use crate::hex::short;
 use crate::model::Layout;
 use crate::press::ArtifactRole;
 use serde::{Deserialize, Serialize};
@@ -325,11 +326,6 @@ impl Inventory {
             source,
         })
     }
-}
-
-/// The first 12 hex digits of a digest, for messages.
-fn short(hex: &str) -> &str {
-    hex.get(..12).unwrap_or(hex)
 }
 
 #[cfg(test)]

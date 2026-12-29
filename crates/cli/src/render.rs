@@ -8,6 +8,7 @@
 //! remaining helpers format the non-streaming commands' output — [`print_columns`]
 //! sizing every `list-*` table from its own data.
 
+use boot2deb_core::hex::short;
 use boot2deb_core::model::{Bl31, ResolvedBoot, ResolvedBuild, ResolvedKernel, ResolvedLoader};
 use boot2deb_engine::event::{Event, LogOrigin, Stream};
 use boot2deb_engine::EventSink;
@@ -321,16 +322,6 @@ pub(crate) fn warn_unreadable(kind: &str, broken: &[(String, String)]) {
     eprintln!("warning: {} {kind} entr{plural} unreadable:", broken.len());
     for (name, err) in broken {
         eprintln!("  {name}: {err}");
-    }
-}
-
-/// First 12 characters of a commit id for display. Truncates on a character
-/// boundary so a malformed (non-hex, hand-edited) value renders short instead
-/// of panicking on a byte slice.
-pub(crate) fn short(commit: &str) -> &str {
-    match commit.char_indices().nth(12) {
-        Some((i, _)) => &commit[..i],
-        None => commit,
     }
 }
 
@@ -910,17 +901,6 @@ mod tests {
         // clap rejects both, so this pairing never gets here; resolving it to the
         // quieter level keeps the function total rather than panicking.
         assert_eq!(Verbosity::from_flags(true, true), Verbosity::Quiet);
-    }
-
-    #[test]
-    fn short_truncates_on_character_boundaries() {
-        assert_eq!(
-            short("c9acdc466e9aa96352f658b9276aa8a45b8e817d"),
-            "c9acdc466e9a"
-        );
-        assert_eq!(short("abc"), "abc");
-        // Multibyte input truncates by characters, not bytes.
-        assert_eq!(short("ééééééééééééééé"), "éééééééééééé");
     }
 
     #[test]

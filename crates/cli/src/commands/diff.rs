@@ -17,11 +17,12 @@
 //! worth more than no comparison.
 
 use crate::config::{default_patches_checkout, fragment_paths};
-use crate::render::{print_columns, short};
+use crate::render::print_columns;
 use boot2deb_core::diff::{
     compare, ArchiveChange, BuilderChanges, Change, ExtraDebChange, KernelChanges, PackageChanges,
     PatchAxisChange, Report, RootfsChanges, Section, Side, SourceChange, Unstated,
 };
+use boot2deb_core::hex::short;
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::provenance::ProvenanceManifest;

@@ -1806,7 +1806,10 @@ fn base_tree_name<S: AsRef<str>>(
     let deps: Vec<&str> = base_deps.iter().map(AsRef::as_ref).collect();
     let recipe = format!("{version}\0{}\0{}", archive.join("\n"), deps.join("\n"));
     let digest = crate::blobs::sha256_hex(recipe.as_bytes());
-    format!("{role}-{arch}-{suite}-{}", &digest[..12])
+    format!(
+        "{role}-{arch}-{suite}-{}",
+        boot2deb_core::hex::short(&digest)
+    )
 }
 
 /// Where a build root's overlay upper layer is created, for a build whose scratch tree

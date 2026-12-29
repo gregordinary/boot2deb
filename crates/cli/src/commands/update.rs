@@ -13,7 +13,8 @@ use crate::config::{
     default_patches_checkout, extra_debs_store, kernel_config_sha256, kmod_local_patches,
     preflight_config, source_axes,
 };
-use crate::render::{print_event_at, short, Verbosity};
+use crate::render::{print_event_at, Verbosity};
+use boot2deb_core::hex::short;
 use boot2deb_core::lock::NugetPin;
 use boot2deb_core::model::{App, AppBuild, Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;

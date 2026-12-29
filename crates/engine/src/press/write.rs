@@ -178,9 +178,9 @@ pub fn stream_image(
 
     Ok(WrittenImage {
         bytes: written,
-        sha256: crate::blobs::hex(&hasher.finalize()),
+        sha256: boot2deb_core::hex::encode(&hasher.finalize()),
         source_bytes,
-        source_sha256: crate::blobs::hex(&source_hasher.take().finalize()),
+        source_sha256: boot2deb_core::hex::encode(&source_hasher.take().finalize()),
     })
 }
 
@@ -255,7 +255,7 @@ mod tests {
     }
 
     fn sha256_hex(data: &[u8]) -> String {
-        crate::blobs::hex(&Sha256::digest(data))
+        boot2deb_core::hex::encode(&Sha256::digest(data))
     }
 
     #[test]

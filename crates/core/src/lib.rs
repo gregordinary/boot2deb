@@ -48,6 +48,7 @@ pub mod error;
 pub mod expect;
 pub mod feature;
 pub mod files;
+pub mod hex;
 pub mod host;
 pub mod hostname;
 pub mod initramfs;

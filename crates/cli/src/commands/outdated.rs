@@ -31,7 +31,8 @@
 //! module fetches and prints.
 
 use crate::config::{source_axes, GPU_FIRMWARE_AXIS};
-use crate::render::{print_columns, short};
+use crate::render::print_columns;
+use boot2deb_core::hex::short;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::outdated::{
     compare, compare_deb, compare_dotnet_sdk, compare_file, dotnet_channel, dotnet_sdk_versions,

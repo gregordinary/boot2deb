@@ -14,10 +14,11 @@ use crate::config::{
 };
 use crate::fsutil::absolutize;
 use crate::render::{
-    emit_artifact, emit_credential, note, print_event_at, print_event_json, short, Verbosity,
+    emit_artifact, emit_credential, note, print_event_at, print_event_json, Verbosity,
 };
 use crate::timing::Timeline;
 use crate::workdir::lock_for_writing;
+use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{role, Stage as Published, StageEntry};
 use boot2deb_core::lock::{SnapshotMode, SnapshotPin};
 use boot2deb_core::model::{

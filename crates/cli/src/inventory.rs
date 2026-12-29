@@ -7,6 +7,7 @@
 //! stage that publishes it, and checks the entry against the lock it is acting on. It
 //! then checks the file's bytes against the digest the entry records.
 
+use boot2deb_core::hex::short;
 use boot2deb_core::inventory::{DiskDigest, Inventory, InventoryFile, Stage, StageEntry};
 use boot2deb_core::ConfigRoot;
 use std::path::{Path, PathBuf};
@@ -172,11 +173,6 @@ fn file_name(path: &Path) -> Result<String> {
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .ok_or_else(|| format!("{} has no UTF-8 file name", path.display()).into())
-}
-
-/// The first 12 hex digits of a digest, for messages.
-fn short(hex: &str) -> &str {
-    hex.get(..12).unwrap_or(hex)
 }
 
 #[cfg(test)]

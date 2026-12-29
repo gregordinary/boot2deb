@@ -12,16 +12,13 @@
 //! One thing no lock can know is whether a human booted the result, and when. That is
 //! the recipe's [`Support`] claim, which is the only hand-written input here.
 
+use crate::hex::short;
 use crate::lock::{
     AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
     NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
 };
 use crate::model::{Caveat, CaveatScope, DotnetSdk, ExtraDeb, Support, SupportStatus};
 use crate::{ConfigError, ConfigRoot};
-
-/// Characters of a commit id shown in the matrix — the project's display
-/// convention throughout.
-const SHORT_COMMIT: usize = 12;
 
 /// One row: a shipped recipe, the point it builds, and what is claimed about it.
 ///
@@ -112,7 +109,7 @@ impl Bl31Cell {
         if let Some(t) = &lock.tfa {
             return Some(Bl31Cell::Tfa {
                 reference: t.reference.clone(),
-                commit: t.commit.chars().take(SHORT_COMMIT).collect(),
+                commit: short(&t.commit).to_string(),
             });
         }
         let pin = lock.blobs.as_ref()?.atf.as_deref()?;
@@ -199,7 +196,7 @@ fn patches_cell(pin: Option<&crate::lock::PatchesPin>) -> Option<PatchesCell> {
     pin.map(|p| PatchesCell {
         series: p.series.clone(),
         reference: p.reference.clone(),
-        commit: p.commit.chars().take(SHORT_COMMIT).collect(),
+        commit: short(&p.commit).to_string(),
     })
 }
 
@@ -225,15 +222,12 @@ fn row(
             .map(|k| KmodCell {
                 name: k.name.clone(),
                 reference: k.reference.clone(),
-                commit: k.commit.chars().take(SHORT_COMMIT).collect(),
+                commit: short(&k.commit).to_string(),
             })
             .collect(),
         status: claim.status,
         date: claim.date.clone(),
-        commit: claim
-            .commit
-            .as_ref()
-            .map(|c| c.chars().take(SHORT_COMMIT).collect()),
+        commit: claim.commit.as_ref().map(|c| short(c).to_string()),
         // From the resolution, not from `claim`: the recipe's own caveats are only
         // the narrowest of the three scopes, and resolution is what joins them to the
         // board's and the silicon's.
@@ -376,7 +370,7 @@ impl Axes {
     /// inputs, which moves with a setting that no pin records.
     fn package(&mut self, label: &str, revision: u32, inputs_sha256: &str) {
         self.detail(format!("{label} revision"), revision.to_string());
-        self.detail(format!("{label} inputs"), short_hex(inputs_sha256));
+        self.detail(format!("{label} inputs"), short(inputs_sha256).to_string());
     }
 
     /// A patches pin: its ref and commit under `label`, and the ordered series list.
@@ -402,14 +396,9 @@ impl Axes {
     }
 }
 
-/// The first characters of a commit or a digest, as an axis shows them.
-fn short_hex(hex: &str) -> String {
-    hex.chars().take(SHORT_COMMIT).collect()
-}
-
 /// A source pin as an axis shows it, `ref (short commit)`.
 fn git_pin(reference: &str, commit: &str) -> String {
-    format!("{reference} ({})", short_hex(commit))
+    format!("{reference} ({})", short(commit))
 }
 
 /// Every value a lock pins that decides what a build produces, in report order.
@@ -460,7 +449,7 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
     {
         v.detail("kernel definition", id);
         v.detail("kernel revision", revision.to_string());
-        v.detail("kernel config", short_hex(config_sha256));
+        v.detail("kernel config", short(config_sha256).to_string());
     }
     v.patches("patches".into(), patches.as_ref());
     v.pin(
@@ -476,7 +465,7 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
     }) = uboot
     {
         v.detail("u-boot revision", revision.to_string());
-        v.detail("u-boot config", short_hex(config_sha256));
+        v.detail("u-boot config", short(config_sha256).to_string());
     }
     v.patches("u-boot patches".into(), uboot_patches.as_ref());
     // The TF-A tree, on its own axis rather than folded into the blob pins: moving
@@ -598,11 +587,14 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
             let DotnetSdk { version, sha512 } = sdk;
             v.pin(format!("app {name} sdk"), Some(version.clone()));
             for (arch, sha) in sha512 {
-                v.detail(format!("app {name} sdk {arch} tarball"), short_hex(sha));
+                v.detail(
+                    format!("app {name} sdk {arch} tarball"),
+                    short(sha).to_string(),
+                );
             }
             v.pin(
                 format!("app {name} nuget"),
-                Some(short_hex(manifest_sha256)),
+                Some(short(manifest_sha256).to_string()),
             );
         }
     }
@@ -617,7 +609,10 @@ fn axis_pins(lock: &Lock) -> Vec<AxisPin> {
             sha256,
             targets: _,
         } = deb;
-        v.pin(format!("extra deb {locator}"), Some(short_hex(sha256)));
+        v.pin(
+            format!("extra deb {locator}"),
+            Some(short(sha256).to_string()),
+        );
         v.detail(
             format!("extra deb {locator} targets"),
             crate::diff::deb_targets(deb),

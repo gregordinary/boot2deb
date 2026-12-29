@@ -143,11 +143,7 @@ fn sha512_file(path: &Path) -> std::io::Result<String> {
             n => hasher.update(&buf[..n]),
         }
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(boot2deb_core::hex::encode(&hasher.finalize()))
 }
 
 /// A digest of the whole tree at `dir`: each entry's path, kind and permissions, a
@@ -187,11 +183,7 @@ fn tree_digest(dir: &Path) -> std::io::Result<String> {
             field(b"other");
         }
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(boot2deb_core::hex::encode(&hasher.finalize()))
 }
 
 /// One pinned download: where it comes from, what it must hash to, and the bounds the
@@ -381,7 +373,7 @@ pub fn read_packages_folder(
             if let Ok(text) = std::fs::read_to_string(&recorded) {
                 let decoded = boot2deb_core::base64::decode(text.trim())
                     .ok_or_else(|| unreadable(format!("{} is not base64", recorded.display())))?;
-                let recorded_hex: String = decoded.iter().map(|b| format!("{b:02x}")).collect();
+                let recorded_hex = boot2deb_core::hex::encode(&decoded);
                 if recorded_hex != sha512 {
                     return Err(unreadable(format!(
                         "{} does not match the digest NuGet recorded beside it",

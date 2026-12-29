@@ -30,6 +30,7 @@ use crate::blobs;
 use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
+use boot2deb_core::hex::short;
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{BlobUpstream, ResolvedBuild};
 use std::path::{Path, PathBuf};
@@ -298,11 +299,6 @@ fn refused_by_id(error: &EngineError) -> bool {
         if ["not our ref", "unadvertised object", "couldn't find remote ref"]
             .iter()
             .any(|refusal| stderr.contains(refusal)))
-}
-
-/// The first 12 hex digits of a commit, for log lines.
-fn short(commit: &str) -> &str {
-    commit.get(..12).unwrap_or(commit)
 }
 
 /// A throwaway partial-clone repository the fetches land in. Removed on drop.

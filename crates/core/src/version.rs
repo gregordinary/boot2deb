@@ -262,7 +262,7 @@ pub fn release_version(reference: &str) -> Option<String> {
 pub fn source_deb_version(reference: &str, commit: &str, revision: u32) -> String {
     match release_version(reference) {
         Some(release) => format!("{release}-{revision}"),
-        None => format!("0-{revision}+g{}", &commit[..commit.len().min(12)]),
+        None => format!("0-{revision}+g{}", crate::hex::short(commit)),
     }
 }
 

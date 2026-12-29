@@ -362,7 +362,7 @@ pub fn write_private(
     let tmp = dir.join(format!(
         ".{name}.{}.{}.partial",
         std::process::id(),
-        crate::blobs::hex(&suffix)
+        boot2deb_core::hex::encode(&suffix)
     ));
     let written = (|| {
         let file = std::fs::OpenOptions::new()

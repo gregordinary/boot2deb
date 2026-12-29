@@ -160,7 +160,7 @@ impl RawImage {
             hasher.update(&buf[..n]);
             done += n as u64;
         }
-        Ok(crate::blobs::hex(&hasher.finalize()))
+        Ok(boot2deb_core::hex::encode(&hasher.finalize()))
     }
 
     /// The `len` bytes at `offset`, read whole. For a region with a small fixed limit, such

@@ -12,6 +12,7 @@ use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
 use crate::lockfile::LockFile;
+use boot2deb_core::hex::short;
 use std::path::{Path, PathBuf};
 
 /// A checkout in a commit-addressed cache, and the lock that keeps it as it is.
@@ -206,15 +207,6 @@ pub fn apply_kernel_series(
 /// next `verify-patches` reuse then sees a clean base rather than a patched tree.
 pub fn restore_tree(tree: &Path, base_commit: &str) -> Result<(), EngineError> {
     crate::git::reset_hard(tree, base_commit)
-}
-
-/// First 12 characters of a commit id for a log line. Truncates on a character
-/// boundary so a malformed value renders short instead of panicking.
-fn short(commit: &str) -> &str {
-    match commit.char_indices().nth(12) {
-        Some((i, _)) => &commit[..i],
-        None => commit,
-    }
 }
 
 #[cfg(test)]

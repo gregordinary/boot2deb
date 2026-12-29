@@ -215,11 +215,7 @@ impl CryptHash {
     /// only the hash contains.
     pub fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.text.as_bytes());
-        let hex: String = digest
-            .iter()
-            .take(FINGERPRINT_HEX / 2)
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hex = crate::hex::encode(&digest[..FINGERPRINT_HEX / 2]);
         format!("sha256:{hex}")
     }
 
@@ -503,10 +499,7 @@ mod tests {
         assert_eq!(a.len(), "sha256:".len() + 16);
         assert!(a["sha256:".len()..].chars().all(|c| c.is_ascii_hexdigit()));
         // The sha256 of the hash string, truncated.
-        let full: String = Sha256::digest(SHA512.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let full = crate::hex::encode(&Sha256::digest(SHA512.as_bytes()));
         assert_eq!(a, format!("sha256:{}", &full[..16]));
     }
 }

@@ -16,6 +16,7 @@
 //! comparison missing one section is worth more than no comparison.
 
 use crate::git;
+use boot2deb_core::hex::short;
 use boot2deb_core::series::{PatchSeries, Scope};
 use std::path::Path;
 
@@ -96,7 +97,7 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
             return unavailable(format!(
                 "{} is not in the patches checkout at {} — fetch it to see which \
                  patch files moved",
-                &commit[..commit.len().min(12)],
+                short(commit),
                 repo.display()
             ));
         }
@@ -104,12 +105,10 @@ pub fn series_delta(repo: &Path, from: &str, to: &str, series: &str) -> SeriesDe
     let path = format!("series/{series}.toml");
     let series_at = |commit: &str| -> Option<Result<PatchSeries, String>> {
         let text = git::show_file(repo, commit, &path)?;
-        Some(toml::from_str::<PatchSeries>(&text).map_err(|e| {
-            format!(
-                "{path} at {} does not parse: {e}",
-                &commit[..commit.len().min(12)]
-            )
-        }))
+        Some(
+            toml::from_str::<PatchSeries>(&text)
+                .map_err(|e| format!("{path} at {} does not parse: {e}", short(commit))),
+        )
     };
     let (before, after) = match (series_at(from), series_at(to)) {
         (None, None) => return unavailable(format!("{path} exists at neither commit")),

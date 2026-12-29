@@ -13,10 +13,10 @@
 //! moves it, and it is not a fault. Both reads therefore judge the primary table
 //! only, which is the one the backup is reconstructed from. An MBR has no backup.
 
-use crate::blobs::hex;
 use crate::error::EngineError;
 use crate::event::Step;
 use crate::press::write::{decompressed_prefix, WrittenImage};
+use boot2deb_core::hex;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -93,7 +93,7 @@ pub fn verify_digest(
             }
         }
     }
-    let actual = hex(&hasher.finalize());
+    let actual = hex::encode(&hasher.finalize());
     if actual != written.sha256 {
         return Err(EngineError::ImageVerifyDigest {
             target: target.display().to_string(),

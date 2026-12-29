@@ -6,7 +6,7 @@
 //! checkout, no hardware. An orphaned pin exits non-zero so CI can gate on it.
 
 use crate::config::{source_axes, SourceAxis};
-use crate::render::short;
+use boot2deb_core::hex::short;
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};

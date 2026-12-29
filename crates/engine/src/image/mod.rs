@@ -359,8 +359,7 @@ impl ImageIdentity {
     pub fn fresh(device: &str) -> Result<Self, EngineError> {
         let mut seed = [0u8; 32];
         crate::secret::fill_random(&mut seed)?;
-        let seed: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Self::derive(&seed, device))
+        Ok(Self::derive(&boot2deb_core::hex::encode(&seed), device))
     }
 
     /// The MBR disk signature, under an image whose boot method writes an MBR: the

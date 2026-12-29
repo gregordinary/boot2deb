@@ -47,7 +47,7 @@ impl Signature {
 
     /// First 12 hex chars, for logging.
     pub fn short(&self) -> &str {
-        &self.0[..self.0.len().min(12)]
+        boot2deb_core::hex::short(&self.0)
     }
 }
 

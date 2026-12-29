@@ -15,6 +15,7 @@
 use crate::debstore::{DebStore, Entry};
 use crate::error::EngineError;
 use crate::event::Step;
+use boot2deb_core::hex::short;
 use boot2deb_core::model::{ExtraDeb, ExtraDebLocator};
 use boot2deb_core::ConfigRoot;
 use std::path::PathBuf;
@@ -129,11 +130,6 @@ fn fetch_url(url: &str) -> Result<Vec<u8>, EngineError> {
             detail: e.0,
         }
     })
-}
-
-/// First 12 chars of a hash, for a compact log line.
-fn short(hash: &str) -> &str {
-    &hash[..hash.len().min(12)]
 }
 
 #[cfg(test)]
