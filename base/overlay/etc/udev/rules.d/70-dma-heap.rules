@@ -1,0 +1,7 @@
+# Let the `video` group allocate from the DMA-BUF heaps.
+#
+# udev's own rules put the V4L2 and media-controller nodes in `video`, and the DRM render
+# nodes and NPUs in `render`. The heaps come up root-only. Every accelerated pipeline
+# allocates from one: a decoder handing out frames, or an RGA client importing them.
+# Without this rule a service user or the desktop user cannot allocate a single buffer.
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

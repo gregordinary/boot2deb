@@ -29,8 +29,12 @@
 #                                       image holds, as the driver names it
 set -eu
 
-# The same kernel customize.sh built the initrd for: the newest installed release.
-kver="$(linux-version list | linux-version sort --reverse | head -n1)"
+# The same kernel customize.sh built the initrd for: the newest installed release. Each
+# command is tested by itself, because a pipeline reports only its last one.
+kernels="$(linux-version list)"
+kernels="$(printf '%s\n' "$kernels" | linux-version sort --reverse)"
+kver="$(printf '%s\n' "$kernels" | head -n1)"
+[ -n "$kver" ] || { echo "no kernel is installed to report on" >&2; exit 1; }
 initrd="/boot/initrd.img-$kver"
 [ -e "$initrd" ] || { echo "no initrd at $initrd to report on" >&2; exit 1; }
 printf 'kernel %s\n' "$kver"
@@ -100,12 +104,15 @@ for modinfo in "/usr/lib/modules/$kver/modules.builtin.modinfo" "/lib/modules/$k
 done
 
 # The firmware every module in the initrd declares, read from the same module file
-# in the rootfs: the initrd's copy is that file, so modinfo needs no extraction. An
-# initrd built without a module list holds every module the generator chose, and
-# reading each under emulation would cost minutes for warnings nobody reads.
+# in the rootfs: the initrd's copy is that file, so modinfo needs no extraction. One
+# modinfo reads them all, and its `filename:` line comes before the fields of each. An
+# initrd built without a module list holds every module the generator chose, and nothing
+# reads a report on those.
 if [ "${B2D_INITRD_MODULE_FIRMWARE:-}" = yes ]; then
-    grep -E '(^|/)lib/modules/[^/]+/.+\.ko(\.(xz|zst|gz))?$' "$listing" | while read -r module; do
-        modinfo -F firmware "/$module" 2>/dev/null | sed "s|^|firmware $module |"
-    done
+    sed -n -E '\#(^|/)lib/modules/[^/]+/.+\.ko(\.(xz|zst|gz))?$#s#^#/#p' "$listing" \
+        | xargs -r modinfo 2>/dev/null \
+        | awk '
+            sub(/^filename:[ \t]*\//, "") { module = $0; next }
+            sub(/^firmware:[ \t]*/, "") { print "firmware", module, $0 }'
 fi
 rm -f "$listing"

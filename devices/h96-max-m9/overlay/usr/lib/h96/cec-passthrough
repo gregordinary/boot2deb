@@ -4,11 +4,9 @@
 # a Playback device already sets the Allow-RC-Passthrough flag, so the follower needs
 # no further setup; cec-follower then runs in the foreground for the life of the
 # service, answering the polls, power-status and OSD-name queries a TV sends a device
-# it has discovered. Flags validated on hardware; override CEC_DEV or OSD_NAME if the
-# defaults do not suit.
+# it has discovered.
 set -eu
-CEC_DEV=${CEC_DEV:-/dev/cec0}
-OSD_NAME=${OSD_NAME:-H96 MAX M9}
+. /usr/lib/h96/cec.sh
 
-cec-ctl -d "$CEC_DEV" --playback --osd-name "$OSD_NAME" >/dev/null
+claim_playback
 exec cec-follower -d "$CEC_DEV"

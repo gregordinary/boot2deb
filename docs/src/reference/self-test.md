@@ -85,7 +85,7 @@ A layer can use these kinds:
 | `file` | The absolute path exists. `*` matches any name. | `file /boot/initrd.img-*` |
 | `esp-file` | The path exists on the EFI system partition, mounted at `/boot/efi`. `*` matches any name. | `esp-file /EFI/BOOT/BOOTAA64.EFI` |
 | `dtb` | The device tree file is installed where one of the supported kernels puts it. | `dtb rockchip/rk3588-turing-rk1.dtb` |
-| `firmware` | The file exists under `/lib/firmware`, plain or compressed. | `firmware arm/mali/arch10.8/mali_csffw.bin` |
+| `firmware` | The file exists where the kernel looks for it, plain or compressed. That is `/lib/firmware`, its `updates` directory, and the directory of the running release in either. | `firmware arm/mali/arch10.8/mali_csffw.bin` |
 | `driver-bound` | `/sys/bus/*/drivers/<driver>/<device>` exists. | `driver-bound fb000000.gpu panthor` |
 | `devnode` | The device node exists under `/dev`. `*` matches any name. | `devnode /dev/dri/renderD128` |
 | `sound-card` | The name appears in `/proc/asound/cards`. | `sound-card H96 Analog` |

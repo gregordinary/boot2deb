@@ -389,6 +389,29 @@ mod tests {
         }
     }
 
+    /// The check searches the directories the kernel's loader searches, which are also the
+    /// ones the build's own firmware rule accepts a file in. A directory of another
+    /// kernel's is not one of them.
+    #[test]
+    fn the_firmware_check_searches_the_loaders_directories() {
+        if !crate::hosttool::require(&["sh"]) {
+            return;
+        }
+        for (dir, expected) in [
+            ("updates/7.1.6-1-arm64/", 0),
+            ("updates/", 0),
+            ("7.1.6-1-arm64/", 0),
+            ("", 0),
+            ("7.0.0-1-arm64/", 1),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write(tmp.path(), &format!("lib/firmware/{dir}brcm/x.bin"), "");
+            checks(tmp.path(), "soc-rk3588", "firmware          brcm/x.bin\n");
+            let (code, out) = run(tmp.path(), UNAME);
+            assert_eq!(code, expected, "{dir:?}:\n{out}");
+        }
+    }
+
     /// Userland mode (`boot2deb try` under `-M virt`): the hardware checks are
     /// not-applicable rather than failed, the running kernel is a fixture so
     /// the kernel checks look at /boot instead of uname, and the disk-content

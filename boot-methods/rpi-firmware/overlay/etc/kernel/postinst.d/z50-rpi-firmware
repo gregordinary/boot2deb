@@ -21,7 +21,6 @@
 # root filesystem's entry in /etc/fstab.
 
 fw=/boot/firmware
-self=z50-rpi-firmware
 
 # A FAT volume holds no file modes: the board's mount options decide them, and a chmod
 # on the mounted volume fails. Every file is therefore written through a redirection,
@@ -29,74 +28,28 @@ self=z50-rpi-firmware
 # from holds each file at this umask's 0644.
 umask 022
 
-version="$1"
-
-# passing the kernel version is required
-if [ -z "${version}" ]; then
-	echo >&2 "E: ${self}: ${DPKG_MAINTSCRIPT_PACKAGE:-kernel package} did not pass a version number"
-	exit 2
-fi
-
-if [ ! -e /etc/boot2deb/board.conf ]; then
-	echo >&2 "E: ${self}: /etc/boot2deb/board.conf missing (board boot parameters unknown)"
-	exit 4
-fi
-. /etc/boot2deb/board.conf
-if [ -z "${FIRMWARE_CONFIG+set}" ]; then
-	echo >&2 "E: ${self}: /etc/boot2deb/board.conf names no FIRMWARE_CONFIG; this board does not boot through the GPU firmware"
-	exit 4
-fi
-
-# The partition, not the directory under it: a kernel written to an empty mount point
-# is one the firmware never reads. The image build writes into the directory before
-# the partition exists, and says so with BOOT2DEB_BOOT_VOLUME_STAGED.
-if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ] && ! mountpoint -q "${fw}"; then
-	echo >&2 "E: ${self}: ${fw} is not mounted; mount the boot volume and reinstall the kernel"
-	exit 5
-fi
-
-# A purge can come after linux-version is gone, and must not fail for it.
-if ! command -v linux-version >/dev/null && [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
-	echo "W: ${self}: linux-version is not installed; leaving ${fw} as it is"
-	exit 0
-fi
-# linux-version is the last command of each pipeline it is in, so that its failure stops
-# the hook.
-installed="$(linux-version list)"
-sorted="$(printf '%s\n' "${installed}" | linux-version sort --reverse)"
-newest="$(printf '%s\n' "${sorted}" | head -n1)"
-if [ -z "${newest}" ]; then
-	echo "I: ${self}: no kernel is installed; leaving ${fw} as it is"
-	exit 0
-fi
+. /usr/lib/boot2deb/kernel-hook.sh
+require_version "$1"
+load_board_conf DTB_PATH DTB_NAME KERNEL_CMDLINE
+# Set and possibly empty, on a board that boots through the GPU firmware alone.
+[ -n "${FIRMWARE_CONFIG+set}" ] \
+	|| hook_fail "/etc/boot2deb/board.conf does not set FIRMWARE_CONFIG; this board does not boot through the GPU firmware"
+require_boot_volume "${fw}"
+find_kernels
 
 root="$(awk '$1 !~ /^#/ && $2 == "/" { print $1; exit }' /etc/fstab)"
-if [ -z "${root}" ]; then
-	echo >&2 "E: ${self}: /etc/fstab has no entry for /"
-	exit 4
-fi
+[ -n "${root}" ] || hook_fail "/etc/fstab has no entry for /"
 
 dtb_base="${DTB_NAME%.dtb}"
 kernel="vmlinuz-${newest}"
 initrd="initrd.img-${newest}"
 dtb="${dtb_base}-${newest}.dtb"
 
-# Write everything on the volume to the card. The image build's staging directory is not
-# a volume, and the build syncs what it makes from it.
-sync_volume() {
-	if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ]; then
-		sync -f "${fw}"
-	fi
-}
-
 # Copy the contents of $1 to the volume as $2, written beside it and renamed over it,
 # and only when they differ: an unchanged kernel is not rewritten on every initramfs
 # update. The kernel image is executable in /boot, and its copy is not.
 place() {
-	if [ ! -e "$1" ]; then
-		echo >&2 "E: ${self}: $1 not found"
-		exit 3
-	fi
+	[ -e "$1" ] || hook_fail "$1 not found"
 	if ! cmp -s "$1" "${fw}/$2"; then
 		cat "$1" > "${fw}/$2.new"
 		mv "${fw}/$2.new" "${fw}/$2"
@@ -127,9 +80,9 @@ mv "${fw}/cmdline.txt.new" "${fw}/cmdline.txt"
 	echo "initramfs ${initrd} followkernel"
 	echo "device_tree=${dtb}"
 } > "${fw}/config.txt.new"
-sync_volume
+sync_volume "${fw}"
 mv "${fw}/config.txt.new" "${fw}/config.txt"
-sync_volume
+sync_volume "${fw}"
 echo "I: ${self}: ${fw}/config.txt boots ${newest}"
 
 # The versioned files of kernels no longer installed.
@@ -141,7 +94,7 @@ for file in "${fw}"/vmlinuz-* "${fw}"/initrd.img-* "${fw}/${dtb_base}"-*.dtb; do
 	initrd.img-*) kver="${name#initrd.img-}" ;;
 	*) kver="${name#"${dtb_base}"-}"; kver="${kver%.dtb}" ;;
 	esac
-	if ! printf '%s\n' "${installed}" | grep -qxF -- "${kver}"; then
+	if ! printf '%s\n' "${kernels}" | grep -qxF -- "${kver}"; then
 		rm -f "${file}"
 		echo "I: ${self}: removed ${file}, whose kernel is not installed"
 	fi

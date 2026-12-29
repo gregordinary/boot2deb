@@ -1,5 +1,4 @@
 #!/bin/sh
-set -eu
 # Exercise the staged-package first-boot hook against stubbed dpkg and apt.
 #
 # The property under test is that the hook never costs the user the package it was
@@ -10,22 +9,18 @@ set -eu
 # Runs anywhere with /bin/sh; touches nothing outside a temp directory. Run from the
 # boot2deb root:  sh base/test-debs.sh
 
-hook=base/overlay/etc/boot2deb/first-boot.d/20-debs
-[ -r "$hook" ] || { echo "run me from the boot2deb root" >&2; exit 2; }
+. base/test-lib.sh
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-stubs="$work/stubs"
+hook=base/overlay/etc/boot2deb/first-boot.d/20-debs
 debs="$work/debs"
 db="$work/db"
 calls="$work/calls"
-mkdir -p "$stubs"
 printf 'Types: deb\nURIs: http://archive.example/debian\n' > "$work/a.sources"
 
-sed -e "s|^dir=/var/lib/boot2deb/firstboot-debs$|dir=$debs|" \
-    -e "s|/etc/apt/sources.list.d/\*.sources|$work/a.sources|" "$hook" > "$work/hook"
-grep -q "^dir=$debs$" "$work/hook" && grep -q "$work/a.sources" "$work/hook" \
-    || { echo "the hook's dir= or sources line moved; update the rewrite above" >&2; exit 2; }
+localize "$hook" hook "dir=$debs"
+sed -i "s|/etc/apt/sources.list.d/\*.sources|$work/a.sources|" "$work/hook"
+grep -q "$work/a.sources" "$work/hook" \
+    || { echo "the hook's sources line moved; update the rewrite above" >&2; exit 2; }
 
 # A staged package is a file holding "name:arch version". dpkg -i unpacks each and
 # configures it unless STUB_DEPS says a dependency is missing.
@@ -78,7 +73,6 @@ S
 printf '#!/bin/sh\n[ -z "$STUB_OFFLINE" ]\n' > "$stubs/getent"
 chmod +x "$stubs"/*
 
-fails=0
 # run [STUB_X=y ...]
 run() {
     rm -rf "$debs" "$db"
@@ -93,16 +87,7 @@ run() {
         for kv; do export "$kv"; done
         PATH="$stubs:$PATH" sh "$work/hook" > "$work/out" 2>&1
     ) || rc=$?
-}
-check() {
-    what="$1"; shift
-    if [ "$rc" -eq 0 ] && "$@"; then
-        echo "ok    $what"
-    else
-        echo "FAIL  $what (exit $rc)"
-        sed 's/^/        log: /' "$work/out"
-        fails=$((fails + 1))
-    fi
+    [ "$rc" -eq 0 ] || fail "the hook exits 0 whatever happens"
 }
 state()      { [ "$(cat "$db/$1" 2>/dev/null)" = "$2" ]; }
 logged()     { grep -qF -e "$1" "$work/out"; }
@@ -144,9 +129,4 @@ sed -i 's|^\[ -z "$STUB_DEPS" \]$|echo "installed 1.0" > "$STUB_DB/app:arm64"|' 
 run STUB_OFFLINE=yes
 check "a package at another version is not reported as installed" logged "app is not installed"
 
-if [ "$fails" -eq 0 ]; then
-    echo "all cases passed"
-else
-    echo "$fails check(s) failed" >&2
-    exit 1
-fi
+finish

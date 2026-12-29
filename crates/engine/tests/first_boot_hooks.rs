@@ -7,14 +7,18 @@
 //! - The seed hook (`base/overlay/etc/boot2deb/first-boot.d/10-seed`), which applies
 //!   hand-editable personalization.
 //! - The staged-package hook, `20-debs`, which installs what `press --deb` added.
+//! - The Turing RK1's network hook, which gives the unit a MAC address.
 //! - The data-volume hook, which may partition a disk.
 //! - `boot2deb-install-to` (`base/overlay/usr/sbin/`), which writes an embedded image
 //!   over a whole disk.
 //! - The kernel hooks of the extlinux and efi loaders and the rpi-firmware boot method,
-//!   which rewrite what the board boots.
+//!   which rewrite what the board boots, and the smaller hooks beside them.
 //! - The RK3288 initramfs panic hook, which writes a report to the boot disk.
 //!
-//! All are POSIX sh that runs on the device, where no boot2deb Rust code runs. Each has a
+//! One script runs at build time, inside the finished rootfs: the initrd report
+//! (`rootfs/customize/initrd-report.sh`).
+//!
+//! All are POSIX sh, run where no boot2deb Rust code runs. Each has a
 //! harness that stubs the system tools the script calls and
 //! asserts on what the script does with their output. Running the harnesses here puts
 //! the scripts under the same `cargo test` gate as the Rust code.
@@ -89,8 +93,23 @@ fn staged_packages_are_kept_and_reported_as_dpkg_records_them() {
     run_harness("base/test-debs.sh");
 }
 
-/// The kernel hooks leave the boot configuration alone when they cannot list the
-/// installed kernels, and sync what it names before they replace it.
+/// The Turing RK1's network hook gives the unit one address, once, and leaves the
+/// interface's name as the image set it.
+#[test]
+fn the_rk1_network_hook_adds_one_address() {
+    run_harness("devices/turing-rk1/test-network.sh");
+}
+
+/// The initrd report pairs every module with its own firmware, and fails with the cause
+/// when the installed kernels cannot be listed.
+#[test]
+fn the_initrd_report_pairs_modules_with_their_firmware() {
+    run_harness("crates/engine/src/rootfs/customize/test-initrd-report.sh");
+}
+
+/// Every kernel hook follows one failure policy. The hooks leave the boot configuration
+/// alone when they cannot list the installed kernels, and sync what it names before they
+/// replace it.
 #[test]
 fn kernel_hooks_replace_the_boot_configuration_safely() {
     run_harness("loaders/test-kernel-hooks.sh");

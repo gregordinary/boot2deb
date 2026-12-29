@@ -1,5 +1,4 @@
 #!/bin/sh
-set -eu
 # Exercise the RK3288 initramfs panic hook against a fixture of /dev and /proc.
 #
 # The property under test is what the hook writes and where: a report on every ext4
@@ -10,15 +9,11 @@ set -eu
 # the initramfs has. Runs anywhere with /bin/sh; touches nothing outside a temp
 # directory. Run from the boot2deb root:  sh socs/rk3288/test-breadcrumb.sh
 
-hook=socs/rk3288/overlay-pre/etc/initramfs-tools/scripts/panic/boot2deb-breadcrumb
-[ -r "$hook" ] || { echo "run me from the boot2deb root" >&2; exit 2; }
+. base/test-lib.sh
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+hook=socs/rk3288/overlay-pre/etc/initramfs-tools/scripts/panic/boot2deb-breadcrumb
 fx="$work/fx"
-stubs="$work/stubs"
 disks="$work/disks"
-mkdir -p "$stubs"
 
 # A copy that reads and writes the fixture instead of the running kernel.
 sed -E 's#(^|[^A-Za-z0-9_./-])/(proc|sys|tmp|dev)/#\1@FX@/\2/#g; s#@FX@/dev/null#/dev/null#g' \
@@ -78,17 +73,9 @@ boot() {
     STUB_BOOT="$1" STUB_DISKS="$disks" STUB_CALLS="$work/calls" PATH="$path" "$sh" "$work/hook" \
         > "$work/out" 2>&1 || true
 }
-fails=0
-check() {
-    what="$1"; shift
-    if "$@"; then
-        echo "ok    $what"
-    else
-        echo "FAIL  $what"
-        sed 's/^/        log: /' "$work/out"
-        find "$disks" -type f | sed 's/^/        file: /'
-        fails=$((fails + 1))
-    fi
+diagnose() {
+    sed 's/^/        log: /' "$work/out"
+    find "$disks" -type f | sed 's/^/        file: /'
 }
 reported()  { [ "$(cd "$disks" && find . -type f -name 'BOOT2DEB-PANIC.txt' | sort | tr '\n' ' ')" = "$1" ]; }
 reports()   { [ "$(find "$disks/mmcblk1p4" -type f | wc -l)" -eq "$1" ]; }
@@ -127,9 +114,4 @@ check "  ...the newest under the plain name" of_boot BOOT2DEB-PANIC.txt 8
 check "  ...the one before it next" of_boot BOOT2DEB-PANIC.1.txt 7
 check "  ...and the oldest of the five last" of_boot BOOT2DEB-PANIC.4.txt 4
 
-if [ "$fails" -eq 0 ]; then
-    echo "all cases passed"
-else
-    echo "$fails check(s) failed" >&2
-    exit 1
-fi
+finish

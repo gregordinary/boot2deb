@@ -173,16 +173,20 @@ check_dtb() {
 }
 
 check_firmware() {
-    # /lib/firmware and /usr/lib/firmware are the same tree on a merged-usr
-    # image, but --root may point at something older; the compressed spellings
-    # are what the kernel's firmware loader also accepts.
-    if any_path "$root/usr/lib/firmware/$1" "$root/usr/lib/firmware/$1.zst" \
-        "$root/usr/lib/firmware/$1.xz" "$root/lib/firmware/$1" \
-        "$root/lib/firmware/$1.zst" "$root/lib/firmware/$1.xz"; then
-        report ok firmware "$1"
-    else
-        report fail firmware "$1" "not under /lib/firmware"
-    fi
+    # The four directories the kernel's firmware loader searches, in its order, and the
+    # compressed spellings it also accepts. The build's own firmware rule searches the
+    # same ones. /lib/firmware and /usr/lib/firmware are the same tree on a merged-usr
+    # image, but --root may point at something older.
+    _kver=$(target_kver)
+    for _dir in ${_kver:+"updates/$_kver/"} updates/ ${_kver:+"$_kver/"} ''; do
+        for _ext in '' .zst .xz; do
+            if any_path "$root/usr/lib/firmware/$_dir$1$_ext" "$root/lib/firmware/$_dir$1$_ext"; then
+                report ok firmware "$1"
+                return
+            fi
+        done
+    done
+    report fail firmware "$1" "not under /lib/firmware"
 }
 
 check_initramfs_module() {

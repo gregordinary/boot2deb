@@ -37,6 +37,7 @@ set -eu
 payload_dir=/var/lib/boot2deb/install
 sysblock=/sys/block
 devdir=/dev
+. /usr/lib/boot2deb/rootdev.sh
 
 usage() {
     echo "usage: boot2deb-install-to <whole-disk, e.g. /dev/mmcblk0>" >&2
@@ -67,7 +68,7 @@ case "$payload" in
     *.xz) decompress='xzcat' ;;
     *.gz) decompress='zcat' ;;
 esac
-for tool in "$decompress" sha256sum lsblk findmnt blockdev dd head; do
+for tool in "$decompress" sha256sum lsblk findmnt awk blockdev dd head; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed, and the install needs it"
 done
 
@@ -115,22 +116,11 @@ majmin=$(echo $majmin)
 [ -n "$majmin" ] || fail "cannot read the device number of $dev"
 
 # Never the disk this system runs from — that is the card being copied, not the
-# disk being installed to, and there is deliberately no override. `lsblk -s` walks
-# from the root's source up through every device-mapper layer to the disks under
-# it, and each is compared by device number, which no spelling of a path changes.
-# A root whose disks cannot be established is a refusal.
-# `findmnt -v` names the device alone, without a btrfs root's `[/subvolume]`.
-rootsrc=$(findmnt -nvo SOURCE /) || fail "cannot establish what / is mounted from"
-[ -n "$rootsrc" ] || fail "cannot establish what / is mounted from"
-chain=$(lsblk -lnso MAJ:MIN,TYPE "$rootsrc") || fail "cannot establish which disk $rootsrc sits on"
-rootdisks=0
-for line in $(printf '%s\n' "$chain" | while read -r mm t; do printf '%s,%s\n' "$mm" "$t"; done); do
-    mm=${line%,*}
-    t=${line#*,}
-    [ "$mm" != "$majmin" ] || fail "$dev is the disk this system is running from"
-    [ "$t" != disk ] || rootdisks=$((rootdisks + 1))
-done
-[ "$rootdisks" -gt 0 ] || fail "cannot establish which disk $rootsrc sits on"
+# disk being installed to, and there is deliberately no override. The target is compared
+# by device number with every device under the root, through any LVM or LUKS layer. A
+# root whose disks cannot be established is a refusal.
+find_root || fail "cannot establish which disk this system is running from: $root_why"
+! root_is_on "$majmin" || fail "$dev is the disk this system is running from"
 
 # Nothing on the target may be in use: no mounted filesystem or swap, and no device
 # (LVM, RAID, dm-crypt) holding the disk or any of its partitions.

@@ -10,13 +10,8 @@
 # ("modprobe: module not found"). Board-agnostic; lives in the base overlay so it
 # ships in every image on every boot method.
 
-version="$1"
-
-# passing the kernel version is required
-if [ -z "${version}" ]; then
-	echo >&2 "E: depmod: ${DPKG_MAINTSCRIPT_PACKAGE:-kernel package} did not pass a version number"
-	exit 2
-fi
+. /usr/lib/boot2deb/kernel-hook.sh
+require_version "$1"
 
 # only meaningful once the module tree for this version is on disk
 if [ ! -d "/lib/modules/${version}" ]; then

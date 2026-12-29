@@ -33,18 +33,17 @@ export LC_ALL
 # The seed is the b2d-seed partition on the root's own disk. Every boot2deb
 # disk contains one, so with a second boot2deb disk attached the by-partlabel
 # link names whichever of the two udev saw last, and this unit would take the
-# other one's hostname and keys. `lsblk -s` walks from the root up through
-# any device-mapper layer to the disk that holds it. `findmnt -v` names the
-# device alone, without the `[/subvolume]` suffix a btrfs root adds to it. An
-# MBR names no partition, so there the seed is the partition whose FAT volume
-# has the label `press` and `seed` give it.
-rootdev=$(findmnt -nvo SOURCE /) || exit 0
-disk=$(lsblk -lnspo path,type "$rootdev" | awk '$2 == "disk" { print $1; exit }')
-[ -n "$disk" ] || exit 0
-if [ "$(lsblk -dno pttype "$disk")" = dos ]; then
-    dev=$(lsblk -lnpo path,label "$disk" | awk '$2 == "B2D-SEED" { print $1; exit }')
+# other one's hostname and keys. An MBR names no partition, so there the seed is
+# the partition whose FAT volume has the label `press` and `seed` give it.
+. /usr/lib/boot2deb/rootdev.sh
+if ! find_root; then
+    echo "boot2deb seed: cannot find the seed partition ($root_why); skipping personalization" >&2
+    exit 0
+fi
+if [ "$(lsblk -dno pttype "$root_disk")" = dos ]; then
+    dev=$(lsblk -lnpo path,label "$root_disk" | awk '$2 == "B2D-SEED" { print $1; exit }')
 else
-    dev=$(lsblk -lnpo path,partlabel "$disk" | awk '$2 == "b2d-seed" { print $1; exit }')
+    dev=$(lsblk -lnpo path,partlabel "$root_disk" | awk '$2 == "b2d-seed" { print $1; exit }')
 fi
 [ -n "$dev" ] || exit 0
 

@@ -8,5 +8,5 @@
 #
 # The rule lives with the feature because the device only exists when the
 # feature's out-of-tree driver is installed; the DMA-BUF heaps an RGA client
-# also needs are the SoC layer's, since every accelerated path wants them.
+# also needs are the base overlay's, since every accelerated path wants them.
 KERNEL=="rga", GROUP="video", MODE="0660"

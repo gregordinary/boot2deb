@@ -1,5 +1,4 @@
 #!/bin/sh
-set -eu
 # Exercise the data-volume first-boot hook's ladder against stubbed block tools.
 #
 # The property under test is the refusal, not the happy path: this feature exists
@@ -20,12 +19,9 @@ set -eu
 # Runs anywhere with /bin/sh; touches no real block device. Run from the boot2deb
 # root:  sh features/data-volume/test-ladder.sh
 
-hook=features/data-volume/overlay/etc/boot2deb/first-boot.d/50-data-volume
-[ -r "$hook" ] || { echo "run me from the boot2deb root" >&2; exit 2; }
+. base/test-lib.sh
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-stubs="$work/stubs"
+hook=features/data-volume/overlay/etc/boot2deb/first-boot.d/50-data-volume
 bin="$work/bin"
 sys="$work/sys"
 writes="$work/writes"
@@ -33,7 +29,7 @@ mounts="$work/mounts"
 state="$work/state"
 # What the last sfdisk run wrote: the PARTUUID of the one partition, on STUB_TABLE_ON.
 table="$work/table"
-mkdir -p "$stubs" "$bin"
+mkdir "$bin"
 
 # The real tools the hook and the stubs use for text. Nothing that touches a disk.
 for t in sh awk cat cut grep head ls mkdir readlink rm sed tr wc; do
@@ -50,6 +46,7 @@ done
 cat > "$stubs/findmnt" <<'S'
 #!/bin/sh
 [ "$STUB_ROOT_SRC" != fail ] || exit 1
+[ "$*" = "-nvo SOURCE /" ] || exit 99
 echo "$STUB_ROOT_SRC"
 S
 cat > "$stubs/lsblk" <<'S'
@@ -135,12 +132,7 @@ S
 chmod +x "$stubs"/*
 
 # A copy of the hook reading our config and our sysfs instead of the real ones.
-sed -e "s|^conf=/etc/boot2deb/data-volumes.conf$|conf=$work/conf|" \
-    -e "s|^state=/var/lib/boot2deb$|state=$state|" \
-    -e "s|^sys=/sys$|sys=$sys|" "$hook" > "$work/hook"
-grep -q "^conf=$work/conf$" "$work/hook" && grep -q "^sys=$sys$" "$work/hook" \
-    && grep -q "^state=$state$" "$work/hook" \
-    || { echo "the hook's conf=, state= or sys= line moved; update the rewrite above" >&2; exit 2; }
+localize "$hook" hook "conf=$work/conf" "state=$state" "sys=$sys"
 
 # The sysfs nodes for every device in the scenario: a holders directory each, a
 # `partition` attribute for partitions and for each MAJ:MIN in STUB_SYSFS_PART, and
@@ -163,7 +155,10 @@ rk1="mmcblk0=179:0,disk,0, mmcblk0boot0=179:8,disk,1, mmcblk0boot1=179:16,disk,1
 # The extra nodes: root's partition, a partition on the NVMe, and a LUKS mapping.
 nodes="mmcblk0p2=179:2,part,0, nvme0n1p1=259:1,part,0, b2dcrypt=253:0,crypt,0,"
 
-fails=0
+diagnose() {
+    sed 's/^/        log: /' "$work/out"
+    sed 's/^/        wrote: /' "$writes"
+}
 # case_ <name> <expect: wrote|clean|adopted|cut> <conf-line> [reason] [STUB_X=y ...]
 #
 # A fourth argument not starting with STUB_ is a fixed string the hook's log must
@@ -183,7 +178,7 @@ case_() {
         # The default world, then the case's changes to it. A subshell, so one
         # case's values never reach the next.
         export STUB_DEVS="$rk1" STUB_NODES="$nodes" STUB_ROOT_SRC=/dev/mmcblk0p2 \
-            STUB_ROOT_CHAIN="179:2,part 179:0,disk" STUB_LSBLK_FAIL='' STUB_ROWS_EMPTY='' \
+            STUB_ROOT_CHAIN="179:2,part,/dev/mmcblk0p2 179:0,disk,/dev/mmcblk0" STUB_LSBLK_FAIL='' STUB_ROWS_EMPTY='' \
             STUB_MOUNTED='' STUB_CHILDREN='' STUB_HOLDERS='' STUB_SIZE=512110190592 \
             STUB_LABEL_DEV='' STUB_BLKID_L_RC=2 STUB_SIGS='' STUB_WIPEFS_RC=0 \
             STUB_UNREADABLE='' STUB_ABSENT='' STUB_SYSFS_PART='' STUB_TABLE="$table" \
@@ -198,26 +193,20 @@ case_() {
         done
         PATH="$work/path:$bin" sh "$work/hook" > "$work/out" 2>&1
     ) || rc=$?
-    ok=yes
     if [ "$expect" = cut ] && [ "$rc" -ne 0 ] && [ "$(cut -d' ' -f1 "$writes")" = sfdisk ]; then
         :
     elif [ "$rc" -ne 0 ]; then
-        echo "FAIL  $name — the hook exited $rc:"; sed 's/^/        /' "$work/out"
-        ok=''
+        fail "$name — the hook failed"; return
     elif [ "$expect" != wrote ] && [ -s "$writes" ]; then
-        echo "FAIL  $name — wrote to a disk it should not have:"; sed 's/^/        /' "$writes"
-        ok=''
+        fail "$name — wrote to a disk it should not have"; return
     elif [ "$expect" = wrote ] && [ ! -s "$writes" ]; then
-        echo "FAIL  $name — did not create the volume:"; sed 's/^/        /' "$work/out"
-        ok=''
+        fail "$name — did not create the volume"; return
     elif [ "$expect" = adopted ] && ! grep -qx "mount $work/srv" "$mounts"; then
-        echo "FAIL  $name — did not mount the volume it should adopt:"; sed 's/^/        /' "$work/out"
-        ok=''
+        fail "$name — did not mount the volume it should adopt"; return
     elif [ -n "$reason" ] && ! grep -qF -- "$reason" "$work/out"; then
-        echo "FAIL  $name — the log does not say \"$reason\":"; sed 's/^/        /' "$work/out"
-        ok=''
+        fail "$name — the log does not say \"$reason\""; return
     fi
-    if [ -n "$ok" ]; then echo "ok    $name"; else fails=$((fails + 1)); fi
+    pass "$name"
 }
 
 vol()      { printf '%s\t%s\text4\t%s\t%s' "$1" "b2d-data" "$work/srv" "${2:-if-blank}"; }
@@ -289,15 +278,8 @@ echo "-- a volume interrupted before it was formatted"
 interrupt() { case_ "the power fails before the format" cut "$vol_nvme" STUB_POWER_CUT=yes; }
 interrupt
 case_ "the next boot finishes the volume" wrote "$vol_nvme" "finishing the volume b2d-data" STUB_KEEP=yes
-check_writes() {
-    if [ "$(cut -d' ' -f1 "$writes" | tr '\n' ' ')" = "$1" ]; then
-        echo "ok      ...$2"
-    else
-        echo "FAIL    ...$2:"; sed 's/^/        /' "$writes"
-        fails=$((fails + 1))
-    fi
-}
-check_writes "mkfs.ext4 " "without partitioning the disk again"
+wrote_with() { [ "$(cut -d' ' -f1 "$writes" | tr '\n' ' ')" = "$1" ]; }
+check "  ...without partitioning the disk again" wrote_with "mkfs.ext4 "
 interrupt
 case_ "refuses an interrupted partition that has data" clean "$vol_nvme" "has data at 0 MiB" \
     STUB_KEEP=yes STUB_DATA="0 252"
@@ -321,7 +303,7 @@ case_ "refuses when root is not on a block device" clean "$vol_nvme" \
 case_ "refuses when root's chain cannot be walked" clean "$vol_nvme" \
     "cannot establish which disk holds root" STUB_LSBLK_FAIL=-rnso
 case_ "refuses when root's chain reaches no disk" clean "$vol_nvme" \
-    "cannot establish which disk holds root" STUB_ROOT_CHAIN="7:0,loop"
+    "cannot establish which disk holds root" STUB_ROOT_CHAIN="7:0,loop,/dev/loop0"
 case_ "still adopts when root cannot be established" adopted "$vol_nvme" \
     STUB_ROOT_SRC=fail STUB_LABEL_DEV=/dev/nvme0n1p1
 
@@ -361,14 +343,9 @@ case_ "refuses an explicitly named root disk" clean "$(vol /dev/mmcblk0)" "is un
 # or LVM layer still excludes the disk at the bottom of it.
 case_ "refuses the root disk reached through a device-mapper layer" clean "$(vol /dev/mmcblk0)" \
     "is under root" STUB_ROOT_SRC=/dev/mapper/b2dcrypt \
-    STUB_ROOT_CHAIN="253:0,crypt 179:2,part 179:0,disk"
+    STUB_ROOT_CHAIN="253:0,crypt,/dev/mapper/b2dcrypt 179:2,part,/dev/mmcblk0p2 179:0,disk,/dev/mmcblk0"
 case_ "refuses a node a partition attribute marks, whatever lsblk says" clean "$(vol /dev/nvme0n1)" \
     "not a writable whole disk" STUB_SYSFS_PART=259:0
 case_ "refuses a device lsblk does not know" clean "$(vol /dev/nvme9n9)" "cannot establish what"
 
-if [ "$fails" -eq 0 ]; then
-    echo "all cases passed"
-else
-    echo "$fails case(s) failed" >&2
-    exit 1
-fi
+finish

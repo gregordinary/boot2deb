@@ -7,19 +7,9 @@
 # comes from /etc/boot2deb/board.conf (generated from the device's kernel_dtb),
 # so this boot-method hook stays board-agnostic.
 
-version="$1"
-
-# passing the kernel version is required
-if [ -z "${version}" ]; then
-	echo >&2 "E: dtb_cp: ${DPKG_MAINTSCRIPT_PACKAGE:-kernel package} did not pass a version number"
-	exit 2
-fi
-
-if [ ! -e /etc/boot2deb/board.conf ]; then
-	echo >&2 "E: dtb_cp: /etc/boot2deb/board.conf missing (board dtb name unknown)"
-	exit 4
-fi
-. /etc/boot2deb/board.conf
+. /usr/lib/boot2deb/kernel-hook.sh
+require_version "$1"
+load_board_conf DTB_NAME DTB_PATH
 
 source1="/boot/${DTB_NAME}"
 source2="/usr/lib/linux-image-${version}/${DTB_PATH}"
@@ -32,6 +22,5 @@ elif [ -e "${source2}" ]; then
 	echo "I: dtb_cp: installing ${source2} to ${target}"
 	install -vm 644 "${source2}" "${target}"
 else
-	echo >&2 "E: dtb_cp: neither ${source1} nor ${source2} found"
-	exit 3
+	hook_fail "neither ${source1} nor ${source2} found"
 fi

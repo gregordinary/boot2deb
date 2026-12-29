@@ -180,7 +180,7 @@ first_boot_password_expire = true
 ssh_authorized_keys = []
 
 # Supplementary groups the default account joins, on top of the login group `useradd`
-# derives. This is the whole of what the account can reach in hardware: the SoC layers'
+# derives. This is the whole of what the account can reach in hardware: the
 # udev rules set `GROUP=` on the V4L2 codecs, the DRM render nodes and the DMA-BUF
 # heaps, and a name absent here is a device the operator opens as root or not at all.
 #

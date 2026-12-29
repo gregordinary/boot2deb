@@ -1,5 +1,4 @@
 #!/bin/sh
-set -eu
 # Exercise the seed first-boot hook against stubbed system tools and a scratch root.
 #
 # The property under test is that a seed.txt nobody validated cannot leave the board
@@ -13,20 +12,14 @@ set -eu
 # Runs anywhere with /bin/sh, iconv, base64 and od; touches nothing outside a temp
 # directory. Run from the boot2deb root:  sh base/test-seed.sh
 
-hook=base/overlay/etc/boot2deb/first-boot.d/10-seed
-[ -r "$hook" ] || { echo "run me from the boot2deb root" >&2; exit 2; }
+. base/test-lib.sh
 
-work="$(mktemp -d)"
-trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
-stubs="$work/stubs"
+hook=base/overlay/etc/boot2deb/first-boot.d/10-seed
 root="$work/root"
 calls="$work/calls"
-mkdir -p "$stubs"
 
 # A copy of the hook whose root is the scratch tree.
-sed "s|^root=''$|root='$root'|" "$hook" > "$work/hook"
-grep -q "^root='$root'$" "$work/hook" \
-    || { echo "the hook's root= line moved; update the rewrite above" >&2; exit 2; }
+localize "$hook" hook "root='$root'"
 
 # Stubs for the commands that would touch the real system. Each records its call in
 # $calls and reads its scenario from STUB_* variables. The seed partition is found on
@@ -34,12 +27,14 @@ grep -q "^root='$root'$" "$work/hook" \
 # "mounted" by copying the case's seed.txt into the hook's mount point.
 cat > "$stubs/findmnt" <<'S'
 #!/bin/sh
-echo /dev/mmcblk0p2
+[ "$*" = "-nvo SOURCE /" ] || exit 99
+echo "$STUB_ROOT_SRC"
 S
 cat > "$stubs/lsblk" <<'S'
 #!/bin/sh
 case "$1 $2:$STUB_TABLE" in
-    "-lnspo path,type:"*) printf '/dev/mmcblk0p2 part\n/dev/mmcblk0 disk\n' ;;
+    "-rnso MAJ:MIN,TYPE,PATH:"*)
+        printf '179:2 part /dev/mmcblk0p2\n179:0 disk /dev/mmcblk0\n' ;;
     "-dno pttype:dos")    echo dos ;;
     "-dno pttype:"*)      echo gpt ;;
     "-lnpo path,partlabel:gpt")
@@ -146,7 +141,6 @@ fresh() {
     esac
 }
 
-fails=0
 # run <stack> <seed.txt contents> [STUB_X=y ...]
 #
 # READONLY=<dir> is the harness's own: that directory of the scratch root is made
@@ -162,28 +156,13 @@ run() {
     (
         export STUB_SEED="$work/seed.txt" STUB_ROOT="$root" STUB_CALLS="$calls" \
             STUB_STAGED="$work/staged.yaml" STUB_NETPLAN_REFUSES='' STUB_APPLY_REFUSES='' \
-            STUB_DHCPCD_REFUSES='' STUB_TABLE=gpt
+            STUB_DHCPCD_REFUSES='' STUB_TABLE=gpt STUB_ROOT_SRC=/dev/mmcblk0p2
         for kv; do export "$kv"; done
         PATH="$stubs:$PATH" sh "$work/hook" > "$work/out" 2>&1
     ) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "FAIL  the hook exited $rc on: $text"
-        sed 's/^/        /' "$work/out"
-        fails=$((fails + 1))
-    fi
+    [ "$rc" -eq 0 ] || fail "the hook exits 0 on: $text"
 }
 
-# check <description> <command...>: the command is the assertion.
-check() {
-    what="$1"; shift
-    if "$@"; then
-        echo "ok    $what"
-    else
-        echo "FAIL  $what"
-        sed 's/^/        log: /' "$work/out"
-        fails=$((fails + 1))
-    fi
-}
 not()        { ! "$@"; }
 has()        { [ -f "$root/$1" ]; }
 absent()     { [ ! -e "$root/$1" ]; }
@@ -203,6 +182,11 @@ p=etc/NetworkManager/system-connections/b2d-seed-wired.nmconnection
 ed25519="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl5Nn9dY/aLK4WVQ5c4tYlYCkkC1J3Ry+d0nc3TgtDe operator@workstation"
 ecdsa="ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBI/Ik3VDAC6UR9cDWp9/6U4c0XaG3BGtEOykmO5zPZ2gWhf/ScyxCsiXVfmnmLTq//7Oeq6tT5aLaWbYwqDlHes= ops@bench"
 rsa="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDCn/jNTTR3aZH6Ur0fDUQ/P+S270GeyIbiWo+ymUr7avzfq0yquYxvuQdmeY38eQCR2/0A4yH00nM+ieBhzGYsm9pM6cnF5zFyN9+zVYlPxUJloFOATI3DrcMJ72Qr/yJTVq2P1lGXb4VXTbV+CRjFOmry+/RqrlDPpyAbCm2P0Q== backup@bench"
+
+echo "-- the seed is looked for on the root's own disk"
+run nm "hostname=board1" STUB_ROOT_SRC=overlay
+check "a root on no block device personalizes nothing" not_called "hostnamectl"
+check "  ...and says so" logged "cannot find the seed partition"
 
 echo "-- static_ip is held to the rules press checks"
 # A refused value never reaches netplan, and the wired interfaces keep DHCP.
@@ -551,9 +535,4 @@ refuses_wifi "an SSID with a C1 control character" "wifi_ssid=$(printf 'lab\302\
 refuses_wifi "an SSID ending in a no-break space" "wifi_ssid=$(printf 'lab\302\240')"
 refuses_wifi "an SSID that is not UTF-8" "wifi_ssid=$(printf 'lab\377')"
 
-if [ "$fails" -eq 0 ]; then
-    echo "all cases passed"
-else
-    echo "$fails check(s) failed" >&2
-    exit 1
-fi
+finish

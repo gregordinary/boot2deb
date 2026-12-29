@@ -29,6 +29,7 @@ hooks=/etc/boot2deb/first-boot.d
 done="$state/first-boot.done"
 hooks_done="$state/first-boot.hooks-done"
 mkdir -p "$state"
+. /usr/lib/boot2deb/rootdev.sh
 
 # ssh-keygen -A creates only the missing host keys (the image ships with none --
 # the build strips them so every device gets unique keys). Best-effort: a
@@ -45,15 +46,23 @@ ssh-keygen -A || true
 # resize_inode and reserved GDT blocks, so online growth is the supported
 # path up to the reserved ceiling).
 #
-# The chain of && is the error handling: the shell ignores `set -e` in a function
+# The root has to be a partition directly on a disk. That is the only layout an image
+# has, and under any other this script would be resizing a partition it has not
+# identified. A partition's path ends in its number.
+#
+# Every step tests the one before it: the shell ignores `set -e` in a function
 # that is the condition of an `if`.
 grow_root() {
-    rootdev="$(findmnt -no source /)" \
-        && partnum="$(echo "$rootdev" | grep -Eo '[[:digit:]]*$')" \
-        && disk="/dev/$(lsblk -no pkname "$rootdev")" \
-        && echo "size=+" | sfdisk --no-reread -f -N "$partnum" "$disk" \
-        && partx --update --nr "$partnum" "$disk" \
-        && resize2fs "$rootdev"
+    find_root || { echo "first boot: $root_why" >&2; return 1; }
+    set -- $(printf '%s\n' "$root_devices")
+    if [ "$#" -ne 6 ] || [ "$2" != part ] || [ "$5" != disk ]; then
+        echo "first boot: root's source $root_source is not a partition of one disk" >&2
+        return 1
+    fi
+    partnum="${3##*[!0-9]}"
+    echo "size=+" | sfdisk --no-reread -f -N "$partnum" "$root_disk" \
+        && partx --update --nr "$partnum" "$root_disk" \
+        && resize2fs "$root_source"
 }
 grown=1
 if ! grow_root; then

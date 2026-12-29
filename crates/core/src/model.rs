@@ -2602,7 +2602,7 @@ pub struct BaseLayer {
 }
 
 /// The supplementary groups a config root falls back to: `video` and `render`, the two
-/// Debian groups the SoC udev rules key their device permissions on, and `adm`.
+/// Debian groups the udev rules key their device permissions on, and `adm`.
 /// Without the first two the account cannot open a decoder, a DRM render node, or a
 /// DMA-BUF heap on any board here, so the default is the one that makes a booted image
 /// usable rather than an empty set.

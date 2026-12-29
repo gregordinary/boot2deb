@@ -127,7 +127,10 @@ fi
 # it. Where the image has a boot volume, the EFI system partition or the GPU firmware's
 # volume, it does not exist yet: the hooks write into the directory the image node
 # formats it from, and BOOT2DEB_BOOT_VOLUME_STAGED says so.
-kver="$(linux-version list | linux-version sort --reverse | head -n1)"
+. /usr/lib/boot2deb/kernel-hook.sh
+self=customize
+find_kernels
+kver="$newest"
 if [ -n "$B2D_BOOT_VOLUME_MOUNT" ]; then
     mkdir -p "$B2D_BOOT_VOLUME_MOUNT"
     BOOT2DEB_BOOT_VOLUME_STAGED=1 run-parts --exit-on-error --arg="$kver" /etc/kernel/postinst.d

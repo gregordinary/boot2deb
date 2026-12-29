@@ -5,16 +5,9 @@
 # kernel post-install hook: /etc/kernel/postinst.d script
 # to set permissions after a new kernel is package installed
 
-version="$1"
-
-# passing the kernel version is required
-if [ -z "${version}" ]; then
-        echo >&2 "E: kernel_chmod: ${DPKG_MAINTSCRIPT_PACKAGE:-kernel package} did not pass a version number"
-        exit 2
-fi
-
-# board dtb name from the generated board.conf (see dtb_cp)
-. /etc/boot2deb/board.conf
+. /usr/lib/boot2deb/kernel-hook.sh
+require_version "$1"
+load_board_conf DTB_NAME
 
 chmod 644 "/boot/${DTB_NAME}-${version}"
 chmod 600 "/boot/System.map-${version}"

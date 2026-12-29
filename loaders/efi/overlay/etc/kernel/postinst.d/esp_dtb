@@ -11,61 +11,15 @@
 
 esp=/boot/efi
 
-version="$1"
-
-# passing the kernel version is required
-if [ -z "${version}" ]; then
-	echo >&2 "E: esp_dtb: ${DPKG_MAINTSCRIPT_PACKAGE:-kernel package} did not pass a version number"
-	exit 2
-fi
-
-if [ ! -e /etc/boot2deb/board.conf ]; then
-	echo >&2 "E: esp_dtb: /etc/boot2deb/board.conf missing (board dtb path unknown)"
-	exit 4
-fi
-. /etc/boot2deb/board.conf
-if [ -z "${ESP_DTB_PATH:-}" ]; then
-	echo >&2 "E: esp_dtb: /etc/boot2deb/board.conf names no ESP_DTB_PATH"
-	exit 4
-fi
-
-# The partition, not the directory under it: a DTB written to an empty mount point is
-# one the firmware never reads. The image build writes into the directory before the
-# partition exists, and says so with BOOT2DEB_BOOT_VOLUME_STAGED.
-if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ] && ! mountpoint -q "${esp}"; then
-	echo >&2 "E: esp_dtb: ${esp} is not mounted; mount the EFI system partition and reinstall the kernel"
-	exit 5
-fi
-
-# A purge can come after linux-version is gone, and must not fail for it.
-if ! command -v linux-version >/dev/null && [ "${DPKG_MAINTSCRIPT_NAME:-}" = postrm ]; then
-	echo "W: esp_dtb: linux-version is not installed; leaving ${esp}/dtb as it is"
-	exit 0
-fi
-# linux-version is the last command of each pipeline it is in, so that its failure stops
-# the hook.
-installed="$(linux-version list)"
-sorted="$(printf '%s\n' "${installed}" | linux-version sort --reverse)"
-newest="$(printf '%s\n' "${sorted}" | head -n1)"
-if [ -z "${newest}" ]; then
-	echo "I: esp_dtb: no kernel is installed; leaving ${esp}/dtb as it is"
-	exit 0
-fi
-
-# Write everything on the volume to the disk. The image build's staging directory is not
-# a volume, and the build syncs what it makes from it.
-sync_volume() {
-	if [ -z "${BOOT2DEB_BOOT_VOLUME_STAGED:-}" ]; then
-		sync -f "${esp}"
-	fi
-}
+. /usr/lib/boot2deb/kernel-hook.sh
+require_version "$1"
+load_board_conf DTB_PATH ESP_DTB_PATH
+require_boot_volume "${esp}"
+find_kernels
 
 source="/usr/lib/linux-image-${newest}/${DTB_PATH}"
 target="${esp}/dtb/${ESP_DTB_PATH}"
-if [ ! -e "${source}" ]; then
-	echo >&2 "E: esp_dtb: ${source} not found"
-	exit 3
-fi
+[ -e "${source}" ] || hook_fail "${source} not found"
 
 # Written beside the target and renamed over it, with the volume synced on both sides
 # of the rename. The DTB's contents are then on the disk before its name points at them,
@@ -73,7 +27,7 @@ fi
 # journal, so a power cut during the rename itself can still damage the directory entry.
 mkdir -p "$(dirname "${target}")"
 cp "${source}" "${target}.new"
-sync_volume
+sync_volume "${esp}"
 mv "${target}.new" "${target}"
-sync_volume
+sync_volume "${esp}"
 echo "I: esp_dtb: installed ${source} to ${target}"

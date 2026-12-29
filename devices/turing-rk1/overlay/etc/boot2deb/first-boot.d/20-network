@@ -3,11 +3,16 @@ set -e
 # Turing RK1: give the GMAC a random-but-fixed MAC address on first boot.
 # The image already names the GMAC eth0 through
 # /etc/systemd/network/10-name-eth0.link, with predictable naming masked by
-# 99-default.link. This hook rewrites that file with the unit's own address and
-# the same name, so the name is eth0 on every boot and the address applies
-# from the second boot on. The GMAC lives at platform-fe1c0000.ethernet on this
-# board's RK3588 wiring, so this step is device-specific and does not belong in
-# the generic base.
+# 99-default.link. This hook adds the unit's own address to that file, whose last
+# section is [Link], so the address applies from the second boot on. The GMAC
+# lives at platform-fe1c0000.ethernet on this board's RK3588 wiring, so this step
+# is device-specific and does not belong in the generic base.
+
+link=/etc/systemd/network/10-name-eth0.link
+# A run of the hooks that failed later is made again, and this unit has its address.
+if grep -q '^MACAddress=' "$link"; then
+    exit 0
+fi
 
 # Generate a locally-administered unicast MAC address: clear the multicast bit
 # (byte 0 bit 0, via the leading 0xfe) and set the locally-administered bit
@@ -15,16 +20,7 @@ set -e
 macd=$(xxd -s250 -l6 -p /dev/urandom)
 mac_address=$(printf '%012x' $((0x$macd & 0xfefffffffffc | 0x020000000000)) | sed 's/../&:/g;s/:$//')
 
-# udev rule to keep the interface named eth0
-cat <<EOF > /etc/udev/rules.d/70-persistent-net.rules
-SUBSYSTEM=="net", ACTION=="add", DRIVERS=="?*", ATTR{address}=="$mac_address", ATTR{dev_id}=="0x0", ATTR{type}=="1", KERNEL=="eth*", NAME="eth0"
-EOF
-
-# systemd link file binding the GMAC path to eth0 + the fixed MAC
-cat <<EOF > /etc/systemd/network/10-name-eth0.link
-[Match]
-Path=platform-fe1c0000.ethernet
-[Link]
-Name=eth0
-MACAddress=$mac_address
-EOF
+# The new file is complete before it replaces the shipped one, so a power cut leaves one
+# or the other.
+{ cat "$link"; echo "MACAddress=$mac_address"; } > "$link.new"
+mv "$link.new" "$link"

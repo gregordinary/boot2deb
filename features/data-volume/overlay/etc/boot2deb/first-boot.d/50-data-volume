@@ -67,7 +67,7 @@ tab="$(printf '\t')"
 # names), and none of it is a pattern.
 set -f
 
-# tr and wc work on bytes in this locale, whatever the bytes are.
+# tr and awk work on bytes in this locale, whatever the bytes are.
 export LC_ALL=C
 
 log() { echo "data-volume: $*"; }
@@ -77,32 +77,11 @@ if [ ! -r "$conf" ]; then
     exit 0
 fi
 
-# The device numbers of everything root's filesystem rests on, one per line: its
-# source and, through `lsblk -s`, every device beneath it down to the disk(s). A
-# candidate whose number appears here is never written. Empty means the chain could
-# not be established, and `root_why` says why; then no volume is created, since a
-# guard that cannot name root's disk cannot keep a write off it. `findmnt -v` drops
-# the [/subvolume] suffix a btrfs root adds to its source.
-root_ids=''
-root_why=''
-if ! root_src="$(findmnt -nvo SOURCE / 2>/dev/null)" || [ -z "$root_src" ]; then
-    root_why="findmnt cannot name root's source"
-else
-    case "$root_src" in
-        /dev/*)
-            if ! chain="$(lsblk -rnso MAJ:MIN,TYPE "$root_src" 2>/dev/null)"; then
-                root_why="lsblk cannot walk the devices under $root_src"
-            elif ! printf '%s\n' "$chain" | awk '$2 == "disk" { found = 1 } END { exit !found }'; then
-                root_why="the devices under $root_src reach no disk"
-            else
-                root_ids="$(printf '%s\n' "$chain" | cut -d' ' -f1)"
-            fi
-            ;;
-        *)
-            root_why="root's source $root_src is not a block device"
-            ;;
-    esac
-fi
+# What root's filesystem is on. A device under it is never written. When root's disk
+# cannot be established, `root_why` says why and no volume is created, since a guard that
+# cannot name root's disk cannot keep a write off it.
+. /usr/lib/boot2deb/rootdev.sh
+find_root || :
 
 # Every whole disk of a transport, as /dev paths, one per line. Returns 2 when
 # lsblk cannot list the disks, which the caller must not read as "there are none".
@@ -160,19 +139,19 @@ whole_disk_id() {
 }
 
 # Print what one MiB of $1 contains: zeros, ones, data, or unreadable. The other
-# arguments are the dd operands that select it.
+# arguments are the dd operands that select it. The device is read once: tr turns each
+# byte into z, o or d, which gives awk one line of text whose length is the bytes read.
 sample() {
     node=$1
     shift
-    if [ $(($(dd if="$node" "$@" 2>/dev/null | wc -c))) -ne 1048576 ]; then
-        echo unreadable
-    elif [ $(($(dd if="$node" "$@" 2>/dev/null | tr -d '\000' | wc -c))) -eq 0 ]; then
-        echo zeros
-    elif [ $(($(dd if="$node" "$@" 2>/dev/null | tr -d '\377' | wc -c))) -eq 0 ]; then
-        echo ones
-    else
-        echo data
-    fi
+    dd if="$node" "$@" 2>/dev/null | tr '\000\377\001-\376' 'zo[d*]' | awk '
+        { bytes = length($0); zeros = /z/; ones = /o/; data = /d/ }
+        END {
+            if (bytes != 1048576) print "unreadable"
+            else if (data || zeros == ones) print "data"
+            else if (zeros) print "zeros"
+            else print "ones"
+        }'
 }
 
 # Succeed only when $1, device number $2, is proven blank, which the header defines.
@@ -290,7 +269,7 @@ while IFS="$tab" read -r match label fstype mount create; do
         log "no volume labelled $label and create=$create; leaving every disk alone"
         continue
     fi
-    if [ -z "$root_ids" ]; then
+    if [ -n "$root_why" ]; then
         log "REFUSING: cannot establish which disk holds root ($root_why), so no disk is \
 safe to write; leaving $mount unmounted"
         continue
@@ -301,7 +280,7 @@ safe to write; leaving $mount unmounted"
            continue ;;
     esac
     missing=''
-    for tool in lsblk wipefs dd tr sfdisk "mkfs.$fstype"; do
+    for tool in lsblk wipefs dd tr awk sfdisk "mkfs.$fstype"; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
     if [ -n "$missing" ]; then
@@ -347,7 +326,7 @@ safe to write; leaving $mount unmounted"
             unknown="$unknown $dev"
             continue
         fi
-        if printf '%s\n' "$root_ids" | grep -qxF "$id"; then
+        if root_is_on "$id"; then
             [ -z "$explicit" ] || log "REFUSING: $dev ($id) is under root"
             continue
         fi
