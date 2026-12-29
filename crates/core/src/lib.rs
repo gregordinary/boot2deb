@@ -91,4 +91,4 @@ pub use kconfig::KernelConfig;
 pub use loader::ConfigRoot;
 pub use model::*;
 pub use resolve::{resolve_device, resolve_recipe};
-pub use series::{load_series, PatchEntry, PatchSeries, RangeMatch};
+pub use series::{load_series, PatchEntry, PatchSeries, RangeMatch, SeriesSet};

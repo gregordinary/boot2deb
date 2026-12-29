@@ -22,19 +22,20 @@
 //!
 //! Side effects: git fetches, the sandboxed `dpkg-buildpackage`, and the artifact store.
 
-use super::{
-    apply_series_scope, deb_names, fetch_commit, fold_patch_series, pick_deb, purge_stage_debs,
-    restore_stage_outputs, reuse_or_refresh_tree, stage_artifact, store_stage_outputs, ApplyScope,
-    BuildEnv, PatchScope, PatchSource, SeriesIdentity,
+use crate::build::{
+    self, deb_names, pick_deb, purge_stage_debs, stage_artifact, ApplyScope, BuildEnv, Keys,
+    NodeKind, PatchSource,
 };
 use crate::dotnet::{dotnet_env, read_packages_folder, DotnetCache};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
+use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, SandboxRun};
-use crate::signature::{SignatureBuilder, SignatureManifest};
-use boot2deb_core::lock::{AppPin, DotnetPins, GitPin, Lock, PatchesPin};
-use boot2deb_core::model::{dotnet_rid, App, AppBuild, Arch, DotnetDebBuild};
+use crate::signature::SignatureBuilder;
+use boot2deb_core::lock::{AppPin, DotnetPins, GitPin, Lock, NugetPin, PatchesPin};
+use boot2deb_core::model::{dotnet_rid, App, AppBuild, Arch};
 use boot2deb_core::nuget::NugetManifest;
+use boot2deb_core::series::Scope;
 use std::path::{Path, PathBuf};
 
 /// Recipe version of the prepared tree, bumped when how the trees are fetched,
@@ -43,7 +44,7 @@ const TREE_STAGE_VERSION: u32 = 2;
 
 /// Recipe version of the built `.deb`, bumped when how the build runs changes, so an
 /// artifact built the old way is not restored.
-const OUTPUT_STAGE_VERSION: u32 = 3;
+const OUTPUT_STAGE_VERSION: u32 = 4;
 
 /// MSBuild targets that make a publish independent of when and where it ran. They
 /// stamp the static web assets the SDK compresses with `SOURCE_DATE_EPOCH`, so the
@@ -52,7 +53,7 @@ const OUTPUT_STAGE_VERSION: u32 = 3;
 /// the name of a source generator's file-local types from a hash of their path.
 /// Imported into every project through `CustomAfterMicrosoftCommonTargets`. The file
 /// itself says how.
-pub(crate) const REPRODUCIBLE_TARGETS: &str = include_str!("app-reproducible.targets");
+const REPRODUCIBLE_TARGETS: &str = include_str!("app-reproducible.targets");
 
 /// What the targets file is called in the stage directory, which the build sandbox
 /// binds at the same path.
@@ -131,100 +132,113 @@ pub fn dotnet_pins<'a>(
     Ok((pin, dotnet))
 }
 
-/// Tier-1 signature of an app's prepared tree: the two commits, where the app tree
-/// sits, and the applied series. The app's ref selects patches from the series, so it is
-/// folded with it. A pin or patch change restamps the tree, which is then re-fetched
-/// rather than reused.
-pub fn tree_manifest(
-    name: &str,
-    pin: &AppPin,
-    dotnet: &DotnetPins,
-    source_dir: &str,
-    series: SeriesIdentity,
-) -> SignatureManifest {
-    let mut b = SignatureBuilder::new(&node_name(name), TREE_STAGE_VERSION);
+/// What an app's `.deb` is built from.
+pub(crate) fn inputs(lock: &Lock, app: &App, pin: &AppPin) -> Result<Inputs, EngineError> {
+    // Destructured in full, so a field added to either model is a compile error here
+    // until its part in the digest and the cache key is decided.
+    let App {
+        deb,
+        build,
+        // The pin's, below.
+        name: _,
+        git: _,
+        git_ref: _,
+        patch_series: _,
+        patches_url: _,
+        patches_ref: _,
+    } = app;
+    let AppPin {
+        name,
+        reference,
+        commit,
+        patches,
+        dotnet,
+        source: _,
+        // In the deb's version, so in the key, and moved on by the digest.
+        revision: _,
+        inputs_sha256: _,
+    } = pin;
+    let AppBuild::DotnetDeb(build) = build;
+    let mut inputs = Inputs::new(NodeKind::App);
+    inputs
+        .one("name", name)
+        .one("ref", reference)
+        .one("commit", commit)
+        .one("suite", build::image_suite(lock, "app")?)
+        .one("deb", deb)
+        .patches(patches.as_ref(), reference)
+        .one("source_dir", &build.source_dir)
+        .one("project", &build.project)
+        .set("build_dep", layer_packages().iter().copied())
+        .one(
+            "msbuild_targets",
+            crate::blobs::sha256_hex(REPRODUCIBLE_TARGETS.as_bytes()),
+        );
+    if let Some(DotnetPins {
+        packaging,
+        sdk,
+        nuget:
+            NugetPin {
+                // The sidecar's name, which follows the lock's.
+                manifest: _,
+                manifest_sha256,
+            },
+    }) = dotnet
+    {
+        inputs
+            .one("packaging.commit", &packaging.commit)
+            .one("sdk.version", &sdk.version)
+            .set(
+                "sdk.sha512",
+                sdk.sha512.iter().map(|(arch, sum)| format!("{arch} {sum}")),
+            )
+            .one("nuget", manifest_sha256);
+    }
+    Ok(inputs)
+}
+
+/// The cache keys of an app.
+///
+/// The tree key folds the two commits, where the app tree sits, and the applied series.
+/// The app's ref selects patches from the series, so it is folded with it.
+///
+/// The output key folds the tree key and the app's inputs, then the version the changelog
+/// stamps. The target `arch`, the cross root the build runs in, and `host_arch`, which
+/// selects the SDK tarball, come last. `dev` is the patches checkout of a co-development build.
+pub fn keys(
+    lock: &Lock,
+    app: &App,
+    dev: Option<&Path>,
+    arch: &str,
+    host_arch: &str,
+    env: &BuildEnv,
+) -> Result<Keys, EngineError> {
+    let (pin, dotnet) = dotnet_pins(lock, &app.name)?;
+    let AppBuild::DotnetDeb(build) = &app.build;
+    let node = node_name(&app.name);
+    let mut b = SignatureBuilder::new(&node, TREE_STAGE_VERSION);
     b.fold_scalar("commit", &pin.commit)
         .fold_scalar("packaging.commit", &dotnet.packaging.commit)
-        .fold_scalar("source_dir", source_dir);
-    fold_patch_series(&mut b, pin.patches.as_ref(), &pin.reference, series);
-    b.manifest()
-}
-
-/// What an app's built `.deb` depends on besides its tree, folded into its Tier-2
-/// output key by [`output_manifest`].
-pub struct OutputKeyInputs<'a> {
-    /// The app as resolved.
-    pub app: &'a App,
-    /// Its `dotnet-deb` build declaration.
-    pub build: &'a DotnetDebBuild,
-    /// Its lock entry.
-    pub pin: &'a AppPin,
-    /// Its `dotnet-deb` pins.
-    pub dotnet: &'a DotnetPins,
-    /// How the applied series is identified (pinned, or a co-dev fingerprint).
-    pub series: SeriesIdentity<'a>,
-    /// The target's Debian architecture.
-    pub arch: &'a str,
-    /// The image suite.
-    pub suite: &'a str,
-    /// The cross root's identity ([`BuildEnv::toolchain_id`]), which the build runs in.
-    pub toolchain_id: &'a str,
-    /// The build host's Debian architecture, which selects the SDK tarball.
-    pub host_arch: &'a str,
-}
-
-/// Tier-2 output signature of an app's `.deb`. On a hit the store restores the deb
-/// rather than rebuilding.
-///
-/// It folds the tree signature as a dependency, then everything else that affects the
-/// bytes:
-///
-/// - The SDK release, and the tarball this host runs.
-/// - The NuGet set, by the sidecar digest the build verified the sidecar against.
-/// - The project, the deb name, and the version the changelog stamps.
-/// - The target and the suite.
-/// - The cross root the build ran in, and the packages layered over it.
-/// - The MSBuild targets the build imports, which make it independent of when and
-///   where it ran.
-pub fn output_manifest(inputs: &OutputKeyInputs) -> SignatureManifest {
-    let tree = tree_manifest(
-        &inputs.app.name,
-        inputs.pin,
-        inputs.dotnet,
-        &inputs.build.source_dir,
-        inputs.series,
-    )
-    .signature();
-    let mut b = SignatureBuilder::new(
-        &format!("{}:out", node_name(&inputs.app.name)),
-        OUTPUT_STAGE_VERSION,
+        .fold_scalar("source_dir", &build.source_dir);
+    build::fold_patch_series(
+        &mut b,
+        pin.patches.as_ref(),
+        &pin.reference,
+        &[Scope::App, Scope::AppPackaging],
+        dev,
     );
-    b.fold_dep(&tree)
-        .fold_scalar("deb", &inputs.app.deb)
-        .fold_scalar("version", &deb_version(inputs.pin))
-        .fold_scalar("project", &inputs.build.project)
-        .fold_scalar("sdk.version", &inputs.dotnet.sdk.version)
-        .fold_scalar(
-            "sdk.sha512",
-            inputs
-                .dotnet
-                .sdk
-                .sha512
-                .get(inputs.host_arch)
-                .map(String::as_str)
-                .unwrap_or("none"),
-        )
-        .fold_scalar("nuget", &inputs.dotnet.nuget.manifest_sha256)
-        .fold_scalar("arch", inputs.arch)
-        .fold_scalar("suite", inputs.suite)
-        .fold_scalar("toolchain", inputs.toolchain_id)
-        .fold_scalar("host_arch", inputs.host_arch)
-        .fold_set("build_deps", layer_packages())
-        .fold_scalar(
-            "msbuild_targets",
-            &crate::blobs::sha256_hex(REPRODUCIBLE_TARGETS.as_bytes()),
-        );
-    b.manifest()
+    let tree = b.manifest();
+    let mut b = SignatureBuilder::new(&format!("{node}:out"), OUTPUT_STAGE_VERSION);
+    b.fold_dep(&tree.signature());
+    inputs(lock, app, pin)?.fold_into(&mut b);
+    b.fold_scalar("version", &deb_version(pin))
+        .fold_scalar("arch", arch)
+        .fold_scalar("toolchain", &env.toolchain_id)
+        .fold_scalar("host_arch", host_arch);
+    Ok(Keys {
+        tree,
+        output: b.manifest(),
+    })
 }
 
 /// Where an app's two trees come from, and the series applied to them.
@@ -237,22 +251,9 @@ struct TreeSource<'a> {
 }
 
 /// Fetch the packaging tree into `tree`, lay the app's tree at its `source_dir`, and
-/// apply both of the series' app scopes, gated on the app's ref. Every source file's
-/// modification time is then set to the app commit's timestamp, since the build
-/// records some of them in what it publishes. Returns that timestamp.
-///
-/// On failure `tree` is removed, so a later run's reuse check never sees a half-made
-/// one.
-fn prepare_tree(src: &TreeSource, tree: &Path, step: &Step) -> Result<u64, EngineError> {
-    let result = prepare_tree_inner(src, tree, step);
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(tree);
-    }
-    result
-}
-
-fn prepare_tree_inner(src: &TreeSource, tree: &Path, step: &Step) -> Result<u64, EngineError> {
-    fetch_commit(
+/// apply both of the series' app scopes, gated on the app's ref.
+fn prepare_tree(src: &TreeSource, tree: &Path, step: &Step) -> Result<(), EngineError> {
+    build::fetch_commit(
         &src.packaging.source,
         &src.packaging.reference,
         &src.packaging.commit,
@@ -260,18 +261,25 @@ fn prepare_tree_inner(src: &TreeSource, tree: &Path, step: &Step) -> Result<u64,
         tree,
         step,
     )?;
+    let target = format!("{} @ {}", src.name, src.app.reference);
+    let apply = |tree: &Path, scope: Scope| {
+        let spec = ApplyScope {
+            tree,
+            patches: src.patches,
+            scope,
+            target: &target,
+        };
+        build::apply_series_scope(&spec, step)
+    };
     // The packaging tree is patched before the app's tree is laid inside it. `git am`
     // refuses a tree with uncommitted changes, and the app's tree sits where the
     // packaging has a submodule, which reads as a modification once it is there.
-    let target = format!("{} @ {}", src.name, src.app.reference);
-    apply_app_scope(src, tree, PatchScope::AppPackaging, &target, step)?;
+    apply(tree, Scope::AppPackaging)?;
     let app_dir = tree.join(src.source_dir);
     // The packaging tree has the app's tree as a submodule, so its checkout leaves
     // an empty directory where the app's tree goes.
-    if app_dir.exists() {
-        std::fs::remove_dir_all(&app_dir).map_err(|s| EngineError::io(&app_dir, s))?;
-    }
-    fetch_commit(
+    build::remove_tree(&app_dir)?;
+    build::fetch_commit(
         &src.app.source,
         &src.app.reference,
         &src.app.commit,
@@ -279,40 +287,7 @@ fn prepare_tree_inner(src: &TreeSource, tree: &Path, step: &Step) -> Result<u64,
         &app_dir,
         step,
     )?;
-    apply_app_scope(src, &app_dir, PatchScope::App, &target, step)?;
-    let epoch = crate::git::commit_epoch(&app_dir, &src.app.commit)?;
-    set_source_mtimes(tree, epoch)?;
-    Ok(epoch)
-}
-
-/// Apply one of the series' two app scopes to `dir`, gated on the app's ref, and log
-/// how many patches it took.
-fn apply_app_scope(
-    src: &TreeSource,
-    dir: &Path,
-    scope: PatchScope,
-    target: &str,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let n = apply_series_scope(
-        &ApplyScope {
-            tree: dir,
-            patches: src.patches,
-            scope,
-            target,
-            gate_reference: Some(&src.app.reference),
-        },
-        step,
-    )?;
-    if let Some(p) = src.patches {
-        step.log(format!(
-            "{}: applied {n} {} patch(es) ({})",
-            src.name,
-            scope.tree_label(),
-            p.pin.series.join(", ")
-        ));
-    }
-    Ok(())
+    apply(&app_dir, Scope::App)
 }
 
 /// Set every regular file under `dir` to modification time `epoch`, skipping git
@@ -351,11 +326,8 @@ fn set_source_mtimes(dir: &Path, epoch: u64) -> Result<(), EngineError> {
 /// The packaging's own release tooling generates this file rather than committing it,
 /// so the build writes it: the source package name the packaging's `debian/control`
 /// declares, the [`deb_version`], and a trailer dated at the app commit.
-fn changelog(source: &str, version: &str, pin: &AppPin, epoch: u64) -> String {
-    let mut what = format!(
-        "Built by boot2deb from {} {} ({})",
-        pin.name, pin.reference, pin.commit
-    );
+fn changelog(source: &str, pin: &AppPin, epoch: u64) -> String {
+    let mut what = format!("{} {} ({})", pin.name, pin.reference, pin.commit);
     if let Some(p) = &pin.patches {
         what.push_str(&format!(
             ", with patch series {} at {}",
@@ -363,11 +335,7 @@ fn changelog(source: &str, version: &str, pin: &AppPin, epoch: u64) -> String {
             p.commit
         ));
     }
-    format!(
-        "{source} ({version}) unstable; urgency=medium\n\n  * {what}.\n\n -- {}  {}\n",
-        super::DEB_MAINTAINER,
-        boot2deb_core::datetime::format_rfc2822(epoch)
-    )
+    build::changelog_entry(source, &deb_version(pin), &what, epoch)
 }
 
 /// The `Source:` name a packaging tree's `debian/control` declares.
@@ -425,37 +393,20 @@ pub fn build_app(
     let name = opts.app.name.as_str();
     let node = node_name(name);
     let step = Step::start(sink, node.clone());
-    let AppBuild::DotnetDeb(build) = &opts.app.build;
+    let AppBuild::DotnetDeb(app_build) = &opts.app.build;
     let (pin, dotnet) = dotnet_pins(lock, name)?;
-    let suite = lock
-        .rootfs
-        .as_ref()
-        .expect("an app is built only for an image, which pins a rootfs")
-        .suite
-        .as_str();
     let target_arch = arch.debian_arch();
-    let series_fp = super::dev_series_fingerprint(opts.patches, PatchScope::App)
-        .into_iter()
-        .chain(super::dev_series_fingerprint(
-            opts.patches,
-            PatchScope::AppPackaging,
-        ))
-        .collect::<Vec<_>>();
-    let series = super::series_identity(opts.patches, &series_fp);
-    let out_sig = output_manifest(&OutputKeyInputs {
-        app: opts.app,
-        build,
-        pin,
-        dotnet,
-        series,
-        arch: target_arch,
-        suite,
-        toolchain_id: &env.toolchain_id,
-        host_arch: opts.host_arch,
-    })
-    .signature();
+    let keys = keys(
+        lock,
+        opts.app,
+        build::dev_patches(opts.patches),
+        target_arch,
+        opts.host_arch,
+        env,
+    )?;
+    let out_sig = keys.output.signature();
     if let Some(restored) =
-        restore_stage_outputs(opts.store, &node, &out_sig, opts.out_dir, &["deb"], &step)?
+        build::restore_stage_outputs(opts.store, &node, &out_sig, opts.out_dir, &["deb"], &step)?
     {
         step.finish();
         return Ok(AppArtifacts {
@@ -480,46 +431,46 @@ pub fn build_app(
         name,
         app: &app_pin,
         packaging: &dotnet.packaging,
-        source_dir: &build.source_dir,
+        source_dir: &app_build.source_dir,
         patches: opts.patches,
     };
-    let tree_sig = tree_manifest(name, pin, dotnet, &build.source_dir, series);
-    let mut epoch = None;
-    reuse_or_refresh_tree(&tree, &tree_sig, name, &step, || {
-        epoch = Some(prepare_tree(&src, &tree, &step)?);
-        Ok(())
-    })?;
-    let epoch = match epoch {
-        Some(e) => e,
-        None => {
-            // MSBuild writes its objects into the app's tree and reuses them. The
-            // packaging's own output is `debian/rules clean`'s to remove.
-            let app_dir = tree.join(&build.source_dir);
-            super::restore_pristine_tree(&app_dir, name, &step)?;
-            let epoch = crate::git::commit_epoch(&app_dir, &pin.commit)?;
-            set_source_mtimes(&tree, epoch)?;
-            epoch
-        }
-    };
+    // The two trees and their patches interleave, so all of it is the fetch.
+    let reused = build::reuse_or_refresh_tree(
+        &tree,
+        &keys.tree,
+        name,
+        &step,
+        || prepare_tree(&src, &tree, &step),
+        || Ok(()),
+    )?;
+    let app_dir = tree.join(&app_build.source_dir);
+    if reused {
+        // MSBuild writes its objects into the app's tree and reuses them. The
+        // packaging's own output is `debian/rules clean`'s to remove.
+        build::restore_pristine_tree(&app_dir, name, &step)?;
+    }
+    // The build records the modification time of some sources in what it publishes.
+    let epoch = crate::git::commit_epoch(&app_dir, &pin.commit)?;
+    set_source_mtimes(&tree, epoch)?;
     step.progress(25);
 
     let feed = stage.join("feed");
     opts.dotnet.materialize_feed(opts.nuget, &feed, &step)?;
     step.progress(40);
 
-    let version = deb_version(pin);
     let source = control_source(&tree)?;
     let changelog_path = tree.join("debian/changelog");
-    std::fs::write(&changelog_path, changelog(&source, &version, pin, epoch))
+    std::fs::write(&changelog_path, changelog(&source, pin, epoch))
         .map_err(|s| EngineError::io(&changelog_path, s))?;
 
-    cross.ensure_ready(&step)?;
-    let root = cross.build_root(
+    let root = build::stage_root(
+        cross,
         &BuildRootSpec {
             packages: layer_packages(),
             pool: None,
             stage: &root_stage(name),
         },
+        &[stage.clone(), sdk.clone()],
         &step,
     )?;
     step.progress(50);
@@ -527,33 +478,26 @@ pub fn build_app(
     // A fresh home and packages folder per build, so nothing a previous build
     // restored can stand in for a package the feed lacks.
     let scratch = stage.join("dotnet");
-    if scratch.exists() {
-        std::fs::remove_dir_all(&scratch).map_err(|s| EngineError::io(&scratch, s))?;
-    }
+    build::remove_tree(&scratch)?;
     std::fs::create_dir_all(scratch.join("home")).map_err(|s| EngineError::io(&scratch, s))?;
     let deb_prefix = format!("{}_", opts.app.deb);
     purge_stage_debs(&stage, &[&deb_prefix])?;
 
-    let mut build_env = dotnet_env(&sdk, &scratch);
+    let mut extra = dotnet_env(&sdk, &scratch);
     // An MSBuild property from the environment: the restore resolves against the
     // folder feed and nothing else, whatever sources the tree's own NuGet config names.
-    build_env.push(("RestoreSources".into(), feed.display().to_string()));
-    build_env.push(("SOURCE_DATE_EPOCH".into(), epoch.to_string()));
+    extra.push(("RestoreSources".into(), feed.display().to_string()));
     // Also an MSBuild property from the environment: Microsoft.Common.targets imports
     // the file it points to into every project, after the SDK's own targets.
     let targets = stage.join(REPRODUCIBLE_TARGETS_FILE);
     std::fs::write(&targets, REPRODUCIBLE_TARGETS).map_err(|s| EngineError::io(&targets, s))?;
-    build_env.push((
+    extra.push((
         "CustomAfterMicrosoftCommonTargets".into(),
         targets.display().to_string(),
     ));
     // The directory every path of the build is under: the tree, the NuGet scratch and
     // the feed. The targets above map it to a fixed path.
-    build_env.push(("Boot2debBuildRoot".into(), stage.display().to_string()));
-    build_env.push((
-        "DEB_BUILD_OPTIONS".into(),
-        format!("noddebs nocheck parallel={}", env.jobs()),
-    ));
+    extra.push(("Boot2debBuildRoot".into(), stage.display().to_string()));
     let argv: Vec<String> = [
         "dpkg-buildpackage",
         "-us",
@@ -569,17 +513,13 @@ pub fn build_app(
     .map(|s| s.to_string())
     .chain([format!("--host-arch={target_arch}")])
     .collect();
-    let binds = [stage.clone(), sdk.clone()];
-    let context = format!("dpkg-buildpackage {name}");
-    root.run(
-        &SandboxRun {
-            work: &tree,
-            binds: &binds,
-            env: &build_env,
-            argv: &argv,
-            context: &context,
-            probe: None,
-        },
+    build::run_in_root(
+        &root,
+        &tree,
+        &argv,
+        &build::dpkg_buildpackage_env(env.jobs(), epoch, extra),
+        &format!("dpkg-buildpackage {name}"),
+        None,
         &step,
     )?;
     step.progress(90);
@@ -592,7 +532,7 @@ pub fn build_app(
     let built = stage.join(built);
     purge_stage_debs(opts.out_dir, &[&deb_prefix])?;
     let deb = stage_artifact(opts.out_dir, &built)?;
-    store_stage_outputs(opts.store, &node, &out_sig, &[("deb", &built)], &step)?;
+    build::store_stage_outputs(opts.store, &node, &out_sig, &[("deb", &built)], &step)?;
     step.log(format!("{name}: built {}", deb.display()));
     step.progress(100);
     step.finish();
@@ -651,9 +591,7 @@ pub fn resolve_nuget(
         .ensure_sdk(name, &build.sdk, spec.host_arch, &step)?;
 
     let dir = stage_dir(spec.work_dir, name).join("resolve");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|s| EngineError::io(&dir, s))?;
-    }
+    build::remove_tree(&dir)?;
     std::fs::create_dir_all(dir.join("dotnet/home")).map_err(|s| EngineError::io(&dir, s))?;
     let patches = match (spec.patches_pin, spec.patches_root) {
         (Some(pin), Some(root)) => Some(PatchSource {
@@ -677,13 +615,14 @@ pub fn resolve_nuget(
         &step,
     )?;
 
-    cross.ensure_ready(&step)?;
-    let root = cross.build_root(
+    let root = build::stage_root(
+        cross,
         &BuildRootSpec {
             packages: layer_packages(),
             pool: None,
             stage: &root_stage(name),
         },
+        &[dir.clone(), sdk.clone()],
         &step,
     )?;
     let scratch = dir.join("dotnet");
@@ -702,12 +641,11 @@ pub fn resolve_nuget(
     ]
     .into_iter()
     .collect();
-    let binds = [dir.clone(), sdk.clone()];
     let context = format!("dotnet restore {name}");
-    root.run_networked(
+    root.root.run_networked(
         &SandboxRun {
             work: &tree.join(&build.source_dir),
-            binds: &binds,
+            binds: &root.binds,
             env: &dotnet_env(&sdk, &scratch),
             argv: &argv,
             context: &context,
@@ -727,8 +665,8 @@ pub fn resolve_nuget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::lock::NugetPin;
-    use boot2deb_core::model::{DotnetSdk, GitSource};
+    use crate::test_support::{cross_build_env, rk1_lock};
+    use boot2deb_core::model::{DotnetDebBuild, DotnetSdk, GitSource};
 
     fn app() -> App {
         App {
@@ -806,22 +744,12 @@ mod tests {
     }
 
     fn key(pin: &AppPin, host: &str) -> String {
-        let app = app();
-        let AppBuild::DotnetDeb(build) = &app.build;
-        output_manifest(&OutputKeyInputs {
-            app: &app,
-            build,
-            pin,
-            dotnet: pin.dotnet.as_ref().unwrap(),
-            series: SeriesIdentity::Pinned,
-            arch: "arm64",
-            suite: "forky",
-            toolchain_id: "cross-amd64-arm64-forky-x",
-            host_arch: host,
-        })
-        .signature()
-        .as_str()
-        .to_string()
+        let lock = Lock {
+            apps: vec![pin.clone()],
+            ..rk1_lock()
+        };
+        let keys = keys(&lock, &app(), None, "arm64", host, &cross_build_env()).unwrap();
+        keys.output.signature().as_str().to_string()
     }
 
     /// Every input that affects the deb's bytes moves its key: the patches, the NuGet
@@ -866,11 +794,11 @@ mod tests {
 
     #[test]
     fn the_changelog_names_the_source_version_and_what_was_built() {
-        let text = changelog("jellyfin", "1:12.1+gabc", &pin(), 1_767_225_600);
+        let text = changelog("jellyfin", &pin(), 1_767_225_600);
         let mut lines = text.lines();
         assert_eq!(
             lines.next().unwrap(),
-            "jellyfin (1:12.1+gabc) unstable; urgency=medium"
+            "jellyfin (1:12.1-1) unstable; urgency=medium"
         );
         assert!(text.contains("with patch series jellyfin at 4350b1a5e405"));
         assert!(

@@ -176,10 +176,7 @@ fn live_artifacts(
             )
             .map_err(|e| unknown(e.to_string()))?;
             for node in nodes {
-                let keys = node
-                    .keys
-                    .ok_or_else(|| unknown(format!("node {} has no computable key", node.node)))?;
-                live.extend(keys);
+                live.extend(node.keys);
             }
         }
     }
@@ -730,7 +727,7 @@ mod tests {
         )
         .unwrap();
         let kernel = nodes.iter().find(|n| n.node == "kernel").unwrap();
-        for key in kernel.keys.as_ref().unwrap() {
+        for key in &kernel.keys {
             assert!(live.contains(key), "{key:?} is reached by {recipe}");
         }
     }

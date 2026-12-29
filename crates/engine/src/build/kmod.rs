@@ -22,11 +22,13 @@
 //! Engine side effects (git, make, packaging) live here. The pins it reads are
 //! resolved in [`crate::pins`].
 
-use crate::build::{self, BuildEnv};
+use crate::build::kernel;
+use crate::build::{self, Archiver, BuildEnv, ControlStanza, NodeKind};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::git;
-use crate::sandbox::{BuildRoot, BuildRootSpec, CompileRoot, PackagingSandbox};
+use crate::package_inputs::Inputs;
+use crate::sandbox::{BuildRootSpec, CompileRoot, PackagingSandbox};
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
 use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::{KmodFirmware, ResolvedKmod};
@@ -39,7 +41,7 @@ const TREE_STAGE_VERSION: u32 = 1;
 
 /// Where this stage's driver trees and packaging scratch live under `work_dir`
 /// (`<work_dir>/kmod`) — one directory per declared module inside it. Exposed for the
-/// same reason [`kernel::tree_dir`](crate::build::kernel::tree_dir) is. A reader of
+/// same reason [`kernel::tree_dir`] is. A reader of
 /// the tree, such as [`crate::shell`], which starts an interactive session in it, does
 /// not restate the layout literal.
 pub fn stage_dir(work_dir: &Path) -> PathBuf {
@@ -50,13 +52,13 @@ pub fn stage_dir(work_dir: &Path) -> PathBuf {
 /// own logic, folded in as an input. An entry stored under a different version is
 /// never restored. Bump it when the build or package logic changes the produced `.deb`
 /// in a way the folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 6;
+const OUTPUT_STAGE_VERSION: u32 = 7;
 
 /// Stage-recipe version for a kmod **firmware** signature (Tier-2
 /// `<name>-firmware.deb`), tracked apart from [`OUTPUT_STAGE_VERSION`] so a change to
 /// one archive does not invalidate the other's cached entries. Bump it when the
 /// firmware collect or package logic changes the produced `.deb`.
-const FIRMWARE_STAGE_VERSION: u32 = 5;
+const FIRMWARE_STAGE_VERSION: u32 = 6;
 
 /// Filesystem inputs for the kmod stage. The resolved build contains the descriptors
 /// (`subdir`/patches/`make_args`/modules), and the lock the git pins. These are the
@@ -64,8 +66,8 @@ const FIRMWARE_STAGE_VERSION: u32 = 5;
 pub struct KmodOptions<'a> {
     /// The kernel stage's options — reused to reach (and, if a `--stage kmod` run or a
     /// kernel cache hit left no tree, rebuild) the built kernel tree via
-    /// [`kernel::ensure_module_tree`](crate::build::kernel::ensure_module_tree).
-    pub kernel: &'a crate::build::kernel::KernelOptions<'a>,
+    /// [`kernel::ensure_module_tree`].
+    pub kernel: &'a kernel::KernelOptions<'a>,
     /// Per-name clone-source overrides (`(name, url-or-path)`) from `--kmod-src`. A
     /// name absent here uses that kmod's locked `source`.
     ///
@@ -105,7 +107,7 @@ pub struct KmodArtifacts {
 /// Run the kmod stage, emitting its [`Event`](crate::event::Event)s to `sink`.
 ///
 /// Reads the [`Lock`] for the `[[kmods]]` pins and the build's image half for the module
-/// descriptors. Each kmod is Tier-2-cached on [`output_manifest`], so a no-change
+/// descriptors. Each kmod is cached under its [`keys`], so a no-change
 /// rebuild restores the `.deb` without rebuilding either tree.
 pub fn build_kmods(
     ib: ImageBuild,
@@ -114,62 +116,72 @@ pub fn build_kmods(
     env: &BuildEnv,
     sink: &dyn EventSink,
 ) -> Result<KmodArtifacts, EngineError> {
-    let ImageBuild { build, image } = ib;
+    let ImageBuild { build, .. } = ib;
+    let kmods = build::nodes::kmods(build).map_err(|why| NodeKind::Kmod.not_applicable(why))?;
     let step = Step::start(sink, "kmod");
 
-    // A cached modules `.deb` must not survive any change to the kernel it links into,
-    // so every kmod's key folds the kernel's own.
-    let kernel_sig = kernel_output_signature(ib, lock, opts.kernel, env)?;
+    let kernel = kernel::keys(
+        build,
+        lock,
+        opts.kernel.fragments,
+        opts.kernel.device_dts,
+        build::dev_patches(opts.kernel.patches),
+        env,
+    )?
+    .linked
+    .signature();
 
     let mut debs = Vec::new();
-    for (idx, k) in image.device_kmods.iter().enumerate() {
-        let pin = lock
-            .kmods
-            .iter()
-            .find(|p| p.name == k.name)
-            .ok_or_else(|| EngineError::ArtifactMissing {
-                what: format!("lock pin for kmod '{}' (run `boot2deb update`)", k.name),
-                location: "[[kmods]]".into(),
-            })?;
-        let locals = local_patches_for(opts, &k.name);
+    for (idx, k) in kmods.iter().enumerate() {
+        let pin = pin_for(lock, k)?;
+        let local_patches = local_patches_for(opts.local_patches, &k.name);
+        let target = KmodTarget {
+            k,
+            pin,
+            local_patches,
+            keys: keys(build, k, pin, local_patches, &kernel, env)?,
+        };
         // One kmod yields the per-kernel modules deb and, when it ships firmware, a
         // companion `<name>-firmware` deb.
-        let produced = build_one(
-            build,
-            lock,
-            opts,
-            env,
-            KmodTarget {
-                k,
-                pin,
-                local_patches: locals,
-            },
-            &kernel_sig,
-            &step,
-        )?;
+        let produced = build_one(build, lock, opts, env, &target, &step)?;
         debs.extend(produced);
-        step.progress((100 * (idx + 1) / image.device_kmods.len().max(1)) as u8);
+        step.progress((100 * (idx + 1) / kmods.len()) as u8);
     }
     step.finish();
     Ok(KmodArtifacts { debs })
 }
 
-/// One out-of-tree module as this build resolves it: its declaration, the commit the
-/// lock pins it at, and the boot2deb-side compat patches applied on top.
+/// The lock's pin for `k`.
 ///
-/// A struct because the three are one thing — "the driver this iteration builds" — and
-/// every signature in the stage folds all three. Splitting them across positional
-/// arguments would let a call site pass one kmod's patches with another's pin, which is
-/// a cache key for a tree nobody built.
-#[derive(Clone, Copy)]
+/// # Errors
+///
+/// [`EngineError::ArtifactMissing`] for a lock without one, which `update` writes.
+pub(crate) fn pin_for<'a>(lock: &'a Lock, k: &ResolvedKmod) -> Result<&'a PackagePin, EngineError> {
+    lock.kmods
+        .iter()
+        .find(|p| p.name == k.name)
+        .ok_or_else(|| EngineError::ArtifactMissing {
+            what: format!("lock pin for kmod '{}' (run `boot2deb update`)", k.name),
+            location: "[[kmods]]".into(),
+        })
+}
+
+/// One out-of-tree module as this build resolves it: its declaration, the commit the
+/// lock pins it at, the boot2deb-side compat patches applied on top, and the keys of the
+/// three together.
+///
+/// A struct because they are one thing — "the driver this iteration builds". Splitting
+/// them across positional arguments would let a call site pass one kmod's patches with
+/// another's pin.
 struct KmodTarget<'a> {
     /// The resolved `kmods/<name>.toml`: repo, subdir, modules, make args, firmware.
     k: &'a ResolvedKmod,
     /// The lock's `[[kmods]]` entry for it — the exact commit to fetch.
     pin: &'a PackagePin,
-    /// The device's own compat patches for this driver, in apply order. Their *content*
-    /// folds into every signature, so an edited shim restamps rather than restores.
+    /// The device's own compat patches for this driver, in apply order.
     local_patches: &'a [PathBuf],
+    /// What it is cached under.
+    keys: KmodKeys,
 }
 
 /// Where a produced `.deb` is archived and what stamps it: the packaging root, the
@@ -197,59 +209,30 @@ fn build_one(
     lock: &Lock,
     opts: &KmodOptions,
     env: &BuildEnv,
-    target: KmodTarget,
-    kernel_sig: &Signature,
+    target: &KmodTarget,
     step: &Step,
 ) -> Result<Vec<PathBuf>, EngineError> {
     let KmodTarget {
         k,
         pin,
         local_patches,
+        keys,
     } = target;
     // Derived rather than taken: it is a function of `opts.work_dir`, and a second
     // parameter for it would let a caller hand over a root the stage does not own.
     let stage_root = &stage_dir(opts.work_dir);
-    // A local patch's *content* shapes both the module and the firmware bytes copied
-    // from the patched tree, so fold each file's fingerprint into every signature — an
-    // edited shim must restamp rather than reuse a stale build.
-    let local_fps = local_patch_fingerprints(local_patches)?;
 
-    // Tier-2 probes first, each keyed without a tree: the modules deb via the kernel's
-    // output signature (which embeds the kver), the firmware deb via the driver commit.
-    // Restoring is the whole point of not materializing a tree, so probe both up front.
+    // Tier-2 probes first, each keyed without a tree. Restoring is the whole point of not
+    // materializing one, so probe both up front.
+    let restore = |node: &str, man: &SignatureManifest| {
+        let sig = man.signature();
+        build::restore_stage_outputs(opts.store, node, &sig, opts.out_dir, &["deb"], step)
+    };
     let mod_node = node_name(&k.name);
-    let mod_man = output_manifest(
-        k,
-        pin,
-        &local_fps,
-        kernel_sig,
-        build.arch.debian_arch(),
-        &env.toolchain_id,
-        &env.packaging_id,
-    );
-    let mod_cached = build::restore_stage_outputs(
-        opts.store,
-        &mod_node,
-        &mod_man.signature(),
-        opts.out_dir,
-        &["deb"],
-        step,
-    )?;
-
+    let mod_cached = restore(&mod_node, &keys.modules)?;
     let fw_node = firmware_node_name(&k.name);
-    let fw_man = k
-        .firmware
-        .as_ref()
-        .map(|f| firmware_output_manifest(k, f, pin, &local_fps, &env.packaging_id));
-    let fw_cached = match &fw_man {
-        Some(m) => build::restore_stage_outputs(
-            opts.store,
-            &fw_node,
-            &m.signature(),
-            opts.out_dir,
-            &["deb"],
-            step,
-        )?,
+    let fw_cached = match &keys.firmware {
+        Some(man) => restore(&fw_node, man)?,
         None => None,
     };
 
@@ -270,13 +253,22 @@ fn build_one(
     // patch set are unchanged). The kernel tree is materialized only for a modules build.
     let driver_tree = stage_root.join(&k.name);
     let source = source_for(opts, &k.name).unwrap_or(&pin.source);
-    let tree_man = tree_signature_manifest(k, pin, &local_fps);
     build::reuse_or_refresh_tree(
         &driver_tree,
-        &tree_man,
+        &keys.tree,
         &format!("kmod {}", k.name),
         step,
-        || fetch_and_patch(source, pin, k, local_patches, &driver_tree, step),
+        || {
+            build::fetch_commit(
+                source,
+                &pin.reference,
+                &pin.commit,
+                &format!("kmod {}", k.name),
+                &driver_tree,
+                step,
+            )
+        },
+        || apply_patches(k, local_patches, &driver_tree, step),
     )?;
     let epoch = crate::git::commit_epoch(&driver_tree, &pin.commit)?;
 
@@ -284,20 +276,29 @@ fn build_one(
 
     // The modules deb: build against the kernel tree, or restore the cache hit.
     if need_modules {
-        let ktree = crate::build::kernel::ensure_module_tree(build, lock, opts.kernel, env, step)?;
-        let kver = kernel_release(&ktree)?;
+        let ktree = kernel::ensure_module_tree(build, lock, opts.kernel, env, step)?;
+        let kver = kernel::release(&ktree)?;
         let subdir = driver_tree.join(&k.subdir);
         // The *kernel's* cross root, not a root of this stage's own: an out-of-tree
         // module links against the kernel tree's `Module.symvers`, so it has to be built
         // by the compiler that produced them. A second root at the same suite would
         // usually agree and would silently not, which `insmod` reports as a vermagic
         // mismatch on the board rather than as a build failure here.
-        let root = module_root(opts, step)?;
-        let binds = [opts.kernel.work_dir.to_path_buf(), stage_root.to_path_buf()];
-        let cr = CompileRoot {
-            root: &root,
-            binds: &binds,
-        };
+        //
+        // It is layered with the kernel's own build-dependencies, since an out-of-tree
+        // module build *is* a kbuild invocation over the kernel's tree. Sharing the stage
+        // name would share the overlay upper with a kernel build in the same run, so it
+        // takes its own.
+        let cr = build::stage_root(
+            opts.kernel.cross,
+            &BuildRootSpec {
+                packages: kernel::BUILD_DEPS,
+                pool: None,
+                stage: "kmod",
+            },
+            &[opts.kernel.work_dir.to_path_buf(), stage_root.to_path_buf()],
+            step,
+        )?;
         let mk = ModuleMake {
             build,
             env,
@@ -311,7 +312,7 @@ fn build_one(
         };
         compile_module(&mk, epoch)?;
         let pkg_stage = stage_root.join(format!("{}-pkg", k.name));
-        let _ = std::fs::remove_dir_all(&pkg_stage);
+        build::remove_tree(&pkg_stage)?;
         install_modules(&mk, &kver, &pkg_stage, epoch)?;
         let deb = package_deb(
             k,
@@ -330,7 +331,7 @@ fn build_one(
         build::store_stage_outputs(
             opts.store,
             &mod_node,
-            &mod_man.signature(),
+            &keys.modules.signature(),
             &[("deb", staged.as_path())],
             step,
         )?;
@@ -347,7 +348,7 @@ fn build_one(
     }
 
     // The firmware deb: package from the driver tree, or restore the cache hit.
-    if let (Some(fw), Some(man)) = (k.firmware.as_ref(), &fw_man) {
+    if let (Some(fw), Some(man)) = (k.firmware.as_ref(), &keys.firmware) {
         if need_firmware {
             let deb = package_firmware_deb(
                 k,
@@ -385,26 +386,16 @@ fn build_one(
     Ok(debs)
 }
 
-/// Fetch the driver at its pinned commit and apply the in-repo quilt then the local
-/// compat patches, all with `git apply -p1` (the patches are unified diffs, not `git am`
-/// mbox). A patch that will not apply is a hard error naming it — never a silent skip,
-/// which would ship an unpatched driver.
-fn fetch_and_patch(
-    source: &str,
-    pin: &PackagePin,
+/// Apply the driver repo's own quilt and then the local compat patches, all with
+/// `git apply -p1` (the patches are unified diffs, not `git am` mbox). A patch that will
+/// not apply is a hard error naming it — never a silent skip, which would ship an
+/// unpatched driver.
+fn apply_patches(
     k: &ResolvedKmod,
     local_patches: &[PathBuf],
     tree: &Path,
     step: &Step,
 ) -> Result<(), EngineError> {
-    build::fetch_commit(
-        source,
-        &pin.reference,
-        &pin.commit,
-        &format!("kmod {}", k.name),
-        tree,
-        step,
-    )?;
     for name in &k.repo_patches {
         let patch = tree.join(&k.patch_dir).join(name);
         git_apply(tree, &patch, step)?;
@@ -445,7 +436,7 @@ struct ModuleMake<'a> {
     /// build sees the variables the kernel's own build did.
     revision: u32,
     /// The fetched driver tree, mapped out of the module's debug information with the
-    /// kernel tree ([`kernel::kbuild_env`](crate::build::kernel::kbuild_env)).
+    /// kernel tree ([`kernel::kbuild_env`]).
     tree: &'a Path,
     /// Absolute path to `<driver_tree>/<subdir>`, passed as `M=`.
     subdir: &'a Path,
@@ -456,28 +447,9 @@ struct ModuleMake<'a> {
     /// Anything else is a vermagic mismatch the module only reveals at `insmod` time.
     /// Its binds include the kernel tree, the driver tree, and the staging directory
     /// `modules_install` writes into.
-    cr: &'a CompileRoot<'a>,
+    cr: &'a CompileRoot,
     /// Sink for the two `make` runs' output.
     step: &'a Step<'a>,
-}
-
-/// Stand up the build root a module compiles in: the kernel stage's cross root, layered
-/// with nothing of its own.
-///
-/// An out-of-tree module build needs exactly what the kernel build needed — it *is* a
-/// kbuild invocation over the kernel's own tree — so it declares the kernel's
-/// build-dependencies rather than a set of its own. Sharing the stage name would share
-/// the overlay upper with a kernel build in the same run, so it takes its own.
-fn module_root(opts: &KmodOptions, step: &Step) -> Result<BuildRoot, EngineError> {
-    opts.kernel.cross.ensure_ready(step)?;
-    opts.kernel.cross.build_root(
-        &BuildRootSpec {
-            packages: crate::build::kernel::BUILD_DEPS,
-            pool: None,
-            stage: "kmod",
-        },
-        step,
-    )
 }
 
 /// `make -C <ktree> M=<subdir> [make_args] modules` (after a `clean`), with the kernel's
@@ -488,29 +460,21 @@ fn compile_module(mk: &ModuleMake, epoch: u64) -> Result<(), EngineError> {
     // A clean first, so a make_args change (which kbuild does not track per-object) never
     // links stale objects into the module.
     let vars = kbuild_env(mk, epoch);
-    let clean = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        mk.ktree.display().to_string(),
-        format!("M={}", mk.subdir.display()),
-        "clean".to_string(),
-    ];
+    let mut clean = build::make_argv(mk.ktree, mk.env.jobs());
+    clean.push(format!("M={}", mk.subdir.display()));
+    clean.push("clean".to_string());
     build::run_in_root(
         mk.cr,
         mk.ktree,
         &clean,
         &vars,
         &format!("make M= clean ({})", mk.k.name),
+        None,
         mk.step,
     )?;
 
-    let mut argv = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        mk.ktree.display().to_string(),
-        format!("-j{}", mk.env.jobs()),
-        format!("M={}", mk.subdir.display()),
-    ];
+    let mut argv = build::make_argv(mk.ktree, mk.env.jobs());
+    argv.push(format!("M={}", mk.subdir.display()));
     argv.extend(mk.k.make_args.iter().cloned());
     argv.push("modules".to_string());
     build::run_in_root(
@@ -519,6 +483,7 @@ fn compile_module(mk: &ModuleMake, epoch: u64) -> Result<(), EngineError> {
         &argv,
         &vars,
         &format!("make M= modules ({})", mk.k.name),
+        None,
         mk.step,
     )
 }
@@ -536,16 +501,14 @@ fn install_modules(
     epoch: u64,
 ) -> Result<(), EngineError> {
     std::fs::create_dir_all(pkg_stage).map_err(|s| EngineError::io(pkg_stage, s))?;
-    let mut argv = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        mk.ktree.display().to_string(),
+    let mut argv = build::make_argv(mk.ktree, mk.env.jobs());
+    argv.extend([
         format!("M={}", mk.subdir.display()),
         format!("INSTALL_MOD_PATH={}", pkg_stage.display()),
         "INSTALL_MOD_DIR=updates".to_string(),
         "INSTALL_MOD_STRIP=1".to_string(),
         "DEPMOD=/bin/true".to_string(),
-    ];
+    ]);
     argv.extend(mk.k.make_args.iter().cloned());
     argv.push("modules_install".to_string());
     build::run_in_root(
@@ -554,6 +517,7 @@ fn install_modules(
         &argv,
         &kbuild_env(mk, epoch),
         &format!("make M= modules_install ({})", mk.k.name),
+        None,
         mk.step,
     )?;
 
@@ -668,7 +632,7 @@ fn prune_empty_dirs(root: &Path) -> Result<(), EngineError> {
 /// Package the staged module tree as `<name>-modules-<kver>_<version>_<arch>.deb`: a
 /// `Depends: linux-image-<kver>` so apt configures the kernel first, and a `postinst`
 /// and `postrm` that run `depmod -a <kver>` so `modprobe` and SDIO modalias autoprobe
-/// resolve the `updates/` module. Archived by [`build::archive_deb`] in the build's packaging
+/// resolve the `updates/` module. Archived by [`build::write_deb`] in the build's packaging
 /// root, which clamps member mtimes to the driver commit's date and states the
 /// compressor.
 fn package_deb(
@@ -689,38 +653,25 @@ fn package_deb(
 
     // Data modes uniform (dirs 0755, `.ko` 0644) so the host umask does not leak in.
     build::normalize_data_tree(pkg_stage)?;
-    let debian = pkg_stage.join("DEBIAN");
-    std::fs::create_dir_all(&debian).map_err(|s| EngineError::io(&debian, s))?;
-    std::fs::write(
-        debian.join("control"),
-        control_text(&pkg, version, arch, kver, &k.name),
-    )
-    .map_err(|s| EngineError::io(&debian.join("control"), s))?;
-    let postinst = debian.join("postinst");
-    std::fs::write(&postinst, postinst_script(kver)).map_err(|s| EngineError::io(&postinst, s))?;
-    let postrm = debian.join("postrm");
-    std::fs::write(&postrm, postrm_script(kver)).map_err(|s| EngineError::io(&postrm, s))?;
-    // `normalize_data_tree` refuses trees with maintainer scripts, so the DEBIAN dir is
-    // moded explicitly here after it has run on the data tree.
-    build::set_mode(&debian, 0o755)?;
-    build::set_mode(&debian.join("control"), 0o644)?;
-    build::set_mode(&postinst, 0o755)?;
-    build::set_mode(&postrm, 0o755)?;
-
-    let deb_name = format!("{pkg}_{version}_{arch}.deb");
-    let deb_out = stage_root.join(&deb_name);
-    packaging.ensure_ready(step)?;
-    // One bind: the staged tree and the archive both sit under this kmod's stage root.
-    build::archive_deb(
-        packaging,
+    build::write_deb(
+        Archiver::Packaging(packaging),
+        stage_root,
         pkg_stage,
-        &deb_out,
-        &[stage_root.to_path_buf()],
+        &modules_control(
+            &pkg,
+            version,
+            arch,
+            &format!("linux-image-{kver}, kmod"),
+            k,
+            kver,
+        ),
+        &[
+            ("postinst", postinst_script(kver)),
+            ("postrm", postrm_script(kver)),
+        ],
         epoch,
-        &format!("dpkg-deb --build {pkg}"),
         step,
-    )?;
-    Ok(deb_out)
+    )
 }
 
 /// Package the firmware the kmod ships as `<name>-firmware_<version>_all.deb`: an
@@ -754,7 +705,7 @@ fn package_firmware_deb(
         });
     }
     let pkg_stage = stage_root.join(format!("{}-fw-pkg", k.name));
-    let _ = std::fs::remove_dir_all(&pkg_stage);
+    build::remove_tree(&pkg_stage)?;
     let dest = pkg_stage.join(&fw.install);
     std::fs::create_dir_all(&dest).map_err(|s| EngineError::io(&dest, s))?;
     let files = firmware_files(&k.name, driver_tree, &src)?;
@@ -773,29 +724,15 @@ fn package_firmware_deb(
     let pkg = firmware_package_name(&k.name);
     // Uniform data modes (dirs 0755, files 0644) so the host umask does not leak in.
     build::normalize_data_tree(&pkg_stage)?;
-    let debian = pkg_stage.join("DEBIAN");
-    std::fs::create_dir_all(&debian).map_err(|s| EngineError::io(&debian, s))?;
-    std::fs::write(
-        debian.join("control"),
-        firmware_control_text(&pkg, version, &k.name, count),
-    )
-    .map_err(|s| EngineError::io(&debian.join("control"), s))?;
-    build::set_mode(&debian, 0o755)?;
-    build::set_mode(&debian.join("control"), 0o644)?;
-
-    let deb_name = format!("{pkg}_{version}_all.deb");
-    let deb_out = stage_root.join(&deb_name);
-    packaging.ensure_ready(step)?;
-    build::archive_deb(
-        packaging,
+    build::write_deb(
+        Archiver::Packaging(packaging),
+        stage_root,
         &pkg_stage,
-        &deb_out,
-        &[stage_root.to_path_buf()],
+        &firmware_control(&pkg, version, &k.name, count),
+        &[],
         epoch,
-        &format!("dpkg-deb --build {pkg}"),
         step,
-    )?;
-    Ok(deb_out)
+    )
 }
 
 /// The files directly in the firmware directory `src` of the driver tree `tree`, as
@@ -838,14 +775,8 @@ fn firmware_files(
 /// driver trees' prefix maps) plus the cross toolchain to a `make` command — shared by
 /// the module compile and install steps.
 fn kbuild_env(mk: &ModuleMake, epoch: u64) -> Vec<(String, String)> {
-    let mut vars =
-        crate::build::kernel::kbuild_env(mk.build, Some(epoch), mk.revision, &[mk.ktree, mk.tree]);
-    vars.extend(
-        mk.env
-            .cross_compile
-            .iter()
-            .map(|prefix| ("CROSS_COMPILE".to_string(), prefix.clone())),
-    );
+    let mut vars = kernel::kbuild_env(mk.build, Some(epoch), mk.revision, &[mk.ktree, mk.tree]);
+    vars.extend(mk.env.cross_env());
     vars
 }
 
@@ -872,40 +803,52 @@ fn deb_version(pin: &PackagePin) -> String {
     boot2deb_core::version::source_deb_version(&pin.reference, &pin.commit, pin.revision)
 }
 
-/// The `DEBIAN/control` stanza. Pure, so the metadata is testable without `dpkg-deb`.
-fn control_text(pkg: &str, version: &str, arch: &str, kver: &str, driver: &str) -> String {
-    let maintainer = build::DEB_MAINTAINER;
-    format!(
-        "Package: {pkg}\n\
-         Version: {version}\n\
-         Architecture: {arch}\n\
-         Maintainer: {maintainer}\n\
-         Section: kernel\n\
-         Priority: optional\n\
-         Depends: linux-image-{kver}, kmod\n\
-         Description: {driver} out-of-tree kernel module for {kver}\n\
-        \x20Out-of-tree driver built against the boot2deb kernel and installed under\n\
-        \x20/lib/modules/{kver}/updates/. Rebuilt whenever the kernel is repinned.\n"
-    )
+/// The modules package's `DEBIAN/control` fields. Pure, so the metadata is testable without
+/// `dpkg-deb`.
+fn modules_control<'a>(
+    pkg: &'a str,
+    version: &'a str,
+    arch: &'a str,
+    depends: &'a str,
+    k: &ResolvedKmod,
+    kver: &str,
+) -> ControlStanza<'a> {
+    ControlStanza {
+        package: pkg,
+        version,
+        section: "kernel",
+        architecture: arch,
+        depends: Some(depends),
+        synopsis: format!("{} out-of-tree kernel module for {kver}", k.name),
+        description: vec![
+            "Out-of-tree driver built against the boot2deb kernel and installed under".into(),
+            format!("/lib/modules/{kver}/updates/. Rebuilt whenever the kernel is repinned."),
+        ],
+    }
 }
 
-/// The firmware `DEBIAN/control` stanza: `Architecture: all`, no `Depends`, so it
-/// installs independently of any kernel. Pure, so the metadata is testable without
+/// The firmware package's `DEBIAN/control` fields: `Architecture: all`, no `Depends`, so
+/// it installs independently of any kernel. Pure, so the metadata is testable without
 /// `dpkg-deb`.
-fn firmware_control_text(pkg: &str, version: &str, driver: &str, file_count: usize) -> String {
-    let maintainer = build::DEB_MAINTAINER;
-    format!(
-        "Package: {pkg}\n\
-         Version: {version}\n\
-         Architecture: all\n\
-         Maintainer: {maintainer}\n\
-         Section: kernel\n\
-         Priority: optional\n\
-         Description: {driver} device firmware ({file_count} files)\n\
-        \x20Firmware blobs the {driver} out-of-tree driver loads, taken from the same\n\
-        \x20pinned upstream repo as the driver so the two move together. Rebuilt whenever\n\
-        \x20the driver is repinned.\n"
-    )
+fn firmware_control<'a>(
+    pkg: &'a str,
+    version: &'a str,
+    driver: &str,
+    file_count: usize,
+) -> ControlStanza<'a> {
+    ControlStanza {
+        package: pkg,
+        version,
+        section: "kernel",
+        architecture: "all",
+        depends: None,
+        synopsis: format!("{driver} device firmware ({file_count} files)"),
+        description: vec![
+            format!("Firmware blobs the {driver} out-of-tree driver loads, taken from the same"),
+            "pinned upstream repo as the driver so the two move together. Rebuilt whenever".into(),
+            "the driver is repinned.".into(),
+        ],
+    }
 }
 
 /// The modules package's `postinst`: index the new modules, so `modprobe` and the
@@ -932,83 +875,125 @@ fn postrm_script(kver: &str) -> String {
     )
 }
 
-/// The Tier-1 driver-tree signature: the repo commit (which content-addresses the repo
-/// and its own quilt) plus the applied in-repo patch list, patch dir, and local-patch
-/// fingerprints. The subdir/make_args do not shape the *tree*, only the build, so they
-/// live in the output signature.
-pub fn tree_signature_manifest(
-    k: &ResolvedKmod,
+/// What the module packages and the firmware package of one driver are built from.
+///
+/// `local_patches` count by content, in apply order. The kernel is not here. A module
+/// package has the kernel's release in its name, so another kernel is another package.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] for a local patch that cannot be read.
+pub(crate) fn inputs(
     pin: &PackagePin,
-    local_fps: &[String],
-) -> SignatureManifest {
-    let mut b = SignatureBuilder::new(&node_name(&k.name), TREE_STAGE_VERSION);
-    b.fold_scalar("commit", &pin.commit);
-    b.fold_scalar("patch_dir", &k.patch_dir);
-    b.fold_ordered("patches", &k.repo_patches);
-    b.fold_ordered("local_patches", local_fps);
-    b.manifest()
-}
-
-/// The Tier-2 output signature of the `<name>-modules-<kver>.deb`.
-///
-/// It folds every input that changes the produced `.ko`s:
-///
-/// - The kernel's **output** signature
-///   ([`kernel::output_manifest`](crate::build::kernel::output_manifest)). A module
-///   links against the symbol versions of one built kernel. Its configuration, its
-///   revision and its compiler decide those as much as its source does.
-/// - The driver commit plus applied patches, the subdir, the make args, and the module
-///   list.
-/// - The package's version, which its control file states.
-/// - Arch and toolchain id.
-///
-/// It also folds the identity of the packaging root, which decides the archive those
-/// `.ko`s are wrapped in.
-pub fn output_manifest(
     k: &ResolvedKmod,
-    pin: &PackagePin,
-    local_fps: &[String],
-    kernel_output: &Signature,
-    arch: &str,
-    toolchain_id: &str,
-    packaging_id: &str,
-) -> SignatureManifest {
-    // Destructured in full, so a field added to the kmod model is a compile error here
-    // until its part in the key is decided.
+    local_patches: &[PathBuf],
+) -> Result<Inputs, EngineError> {
+    // Destructured in full, so a field added to either model is a compile error here
+    // until its part in the digest and the cache keys is decided.
     let ResolvedKmod {
         name,
         subdir,
+        patch_dir,
+        repo_patches,
         make_args,
         modules,
-        // The tree signature, folded below.
-        patch_dir: _,
-        repo_patches: _,
-        // Folded by content, as `local_fps`.
+        firmware,
+        // By content, as `local_patches`.
         local_patches: _,
-        // A package of its own, with a key of its own.
-        firmware: _,
-        // The lock pins the source, and the pin is what gets built.
-        git: _,
-        git_ref: _,
         // Shown to the operator. No package contains it.
         description: _,
+        // The pin's.
+        git: _,
+        git_ref: _,
     } = k;
-    let mut b = SignatureBuilder::new(&node_name(name), OUTPUT_STAGE_VERSION);
-    b.fold_dep(kernel_output);
-    b.fold_dep(&tree_signature_manifest(k, pin, local_fps).signature());
-    b.fold_scalar("version", &deb_version(pin));
-    b.fold_scalar("subdir", subdir);
-    b.fold_ordered("make_args", make_args);
-    b.fold_ordered("modules", modules);
-    b.fold_scalar("arch", arch);
-    b.fold_scalar("toolchain", toolchain_id);
-    // The kernel's own layer, because that is what this root is: a module is built by
-    // the compiler that produced the `Module.symvers` it links against, so this stage
-    // layers the *kernel's* build-dependencies over the *kernel's* base. Folding the
-    // same list keeps the module keyed on the environment it was actually built in.
-    b.fold_set("build_deps", crate::build::kernel::BUILD_DEPS);
-    b.fold_scalar("packaging", packaging_id);
-    b.manifest()
+    let PackagePin {
+        name: _,
+        reference,
+        commit,
+        source: _,
+        // In both packages' version, so in both keys, and moved on by the digest.
+        revision: _,
+        inputs_sha256: _,
+    } = pin;
+    let mut inputs = Inputs::new(NodeKind::Kmod);
+    inputs
+        .one("name", name)
+        .one("ref", reference)
+        .one("commit", commit)
+        .one("subdir", subdir)
+        .one("patch_dir", patch_dir)
+        .ordered("repo_patch", repo_patches)
+        .ordered("local_patch", local_patch_fingerprints(local_patches)?)
+        .ordered("make_arg", make_args)
+        .set("module", modules);
+    if let Some(KmodFirmware { subdir, install }) = firmware {
+        inputs
+            .one("firmware.subdir", subdir)
+            .one("firmware.install", install);
+    }
+    Ok(inputs)
+}
+
+/// The cache keys of one driver ([`keys`]).
+#[derive(Debug, Clone)]
+pub struct KmodKeys {
+    /// The Tier-1 manifest of the fetched and patched driver tree.
+    pub tree: SignatureManifest,
+    /// The Tier-2 manifest of the `<name>-modules-<kver>` package, under [`node_name`].
+    pub modules: SignatureManifest,
+    /// The Tier-2 manifest of the `<name>-firmware` package, under
+    /// [`firmware_node_name`], for a driver that ships one.
+    pub firmware: Option<SignatureManifest>,
+}
+
+/// The cache keys of one driver.
+///
+/// The tree key folds the commit, which content-addresses the driver repo and its quilt,
+/// and the patches applied. What only the build reads is not in it.
+///
+/// Both output keys fold the tree key, the driver's inputs, the packages' version and the
+/// packaging root that archives them. The modules' adds what the modules are linked
+/// against and compiled by: `kernel`, the key of the kernel tree
+/// ([`KernelKeys::linked`](kernel::KernelKeys::linked)), and the cross root's identity.
+/// The firmware is compiled by nothing and is `Architecture: all`, so its key has
+/// neither.
+pub fn keys(
+    build: &ResolvedBuild,
+    k: &ResolvedKmod,
+    pin: &PackagePin,
+    local_patches: &[PathBuf],
+    kernel: &Signature,
+    env: &BuildEnv,
+) -> Result<KmodKeys, EngineError> {
+    let mut b = SignatureBuilder::new(&node_name(&k.name), TREE_STAGE_VERSION);
+    b.fold_scalar("commit", &pin.commit)
+        .fold_scalar("patch_dir", &k.patch_dir)
+        .fold_ordered("patches", &k.repo_patches)
+        .fold_ordered("local_patches", &local_patch_fingerprints(local_patches)?);
+    let tree = b.manifest();
+    let inputs = inputs(pin, k, local_patches)?;
+    let output = |node: &str, version: u32| {
+        let mut b = SignatureBuilder::new(node, version);
+        b.fold_dep(&tree.signature());
+        inputs.fold_into(&mut b);
+        b.fold_scalar("version", &deb_version(pin))
+            .fold_scalar("packaging", &env.packaging_id);
+        b
+    };
+    let mut modules = output(&node_name(&k.name), OUTPUT_STAGE_VERSION);
+    modules
+        .fold_dep(kernel)
+        .fold_scalar("arch", build.arch.debian_arch())
+        .fold_set("build_deps", kernel::BUILD_DEPS);
+    env.fold_cross(&mut modules);
+    Ok(KmodKeys {
+        modules: modules.manifest(),
+        firmware: k
+            .firmware
+            .is_some()
+            .then(|| output(&firmware_node_name(&k.name), FIRMWARE_STAGE_VERSION).manifest()),
+        tree,
+    })
 }
 
 /// The `kmod:<name>` build/cache node label.
@@ -1021,75 +1006,17 @@ pub fn firmware_node_name(name: &str) -> String {
     format!("kmod-fw:{name}")
 }
 
-/// The Tier-2 output signature of the `<name>-firmware.deb`. It folds:
-///
-/// - The driver's commit, which content-addresses the repo and hence the firmware bytes.
-/// - The applied patches, since one could touch the firmware dir.
-/// - The firmware source and install paths.
-/// - The package's version, and the identity of the packaging root.
-///
-/// No arch and no toolchain: the package is `Architecture: all` and nothing is
-/// compiled. Something still *archives* it, and that is not arch-dependent either, so
-/// the packaging root is folded where the compiler is not.
-pub fn firmware_output_manifest(
-    k: &ResolvedKmod,
-    fw: &KmodFirmware,
-    pin: &PackagePin,
-    local_fps: &[String],
-    packaging_id: &str,
-) -> SignatureManifest {
-    let KmodFirmware { subdir, install } = fw;
-    let mut b = SignatureBuilder::new(&firmware_node_name(&k.name), FIRMWARE_STAGE_VERSION);
-    b.fold_dep(&tree_signature_manifest(k, pin, local_fps).signature());
-    b.fold_scalar("version", &deb_version(pin));
-    b.fold_scalar("fw_subdir", subdir);
-    b.fold_scalar("fw_install", install);
-    b.fold_scalar("packaging", packaging_id);
-    b.manifest()
-}
-
-/// The kernel release the built tree states (`7.1.3-1-arm64`) — the module's vermagic and
-/// the deb's package name and `Depends:` all key on it, read from the one tree the module
-/// is built against so they cannot drift.
-fn kernel_release(ktree: &Path) -> Result<String, EngineError> {
-    let path = ktree.join("include/config/kernel.release");
-    let text = std::fs::read_to_string(&path).map_err(|s| EngineError::io(&path, s))?;
-    Ok(text.trim().to_string())
-}
-
-/// The kernel's output signature, folded into every modules key. It is the one the
-/// kernel stage stores its packages under and records in the tree it built, so a module
-/// restored from the store was linked against this build's kernel.
-///
-/// Computed from the lock and the config tree, so it needs no kernel tree.
-pub(crate) fn kernel_output_signature(
-    ib: ImageBuild,
-    lock: &Lock,
-    opts: &crate::build::kernel::KernelOptions,
-    env: &BuildEnv,
-) -> Result<Signature, EngineError> {
-    let ImageBuild { build, image } = ib;
-    let kernel = image
-        .kernel
-        .compiled()
-        .ok_or(EngineError::StageNotApplicable {
-            stage: "kmod",
-            why: "the resolved kernel is a distro package installed from the Debian mirror, \
-              so there is no kernel tree to build an external module against",
-        })?;
-    Ok(crate::build::kernel::keys(build, kernel, lock, opts, env)?
-        .output
-        .signature())
-}
-
 /// Fingerprint each local patch file's content, so an edited compat shim restamps.
 fn local_patch_fingerprints(patches: &[PathBuf]) -> Result<Vec<String>, EngineError> {
     patches.iter().map(|p| build::file_fingerprint(p)).collect()
 }
 
 /// The resolved local-patch paths for a named kmod (empty when it declares none).
-fn local_patches_for<'a>(opts: &'a KmodOptions, name: &str) -> &'a [PathBuf] {
-    opts.local_patches
+pub(crate) fn local_patches_for<'a>(
+    local_patches: &'a [(String, Vec<PathBuf>)],
+    name: &str,
+) -> &'a [PathBuf] {
+    local_patches
         .iter()
         .find(|(n, _)| n == name)
         .map(|(_, v)| v.as_slice())
@@ -1107,7 +1034,7 @@ fn source_for<'a>(opts: &'a KmodOptions, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature::SignatureBuilder;
+    use crate::test_support::{cross_build_env, null_step, rk1_build};
 
     fn kmod() -> ResolvedKmod {
         ResolvedKmod {
@@ -1153,38 +1080,33 @@ mod tests {
         assert_eq!(version("v1.4", 3), "1.4-3");
     }
 
-    /// Both archives state the revision, so another revision is another entry of the
-    /// store and never restores the last one's package.
-    #[test]
-    fn a_new_revision_moves_both_output_keys() {
-        let keys = |revision: u32| {
-            let mut p = pin("main");
-            p.revision = revision;
-            let fw = KmodFirmware {
-                subdir: "fw".into(),
-                install: "lib/firmware".into(),
-            };
-            let k = kmod();
-            [
-                output_manifest(&k, &p, &[], &kernel_sig("k"), "arm64", "tc", "pkg").signature(),
-                firmware_output_manifest(&k, &fw, &p, &[], "pkg").signature(),
-            ]
-        };
-        let (one, two) = (keys(1), keys(2));
-        assert_ne!(one[0], two[0]);
-        assert_ne!(one[1], two[1]);
-        assert_eq!(one, keys(1));
+    /// The keys of `k` at `pin`, in a run with the usual roots.
+    fn keys_of(k: &ResolvedKmod, pin: &PackagePin, kernel: &str) -> KmodKeys {
+        let env = cross_build_env();
+        keys(&rk1_build(), k, pin, &[], &kernel_sig(kernel), &env).unwrap()
+    }
+
+    /// Which of a driver's three keys two builds of it disagree on.
+    fn moved(a: &KmodKeys, b: &KmodKeys) -> [bool; 3] {
+        let firmware = |k: &KmodKeys| k.firmware.as_ref().unwrap().signature();
+        [
+            a.tree.signature() != b.tree.signature(),
+            a.modules.signature() != b.modules.signature(),
+            firmware(a) != firmware(b),
+        ]
     }
 
     #[test]
-    fn control_text_declares_the_kernel_dep_and_updates_path() {
-        let text = control_text(
+    fn the_control_file_declares_the_kernel_dep_and_updates_path() {
+        let text = modules_control(
             "aic8800-modules-7.1.3-1-arm64",
             "0~main+gabc",
             "arm64",
+            "linux-image-7.1.3-1-arm64, kmod",
+            &kmod(),
             "7.1.3-1-arm64",
-            "aic8800",
-        );
+        )
+        .text();
         assert!(text.contains("Package: aic8800-modules-7.1.3-1-arm64"));
         assert!(text.contains("Depends: linux-image-7.1.3-1-arm64"));
         assert!(text.contains("/lib/modules/7.1.3-1-arm64/updates/"));
@@ -1276,7 +1198,7 @@ mod tests {
 
     #[test]
     fn firmware_control_is_arch_all_with_no_kernel_dep() {
-        let text = firmware_control_text("aic8800-firmware", "0~main+gabc", "aic8800", 7);
+        let text = firmware_control("aic8800-firmware", "0~main+gabc", "aic8800", 7).text();
         assert!(text.contains("Package: aic8800-firmware"));
         assert!(text.contains("Architecture: all"));
         assert!(
@@ -1287,13 +1209,10 @@ mod tests {
         assert_eq!(firmware_node_name("aic8800"), "kmod-fw:aic8800");
     }
 
-    /// A stand-in for [`BuildEnv::packaging_id`](crate::build::BuildEnv::packaging_id)
-    /// in the signature tests: whatever it is, it must reach the key — the root that
-    /// archives a `.deb` decides its bytes.
-    const PKG: &str = "package-amd64-forky-000000000000";
-
+    /// Each setting of a driver restamps what it changes and nothing before it: the tree
+    /// is what the patches decide, and only the modules are linked against a kernel.
     #[test]
-    fn firmware_signature_folds_the_fw_paths_and_driver_commit() {
+    fn each_input_moves_the_keys_of_what_it_reaches() {
         let k = ResolvedKmod {
             firmware: Some(KmodFirmware {
                 subdir: "src/SDIO/driver_fw/fw/aic8800D80".into(),
@@ -1301,121 +1220,71 @@ mod tests {
             }),
             ..kmod()
         };
-        let fw = k.firmware.clone().unwrap();
         let p = pin("main");
-        let base = firmware_output_manifest(&k, &fw, &p, &[], PKG).signature();
-
-        // A different source dir or install path restamps the firmware deb.
-        let other_subdir = KmodFirmware {
-            subdir: "src/USB/driver_fw/fw".into(),
-            ..fw.clone()
+        let base = keys_of(&k, &p, "k1");
+        let edited = |edit: &dyn Fn(&mut ResolvedKmod, &mut PackagePin)| {
+            let (mut k, mut p) = (k.clone(), p.clone());
+            edit(&mut k, &mut p);
+            moved(&base, &keys_of(&k, &p, "k1"))
         };
-        assert_ne!(
-            base,
-            firmware_output_manifest(&k, &other_subdir, &p, &[], PKG).signature()
+        assert_eq!(edited(&|_, _| {}), [false; 3]);
+        // The kernel is an input of the modules alone.
+        assert_eq!(moved(&base, &keys_of(&k, &p, "k2")), [false, true, false]);
+        // The driver's source and its patches.
+        assert_eq!(edited(&|_, p| p.commit = "b".repeat(40)), [true; 3]);
+        assert_eq!(
+            edited(&|k, _| k.repo_patches = vec!["fix-other.patch".into()]),
+            [true; 3]
         );
-        let other_install = KmodFirmware {
-            install: "usr/lib/firmware/aic8800".into(),
-            ..fw.clone()
+        // What only the build reads. Both packages have the one version, which moves with
+        // any of these, so both are archived again.
+        assert_eq!(edited(&|k, _| k.subdir.push('x')), [false, true, true]);
+        assert_eq!(
+            edited(&|k, _| k.make_args.push("X=n".into())),
+            [false, true, true]
+        );
+        assert_eq!(
+            edited(&|k, _| k.firmware.as_mut().unwrap().install.push('x')),
+            [false, true, true]
+        );
+        assert_eq!(edited(&|_, p| p.revision = 2), [false, true, true]);
+
+        // An edited local patch is another tree.
+        let tmp = tempfile::tempdir().unwrap();
+        let patch = vec![tmp.path().join("1.patch")];
+        let env = cross_build_env();
+        let with_patch = |text: &str| {
+            std::fs::write(&patch[0], text).unwrap();
+            keys(&rk1_build(), &k, &p, &patch, &kernel_sig("k1"), &env).unwrap()
         };
-        assert_ne!(
-            base,
-            firmware_output_manifest(&k, &other_install, &p, &[], PKG).signature()
-        );
-        // A driver commit bump restamps it (the firmware bytes at that commit changed).
-        let bumped = PackagePin {
-            commit: "b".repeat(40),
-            ..pin("main")
-        };
-        assert_ne!(
-            base,
-            firmware_output_manifest(&k, &fw, &bumped, &[], PKG).signature()
-        );
-        // An edited local shim restamps it too (a patch could touch the firmware dir).
-        assert_ne!(
-            base,
-            firmware_output_manifest(&k, &fw, &p, &["deadbeef".into()], PKG).signature()
-        );
-    }
+        let one = with_patch("one");
+        assert_eq!(moved(&base, &one), [true; 3]);
+        assert_eq!(moved(&one, &with_patch("two")), [true; 3]);
 
-    #[test]
-    fn output_signature_folds_the_kernel_and_build_inputs_that_the_tree_does_not() {
-        let k = kmod();
-        let p = pin("main");
-        let base_tree = tree_signature_manifest(&k, &p, &[]).signature();
-        let base_out =
-            output_manifest(&k, &p, &[], &kernel_sig("k1"), "arm64", "gcc-13", PKG).signature();
-
-        // The kernel signature is an output-only input (module vermagic): a kernel bump
-        // must restamp the deb but leaves the fetched+patched *tree* untouched.
-        assert_ne!(
-            base_out,
-            output_manifest(&k, &p, &[], &kernel_sig("k2"), "arm64", "gcc-13", PKG).signature(),
-            "kernel sig must move the output signature"
-        );
-
-        // The subdir/make_args shape the build, not the tree, so they live in the output
-        // signature only.
-        let other_subdir = ResolvedKmod {
-            subdir: "src/USB/driver".into(),
-            ..kmod()
+        // The roots that compile and archive.
+        let with_env = |env: BuildEnv| {
+            let keys = keys(&rk1_build(), &k, &p, &[], &kernel_sig("k1"), &env).unwrap();
+            moved(&base, &keys)
         };
         assert_eq!(
-            base_tree,
-            tree_signature_manifest(&other_subdir, &p, &[]).signature(),
-            "subdir must not move the tree signature"
+            with_env(BuildEnv {
+                toolchain_id: "cross-b".into(),
+                ..cross_build_env()
+            }),
+            [false, true, false]
         );
-        assert_ne!(
-            base_out,
-            output_manifest(
-                &other_subdir,
-                &p,
-                &[],
-                &kernel_sig("k1"),
-                "arm64",
-                "gcc-13",
-                PKG
-            )
-            .signature(),
-            "subdir must move the output signature"
-        );
-
-        // The applied in-repo patch list shapes the tree, so it moves both signatures.
-        let other_patches = ResolvedKmod {
-            repo_patches: vec!["fix-other.patch".into()],
-            ..kmod()
-        };
-        assert_ne!(
-            base_tree,
-            tree_signature_manifest(&other_patches, &p, &[]).signature()
-        );
-        assert_ne!(
-            base_out,
-            output_manifest(
-                &other_patches,
-                &p,
-                &[],
-                &kernel_sig("k1"),
-                "arm64",
-                "gcc-13",
-                PKG
-            )
-            .signature(),
-        );
-
-        // A local-patch content fingerprint change (an edited compat shim) restamps both.
-        let fps = vec!["deadbeef".to_string()];
-        assert_ne!(base_tree, tree_signature_manifest(&k, &p, &fps).signature());
-        assert_ne!(
-            base_out,
-            output_manifest(&k, &p, &fps, &kernel_sig("k1"), "arm64", "gcc-13", PKG).signature(),
+        assert_eq!(
+            with_env(BuildEnv {
+                packaging_id: "packaging-b".into(),
+                ..cross_build_env()
+            }),
+            [false, true, true]
         );
     }
 
     #[test]
     fn prune_keeps_named_modules_drops_extras_and_requires_each_named() {
-        let sink = |_e: crate::event::Event| {};
-        let step = Step::start(&sink, "kmod");
+        let step = null_step();
         let dir = tempfile::tempdir().unwrap();
         let updates = dir.path().join("updates");
         // `modules_install` preserves each module's build subdir, so lay them out that
@@ -1442,8 +1311,7 @@ mod tests {
 
     #[test]
     fn prune_ships_everything_when_no_modules_named() {
-        let sink = |_e: crate::event::Event| {};
-        let step = Step::start(&sink, "kmod");
+        let step = null_step();
         let dir = tempfile::tempdir().unwrap();
         let updates = dir.path().join("updates");
         std::fs::create_dir_all(&updates).unwrap();

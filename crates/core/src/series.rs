@@ -11,6 +11,10 @@
 //! it belongs to. Supporting a new kernel version means authoring a new series. Old
 //! series stay so old kernels keep building.
 //!
+//! A pin lists one or more series and [`SeriesSet`] composes them. It loads each one,
+//! gates it against the version under test, and concatenates the patches it selects.
+//! Every command that applies or measures a series goes through it.
+//!
 //! Pure: parsing plus version-range matching only. Fetching the patches repo and
 //! running `git am` are engine side effects. The version match here is the
 //! *declared intent* (`applies_to_kernel`). The engine's verify-applies gate is
@@ -181,20 +185,19 @@ pub struct PatchSeries {
     /// kernel's release version. `None` (omitted) means those scopes apply to any
     /// kernel. That is the shape a series which patches only u-boot takes, since it
     /// makes no kernel claim. Gated per build by
-    /// [`ensure_applies`](Self::ensure_applies).
+    /// [`ensure_applies`](Self::ensure_applies), as are the two ranges below.
     #[serde(default)]
     pub applies_to_kernel: Option<String>,
     /// Version range the `uboot` scope targets, matched against the resolved u-boot's
     /// version (the boot method's `uboot_ref`, e.g. `v2026.04`) rather than the
     /// kernel's, since u-boot is its own axis. `None` means the u-boot series applies
-    /// to any u-boot this series is built against. Gated by
-    /// [`ensure_applies_uboot`](Self::ensure_applies_uboot).
+    /// to any u-boot this series is built against.
     #[serde(default)]
     pub applies_to_uboot: Option<String>,
     /// Version range the `app` and `app_packaging` scopes target, matched against the
     /// application's own pinned ref (`v12.1`). An application is its own axis, just as
     /// u-boot is. `None` means those scopes apply to any version of the app that lists
-    /// the series. Gated by [`ensure_applies_app`](Self::ensure_applies_app).
+    /// the series.
     #[serde(default)]
     pub applies_to_app: Option<String>,
     /// Kernel-tree patches, in apply order (can span the `media-accel` and
@@ -250,36 +253,13 @@ impl PatchSeries {
             .transpose()
     }
 
-    /// True when `kernel_version` falls in this series' kernel envelope, matched
-    /// release-strict ([`RangeMatch::Release`]). Always true when the series
-    /// declares no kernel envelope.
-    ///
-    /// `kernel_version` can be `v`-prefixed (`v7.1.1`) and can omit the patch
-    /// component (`7.1` is read as `7.1.0`).
-    fn applies_to(&self, series: &str, kernel_version: &str) -> Result<bool, ConfigError> {
-        self.applies_to_under(series, kernel_version, RangeMatch::Release)
-    }
-
-    /// True when `kernel_version` falls in this series' kernel envelope under `mode`.
-    ///
-    /// Candidate verification uses it to ask about an `-rc` kernel that the release-strict
-    /// build path would refuse.
-    pub fn applies_to_under(
-        &self,
-        series: &str,
-        kernel_version: &str,
-        mode: RangeMatch,
-    ) -> Result<bool, ConfigError> {
-        self.applies_to_scope(series, Scope::Kernel, kernel_version, mode)
-    }
-
     /// True when `version` falls in the [envelope](Self::envelope) gating `scope`.
     /// Always true when that scope declares none.
     ///
-    /// The scope-generic form of [`applies_to_under`](Self::applies_to_under). A
-    /// caller reporting on both axes, such as `update`'s pin-time advisory, therefore
-    /// asks the same question of each rather than maintaining two near-copies. `version`
-    /// is a kernel tag for the kernel-family scopes and a u-boot tag for `uboot`.
+    /// `version` is a kernel tag for the kernel-family scopes, a u-boot tag for `uboot`,
+    /// and an app's pinned ref for the app scopes. It can
+    /// be `v`-prefixed (`v7.1.1`) and can omit the patch component (`7.1` is read as
+    /// `7.1.0`).
     pub fn applies_to_scope(
         &self,
         series: &str,
@@ -297,9 +277,8 @@ impl PatchSeries {
     /// series the engine actually feeds to `git am`.
     ///
     /// Entries whose own range excludes this kernel are filtered out. Order among
-    /// the survivors is preserved. The envelope is *not* re-checked here (the
-    /// kernel node gates it once per build via [`ensure_applies`](Self::ensure_applies)),
-    /// so this is purely the per-entry narrowing.
+    /// the survivors is preserved. The envelope is *not* checked here, so this is purely
+    /// the per-entry narrowing. [`SeriesSet::compose`] is the gated form.
     pub fn series_for(
         &self,
         scope: Scope,
@@ -359,60 +338,48 @@ impl PatchSeries {
         Ok(dead)
     }
 
-    /// The kernel envelope as a hard gate on the kernel-family
-    /// scopes. It returns [`ConfigError::KernelOutsideSeriesRange`] when the kernel is
-    /// out of range, so a mismatched `(kernel, series)` fails before any patch is
-    /// fetched. A no-op when the series declares no kernel envelope.
-    pub fn ensure_applies(&self, series: &str, kernel_version: &str) -> Result<(), ConfigError> {
-        match &self.applies_to_kernel {
-            Some(range) if !self.applies_to(series, kernel_version)? => {
-                Err(ConfigError::KernelOutsideSeriesRange {
-                    series: series.to_string(),
-                    kernel_version: kernel_version.to_string(),
-                    applies_to: range.clone(),
-                })
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// The `uboot` scope's declared-intent gate: returns
-    /// [`ConfigError::UbootOutsideSeriesRange`] when `uboot_version` is outside the
-    /// series' [`applies_to_uboot`](Self::applies_to_uboot) envelope. A no-op when
-    /// the series declares no u-boot envelope, which is the common case. A u-boot
-    /// series is usually written for the one u-boot generation the board runs.
-    pub fn ensure_applies_uboot(
+    /// The declared-intent gate for `scope`: an error when `version` is outside the
+    /// [envelope](Self::envelope) that scope declares. A mismatched pair therefore fails
+    /// before a patch is read. A no-op when the scope declares no envelope.
+    ///
+    /// Release-strict ([`RangeMatch::Release`]), because a build and a lock make claims
+    /// about released versions. The error is the one of the scope's own axis:
+    /// [`ConfigError::KernelOutsideSeriesRange`],
+    /// [`ConfigError::UbootOutsideSeriesRange`] or
+    /// [`ConfigError::AppOutsideSeriesRange`].
+    pub fn ensure_applies(
         &self,
         series: &str,
-        uboot_version: &str,
+        scope: Scope,
+        version: &str,
     ) -> Result<(), ConfigError> {
-        match &self.applies_to_uboot {
-            Some(range) if !matches_range(series, range, uboot_version, RangeMatch::Release)? => {
-                Err(ConfigError::UbootOutsideSeriesRange {
-                    series: series.to_string(),
-                    uboot_version: uboot_version.to_string(),
-                    applies_to: range.clone(),
-                })
-            }
-            _ => Ok(()),
+        let Some(range) = self.envelope(scope) else {
+            return Ok(());
+        };
+        if self.applies_to_scope(series, scope, version, RangeMatch::Release)? {
+            return Ok(());
         }
-    }
-
-    /// The app scopes' declared-intent gate: returns
-    /// [`ConfigError::AppOutsideSeriesRange`] when `app_version` (the app's pinned
-    /// ref) is outside the series' [`applies_to_app`](Self::applies_to_app) envelope.
-    /// A no-op when the series declares none.
-    pub fn ensure_applies_app(&self, series: &str, app_version: &str) -> Result<(), ConfigError> {
-        match &self.applies_to_app {
-            Some(range) if !matches_range(series, range, app_version, RangeMatch::Release)? => {
-                Err(ConfigError::AppOutsideSeriesRange {
-                    series: series.to_string(),
-                    app_version: app_version.to_string(),
-                    applies_to: range.clone(),
-                })
+        let (series, version, applies_to) =
+            (series.to_string(), version.to_string(), range.to_string());
+        Err(match scope {
+            Scope::Kernel | Scope::Ffmpeg | Scope::Userspace => {
+                ConfigError::KernelOutsideSeriesRange {
+                    series,
+                    kernel_version: version,
+                    applies_to,
+                }
             }
-            _ => Ok(()),
-        }
+            Scope::Uboot => ConfigError::UbootOutsideSeriesRange {
+                series,
+                uboot_version: version,
+                applies_to,
+            },
+            Scope::App | Scope::AppPackaging => ConfigError::AppOutsideSeriesRange {
+                series,
+                app_version: version,
+                applies_to,
+            },
+        })
     }
 
     /// The ordered entry list for one [`Scope`], unfiltered — the tree
@@ -606,6 +573,80 @@ pub fn load_series(patches_root: &Path, name: &str) -> Result<PatchSeries, Confi
         }
     })?;
     crate::error::parse_toml(&text, path.display())
+}
+
+/// The series one pin lists, loaded from one `patches` checkout, in compose order.
+///
+/// A kernel, a u-boot or an app has a *list* of series. A tree gets their scope lists
+/// concatenated in that order. That composition is done only here, so a build, a
+/// config gate and a patch gate cannot disagree about the patches a version selects.
+#[derive(Debug, Clone, Default)]
+pub struct SeriesSet(Vec<(String, PatchSeries)>);
+
+impl SeriesSet {
+    /// Load every series `names` lists from the checkout at `patches_root`, keeping
+    /// their order. An empty list is an empty set, which composes to no patches.
+    pub fn load(patches_root: &Path, names: &[String]) -> Result<Self, ConfigError> {
+        names
+            .iter()
+            .map(|name| Ok((name.clone(), load_series(patches_root, name)?)))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// Each series with the name it was loaded under, in compose order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &PatchSeries)> {
+        self.0.iter().map(|(name, series)| (name.as_str(), series))
+    }
+
+    /// The patches `scope` applies to `version`, in apply order: every series is
+    /// [gated](PatchSeries::ensure_applies) first, then the lists are concatenated.
+    ///
+    /// This is what a build applies. One series that does not claim `version` refuses
+    /// the whole set, because the others were written to sit beside it.
+    pub fn compose(&self, scope: Scope, version: &str) -> Result<Vec<&str>, ConfigError> {
+        for (name, series) in self.iter() {
+            series.ensure_applies(name, scope, version)?;
+        }
+        self.select(scope, version, RangeMatch::Release)
+    }
+
+    /// The patches `scope` selects for `version` under `mode`, without the envelope
+    /// gate.
+    ///
+    /// For a caller that measures a version the series does not claim yet. Anything that
+    /// builds uses [`compose`](Self::compose).
+    pub fn select(
+        &self,
+        scope: Scope,
+        version: &str,
+        mode: RangeMatch,
+    ) -> Result<Vec<&str>, ConfigError> {
+        let mut out = Vec::new();
+        for (name, series) in self.iter() {
+            out.extend(series.series_for(scope, name, version, mode)?);
+        }
+        Ok(out)
+    }
+
+    /// The series whose envelope for `scope` does not admit `version`, as `(series
+    /// name, declared range)` in compose order. Empty when every series claims it.
+    pub fn outside(
+        &self,
+        scope: Scope,
+        version: &str,
+        mode: RangeMatch,
+    ) -> Result<Vec<(&str, &str)>, ConfigError> {
+        let mut out = Vec::new();
+        for (name, series) in self.iter() {
+            if let Some(range) = series.envelope(scope) {
+                if !series.applies_to_scope(name, scope, version, mode)? {
+                    out.push((name, range));
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Parse `range` and test `version` against it under `mode`.
@@ -883,16 +924,18 @@ mod tests {
 
         // Release-strict: semver excludes a prerelease from a release-only range,
         // which is correct for a build -- the envelope claims released kernels.
-        assert!(!p.applies_to("t", "v7.1.0-rc3").unwrap());
+        assert!(!p
+            .applies_to_scope("t", Scope::Kernel, "v7.1.0-rc3", RangeMatch::Release)
+            .unwrap());
 
         // Candidate: the RC is read as its base release, so the gate can answer
         // "would this series survive 7.1?" against the actual RC tree.
         assert!(p
-            .applies_to_under("t", "v7.1.0-rc3", RangeMatch::Candidate)
+            .applies_to_scope("t", Scope::Kernel, "v7.1.0-rc3", RangeMatch::Candidate)
             .unwrap());
         // Still bounded -- an RC past the envelope stays out.
         assert!(!p
-            .applies_to_under("t", "v7.2.0-rc1", RangeMatch::Candidate)
+            .applies_to_scope("t", Scope::Kernel, "v7.2.0-rc1", RangeMatch::Candidate)
             .unwrap());
     }
 
@@ -1075,18 +1118,28 @@ mod tests {
     fn version_in_range_applies() {
         let p = series();
         // The RK1's kernel version.
-        assert!(p.applies_to("rk3588-accel", "v7.1.1").unwrap());
-        assert!(p.applies_to("rk3588-accel", "7.1.1").unwrap());
+        assert!(p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "v7.1.1", RangeMatch::Release)
+            .unwrap());
+        assert!(p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "7.1.1", RangeMatch::Release)
+            .unwrap());
         // Lower bound inclusive; a bare MAJOR.MINOR reads as .0.
-        assert!(p.applies_to("rk3588-accel", "7.0").unwrap());
+        assert!(p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "7.0", RangeMatch::Release)
+            .unwrap());
     }
 
     #[test]
     fn version_out_of_range_does_not_apply() {
         let p = series();
-        assert!(!p.applies_to("rk3588-accel", "6.12.0").unwrap());
+        assert!(!p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "6.12.0", RangeMatch::Release)
+            .unwrap());
         // Upper bound exclusive.
-        assert!(!p.applies_to("rk3588-accel", "7.2.0").unwrap());
+        assert!(!p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "7.2.0", RangeMatch::Release)
+            .unwrap());
     }
 
     #[test]
@@ -1104,19 +1157,33 @@ mod tests {
             "sources/v7.1.6",
         ] {
             assert!(
-                p.applies_to("rk3588-accel", inside).unwrap(),
+                p.applies_to_scope("rk3588-accel", Scope::Kernel, inside, RangeMatch::Release)
+                    .unwrap(),
                 "{inside} should be inside >=7.0, <7.2"
             );
         }
         // The envelope still bounds a deblobbed tree, and a real prerelease of one is
         // still a prerelease: `-gnu` is stripped, `-rc1` is not.
-        assert!(!p.applies_to("rk3588-accel", "sources/v7.2-gnu").unwrap());
         assert!(!p
-            .applies_to("rk3588-accel", "sources/v7.2-rc1-gnu")
+            .applies_to_scope(
+                "rk3588-accel",
+                Scope::Kernel,
+                "sources/v7.2-gnu",
+                RangeMatch::Release
+            )
+            .unwrap());
+        assert!(!p
+            .applies_to_scope(
+                "rk3588-accel",
+                Scope::Kernel,
+                "sources/v7.2-rc1-gnu",
+                RangeMatch::Release
+            )
             .unwrap());
         assert!(p
-            .applies_to_under(
+            .applies_to_scope(
                 "rk3588-accel",
+                Scope::Kernel,
                 "sources/v7.1-rc1-gnu",
                 RangeMatch::Candidate
             )
@@ -1126,7 +1193,9 @@ mod tests {
     #[test]
     fn ensure_applies_hard_errors_out_of_range() {
         let p = series();
-        let err = p.ensure_applies("rk3588-accel", "6.12.0").unwrap_err();
+        let err = p
+            .ensure_applies("rk3588-accel", Scope::Kernel, "6.12.0")
+            .unwrap_err();
         assert!(matches!(err, ConfigError::KernelOutsideSeriesRange { .. }));
     }
 
@@ -1163,8 +1232,8 @@ mod tests {
         let mut p = series();
         assert_eq!(p.applies_to_kernel.as_deref(), Some(">=7.0, <7.2"));
         p.applies_to_uboot = Some(">=2026.01, <2027.01".into());
-        p.ensure_applies_uboot("t", "v2026.04").unwrap();
-        let err = p.ensure_applies_uboot("t", "v2027.04").unwrap_err();
+        p.ensure_applies("t", Scope::Uboot, "v2026.04").unwrap();
+        let err = p.ensure_applies("t", Scope::Uboot, "v2027.04").unwrap_err();
         let ConfigError::UbootOutsideSeriesRange {
             series,
             uboot_version,
@@ -1223,8 +1292,10 @@ mod tests {
             userspace: vec![],
             uboot: vec![always("rk3576/loader/0001-a.patch")],
         };
-        p.ensure_applies_uboot("rk3576-loader", "v2026.04").unwrap();
-        p.ensure_applies_uboot("rk3576-loader", "v1999.01").unwrap();
+        p.ensure_applies("rk3576-loader", Scope::Uboot, "v2026.04")
+            .unwrap();
+        p.ensure_applies("rk3576-loader", Scope::Uboot, "v1999.01")
+            .unwrap();
         assert_eq!(p.envelope(Scope::Uboot), None);
     }
 
@@ -1267,7 +1338,9 @@ mod tests {
         // version — a u-boot tag goes through the same parser.
         let mut p = series();
         p.applies_to_uboot = Some(">=2026.01".into());
-        let err = p.ensure_applies_uboot("t", "not-a-version").unwrap_err();
+        let err = p
+            .ensure_applies("t", Scope::Uboot, "not-a-version")
+            .unwrap_err();
         assert!(matches!(err, ConfigError::InvalidVersion { .. }));
         assert!(!err.to_string().contains("kernel"), "{err}");
     }
@@ -1276,7 +1349,9 @@ mod tests {
     fn invalid_range_is_typed_error() {
         let mut p = series();
         p.applies_to_kernel = Some("not a range".into());
-        let err = p.applies_to("rk3588-accel", "7.1.1").unwrap_err();
+        let err = p
+            .applies_to_scope("rk3588-accel", Scope::Kernel, "7.1.1", RangeMatch::Release)
+            .unwrap_err();
         assert!(matches!(err, ConfigError::InvalidVersionReq { .. }));
     }
 
@@ -1295,9 +1370,9 @@ app_packaging = ["jellyfin/packaging/0001-c.patch"]
         assert_eq!(p.envelope(Scope::App), Some(">=12.1, <12.2"));
         assert_eq!(p.envelope(Scope::AppPackaging), Some(">=12.1, <12.2"));
         assert_eq!(p.envelope(Scope::Kernel), Some(">=7.0, <7.2"));
-        p.ensure_applies_app("jellyfin", "v12.1").unwrap();
+        p.ensure_applies("jellyfin", Scope::App, "v12.1").unwrap();
         assert!(matches!(
-            p.ensure_applies_app("jellyfin", "v12.2"),
+            p.ensure_applies("jellyfin", Scope::App, "v12.2"),
             Err(ConfigError::AppOutsideSeriesRange { .. })
         ));
         assert_eq!(
@@ -1389,5 +1464,67 @@ app_packaging = ["jellyfin/packaging/0001-c.patch"]
         assert_eq!(derive_prefix(&["k/001-a.patch"], 0).unwrap(), "000");
         let err = derive_prefix(&["k/000-a.patch"], 0).unwrap_err();
         assert!(matches!(err, ConfigError::PatchPrefixNoGap { after: 0 }));
+    }
+
+    /// Write `series/<name>.toml` files and load them as one set.
+    fn series_set(manifests: &[(&str, &str)]) -> SeriesSet {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("series")).unwrap();
+        for (name, text) in manifests {
+            std::fs::write(dir.path().join(format!("series/{name}.toml")), text).unwrap();
+        }
+        let names: Vec<String> = manifests.iter().map(|(n, _)| n.to_string()).collect();
+        SeriesSet::load(dir.path(), &names).unwrap()
+    }
+
+    #[test]
+    fn a_set_composes_in_order_and_narrows_each_entry() {
+        let set = series_set(&[
+            (
+                "b",
+                "applies_to_kernel = \">=7.0\"\n\
+                 kernel = [\"b/1.patch\", { path = \"b/2.patch\", kernels = \"<7.2\" }]\n",
+            ),
+            ("a", "kernel = [\"a/1.patch\"]\nffmpeg = [\"a/f.patch\"]\n"),
+        ]);
+        // The pin's order, not the names'.
+        assert_eq!(
+            set.compose(Scope::Kernel, "v7.4").unwrap(),
+            ["b/1.patch", "a/1.patch"]
+        );
+        assert_eq!(
+            set.compose(Scope::Kernel, "v7.1").unwrap(),
+            ["b/1.patch", "b/2.patch", "a/1.patch"]
+        );
+        assert_eq!(set.compose(Scope::Ffmpeg, "v7.4").unwrap(), ["a/f.patch"]);
+    }
+
+    #[test]
+    fn one_series_outside_its_envelope_refuses_the_set_and_select_measures_it() {
+        let set = series_set(&[
+            ("wide", "kernel = [\"w.patch\"]\n"),
+            (
+                "narrow",
+                "applies_to_kernel = \"<7.2\"\nkernel = [\"n.patch\"]\n",
+            ),
+        ]);
+        assert!(matches!(
+            set.compose(Scope::Kernel, "v7.4"),
+            Err(ConfigError::KernelOutsideSeriesRange { series, .. }) if series == "narrow"
+        ));
+        // An FFmpeg patch is gated by the kernel envelope as well.
+        assert!(set.compose(Scope::Ffmpeg, "v7.4").is_err());
+        assert_eq!(
+            set.outside(Scope::Kernel, "v7.4", RangeMatch::Release)
+                .unwrap(),
+            [("narrow", "<7.2")]
+        );
+        assert_eq!(
+            set.select(Scope::Kernel, "v7.4", RangeMatch::Release)
+                .unwrap(),
+            ["w.patch", "n.patch"]
+        );
+        // The kernel's envelope says nothing about u-boot.
+        assert!(set.compose(Scope::Uboot, "v2026.10").unwrap().is_empty());
     }
 }

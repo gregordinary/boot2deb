@@ -18,31 +18,32 @@
 //!   entirely*, so it dominates: a node can rebuild its tree and still not compile.
 //!
 //! **Nothing here is a second copy of the build's own answer.** Every prediction is
-//! taken from the stage itself:
+//! taken from the build itself:
 //!
-//! - Each verdict is computed by calling the very function the stage keys its store
-//!   lookup on.
+//! - The set of nodes and their order come from [`nodes()`], which every stage reads what
+//!   it compiles through.
+//! - Each node's keys come from its stage's own `keys`
+//!   ([`kernel::keys`] and its siblings), the ones the stage
+//!   stamps its tree with and asks the store by.
 //! - Each node's tree comes from the stage's own path helper
-//!   ([`kernel::tree_dir`](crate::build::kernel::tree_dir) and its siblings).
-//! - Each node's *name* comes from the stage's own
-//!   [`NODE`](crate::build::kernel::NODE) constant.
+//!   ([`kernel::tree_dir`] and its siblings), and its
+//!   *name* from the stage's own [`NODE`](crate::build::kernel::NODE) constant.
 //!
 //! The name matters because the artifact store is keyed by `(node, signature)`. A
 //! prediction under a different name would answer a question about an entry no build
 //! ever wrote.
 //!
-//! What this module still decides for itself is the *set* of nodes and their order. That
-//! is deliberate and not drift. `build` runs the rootfs and image nodes too, and
-//! `shell` offers the packaging root, but neither is a node this predicts. The rootfs
-//! keys on a live package solve (below), and the image node caches nothing.
-//!
 //! Out of scope, because it is not a static prediction: the rootfs node's cache keys
-//! on the live package solve, which needs the mirror.
+//! on the live package solve, which needs the mirror. The image node caches nothing.
 
 use crate::artstore::{ArtifactStore, StoreKey};
+use crate::build::{
+    app, ffmpeg, kernel, kmod, nodes, tfa, uboot, userspace, BuildEnv, Keys, NodeKind,
+};
+use crate::error::EngineError;
 use crate::signature::{self, RecordChange, SignatureManifest};
 use boot2deb_core::lock::Lock;
-use boot2deb_core::model::ResolvedBuild;
+use boot2deb_core::model::{ResolvedBuild, UserspaceTree};
 use std::path::{Path, PathBuf};
 
 /// The Tier-2 artifact-cache verdict for one node: whether the next `build` restores
@@ -56,10 +57,6 @@ pub enum ArtifactStatus {
     /// The store is off for the predicted build (`--no-artifact-cache`), so the
     /// question does not arise.
     Disabled,
-    /// The output signature could not be computed offline, so no claim is made.
-    /// Distinct from [`Miss`](Self::Miss) on purpose: a spurious "will compile" is a
-    /// wrong prediction, and this command exists to be right about that.
-    Unknown,
 }
 
 /// The reuse decision `build` will make for one compile node's source tree.
@@ -95,27 +92,22 @@ pub struct NodePlan {
     /// restore its `.deb`s and compile nothing.
     pub artifact: ArtifactStatus,
     /// Every artifact-store entry the node's restore reads: its own output key, and for
-    /// a module that ships firmware the firmware deb's key too. `None` exactly when the
-    /// output signature could not be computed offline, the case that also reports
-    /// [`ArtifactStatus::Unknown`].
+    /// a module that ships firmware the firmware deb's key too.
     ///
     /// Present whether or not the predicted build uses the store, because the keys are a
     /// fact about the node's inputs rather than about the store. A liveness sweep of the
     /// store is the consumer that needs them with the store's own verdict set aside.
-    pub keys: Option<Vec<StoreKey>>,
+    pub keys: Vec<StoreKey>,
 }
 
 impl NodePlan {
-    /// Evaluate a node: compare the `current` recomputed manifest against the stamp
-    /// beside `tree`, and ask the artifact store whether it already has `output`.
-    ///
-    /// `output` is the node's Tier-2 signature manifest, or `None` when it could not
-    /// be computed — which reports [`ArtifactStatus::Unknown`] rather than guessing.
+    /// Evaluate a node: compare the recomputed `current` manifest against the stamp
+    /// beside `tree`, and ask the artifact store for every one of its `outputs`, each a
+    /// store node with its key. The compile is skipped only when all of them are there.
     fn evaluate(
-        node: &str,
         tree: PathBuf,
         current: &SignatureManifest,
-        output: Option<&SignatureManifest>,
+        outputs: &[(String, &SignatureManifest)],
         store: Option<&ArtifactStore>,
     ) -> NodePlan {
         let status = if !tree.exists() {
@@ -127,28 +119,26 @@ impl NodePlan {
                 Some(prev) => NodeStatus::Rebuild(SignatureManifest::diff(&prev, current)),
             }
         };
-        let artifact = match (store, output) {
-            (None, _) => ArtifactStatus::Disabled,
-            (Some(_), None) => ArtifactStatus::Unknown,
-            (Some(store), Some(out)) => {
-                if store.has(node, out.signature().as_str()) {
-                    ArtifactStatus::Hit
-                } else {
-                    ArtifactStatus::Miss
-                }
+        let keys: Vec<StoreKey> = outputs
+            .iter()
+            .map(|(node, manifest)| StoreKey {
+                node: node.clone(),
+                signature: manifest.signature().as_str().to_string(),
+            })
+            .collect();
+        let artifact = match store {
+            None => ArtifactStatus::Disabled,
+            Some(store) if keys.iter().all(|k| store.has(&k.node, &k.signature)) => {
+                ArtifactStatus::Hit
             }
+            Some(_) => ArtifactStatus::Miss,
         };
         NodePlan {
-            node: node.to_string(),
+            node: outputs[0].0.clone(),
             tree,
             status,
             artifact,
-            keys: output.map(|out| {
-                vec![StoreKey {
-                    node: node.to_string(),
-                    signature: out.signature().as_str().to_string(),
-                }]
-            }),
+            keys,
         }
     }
 }
@@ -160,29 +150,22 @@ pub struct PlanInputs<'a> {
     pub lock: &'a Lock,
     /// The build scratch dir (`build/RECIPE` by default) holding the source trees.
     pub work_dir: &'a Path,
-    /// An explicit `--patches-path` co-dev checkout is in use: folded into the
-    /// kernel/u-boot/ffmpeg signatures so a co-dev tree never matches a pinned stamp.
-    pub patches_dev: bool,
-    /// The co-dev `--patches-path` checkout, when `patches_dev`. Needed so the
-    /// prediction folds the same live-series fingerprint the build stamps.
-    /// `None` (or pinned mode) folds the series by commit only.
-    pub patches_root: Option<&'a Path>,
+    /// The `--patches-path` checkout of a co-development build, or `None` for one that
+    /// applies the pinned series. The signatures fold the files in it, so an edited patch
+    /// is a rebuild and a co-dev tree never matches a pinned stamp.
+    pub patches_dev: Option<&'a Path>,
     /// The userspace trees this build compiles, as the SoC declares them and resolution
     /// narrowed them. An optional tree is here only when the build asked for it.
     ///
     /// The prediction needs the declarations and not only the lock's pins, because the
     /// output key folds the whole set. One tree's `build_deps` are layered for the
     /// whole stage, so enabling an optional tree moves every tree's key.
-    pub userspace: &'a [boot2deb_core::model::UserspaceTree],
-    /// The build's resolved `device_dts` sources. Their content is folded into the
-    /// kernel tree signature (the stage copies them into the tree). The prediction
-    /// must fold it too, or an edited board `.dts` would be reported as "reuse". Empty
-    /// for a board whose DTB is upstream.
+    pub userspace: &'a [UserspaceTree],
+    /// The build's resolved `device_dts` sources. Their content folds into the kernel's
+    /// output signature, so an edited board `.dts` is an artifact-cache miss while the
+    /// source tree is reused. Empty for a board whose DTB is upstream.
     pub device_dts: &'a [PathBuf],
-    /// The build's `device_kmods` descriptors — each predicts a `kmod:<name>` tree
-    /// node. Empty for a board with no out-of-tree modules.
-    pub device_kmods: &'a [boot2deb_core::model::ResolvedKmod],
-    /// The resolved local compat-patch paths per kmod name (as [`kmod`](crate::build::kmod)
+    /// The resolved local compat-patch paths per kmod name (as [`kmod`]
     /// consumes them). Their content folds into each kmod tree signature, so an edited
     /// shim is reported as a rebuild. A kmod absent here folds no local patch.
     pub kmod_local_patches: &'a [(String, Vec<PathBuf>)],
@@ -194,7 +177,7 @@ pub struct PlanInputs<'a> {
     /// The host-side identities the output signatures fold (the compiler that
     /// produces the kernel/u-boot bytes, the sandbox userland that produces the
     /// media-accel `.deb`s), assembled exactly as `build` assembles them.
-    pub env: &'a crate::build::BuildEnv,
+    pub env: &'a BuildEnv,
     /// The resolved kconfig fragment files, in merge order. Their *contents* fold
     /// into the kernel's output signature, so an edited fragment is an artifact-cache
     /// miss even though the source tree is untouched.
@@ -209,422 +192,191 @@ pub struct PlanInputs<'a> {
     pub host_arch: &'a str,
 }
 
-/// Predict both cache decisions for every compile node, in build order. Reads only
-/// the lock, the on-disk stamps, and the artifact store's directory listing.
-pub fn plan_nodes(inputs: &PlanInputs) -> Vec<NodePlan> {
-    let lock = inputs.lock;
-    let w = inputs.work_dir;
+/// Predict both cache decisions for every compile node the build has, in build order.
+/// Reads only the lock, the config tree's files, the on-disk stamps, and the artifact
+/// store's directory listing.
+///
+/// # Errors
+///
+/// What the stages' own `keys` report, which a build stops at too. That is a lock without
+/// a pin the build needs, or a configuration file or local patch that cannot be read.
+pub fn plan_nodes(inputs: &PlanInputs) -> Result<Vec<NodePlan>, EngineError> {
+    let PlanInputs {
+        lock,
+        work_dir: work,
+        patches_dev: dev,
+        build,
+        env,
+        ..
+    } = *inputs;
+    let arch = build.arch.debian_arch();
     // An unopenable store is reported as disabled rather than as a miss: it is what a
     // build would do with it, and claiming "will compile" from a failed `open` would be
     // a prediction about the store rather than about the build.
     let store = inputs
         .artifact_store
         .and_then(|root| ArtifactStore::open(root).ok());
-    let store = store.as_ref();
+    let one = |node: String, tree: PathBuf, keys: &Keys| {
+        NodePlan::evaluate(tree, &keys.tree, &[(node, &keys.output)], store.as_ref())
+    };
+    let kernel_keys = || kernel::keys(build, lock, inputs.fragments, inputs.device_dts, dev, env);
 
-    // Co-dev tree signatures fold the live-series fingerprint; recompute it
-    // per scope exactly as each stage does so a co-dev prediction matches the stamp.
-    // Pinned mode (or no patches root) folds by commit only. The `*_fp` Vecs are held
-    // here so the borrowed [`SeriesIdentity::Dev`] outlives every use below.
-    // A lock with no `[patches]` table (a kernel with no patch series) has no series
-    // to fingerprint at all, in either mode.
-    // Each scope folds the pin of the axis that patches its tree: the u-boot tree is
-    // patched by `[uboot_patches]`, every other scope by the kernel-side `[patches]`.
-    // Folding the wrong pin for u-boot would predict a shared stamp for distinct u-boot
-    // series — exactly the artifact-cache collision `uboot::clone_manifest` guards.
-    let fingerprint =
-        |pin: Option<&boot2deb_core::lock::PatchesPin>, scope| match (inputs.patches_root, pin) {
-            (Some(root), Some(pin)) if inputs.patches_dev => {
-                crate::build::patch_series_fingerprint(root, &pin.series, scope)
+    let mut plan = Vec::new();
+    for node in nodes(build).iter().filter(|node| node.applies()) {
+        match node.kind {
+            NodeKind::Kernel => {
+                let keys = kernel_keys()?;
+                plan.push(NodePlan::evaluate(
+                    kernel::tree_dir(work),
+                    &keys.tree,
+                    &[(kernel::NODE.into(), &keys.output)],
+                    store.as_ref(),
+                ));
             }
-            _ => Vec::new(),
-        };
-    let dev = inputs.patches_dev;
-    let kernel_fp = fingerprint(lock.patches.as_ref(), crate::build::PatchScope::Kernel);
-    let uboot_fp = fingerprint(lock.uboot_patches.as_ref(), crate::build::PatchScope::Uboot);
-    let ffmpeg_fp = fingerprint(lock.patches.as_ref(), crate::build::PatchScope::Ffmpeg);
-    let userspace_fp = fingerprint(lock.patches.as_ref(), crate::build::PatchScope::Userspace);
-
-    let dts_fp = crate::build::device_dts_fingerprint(&inputs.build.dt_dir, inputs.device_dts);
-
-    // A node exists only where the build has one, and the lock is the record of
-    // that: it pins a kernel commit iff the kernel is compiled, and a u-boot commit
-    // iff the boot method builds a bootloader. A board that installs Debian's kernel
-    // and boots its own firmware has neither compile node, so it has nothing to
-    // rebuild — and `why-rebuild` says so by listing no such node, rather than
-    // reporting a phantom one as perpetually stale. Both manifests are therefore
-    // computed from the pin, and a `None` pin simply contributes no node.
-    //
-    // Each node's Tier-2 manifest comes from the stage's own `output_manifest`, so the
-    // key asked of the store is byte-for-byte the key the build will ask under. A
-    // manifest that cannot be computed (a fragment that no longer reads, say) yields
-    // `None` and reports the artifact status as unknown rather than as a miss.
-    let mut nodes = Vec::new();
-    // Used by the kmod nodes below: a module's output key folds the kernel's *output*
-    // signature, since the module links against one built kernel.
-    let mut kernel_output_sig = None;
-    if let Ok(man) =
-        crate::build::kernel::clone_manifest(lock, patch_series(dev, &kernel_fp), &dts_fp)
-    {
-        let kernel_out = inputs
-            .build
-            .image
-            .as_ref()
-            .and_then(|i| i.kernel.compiled())
-            .and_then(|k| {
-                crate::build::kernel::output_manifest(
-                    inputs.build,
-                    k,
-                    lock,
-                    inputs.fragments,
-                    inputs.env,
-                    patch_series(dev, &kernel_fp),
-                    &dts_fp,
-                )
-                .ok()
-            });
-        kernel_output_sig = kernel_out.as_ref().map(SignatureManifest::signature);
-        nodes.push(NodePlan::evaluate(
-            crate::build::kernel::NODE,
-            crate::build::kernel::tree_dir(w),
-            &man,
-            kernel_out.as_ref(),
-            store,
-        ));
-    }
-    // TF-A, ahead of the u-boot that packs it, where the lock pins it: the BL31 is
-    // built from source only under the `tfa` provider.
-    if let Some(src) = inputs.build.rkbin_boot().and_then(|boot| boot.bl31.tfa()) {
-        if let Ok(man) = crate::build::tfa::clone_manifest(src, lock) {
-            let out = crate::build::tfa::output_manifest(src, lock, inputs.env).ok();
-            nodes.push(NodePlan::evaluate(
-                crate::build::tfa::NODE,
-                crate::build::tfa::tree_dir(w),
-                &man,
-                out.as_ref(),
-                store,
-            ));
-        }
-    }
-    if let Ok(man) = crate::build::uboot::clone_manifest(lock, patch_series(dev, &uboot_fp)) {
-        let out = inputs.build.rkbin_boot().and_then(|boot| {
-            crate::build::uboot::output_manifest(
-                inputs.build,
-                boot,
-                lock,
-                inputs.env,
-                patch_series(dev, &uboot_fp),
-            )
-            .ok()
-        });
-        nodes.push(NodePlan::evaluate(
-            crate::build::uboot::NODE,
-            crate::build::uboot::tree_dir(w),
-            &man,
-            out.as_ref(),
-            store,
-        ));
-    }
-    // The media-accel compile nodes (userspace packages + ffmpeg) exist only when
-    // the recipe builds the transcode stack — i.e. the lock pins those sources. A
-    // base build stops at kernel + u-boot.
-    if !lock.userspace.is_empty() {
-        let us = crate::build::userspace::stage_dir(w);
-        // The userspace `git am` scope (the MPP CMA fix) folds into the patched tree's
-        // signature, so recompute it the same way the stage stamps it —
-        // `receives_userspace_patches` is the shared source of truth for which tree.
-        let patch_inputs =
-            crate::build::userspace::PatchInputs::from_lock(lock, patch_series(dev, &userspace_fp));
-        // The sandbox-built packages key their output on the suite they are built for,
-        // which a media-accel build always has; a lock without one contributes no
-        // output manifest rather than a wrong key.
-        let suite = lock.rootfs.as_ref().map(|r| r.suite.as_str());
-        let deb_arch = inputs.build.arch.debian_arch();
-        // One node per tree the lock pins — the same set the userspace stage builds, so
-        // the plan and the build agree on what exists for this SoC and this build.
-        for pin in &lock.userspace {
-            let Some(tree) = inputs.userspace.iter().find(|t| t.name == pin.name) else {
-                // The lock pins a tree this resolution does not include. The drift gate
-                // reports that as drift; a prediction here would name a node no build
-                // will run.
-                continue;
-            };
-            let patches =
-                crate::build::userspace::receives_userspace_patches(tree).then_some(&patch_inputs);
-            let out = suite.map(|suite| {
-                crate::build::userspace::output_manifest_for(
-                    pin,
-                    suite,
-                    deb_arch,
-                    &inputs.env.sandbox_id,
-                    inputs.userspace,
-                    patches,
-                )
-            });
-            nodes.push(NodePlan::evaluate(
-                &crate::build::userspace::node_name_for(&pin.name),
-                us.join(&pin.name),
-                &crate::build::userspace::signature_manifest(&pin.name, &pin.commit, patches),
-                out.as_ref(),
-                store,
-            ));
-        }
-    }
-    if let Some(ff_pins) = &lock.ffmpeg {
-        // ffmpeg links against the userspace `.deb`s, so its output key folds their
-        // pins too — a media-accel lock always has both, and a lock with only one
-        // yields no key rather than one that ignores the missing half.
-        let out = (!lock.userspace.is_empty()).then(|| {
-            crate::build::ffmpeg::output_manifest(
-                lock,
-                ff_pins,
-                &lock.userspace,
-                &crate::build::ffmpeg::OutputKeyInputs {
-                    arch: inputs.build.arch.debian_arch(),
-                    sandbox_id: &inputs.env.sandbox_id,
-                    trees: inputs.userspace,
-                    nonfree: inputs
-                        .build
-                        .image
-                        .as_ref()
-                        .is_some_and(|i| i.ffmpeg_nonfree),
-                    patches: patch_series(dev, &ffmpeg_fp),
-                    us_patches: patch_series(dev, &userspace_fp),
-                    libs: inputs
-                        .build
-                        .image
-                        .as_ref()
-                        .map_or(&[][..], |i| &i.ffmpeg_libs),
-                },
-            )
-        });
-        nodes.push(NodePlan::evaluate(
-            crate::build::ffmpeg::NODE,
-            crate::build::ffmpeg::tree_dir(w),
-            &crate::build::ffmpeg::clone_manifest(lock, ff_pins, patch_series(dev, &ffmpeg_fp)),
-            out.as_ref(),
-            store,
-        ));
-    }
-    // Out-of-tree kernel modules: each predicts a `kmod:<name>` tree at
-    // `<work>/kmod/<name>` whose Tier-1 signature folds the driver commit, its in-repo
-    // quilt, and the local compat-patch content — so an edited shim is reported as a
-    // rebuild, not a reuse. A kmod whose lock pin is missing or whose local patch cannot
-    // be read contributes no node (best-effort offline prediction, like the compile
-    // nodes above whose manifest is a `Result`).
-    for k in inputs.device_kmods {
-        let Some(pin) = lock.kmods.iter().find(|p| p.name == k.name) else {
-            continue;
-        };
-        let locals = inputs
-            .kmod_local_patches
-            .iter()
-            .find(|(n, _)| n == &k.name)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[]);
-        let Ok(local_fps) = locals
-            .iter()
-            .map(|p| crate::build::file_fingerprint(p))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            continue;
-        };
-        let man = crate::build::kmod::tree_signature_manifest(k, pin, &local_fps);
-        // A kmod's compile is skipped only when *every* deb it produces is cached: the
-        // modules deb, keyed on the kernel's output signature (which embeds the kver), and
-        // — for a driver that ships one — the firmware deb. So the node reports a hit
-        // only if both do, which is exactly the condition the stage returns early on.
-        let mod_man = kernel_output_sig.as_ref().map(|ksig| {
-            crate::build::kmod::output_manifest(
-                k,
-                pin,
-                &local_fps,
-                ksig,
-                inputs.build.arch.debian_arch(),
-                &inputs.env.toolchain_id,
-                &inputs.env.packaging_id,
-            )
-        });
-        let fw_man = k.firmware.as_ref().map(|f| {
-            crate::build::kmod::firmware_output_manifest(
-                k,
-                f,
-                pin,
-                &local_fps,
-                &inputs.env.packaging_id,
-            )
-        });
-        let node = crate::build::kmod::node_name(&k.name);
-        let mut plan = NodePlan::evaluate(
-            &node,
-            crate::build::kmod::stage_dir(w).join(&k.name),
-            &man,
-            mod_man.as_ref(),
-            store,
-        );
-        // The firmware deb is a second entry the same restore reads, so it is a key of
-        // this node's too.
-        if let (Some(keys), Some(fw)) = (plan.keys.as_mut(), &fw_man) {
-            keys.push(StoreKey {
-                node: crate::build::kmod::firmware_node_name(&k.name),
-                signature: fw.signature().as_str().to_string(),
-            });
-        }
-        // Fold the companion firmware deb in: a hit on the modules alone still leaves
-        // the driver tree to fetch and the firmware to package.
-        if plan.artifact == ArtifactStatus::Hit {
-            plan.artifact = match (&fw_man, store) {
-                (None, _) => ArtifactStatus::Hit,
-                (Some(m), Some(store)) => {
-                    let fw_node = crate::build::kmod::firmware_node_name(&k.name);
-                    if store.has(&fw_node, m.signature().as_str()) {
-                        ArtifactStatus::Hit
-                    } else {
-                        ArtifactStatus::Miss
+            NodeKind::Kmod => {
+                let linked = kernel_keys()?.linked.signature();
+                for k in build.image.iter().flat_map(|i| &i.device_kmods) {
+                    let patches = kmod::local_patches_for(inputs.kmod_local_patches, &k.name);
+                    let keys =
+                        kmod::keys(build, k, kmod::pin_for(lock, k)?, patches, &linked, env)?;
+                    let mut outputs = vec![(kmod::node_name(&k.name), &keys.modules)];
+                    if let Some(firmware) = &keys.firmware {
+                        outputs.push((kmod::firmware_node_name(&k.name), firmware));
                     }
+                    plan.push(NodePlan::evaluate(
+                        kmod::stage_dir(work).join(&k.name),
+                        &keys.tree,
+                        &outputs,
+                        store.as_ref(),
+                    ));
                 }
-                (Some(_), None) => ArtifactStatus::Disabled,
-            };
+            }
+            NodeKind::Tfa => {
+                let keys = tfa::keys(build, lock, env)?;
+                plan.push(one(tfa::NODE.into(), tfa::tree_dir(work), &keys));
+            }
+            NodeKind::Uboot => {
+                let keys = uboot::keys(build, lock, dev, env)?;
+                plan.push(one(uboot::NODE.into(), uboot::tree_dir(work), &keys));
+            }
+            NodeKind::Userspace => {
+                for (tree, pin) in userspace::pinned(lock, inputs.userspace) {
+                    let keys = userspace::keys(lock, tree, pin, inputs.userspace, dev, arch, env)?;
+                    plan.push(one(
+                        userspace::node_name(&tree.name),
+                        userspace::stage_dir(work).join(&tree.name),
+                        &keys,
+                    ));
+                }
+            }
+            NodeKind::Ffmpeg => {
+                let image = crate::build::nodes::media_accel(build)
+                    .map_err(|why| node.kind.not_applicable(why))?;
+                let selection = ffmpeg::Selection::of(image, inputs.userspace);
+                let keys = ffmpeg::keys(lock, &selection, dev, arch, env)?;
+                plan.push(one(ffmpeg::NODE.into(), ffmpeg::tree_dir(work), &keys));
+            }
+            NodeKind::App => {
+                for app in build.image.iter().flat_map(|i| &i.apps) {
+                    let keys = app::keys(lock, app, dev, arch, inputs.host_arch, env)?;
+                    plan.push(one(
+                        app::node_name(&app.name),
+                        app::tree_dir(work, &app.name),
+                        &keys,
+                    ));
+                }
+            }
         }
-        nodes.push(plan);
     }
-    // Each compiled app predicts an `app:<name>` tree at `<work>/app/<name>/build`,
-    // keyed exactly as the stage keys it. Its patches are its own pin, so the co-dev
-    // fingerprint is taken over that pin's two app scopes. An app the lock pins no
-    // complete entry for contributes no node: the build refuses it before this matters.
-    for app in inputs.build.image.iter().flat_map(|i| &i.apps) {
-        let Ok((pin, dotnet)) = crate::build::app::dotnet_pins(lock, &app.name) else {
-            continue;
-        };
-        let boot2deb_core::model::AppBuild::DotnetDeb(build) = &app.build;
-        let fp: Vec<String> = fingerprint(pin.patches.as_ref(), crate::build::PatchScope::App)
-            .into_iter()
-            .chain(fingerprint(
-                pin.patches.as_ref(),
-                crate::build::PatchScope::AppPackaging,
-            ))
-            .collect();
-        let series = patch_series(dev && pin.patches.is_some(), &fp);
-        let out = lock.rootfs.as_ref().map(|rootfs| {
-            crate::build::app::output_manifest(&crate::build::app::OutputKeyInputs {
-                app,
-                build,
-                pin,
-                dotnet,
-                series,
-                arch: inputs.build.arch.debian_arch(),
-                suite: &rootfs.suite,
-                toolchain_id: &inputs.env.toolchain_id,
-                host_arch: inputs.host_arch,
-            })
-        });
-        nodes.push(NodePlan::evaluate(
-            &crate::build::app::node_name(&app.name),
-            crate::build::app::tree_dir(w, &app.name),
-            &crate::build::app::tree_manifest(&app.name, pin, dotnet, &build.source_dir, series),
-            out.as_ref(),
-            store,
-        ));
-    }
-    nodes
-}
-
-/// The [`SeriesIdentity`](crate::build::SeriesIdentity) for a predicted node: co-dev folds
-/// the live-series fingerprint `fp`, pinned folds by commit. A free `fn`
-/// (not a closure) so the borrow of `fp` is elided cleanly into the return type.
-fn patch_series(dev: bool, fp: &[String]) -> crate::build::SeriesIdentity<'_> {
-    if dev {
-        crate::build::SeriesIdentity::Dev(fp)
-    } else {
-        crate::build::SeriesIdentity::Pinned
-    }
+    Ok(plan)
 }
 
 #[cfg(test)]
 mod tests {
-
-    /// The trees the RK1 fixture's SoC declares, less the optional ones — the set a
-    /// plain `build` compiles, and what the prediction has to be given to match it.
-    fn rk1_trees(build: &ResolvedBuild) -> Vec<boot2deb_core::model::UserspaceTree> {
-        build
-            .image
-            .iter()
-            .flat_map(|i| &i.userspace)
-            .filter(|t| !t.optional)
-            .cloned()
-            .collect()
-    }
-
-    /// Every tree, including the optional ones — what `--userspace libmali` asks for.
-    fn all_rk1_trees(build: &ResolvedBuild) -> Vec<boot2deb_core::model::UserspaceTree> {
-        build
-            .image
-            .iter()
-            .flat_map(|i| &i.userspace)
-            .cloned()
-            .collect()
-    }
     use super::*;
     use crate::signature::write_manifest;
-    use boot2deb_core::lock::Lock;
+    use crate::test_support::{
+        build_of, cross_build_env, kernel_files, lock_of, rk1_build, rk1_lock,
+    };
 
-    /// A `BuildEnv` with fixed host identities. The Tier-1 assertions below are
-    /// independent of it, and fixing it keeps them so — a real probe would make the
-    /// tests depend on the machine's compiler.
-    fn env_fixture() -> crate::build::BuildEnv {
-        crate::build::BuildEnv {
-            cross_compile: Some("aarch64-linux-gnu-".into()),
-            jobs: None,
-            toolchain_id: "gcc-13".into(),
-            sandbox_id: "sandbox-fixture".into(),
-            packaging_id: "packaging-fixture".into(),
+    /// A build, its lock and everything else a prediction reads.
+    struct Fixture {
+        lock: Lock,
+        build: ResolvedBuild,
+        env: BuildEnv,
+        userspace: Vec<UserspaceTree>,
+        fragments: Vec<PathBuf>,
+        device_dts: Vec<PathBuf>,
+    }
+
+    impl Fixture {
+        /// `recipe` as a plain `build` compiles it: the optional trees are left out.
+        fn of(recipe: &str) -> Self {
+            Self::new(build_of(recipe), lock_of(recipe))
+        }
+
+        fn rk1() -> Self {
+            Self::new(rk1_build(), rk1_lock())
+        }
+
+        fn new(build: ResolvedBuild, lock: Lock) -> Self {
+            let (fragments, device_dts) = kernel_files(&build);
+            let trees = build.image.iter().flat_map(|i| &i.userspace);
+            Fixture {
+                lock,
+                env: cross_build_env(),
+                userspace: trees.filter(|t| !t.optional).cloned().collect(),
+                fragments,
+                device_dts,
+                build,
+            }
+        }
+
+        fn inputs<'a>(&'a self, work_dir: &'a Path, store: Option<&'a Path>) -> PlanInputs<'a> {
+            PlanInputs {
+                lock: &self.lock,
+                work_dir,
+                patches_dev: None,
+                userspace: &self.userspace,
+                device_dts: &self.device_dts,
+                kmod_local_patches: &[],
+                build: &self.build,
+                env: &self.env,
+                fragments: &self.fragments,
+                artifact_store: store,
+                host_arch: "amd64",
+            }
+        }
+
+        fn plan(&self, work_dir: &Path, store: Option<&Path>) -> Vec<NodePlan> {
+            plan_nodes(&self.inputs(work_dir, store)).unwrap()
+        }
+
+        fn kernel_keys(&self) -> kernel::KernelKeys {
+            let (fragments, dts) = (&self.fragments, &self.device_dts);
+            kernel::keys(&self.build, &self.lock, fragments, dts, None, &self.env).unwrap()
         }
     }
 
-    /// The recipe's committed lock with the kernel and mpp at the given commits.
-    fn lock_fixture(kernel_commit: &str, mpp_commit: &str) -> Lock {
-        let mut lock = crate::test_support::rk1_lock();
-        lock.kernel.as_mut().unwrap().commit = kernel_commit.into();
-        lock.userspace[0].commit = mpp_commit.into();
-        lock
+    fn of<'a>(plan: &'a [NodePlan], node: &str) -> &'a NodePlan {
+        plan.iter()
+            .find(|n| n.node == node)
+            .unwrap_or_else(|| panic!("no node {node}"))
     }
 
-    fn status_of<'a>(plan: &'a [NodePlan], node: &str) -> &'a NodeStatus {
-        &plan
-            .iter()
-            .find(|n| n.node == node)
-            .expect("node present")
-            .status
+    fn names(plan: &[NodePlan]) -> Vec<&str> {
+        plan.iter().map(|n| n.node.as_str()).collect()
     }
 
     #[test]
     fn absent_trees_are_reported_as_first_build() {
-        let lock = lock_fixture("kc1", "mc1");
         let tmp = tempfile::tempdir().unwrap();
-        let build = crate::test_support::rk1_build();
-        let trees = rk1_trees(&build);
-        let env = env_fixture();
-        let plan = plan_nodes(&PlanInputs {
-            lock: &lock,
-            work_dir: tmp.path(),
-            patches_dev: false,
-            patches_root: None,
-            userspace: &trees,
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
+        let plan = Fixture::rk1().plan(tmp.path(), None);
         // No trees on disk yet → every node is a fresh build.
         assert!(plan.iter().all(|n| n.status == NodeStatus::Absent));
-        // Build order: kernel, uboot, the two userspace packages, ffmpeg (no libmali).
-        let names: Vec<&str> = plan.iter().map(|n| n.node.as_str()).collect();
+        // In build order, without the optional libmali.
         assert_eq!(
-            names,
+            names(&plan),
             [
                 "kernel",
                 "uboot",
@@ -641,177 +393,80 @@ mod tests {
     /// of them builds that tree.
     #[test]
     fn an_optional_trees_node_appears_only_when_the_build_asks_for_it() {
-        let lock = lock_fixture("kc1", "mc1");
-        let build = crate::test_support::rk1_build();
-        let env = env_fixture();
         let tmp = tempfile::tempdir().unwrap();
-        let all = all_rk1_trees(&build);
-        let with = plan_nodes(&PlanInputs {
-            lock: &lock,
-            work_dir: tmp.path(),
-            patches_dev: false,
-            patches_root: None,
-            userspace: &all,
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
-        assert!(with.iter().any(|n| n.node == "userspace:libmali"));
-
-        // And not when it does not: the same lock, the narrowed set.
-        let narrow = rk1_trees(&build);
-        let without = plan_nodes(&PlanInputs {
-            lock: &lock,
-            work_dir: tmp.path(),
-            patches_dev: false,
-            patches_root: None,
-            userspace: &narrow,
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
-        assert!(!without.iter().any(|n| n.node == "userspace:libmali"));
+        let mut rk1 = Fixture::rk1();
+        assert!(!names(&rk1.plan(tmp.path(), None)).contains(&"userspace:libmali"));
+        rk1.userspace = rk1.build.image.as_ref().unwrap().userspace.clone();
+        assert!(names(&rk1.plan(tmp.path(), None)).contains(&"userspace:libmali"));
     }
 
+    /// The nodes are the build's: no media stack for a base recipe, and none at all for a
+    /// board that compiles nothing.
     #[test]
-    fn base_build_plans_only_kernel_and_uboot() {
-        // A lock with no media-accel pins (a base build) schedules neither the
-        // userspace packages nor ffmpeg — only kernel + u-boot.
-        let mut lock = lock_fixture("kc1", "mc1");
-        lock.userspace = Vec::new();
-        lock.ffmpeg = None;
+    fn a_build_plans_only_the_nodes_it_has() {
         let tmp = tempfile::tempdir().unwrap();
-        let build = crate::test_support::rk1_build();
-        let env = env_fixture();
-        let plan = plan_nodes(&PlanInputs {
-            lock: &lock,
-            work_dir: tmp.path(),
-            patches_dev: false,
-            patches_root: None,
-            userspace: &[],
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
-        let names: Vec<&str> = plan.iter().map(|n| n.node.as_str()).collect();
-        assert_eq!(names, ["kernel", "uboot"]);
+        let plan = |recipe| {
+            let plan = Fixture::of(recipe).plan(tmp.path(), None);
+            names(&plan).join(" ")
+        };
+        assert_eq!(plan("turing-rk1/forky"), "kernel uboot");
+        assert_eq!(plan("asus-c201/forky"), "");
     }
 
     #[test]
     fn matching_stamp_reuses_drift_rebuilds_with_the_reason() {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path();
+        let mut rk1 = Fixture::rk1();
 
-        // Stamp the kernel + mpp trees as if a build at ("kc1","mc1") had run. The
-        // paths are literals here on purpose: `plan_nodes` asks each stage where its
-        // tree is, so a fixture that asked the same way would agree with a moved layout
-        // instead of catching it.
-        let old = lock_fixture("kc1", "mc1");
+        // Stamp the kernel + mpp trees as if a build had run. The paths are literals here
+        // on purpose: `plan_nodes` asks each stage where its tree is, so a fixture that
+        // asked the same way would agree with a moved layout instead of catching it.
         let linux = work.join("linux");
         std::fs::create_dir_all(&linux).unwrap();
-        write_manifest(
-            &linux,
-            &crate::build::kernel::clone_manifest(&old, crate::build::SeriesIdentity::Pinned, &[])
-                .unwrap(),
-        )
-        .unwrap();
+        write_manifest(&linux, &rk1.kernel_keys().tree).unwrap();
         let mpp = work.join("userspace").join("mpp");
         std::fs::create_dir_all(&mpp).unwrap();
-        // Stamp mpp exactly as plan_nodes recomputes it: the MPP tree folds the patch
-        // series, so include the same PatchInputs.
-        let old_patches = crate::build::userspace::PatchInputs::from_lock(
-            &old,
-            crate::build::SeriesIdentity::Pinned,
-        );
-        write_manifest(
-            &mpp,
-            &crate::build::userspace::signature_manifest(
-                "mpp",
-                &old.userspace
-                    .iter()
-                    .find(|p| p.name == "mpp")
-                    .expect("the fixture pins mpp")
-                    .commit,
-                Some(&old_patches),
-            ),
+        let (tree, pin) = userspace::pinned(&rk1.lock, &rk1.userspace)
+            .find(|(tree, _)| tree.name == "mpp")
+            .expect("the lock pins mpp");
+        let keys = userspace::keys(
+            &rk1.lock,
+            tree,
+            pin,
+            &rk1.userspace,
+            None,
+            "arm64",
+            &rk1.env,
         )
         .unwrap();
+        write_manifest(&mpp, &keys.tree).unwrap();
 
-        // Re-plan against a lock whose kernel commit moved but whose mpp commit did not.
-        let new = lock_fixture("kc2", "mc1");
-        let build = crate::test_support::rk1_build();
-        let trees = rk1_trees(&build);
-        let env = env_fixture();
-        let plan = plan_nodes(&PlanInputs {
-            lock: &new,
-            work_dir: work,
-            patches_dev: false,
-            patches_root: None,
-            userspace: &trees,
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
-
-        // mpp is unchanged → reuse.
-        assert_eq!(status_of(&plan, "userspace:mpp"), &NodeStatus::Reuse);
-        // kernel's commit moved → rebuild, naming the changed input.
-        match status_of(&plan, "kernel") {
+        // The lock's kernel commit moves; its mpp commit does not.
+        let old = rk1.lock.kernel.as_ref().unwrap().commit.clone();
+        rk1.lock.kernel.as_mut().unwrap().commit = "kc2".into();
+        let plan = rk1.plan(work, None);
+        assert_eq!(of(&plan, "userspace:mpp").status, NodeStatus::Reuse);
+        match &of(&plan, "kernel").status {
             NodeStatus::Rebuild(changes) => {
                 let summary: Vec<String> = changes.iter().map(|c| c.summary()).collect();
-                assert_eq!(summary, vec!["kernel.commit: kc1 → kc2"]);
+                assert_eq!(summary.len(), 1, "{summary:?}");
+                assert!(summary[0].starts_with("kernel.commit: "), "{summary:?}");
+                assert!(summary[0].contains(&old[..7]), "{summary:?}");
             }
             other => panic!("expected kernel rebuild, got {other:?}"),
         }
         // uboot was never built → absent.
-        assert_eq!(status_of(&plan, "uboot"), &NodeStatus::Absent);
+        assert_eq!(of(&plan, "uboot").status, NodeStatus::Absent);
     }
 
     #[test]
     fn an_unstamped_tree_is_rebuilt() {
         let tmp = tempfile::tempdir().unwrap();
-        let work = tmp.path();
         // A tree present with no stamp (an interrupted build) is not trusted.
-        std::fs::create_dir_all(work.join("linux")).unwrap();
-        let lock = lock_fixture("kc1", "mc1");
-        let build = crate::test_support::rk1_build();
-        let env = env_fixture();
-        let plan = plan_nodes(&PlanInputs {
-            lock: &lock,
-            work_dir: work,
-            patches_dev: false,
-            patches_root: None,
-            userspace: &[],
-            device_dts: &[],
-            device_kmods: &[],
-            kmod_local_patches: &[],
-            build: &build,
-            env: &env,
-            fragments: &[],
-            artifact_store: None,
-            host_arch: "amd64",
-        });
-        assert_eq!(status_of(&plan, "kernel"), &NodeStatus::Unstamped);
+        std::fs::create_dir_all(tmp.path().join("linux")).unwrap();
+        let plan = Fixture::rk1().plan(tmp.path(), None);
+        assert_eq!(of(&plan, "kernel").status, NodeStatus::Unstamped);
     }
 
     #[test]
@@ -819,74 +474,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         let store_root = tmp.path().join("store");
-        let lock = lock_fixture("kc1", "mc1");
-        let build = crate::test_support::rk1_build();
-        let env = env_fixture();
-        // A free `fn` rather than a closure so the one borrow that varies (the store)
-        // shares the fixtures' lifetime instead of being inferred per call.
-        fn inputs<'a>(
-            lock: &'a Lock,
-            work: &'a Path,
-            build: &'a ResolvedBuild,
-            env: &'a crate::build::BuildEnv,
-            store: Option<&'a Path>,
-        ) -> PlanInputs<'a> {
-            PlanInputs {
-                lock,
-                work_dir: work,
-                patches_dev: false,
-                patches_root: None,
-                userspace: &[],
-                device_dts: &[],
-                device_kmods: &[],
-                kmod_local_patches: &[],
-                build,
-                env,
-                fragments: &[],
-                artifact_store: store,
-                host_arch: "amd64",
-            }
-        }
-        let inputs = |store| inputs(&lock, &work, &build, &env, store);
+        let rk1 = Fixture::rk1();
 
         // No store configured (`--no-artifact-cache`): every node reports disabled,
         // never "will compile" — the difference matters, because a disabled cache is
         // the user's own choice and a miss is a fact about the store.
-        let off: Vec<NodePlan> = plan_nodes(&inputs(None));
+        let off = rk1.plan(&work, None);
         assert!(off.iter().all(|n| n.artifact == ArtifactStatus::Disabled));
 
         // An empty store: same nodes, now genuinely missing.
-        let on: Vec<NodePlan> = plan_nodes(&inputs(Some(&store_root)));
+        let on = rk1.plan(&work, Some(&store_root));
         assert!(on.iter().all(|n| n.artifact == ArtifactStatus::Miss));
         // The trees are all absent in this fresh work dir, which is exactly the case
         // the two tiers come apart in: nothing is stamped, yet a stored artifact would
         // still let the compile be skipped.
         assert!(on.iter().all(|n| n.status == NodeStatus::Absent));
 
-        // Store the kernel's predicted output under the key the plan asks by, and the
-        // kernel — and only the kernel — flips to a hit while its tree stays absent.
+        // Store the kernel's output under the stage's own key, and the kernel — and only
+        // the kernel — flips to a hit while its tree stays absent.
         let store = ArtifactStore::open(&store_root).unwrap();
-        let sig = crate::build::kernel::output_manifest(
-            &build,
-            build.image.as_ref().unwrap().kernel.compiled().unwrap(),
-            &lock,
-            &[],
-            &env,
-            crate::build::SeriesIdentity::Pinned,
-            &[],
-        )
-        .unwrap()
-        .signature();
+        let sig = rk1.kernel_keys().output.signature();
         let deb = tmp.path().join("linux-image.deb");
         std::fs::write(&deb, b"deb").unwrap();
         store
             .put("kernel", sig.as_str(), &[("image_deb", &deb)])
             .unwrap();
 
-        let hit: Vec<NodePlan> = plan_nodes(&inputs(Some(&store_root)));
-        let kernel = hit.iter().find(|n| n.node == "kernel").unwrap();
-        assert_eq!(kernel.artifact, ArtifactStatus::Hit);
-        assert_eq!(kernel.status, NodeStatus::Absent);
+        let hit = rk1.plan(&work, Some(&store_root));
+        assert_eq!(of(&hit, "kernel").artifact, ArtifactStatus::Hit);
+        assert_eq!(of(&hit, "kernel").status, NodeStatus::Absent);
         assert!(hit
             .iter()
             .filter(|n| n.node != "kernel")
@@ -894,113 +510,67 @@ mod tests {
 
         // The keys are the ones the store is asked by, and they are the same with the
         // store off: a liveness sweep reads them with no store verdict at all.
-        assert_eq!(
-            kernel.keys,
-            Some(vec![StoreKey {
-                node: "kernel".into(),
-                signature: sig.as_str().to_string(),
-            }])
-        );
-        let off_kernel = off.iter().find(|n| n.node == "kernel").unwrap();
-        assert_eq!(off_kernel.keys, kernel.keys);
+        let key = StoreKey {
+            node: "kernel".into(),
+            signature: sig.as_str().to_string(),
+        };
+        assert_eq!(of(&hit, "kernel").keys, [key]);
+        assert_eq!(of(&off, "kernel").keys, of(&hit, "kernel").keys);
     }
 
-    /// `why-rebuild` and `clean --artifacts` ask the store by the keys the stages store
-    /// under. For a board with an out-of-tree module that is the kernel's key, the
-    /// module's, which folds the kernel's, and the firmware's.
+    /// A driver that ships firmware restores two packages, so it is a hit only when the
+    /// store has both. Its modules follow the kernel they link to, and an edited device
+    /// tree is another kernel package but the same kernel to link to.
     #[test]
-    fn the_predicted_keys_are_the_ones_the_stages_store_under() {
-        use crate::build::{kernel, kmod};
-        const RECIPE: &str = "h96-max-m9/media-accel";
-        let root = crate::test_support::repo_root();
-        let build =
-            boot2deb_core::resolve_recipe(&root, RECIPE, &boot2deb_core::Overrides::default())
-                .unwrap();
-        let lock = root
-            .lock(&boot2deb_core::BuildPoint::parse(RECIPE).unwrap())
-            .unwrap();
-        let image = build.image.as_ref().unwrap();
-        let env = env_fixture();
+    fn a_module_node_has_both_its_packages_keys_and_follows_the_kernel() {
         let tmp = tempfile::tempdir().unwrap();
-        let fragment = tmp.path().join("fragment");
-        std::fs::write(&fragment, "CONFIG_A=y\n").unwrap();
-        let dts = tmp.path().join("board.dts");
-        std::fs::write(&dts, "/dts-v1/;").unwrap();
-        let (fragments, device_dts) = (vec![fragment.clone()], vec![dts]);
-        let kernel_opts = kernel::KernelOptions {
-            source: "",
-            patches: None,
-            fragments: &fragments,
-            device_dts: &device_dts,
-            work_dir: tmp.path(),
-            cross: &crate::test_support::UnusedSandbox,
-            out_dir: tmp.path(),
-            store: None,
-        };
-        let predicted = |lock: &Lock| {
-            plan_nodes(&PlanInputs {
-                lock,
-                work_dir: tmp.path(),
-                patches_dev: false,
-                patches_root: None,
-                userspace: &image.userspace,
-                device_dts: &device_dts,
-                device_kmods: &image.device_kmods,
-                kmod_local_patches: &[],
-                build: &build,
-                env: &env,
-                fragments: &fragments,
-                artifact_store: None,
-                host_arch: "amd64",
-            })
-        };
-        let keys_of = |plan: &[NodePlan], node: &str| {
-            plan.iter()
-                .find(|n| n.node == node)
-                .unwrap_or_else(|| panic!("no {node}"))
-                .keys
-                .clone()
-                .unwrap()
-        };
-        let plan = predicted(&lock);
+        let mut h96 = Fixture::of("h96-max-m9/media-accel");
+        let k = &h96.build.image.as_ref().unwrap().device_kmods[0];
+        let (modules, firmware) = (kmod::node_name(&k.name), kmod::firmware_node_name(&k.name));
+        let store_root = tmp.path().join("store");
+        let store = ArtifactStore::open(&store_root).unwrap();
+        let deb = tmp.path().join("one.deb");
+        std::fs::write(&deb, b"deb").unwrap();
 
-        let compiled = image.kernel.compiled().unwrap();
-        let stage = kernel::keys(&build, compiled, &lock, &kernel_opts, &env).unwrap();
+        let base = h96.plan(tmp.path(), Some(&store_root));
+        let keys = of(&base, &modules).keys.clone();
         assert_eq!(
-            keys_of(&plan, kernel::NODE)[0].signature,
-            stage.output.signature().as_str()
+            keys.iter().map(|k| k.node.as_str()).collect::<Vec<_>>(),
+            [modules.as_str(), firmware.as_str()]
         );
-
-        let ib = boot2deb_core::model::ImageBuild {
-            build: &build,
-            image,
-        };
-        let kernel_sig = kmod::kernel_output_signature(ib, &lock, &kernel_opts, &env).unwrap();
-        assert_eq!(kernel_sig, stage.output.signature());
-        assert!(!image.device_kmods.is_empty());
-        for k in &image.device_kmods {
-            let pin = lock.kmods.iter().find(|p| p.name == k.name).unwrap();
-            let modules = kmod::output_manifest(
-                k,
-                pin,
-                &[],
-                &kernel_sig,
-                build.arch.debian_arch(),
-                &env.toolchain_id,
-                &env.packaging_id,
-            );
-            let keys = keys_of(&plan, &kmod::node_name(&k.name));
-            assert_eq!(keys[0].signature, modules.signature().as_str());
+        for (key, then) in keys.iter().zip([ArtifactStatus::Miss, ArtifactStatus::Hit]) {
+            store
+                .put(&key.node, &key.signature, &[("deb", &deb)])
+                .unwrap();
+            let plan = h96.plan(tmp.path(), Some(&store_root));
+            assert_eq!(of(&plan, &modules).artifact, then);
         }
 
-        // What moves the kernel's packages moves its modules' too: the lock's revision,
-        // and a fragment's content.
-        let module = kmod::node_name(&image.device_kmods[0].name);
-        let base = keys_of(&plan, &module);
-        let mut bumped = lock.clone();
-        bumped.kernel.as_mut().unwrap().revision += 1;
-        assert_ne!(base[0], keys_of(&predicted(&bumped), &module)[0]);
-        std::fs::write(&fragment, "CONFIG_A=n\n").unwrap();
-        assert_ne!(base[0], keys_of(&predicted(&lock), &module)[0]);
+        // Which of the kernel's key and the module's an edit moves.
+        let moved = |h96: &Fixture| {
+            let plan = h96.plan(tmp.path(), None);
+            ["kernel", &modules].map(|node| of(&plan, node).keys[0] != of(&base, node).keys[0])
+        };
+        let edited = tmp.path().join("edited");
+        std::fs::write(&edited, "edited\n").unwrap();
+        let dts = std::mem::replace(&mut h96.device_dts[0], edited.clone());
+        assert_eq!(moved(&h96), [true, false]);
+        h96.device_dts[0] = dts;
+        let fragment = std::mem::replace(&mut h96.fragments[0], edited);
+        assert_eq!(moved(&h96), [true, true]);
+        h96.fragments[0] = fragment;
+        assert_eq!(moved(&h96), [false, false]);
+        h96.lock.kernel.as_mut().unwrap().revision += 1;
+        assert_eq!(moved(&h96), [true, true]);
+    }
+
+    /// A lock without a pin the build needs is an error, as it is for the build. It is not
+    /// a node left out of the answer.
+    #[test]
+    fn a_missing_pin_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h96 = Fixture::of("h96-max-m9/media-accel");
+        h96.lock.kmods.clear();
+        assert!(plan_nodes(&h96.inputs(tmp.path(), None)).is_err());
     }
 }

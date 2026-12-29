@@ -517,6 +517,16 @@ pub(crate) fn clean_untracked(repo: &Path) -> Result<(), EngineError> {
     checked(Some(repo), &["clean", "-ffdxq"], &ctx).map(|_| ())
 }
 
+/// Make the directory `dir` of `repo`, relative to its root, what `HEAD` has there: every
+/// file of the commit as it was, and nothing else, ignored files included. The rest of the
+/// tree is left alone.
+pub(crate) fn restore_dir(repo: &Path, dir: &Path) -> Result<(), EngineError> {
+    let dir = dir.display().to_string();
+    let ctx = format!("restore {dir} in {}", repo.display());
+    checked(Some(repo), &["clean", "-ffdxq", "--", &dir], &ctx)?;
+    checked(Some(repo), &["checkout", "-q", "HEAD", "--", &dir], &ctx).map(|_| ())
+}
+
 /// The committer timestamp (Unix seconds) of `commit` in `repo`, for a
 /// deterministic `SOURCE_DATE_EPOCH`.
 ///

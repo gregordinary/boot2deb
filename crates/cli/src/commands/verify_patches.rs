@@ -29,7 +29,7 @@ use crate::config::{fetch_verify_tree, resolve_patches_source, verify_trees_cach
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::series::Scope;
-use boot2deb_core::{load_series, resolve_recipe, BuildPoint, ConfigRoot, PatchSeries, RangeMatch};
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::patches::VerifyTree;
 use boot2deb_engine::{patches, pins};
@@ -135,16 +135,15 @@ pub(crate) fn run(
     // ledger that only grows becomes unreadable. Retiring one is safe: an old lock
     // pins an old `patches` commit whose tree still has the manifest line and the
     // file.
-    let named: Vec<&String> = lock
+    for pin in lock
         .patches
         .iter()
         .chain(lock.uboot_patches.iter())
         .chain(lock.apps.iter().filter_map(|a| a.patches.as_ref()))
-        .flat_map(|p| &p.series)
-        .collect();
-    for name in &named {
-        let series = load_series(patches_root, name)?;
-        report_unreachable(name, &series)?;
+    {
+        for (name, series) in SeriesSet::load(patches_root, &pin.series)?.iter() {
+            report_unreachable(name, series)?;
+        }
     }
 
     let mut trees = Vec::new();
@@ -287,7 +286,7 @@ fn kernel_axis(
                 .into(),
         );
     };
-    let series = load_all(patches_root, &pin.series)?;
+    let series = SeriesSet::load(patches_root, &pin.series)?;
 
     // A candidate kernel shows whether the series would survive it, without mutating the
     // lock. It also relaxes the match: a release candidate is read as its base
@@ -303,13 +302,10 @@ fn kernel_axis(
     // Declared-intent gate: is the kernel under test in every composed series'
     // envelope? On the locked path one series that does not cover it fails the whole
     // set; a candidate is measured instead — see [`outside_envelope`].
-    for (name, s) in &series {
-        if !s.applies_to_under(name, reference, mode)? {
-            let declared = s.applies_to_kernel.as_deref().unwrap_or("*");
-            match outside_envelope(candidate.is_some(), reference, name, declared) {
-                Envelope::Measure(note) => eprintln!("{note}"),
-                Envelope::Refuse(err) => return Err(err.into()),
-            }
+    for (name, declared) in series.outside(Scope::Kernel, reference, mode)? {
+        match outside_envelope(candidate.is_some(), reference, name, declared) {
+            Envelope::Measure(note) => eprintln!("{note}"),
+            Envelope::Refuse(err) => return Err(err.into()),
         }
     }
     let target = format!("{} @ {reference}", kernel_pin.id);
@@ -346,9 +342,9 @@ fn kernel_axis(
     // Narrow each scope to the entries the kernel under test selects, composing the
     // series in the order the kernel names them. These decide whether a scope needs a
     // tree at all: a scope with no entries from any series contributes nothing to fetch.
-    let kernel_series = narrow(&series, Scope::Kernel, reference, mode)?;
-    let ffmpeg_series = narrow(&series, Scope::Ffmpeg, reference, mode)?;
-    let userspace_series = narrow(&series, Scope::Userspace, reference, mode)?;
+    let kernel_series = owned(series.select(Scope::Kernel, reference, mode)?);
+    let ffmpeg_series = owned(series.select(Scope::Ffmpeg, reference, mode)?);
+    let userspace_series = owned(series.select(Scope::Userspace, reference, mode)?);
 
     let mut trees = vec![ResolvedTree {
         label: "kernel".into(),
@@ -444,12 +440,9 @@ fn uboot_axis(
                 .into(),
         );
     };
-    let series = load_all(patches_root, &pin.series)?;
     let reference = &uboot_pin.reference;
-    for (name, s) in &series {
-        s.ensure_applies_uboot(name, reference)?;
-    }
-    let uboot_series = narrow(&series, Scope::Uboot, reference, RangeMatch::Release)?;
+    let series = SeriesSet::load(patches_root, &pin.series)?;
+    let uboot_series = owned(series.compose(Scope::Uboot, reference)?);
     let target = format!("u-boot @ {reference}");
     let checkout = match args.uboot_path.clone() {
         Some(p) => Checkout::Given(p),
@@ -481,11 +474,8 @@ fn app_axes(lock: &boot2deb_core::lock::Lock, patches_root: &Path) -> Result<Vec
         let Some(pin) = &app.patches else {
             continue;
         };
-        let series = load_all(patches_root, &pin.series)?;
-        for (name, s) in &series {
-            s.ensure_applies_app(name, &app.reference)?;
-        }
-        let app_series = narrow(&series, Scope::App, &app.reference, RangeMatch::Release)?;
+        let series = SeriesSet::load(patches_root, &pin.series)?;
+        let app_series = owned(series.compose(Scope::App, &app.reference)?);
         if let Some(checkout) = tree_for_scope(
             None,
             &app_series,
@@ -503,12 +493,7 @@ fn app_axes(lock: &boot2deb_core::lock::Lock, patches_root: &Path) -> Result<Vec
                 target: format!("{} @ {}", app.name, app.reference),
             });
         }
-        let packaging_series = narrow(
-            &series,
-            Scope::AppPackaging,
-            &app.reference,
-            RangeMatch::Release,
-        )?;
+        let packaging_series = owned(series.compose(Scope::AppPackaging, &app.reference)?);
         let Some(dotnet) = &app.dotnet else {
             if packaging_series.is_empty() {
                 continue;
@@ -541,31 +526,9 @@ fn app_axes(lock: &boot2deb_core::lock::Lock, patches_root: &Path) -> Result<Vec
     Ok(trees)
 }
 
-/// Load every named series from the pinned checkout, keeping the lock's order.
-fn load_all(patches_root: &Path, names: &[String]) -> Result<Vec<(String, PatchSeries)>> {
-    names
-        .iter()
-        .map(|name| Ok((name.clone(), load_series(patches_root, name)?)))
-        .collect()
-}
-
-/// The composed, version-narrowed patch list for one scope across every series,
-/// in series order — what actually gets verified.
-fn narrow(
-    series: &[(String, PatchSeries)],
-    scope: Scope,
-    reference: &str,
-    mode: RangeMatch,
-) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for (name, s) in series {
-        out.extend(
-            s.series_for(scope, name, reference, mode)?
-                .into_iter()
-                .map(str::to_string),
-        );
-    }
-    Ok(out)
+/// A composed patch list, detached from the series it was read from.
+fn owned(series: Vec<&str>) -> Vec<String> {
+    series.into_iter().map(str::to_string).collect()
 }
 
 /// Print a warning for every entry a series can never select.
@@ -644,7 +607,7 @@ enum Envelope {
 /// counting as a failure.
 ///
 /// There is no candidate path on the u-boot axis, so its envelope gate
-/// ([`ensure_applies_uboot`](boot2deb_core::PatchSeries::ensure_applies_uboot))
+/// ([`ensure_applies`](boot2deb_core::PatchSeries::ensure_applies))
 /// always refuses.
 ///
 /// Pure, so which envelope verdict a given axis gets is unit-testable.

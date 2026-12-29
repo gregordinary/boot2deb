@@ -65,7 +65,7 @@ pub struct UpdateOptions<'a> {
     /// (the content pin itself is produced then).
     pub rootfs_manifest: &'a str,
     /// The digest of the compiled kernel's configuration inputs
-    /// ([`kernel_config_digest`]), which the lock records as
+    /// ([`kernel::config_digest`](crate::build::kernel::config_digest)), which the lock records as
     /// [`KernelPin::config_sha256`]. The caller computes it, because the inputs are
     /// files found along the config search path. `None` for a build that compiles no
     /// kernel, and required for one that does.
@@ -110,39 +110,9 @@ pub trait NugetResolver {
     fn resolve(&self, app: &App, pins: &AppTreePins) -> Result<NugetPin, EngineError>;
 }
 
-/// The digest a lock records for a compiled kernel's configuration inputs
-/// ([`KernelPin::config_sha256`]), as 64 lowercase hex.
-///
-/// `fragments` is each config fragment in merge order, as `(name, contents)`, and
-/// `device_dts` each board device-tree source in installed order, likewise. The names
-/// are the config's own: a fragment's name from the kernel definition, a source's path
-/// from the device layer. A renamed or reordered input is therefore a different
-/// configuration, as it is to the merge. Pure, so `update` and `build` reach the same
-/// answer from the same files.
-pub fn kernel_config_digest(
-    base_defconfig: &str,
-    fragments: &[(&str, &[u8])],
-    device_dts: &[(&str, &[u8])],
-) -> String {
-    let mut text = format!("base_defconfig {base_defconfig}\n");
-    for (name, bytes) in fragments {
-        text.push_str(&format!(
-            "fragment {name} {}\n",
-            crate::blobs::sha256_hex(bytes)
-        ));
-    }
-    for (name, bytes) in device_dts {
-        text.push_str(&format!(
-            "device_dts {name} {}\n",
-            crate::blobs::sha256_hex(bytes)
-        ));
-    }
-    crate::blobs::sha256_hex(text.as_bytes())
-}
-
 /// Refuse a build whose kernel configuration moved since the lock was written.
 ///
-/// `digest` is [`kernel_config_digest`] over the config tree as it is now, or `None`
+/// `digest` is [`kernel::config_digest`](crate::build::kernel::config_digest) over the config tree as it is now, or `None`
 /// for a build that compiles no kernel. A lock whose
 /// [`config_sha256`](KernelPin::config_sha256) differs describes a kernel with another
 /// configuration under the same revision, which apt could not tell from this one. The
@@ -164,40 +134,9 @@ pub fn check_kernel_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engi
     }
 }
 
-/// The digest a lock records for the u-boot package's configuration inputs
-/// ([`UbootPin::config_sha256`]), as 64 lowercase hex. It is `None` for a build that
-/// compiles no u-boot.
-///
-/// The inputs are the ones that field's documentation lists: the values the u-boot
-/// node folds into its output signature that no pin records. Each is recorded under its
-/// name with its length, so no two sets of values digest alike. The submodules are a
-/// set, as the TF-A node folds them. Pure, so `update` and `build` reach the same answer
-/// from the same resolved build.
-pub fn uboot_config_digest(build: &ResolvedBuild) -> Option<String> {
-    let boot = build.rkbin_boot()?;
-    let mut inputs = vec![
-        ("device", build.device.as_str()),
-        ("description", build.description.as_str()),
-        ("soc", build.soc.as_str()),
-        ("boot_method", build.boot_method.as_str()),
-        ("arch", build.arch.as_str()),
-        ("uboot_defconfig", boot.uboot_defconfig.as_str()),
-        ("offset.idbloader", boot.offsets.idbloader.as_str()),
-        ("offset.uboot_itb", boot.offsets.uboot_itb.as_str()),
-    ];
-    if let Some(tfa) = boot.bl31.tfa() {
-        inputs.push(("tfa.plat", tfa.plat.as_str()));
-        let mut submodules: Vec<&str> = tfa.submodules.iter().map(String::as_str).collect();
-        submodules.sort_unstable();
-        submodules.dedup();
-        inputs.extend(submodules.into_iter().map(|s| ("tfa.submodule", s)));
-    }
-    Some(package_inputs::digest(&inputs))
-}
-
 /// Refuse a build whose u-boot configuration moved since the lock was written.
 ///
-/// `digest` is [`uboot_config_digest`] over the build as it resolves now, or `None` for
+/// `digest` is [`uboot::config_digest`](crate::build::uboot::config_digest) over the build as it resolves now, or `None` for
 /// a build that compiles no u-boot. A lock whose
 /// [`config_sha256`](UbootPin::config_sha256) differs would archive another package
 /// under the same version. Running `update` records the new digest and moves the
@@ -336,7 +275,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 // The first revision of this upstream version. The caller moves it on
                 // from the previous lock's with `Lock::follow`.
                 revision: 1,
-                config_sha256: uboot_config_digest(build)
+                config_sha256: crate::build::uboot::config_digest(build)
                     .expect("a rockchip-rkbin boot compiles u-boot"),
             };
             let tfa = boot
@@ -1039,28 +978,6 @@ mod tests {
     /// The configuration digest the fixtures' `update` records for a compiled kernel.
     const CONFIG_SHA256: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
-    /// The digest moves with every input it covers, including where an input sits in
-    /// the merge order and what it is called, and stays the same otherwise.
-    #[test]
-    fn the_kernel_config_digest_covers_contents_order_and_names() {
-        let a: (&str, &[u8]) = ("soc/rk3588", b"CONFIG_A=y\n");
-        let b: (&str, &[u8]) = ("device/turing-rk1", b"CONFIG_B=m\n");
-        let dts: (&str, &[u8]) = ("devices/x/board.dts", b"/dts-v1/;\n");
-        let base = kernel_config_digest("defconfig", &[a, b], &[dts]);
-        assert_eq!(base.len(), 64);
-        assert_eq!(base, kernel_config_digest("defconfig", &[a, b], &[dts]));
-        for other in [
-            kernel_config_digest("rockchip_linux_defconfig", &[a, b], &[dts]),
-            kernel_config_digest("defconfig", &[b, a], &[dts]),
-            kernel_config_digest("defconfig", &[a, ("soc/rk3588", b"CONFIG_B=m\n")], &[dts]),
-            kernel_config_digest("defconfig", &[a, ("device/other", b"CONFIG_B=m\n")], &[dts]),
-            kernel_config_digest("defconfig", &[a, b], &[]),
-            kernel_config_digest("defconfig", &[a, b], &[("devices/x/board.dts", b"changed")]),
-        ] {
-            assert_ne!(base, other);
-        }
-    }
-
     /// `build` refuses a lock whose recorded configuration is not the tree's, states the
     /// axis, and says to re-run `update`. A matching tree, and a build with no compiled
     /// kernel, pass.
@@ -1079,94 +996,6 @@ mod tests {
         assert!(err.to_string().contains("boot2deb update"), "{err}");
     }
 
-    /// The u-boot digest moves with every unpinned input the package is built from,
-    /// stays the same for a resolved value the package does not read, and does not exist
-    /// for a board whose boot method compiles no u-boot.
-    #[test]
-    fn the_uboot_config_digest_covers_what_the_package_reads_and_no_more() {
-        let rkbin = rk1_build();
-        let base = uboot_config_digest(&rkbin).unwrap();
-        assert_eq!(base.len(), 64);
-        assert_eq!(
-            uboot_config_digest(&rk1_build()).as_deref(),
-            Some(base.as_str())
-        );
-        let digest =
-            |build: &ResolvedBuild, edit: &dyn Fn(&mut ResolvedBuild, &mut ResolvedRkbinBoot)| {
-                let mut build = build.clone();
-                let mut boot = build.rkbin_boot().unwrap().clone();
-                edit(&mut build, &mut boot);
-                build.boot = ResolvedBoot::RockchipRkbin(Box::new(boot));
-                uboot_config_digest(&build).unwrap()
-            };
-        for moved in [
-            digest(&rkbin, &|_, b| {
-                b.uboot_defconfig = "rock5b-rk3588_defconfig".into()
-            }),
-            digest(&rkbin, &|_, b| b.offsets.idbloader = "64KiB".into()),
-            digest(&rkbin, &|_, b| b.offsets.uboot_itb = "16MiB".into()),
-            digest(&rkbin, &|r, _| r.description = "Another board".into()),
-            digest(&rkbin, &|r, _| r.device = "another-board".into()),
-        ] {
-            assert_ne!(moved, base);
-        }
-        // Where the partitions begin is the image's, not the package's.
-        assert_eq!(
-            digest(&rkbin, &|_, b| b.offsets.partitions = "32MiB".into()),
-            base
-        );
-        // A value's length is recorded with it, so two inputs cannot trade characters
-        // across their boundary and digest alike.
-        assert_ne!(
-            digest(&rkbin, &|_, b| {
-                b.offsets.idbloader = "32KiB 1".into();
-                b.offsets.uboot_itb = "MiB".into();
-            }),
-            digest(&rkbin, &|_, b| {
-                b.offsets.idbloader = "32KiB".into();
-                b.offsets.uboot_itb = "1 MiB".into();
-            }),
-        );
-
-        // Under TF-A the platform and the submodule set are inputs too, and the set's
-        // order is not.
-        let tfa = boot2deb_core::resolve::resolve_recipe(
-            &crate::test_support::repo_root(),
-            crate::test_support::RK1_MEDIA_ACCEL,
-            &boot2deb_core::model::Overrides {
-                bl31: Some(boot2deb_core::model::Bl31Provider::Tfa),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let tfa_base = uboot_config_digest(&tfa).unwrap();
-        let tfa_source = |edit: &dyn Fn(&mut boot2deb_core::model::TfaSource)| {
-            digest(&tfa, &|_, b| {
-                let mut src = b.bl31.tfa().unwrap().clone();
-                edit(&mut src);
-                b.bl31 = boot2deb_core::model::Bl31::Tfa(Box::new(src));
-            })
-        };
-        assert_eq!(tfa_source(&|_| {}), tfa_base);
-        assert_ne!(tfa_source(&|s| s.plat = "rk3576".into()), tfa_base);
-        assert_ne!(
-            tfa_source(&|s| s.submodules = vec!["contrib/dtc".into(), "x".into()]),
-            tfa_base
-        );
-        assert_eq!(
-            tfa_source(&|s| s.submodules = vec!["b".into(), "a".into()]),
-            tfa_source(&|s| s.submodules = vec!["a".into(), "b".into()])
-        );
-
-        let depthcharge = boot2deb_core::resolve::resolve_recipe(
-            &crate::test_support::repo_root(),
-            "asus-c201/forky",
-            &boot2deb_core::model::Overrides::default(),
-        )
-        .unwrap();
-        assert_eq!(uboot_config_digest(&depthcharge), None);
-    }
-
     /// `build` refuses a lock whose u-boot digest is not the config tree's, naming the
     /// axis and `update` as the fix, and has nothing to compare for a build that
     /// compiles no u-boot.
@@ -1174,7 +1003,7 @@ mod tests {
     fn a_uboot_configuration_that_moved_since_the_lock_is_refused() {
         let build = rk1_build();
         let lock = matching_lock(&build);
-        let digest = uboot_config_digest(&build).unwrap();
+        let digest = crate::build::uboot::config_digest(&build).unwrap();
         check_uboot_config(&lock, Some(&digest)).unwrap();
         check_uboot_config(&lock, None).unwrap();
         let err = check_uboot_config(&lock, Some(&"e".repeat(64))).unwrap_err();
@@ -1199,7 +1028,7 @@ mod tests {
     }
     use super::*;
     use crate::test_support::rk1_build;
-    use boot2deb_core::model::{ResolvedBoot, ResolvedRkbinBoot};
+    use boot2deb_core::model::ResolvedBoot;
     use boot2deb_core::testsupport::{image_of, named_pin};
 
     #[test]
@@ -1936,7 +1765,7 @@ mod tests {
                 reference: "v".into(),
                 commit: "u".into(),
                 revision: 1,
-                config_sha256: uboot_config_digest(build).unwrap(),
+                config_sha256: crate::build::uboot::config_digest(build).unwrap(),
             }),
             uboot_patches: boot.uboot_series.as_ref().map(|series| PatchesPin {
                 series: vec![series.clone()],

@@ -14,10 +14,11 @@
 //! Linux side effects, like every compile stage: a clone, a sandboxed `make`, and the
 //! Tier-1 tree and Tier-2 artifact caches the other stages use.
 
-use crate::build::{self, BuildEnv};
+use crate::build::{self, BuildEnv, Keys, NodeKind};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
-use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot};
+use crate::sandbox::{BuildRootSpec, BuildSandbox};
+use crate::signature::SignatureBuilder;
 use boot2deb_core::lock::{GitPin, Lock};
 use boot2deb_core::model::TfaSource;
 use boot2deb_core::ResolvedBuild;
@@ -108,12 +109,12 @@ pub fn build_tfa(
     // Tier-2: restore `bl31.elf` and the license and skip the clone and compile. The
     // outputs dir is emptied first, so a partial restore leaves nothing a later run
     // could take for this signature's output.
-    let out_man = output_manifest(src, lock, env)?;
-    let _ = std::fs::remove_dir_all(&outputs);
+    let keys = keys(build, lock, env)?;
+    build::remove_tree(&outputs)?;
     if let Some([bl31, license]) = build::restore_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &keys.output.signature(),
         &outputs,
         &["bl31", "license"],
         &step,
@@ -129,34 +130,42 @@ pub fn build_tfa(
     }
 
     let tree = tree_dir(opts.work_dir);
-    let man = clone_manifest(src, lock)?;
-    build::reuse_or_refresh_tree(&tree, &man, "TF-A", &step, || {
-        clone_verified(opts.source, pin, &src.submodules, &tree, &step)
-    })?;
+    build::reuse_or_refresh_tree(
+        &tree,
+        &keys.tree,
+        "TF-A",
+        &step,
+        || clone_verified(opts.source, pin, &src.submodules, &tree, &step),
+        || Ok(()),
+    )?;
     step.progress(20);
 
-    let (root, binds) = compile_root(opts, &step)?;
-    let cr = CompileRoot {
-        root: &root,
-        binds: &binds,
-    };
+    // TF-A needs nothing beyond the root's toolchain and `make`, so it layers no
+    // build-dependency over the root.
+    let root = build::stage_root(
+        opts.cross,
+        &BuildRootSpec {
+            packages: &[],
+            pool: None,
+            stage: NODE,
+        },
+        &[opts.work_dir.to_path_buf()],
+        &step,
+    )?;
     let epoch = crate::git::commit_epoch(&tree, &pin.commit)?;
-    let vars = cross(env);
-    let clean = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        tree.display().to_string(),
-        "realclean".to_string(),
-    ];
-    build::run_in_root(&cr, &tree, &clean, &vars, "make realclean", &step)?;
+    let vars = env.cross_env();
+    let mut clean = build::make_argv(&tree, env.jobs());
+    clean.push("realclean".to_string());
+    build::run_in_root(&root, &tree, &clean, &vars, "make realclean", None, &step)?;
     step.progress(30);
-    let argv = make_argv(&tree, src, pin, epoch, env.jobs());
+    let argv = bl31_argv(&tree, src, pin, epoch, env.jobs());
     build::run_in_root(
-        &cr,
+        &root,
         &tree,
         &argv,
         &vars,
         &format!("make PLAT={} bl31", src.plat),
+        None,
         &step,
     )?;
     step.progress(90);
@@ -170,7 +179,7 @@ pub fn build_tfa(
     build::store_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &keys.output.signature(),
         &[
             ("bl31", artifacts.bl31.as_path()),
             ("license", artifacts.license.as_path()),
@@ -185,14 +194,7 @@ pub fn build_tfa(
 /// The resolved TF-A source, or [`EngineError::StageNotApplicable`] for a build
 /// point that builds no u-boot or packs the rkbin BL31.
 fn tfa_source(build: &ResolvedBuild) -> Result<&TfaSource, EngineError> {
-    let boot = build.rkbin_boot().ok_or(EngineError::StageNotApplicable {
-        stage: NODE,
-        why: "this board's boot method builds no bootloader — its firmware is its own",
-    })?;
-    boot.bl31.tfa().ok_or(EngineError::StageNotApplicable {
-        stage: NODE,
-        why: "this build point packs the rkbin BL31, a prebuilt blob that is not compiled",
-    })
+    build::nodes::tfa(build).map_err(|why| NodeKind::Tfa.not_applicable(why))
 }
 
 /// The lock's `[tfa]` pin, or a typed error for a lock that has none.
@@ -230,12 +232,9 @@ pub fn build_string(pin: &GitPin) -> String {
 /// `__TIME__`/`__DATE__`. Passing both makes the binary a function of the lock. The
 /// timestamp is the commit's date in RFC 3339 UTC, and is a C string literal because
 /// TF-A splices it into one (`"Built : " BUILD_MESSAGE_TIMESTAMP`).
-fn make_argv(tree: &Path, src: &TfaSource, pin: &GitPin, epoch: u64, jobs: usize) -> Vec<String> {
-    vec![
-        "make".to_string(),
-        "-C".to_string(),
-        tree.display().to_string(),
-        format!("-j{jobs}"),
+fn bl31_argv(tree: &Path, src: &TfaSource, pin: &GitPin, epoch: u64, jobs: usize) -> Vec<String> {
+    let mut argv = build::make_argv(tree, jobs);
+    argv.extend([
         format!("PLAT={}", src.plat),
         format!("BUILD_STRING={}", build_string(pin)),
         format!(
@@ -243,7 +242,8 @@ fn make_argv(tree: &Path, src: &TfaSource, pin: &GitPin, epoch: u64, jobs: usize
             boot2deb_core::datetime::format_rfc3339(epoch)
         ),
         "bl31".to_string(),
-    ]
+    ]);
+    argv
 }
 
 /// Copy `bl31.elf` and the license text out of the tree into `outputs`, so a later
@@ -313,74 +313,43 @@ fn clone_verified(
     result
 }
 
-/// The Tier-1 signature manifest of the cloned TF-A tree. It folds the commit, which
-/// content-addresses the tree and every submodule it records, and the submodules
-/// fetched. The source URL is excluded, since the commit identifies the content.
-pub fn clone_manifest(
-    src: &TfaSource,
-    lock: &Lock,
-) -> Result<crate::signature::SignatureManifest, EngineError> {
+/// The cache keys of `bl31.elf` and the license text.
+///
+/// The tree key folds the commit, which content-addresses the tree and every submodule
+/// it records, and the submodules fetched. The source URL is excluded, since the commit
+/// identifies the content.
+///
+/// The output key folds the tree key, the platform, the embedded version string and the
+/// cross root's identity. The timestamp comes from the commit the tree key already folds.
+/// It is also the BL31 identity the u-boot stage folds for a `tfa` build. Folding inputs
+/// rather than output bytes lets a u-boot cache hit be decided without building TF-A
+/// first.
+///
+/// TF-A has no `inputs` list of its own. Its package is u-boot's, and
+/// the u-boot stage's input list has the platform and the submodules.
+pub fn keys(build: &ResolvedBuild, lock: &Lock, env: &BuildEnv) -> Result<Keys, EngineError> {
+    let src = tfa_source(build)?;
     let pin = tfa_pin(lock)?;
-    let mut b = crate::signature::SignatureBuilder::new("tfa", CLONE_STAGE_VERSION);
+    let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
     b.fold_scalar("tfa.commit", &pin.commit)
         .fold_set("submodules", &src.submodules);
-    Ok(b.manifest())
-}
-
-/// The Tier-2 output signature manifest of `bl31.elf` and the license text.
-///
-/// It folds the Tier-1 tree signature and every other input that shapes the binary.
-/// Those are the platform, the embedded version string, the cross prefix and the cross
-/// root's identity. The timestamp is derived from the commit the tree signature already
-/// folds, so it adds nothing to fold.
-///
-/// It is also the BL31 identity the u-boot stage folds for a `tfa` build. Folding
-/// inputs rather than output bytes lets a u-boot cache hit be decided without
-/// building TF-A first. Public so `why-rebuild` ([`crate::plan`]) asks the same
-/// question this stage does.
-pub fn output_manifest(
-    src: &TfaSource,
-    lock: &Lock,
-    env: &BuildEnv,
-) -> Result<crate::signature::SignatureManifest, EngineError> {
-    let tree_sig = clone_manifest(src, lock)?.signature();
-    let pin = tfa_pin(lock)?;
-    let mut b = crate::signature::SignatureBuilder::new("tfa:out", OUTPUT_STAGE_VERSION);
-    b.fold_dep(&tree_sig)
+    let tree = b.manifest();
+    let mut b = SignatureBuilder::new("tfa:out", OUTPUT_STAGE_VERSION);
+    b.fold_dep(&tree.signature())
         .fold_scalar("plat", &src.plat)
-        .fold_scalar("build_string", &build_string(pin))
-        .fold_scalar("cross", env.cross_compile.as_deref().unwrap_or(""))
-        .fold_scalar("toolchain", &env.toolchain_id);
-    Ok(b.manifest())
-}
-
-/// Stand up the cross root this stage compiles in. TF-A needs nothing beyond the root's
-/// toolchain and `make`, so no build-dependency layer is requested, and the work dir is
-/// the one host path a command must see.
-fn compile_root(opts: &TfaOptions, step: &Step) -> Result<(BuildRoot, Vec<PathBuf>), EngineError> {
-    opts.cross.ensure_ready(step)?;
-    let root = opts.cross.build_root(
-        &BuildRootSpec {
-            packages: &[],
-            pool: None,
-            stage: NODE,
-        },
-        step,
-    )?;
-    Ok((root, vec![opts.work_dir.to_path_buf()]))
-}
-
-/// `CROSS_COMPILE` as a one-entry environment, or empty for a native compile.
-fn cross(env: &BuildEnv) -> Vec<(String, String)> {
-    env.cross_compile
-        .iter()
-        .map(|prefix| ("CROSS_COMPILE".to_string(), prefix.clone()))
-        .collect()
+        .fold_scalar("build_string", &build_string(pin));
+    env.fold_cross(&mut b);
+    Ok(Keys {
+        tree,
+        output: b.manifest(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{cross_build_env, rk1_build, rk1_lock};
+    use boot2deb_core::model::{Bl31, ResolvedBoot};
 
     fn pin() -> GitPin {
         GitPin {
@@ -402,8 +371,18 @@ mod tests {
     fn lock_with(pin: GitPin) -> Lock {
         Lock {
             tfa: Some(pin),
-            ..Default::default()
+            ..rk1_lock()
         }
+    }
+
+    /// The RK1 with its BL31 built from `src`.
+    fn build_with(src: TfaSource) -> ResolvedBuild {
+        let mut build = rk1_build();
+        let ResolvedBoot::RockchipRkbin(boot) = &mut build.boot else {
+            panic!("the RK1 boots u-boot");
+        };
+        boot.bl31 = Bl31::Tfa(Box::new(src));
+        build
     }
 
     #[test]
@@ -418,7 +397,7 @@ mod tests {
 
     #[test]
     fn the_make_invocation_pins_every_host_derived_value() {
-        let argv = make_argv(
+        let argv = bl31_argv(
             Path::new("/w/tf-a"),
             &src("rk3576"),
             &pin(),
@@ -442,13 +421,12 @@ mod tests {
 
     #[test]
     fn the_output_signature_moves_with_the_commit_and_the_platform_only() {
-        let env = BuildEnv {
-            cross_compile: Some("aarch64-linux-gnu-".into()),
-            toolchain_id: "cross-a".into(),
-            ..Default::default()
-        };
+        let env = cross_build_env();
         let sig = |s: &TfaSource, p: GitPin, e: &BuildEnv| {
-            output_manifest(s, &lock_with(p), e).unwrap().signature()
+            keys(&build_with(s.clone()), &lock_with(p), e)
+                .unwrap()
+                .output
+                .signature()
         };
         let base = sig(&src("rk3588"), pin(), &env);
         assert_eq!(base, sig(&src("rk3588"), pin(), &env), "deterministic");

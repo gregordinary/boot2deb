@@ -24,18 +24,23 @@
 //! [`userspace`]: crate::build::userspace
 
 use crate::build::elf;
+use crate::build::userspace;
 use crate::build::{
-    self, pick_deb, stage_artifact, BuildEnv, CloneMode, ClonePinned, PatchScope, PatchSource,
-    SeriesIdentity,
+    self, pick_deb, stage_artifact, ApplyScope, Archiver, BuildEnv, CloneMode, ClonePinned,
+    ControlStanza, Keys, NodeKind, PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::git;
+use crate::package_inputs::Inputs;
 use crate::repo::LocalDistsRepo;
-use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
+use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot};
+use crate::signature::SignatureBuilder;
 use boot2deb_core::debdep::groups;
 use boot2deb_core::lock::{FfmpegPins, Lock, PackagePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
+use boot2deb_core::series::Scope;
+use boot2deb_core::ResolvedImage;
 use std::path::{Path, PathBuf};
 
 /// Install prefix baked into the build; keeps `ffmpeg-rk` out of the system FFmpeg's
@@ -79,7 +84,7 @@ pub fn tree_dir(work_dir: &Path) -> PathBuf {
 /// Stage-recipe version for the ffmpeg **output** signature (Tier-2 artifact cache):
 /// bump when the configure/compile/package logic changes the produced `.deb`
 /// in a way the folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 4;
+const OUTPUT_STAGE_VERSION: u32 = 5;
 
 /// Debian package name.
 const PKG_NAME: &str = "ffmpeg-rk";
@@ -236,36 +241,130 @@ fn userspace_layer_packages(trees: &[UserspaceTree]) -> Vec<String> {
         .collect()
 }
 
+/// What a build's FFmpeg is configured with beyond its source pins. The configure flags,
+/// the build root's packages and the produced `Depends` all follow from these axes.
+///
+/// One value, passed to every function that derives something from it, so a flag and the
+/// package its probe needs cannot come from two selections.
+#[derive(Clone, Copy)]
+pub struct Selection<'a> {
+    /// The userspace trees this build compiles, as the SoC declares them and resolution
+    /// narrowed them.
+    ///
+    /// The whole set, not only the ones FFmpeg links. A tree
+    /// FFmpeg ignores still decides what the *userspace* stage layered over the shared
+    /// sandbox base ([`userspace::layer_packages`]), and this stage's key folds those
+    /// packages' keys. Computed from a smaller set, they would name `.deb`s that were
+    /// never built.
+    pub trees: &'a [UserspaceTree],
+    /// The license flavor
+    /// ([`ResolvedImage::ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree)).
+    ///
+    /// It is not in the lock because it is not a source pin. It is an axis of the build
+    /// point, resolved from the selected features exactly like the feature list itself.
+    /// The provenance manifest records it there. `true` produces a `.deb` that cannot be
+    /// redistributed.
+    pub nonfree: bool,
+    /// The prebuilt libraries this build links
+    /// ([`ResolvedImage::ffmpeg_libs`](boot2deb_core::ResolvedImage::ffmpeg_libs)).
+    ///
+    /// Each decides a `./configure` flag and a pair of build-root packages, the same
+    /// things a linked [`UserspaceTree`] decides. The packages come from the locked
+    /// `extra_debs` rather than the suite.
+    pub libs: &'a [FfmpegLib],
+}
+
+impl<'a> Selection<'a> {
+    /// The selection of a run that compiles `trees` for `image`.
+    pub fn of(image: &'a ResolvedImage, trees: &'a [UserspaceTree]) -> Self {
+        Selection {
+            trees,
+            nonfree: image.ffmpeg_nonfree,
+            libs: &image.ffmpeg_libs,
+        }
+    }
+}
+
 /// The whole build-dependency set this stage layers over the sandbox base: the suite's
 /// codec libraries plus this build's own userspace `.deb`s.
 ///
 /// One function, read by the [`BuildRootSpec`] that stages the layer *and* by the
-/// output signature that keys on it. A package therefore cannot reach `./configure`
+/// input list the stage is keyed on. A package therefore cannot reach `./configure`
 /// without reaching the key. That matters here more than anywhere: ffmpeg's
 /// `./configure` is a probe suite, and every entry decides whether a codec is compiled
 /// in. [`crate::shell`] reads it too, so an interactive session starts in the root this
 /// stage compiles in rather than one that resembles it.
 ///
-/// `nonfree` is the build's license flavor, and it moves this set in step with the
-/// configure flags. The two flavors differ in what they ask `./configure` for *and* in
-/// what is present for it to find. That is what makes them different builds rather
-/// than the same build described differently. `suite` moves it the same way. Some
-/// libraries are linked only on the suites that ship a version `./configure`
-/// accepts. Each is layered on exactly the suites its flag is added on.
-pub fn layer_packages(
-    trees: &[UserspaceTree],
-    nonfree: bool,
-    libs: &[FfmpegLib],
-    suite: &str,
-) -> Vec<String> {
+/// The license flavor moves this set in step with the configure flags. The two flavors
+/// differ in what they ask `./configure` for *and* in what is present for it to find.
+/// That is what makes them different builds rather than the same build described
+/// differently. `suite` moves it the same way. Some libraries are linked only on the
+/// suites that ship a version `./configure` accepts. Each is layered on exactly the
+/// suites its flag is added on.
+pub fn layer_packages(selection: &Selection, suite: &str) -> Vec<String> {
     let mut packages: Vec<String> = FFMPEG_DEPS.iter().map(|p| (*p).to_string()).collect();
     packages.extend(suite_libs(suite).map(|l| l.dev.to_string()));
-    if nonfree {
+    if selection.nonfree {
         packages.extend(NONFREE_DEPS.iter().map(|p| (*p).to_string()));
     }
-    packages.extend(userspace_layer_packages(trees));
-    packages.extend(libs.iter().flat_map(|l| l.links.iter().cloned()));
+    packages.extend(userspace_layer_packages(selection.trees));
+    packages.extend(selection.libs.iter().flat_map(|l| l.links.iter().cloned()));
     packages
+}
+
+/// The packages of this build that FFmpeg's root resolves out of a local pool, because
+/// no suite has them.
+///
+/// The stage and [`crate::shell`] both get their pool from [`assemble`](Self::assemble),
+/// so a library the layer asks for is there for a session exactly when it is there for
+/// the compile.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildPool<'a> {
+    /// What the build links.
+    pub selection: Selection<'a>,
+    /// The packages the userspace stage published for this lock.
+    pub userspace_debs: &'a [PathBuf],
+    /// The locked `extra_debs` that target this stage, materialized and verified.
+    pub extra_debs: &'a [PathBuf],
+}
+
+impl BuildPool<'_> {
+    /// The `.deb`s in the pool: the published packages FFmpeg build-depends on, in
+    /// install order, then the prebuilt ones.
+    ///
+    /// # Errors
+    ///
+    /// [`required_userspace_debs`]'s, for a package the userspace stage did not publish.
+    pub(crate) fn debs(&self) -> Result<Vec<PathBuf>, EngineError> {
+        let mut debs = required_userspace_debs(self.userspace_debs, self.selection.trees)?;
+        debs.extend(self.extra_debs.iter().cloned());
+        Ok(debs)
+    }
+
+    /// Write the trusted `file://` pool to `dir`, or `None` where the build links no
+    /// package of its own.
+    ///
+    /// The root's layer then resolves these packages the way it resolves anything else:
+    /// the package *and* its transitive dependencies, in one resolution. `dir` belongs to
+    /// the caller. The rootfs node's pool is a per-build snapshot of every published
+    /// package that it clears and rewrites on each run, so it cannot serve here.
+    ///
+    /// `epoch` dates the pool's `Release`. Without one a publish takes the wall clock,
+    /// which only a session may do.
+    pub(crate) fn assemble(
+        &self,
+        dir: &Path,
+        suite: &str,
+        arch: &str,
+        epoch: Option<u64>,
+        step: &Step,
+    ) -> Result<Option<LocalDistsRepo>, EngineError> {
+        let debs = self.debs()?;
+        if debs.is_empty() {
+            return Ok(None);
+        }
+        LocalDistsRepo::assemble(dir, &debs, suite, arch, epoch, step).map(Some)
+    }
 }
 
 /// The runtime packages the produced `.deb` must depend on — the runtime library of
@@ -296,7 +395,7 @@ fn required_runtime_depends<'a>(trees: &'a [UserspaceTree], libs: &'a [FfmpegLib
 /// breaks at runtime on the board, which no exit status reports.
 ///
 /// So the resolved text is checked rather than the run's status. This is the exact string
-/// [`control_text`] writes as `Depends:`, checked before the `.deb` is built, so a
+/// [`control`] writes as `Depends:`, checked before the `.deb` is built, so a
 /// dropped dependency stops the stage instead of shipping.
 fn assert_userspace_depends(
     depends: &str,
@@ -416,35 +515,28 @@ fn rpath_ldflag() -> String {
 /// built and shipped for programs that speak its API directly; it just is not an
 /// ffmpeg filter.
 ///
-/// `nonfree` is the build's license flavor
-/// ([`ResolvedImage::ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree)):
-/// it appends [`NONFREE_CONFIGURE_FLAGS`] and is the one input here that is a choice
-/// rather than a consequence of the hardware.
+/// [`Selection::nonfree`] appends [`NONFREE_CONFIGURE_FLAGS`]. It is the one input here
+/// that is a choice rather than a consequence of the hardware.
 ///
 /// `suite` is the build root's suite, and adds the flag of each [`SUITE_LIBS`] entry
 /// that suite's archive satisfies. [`layer_packages`] reads the same table, so a flag
 /// is never asked for without the package its probe needs.
-pub(crate) fn configure_flags(
-    trees: &[UserspaceTree],
-    nonfree: bool,
-    libs: &[FfmpegLib],
-    suite: &str,
-) -> Vec<String> {
+pub(crate) fn configure_flags(selection: &Selection, suite: &str) -> Vec<String> {
     let mut flags: Vec<String> = BASE_CONFIGURE_FLAGS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     flags.extend(suite_libs(suite).map(|l| l.flag.to_string()));
-    if nonfree {
+    if selection.nonfree {
         flags.extend(NONFREE_CONFIGURE_FLAGS.iter().map(|s| (*s).to_string()));
     }
     flags.push(rpath_ldflag());
     flags.extend(
-        linked_userspace(trees)
+        linked_userspace(selection.trees)
             .into_iter()
             .filter_map(|t| t.ffmpeg_flag.clone()),
     );
-    flags.extend(libs.iter().map(|l| l.flag.clone()));
+    flags.extend(selection.libs.iter().map(|l| l.flag.clone()));
     flags
 }
 
@@ -456,29 +548,13 @@ pub struct FfmpegOptions<'a> {
     /// The `ffmpeg` patch scope's checkout + pin — the materialized graft series plus
     /// the NV15 fix. `None` when the resolved kernel lists no patch series.
     pub patches: Option<PatchSource<'a>>,
-    /// The packages the [`userspace`](crate::build::userspace) stage published for this
+    /// The packages the [`userspace`] stage published for this
     /// build's lock, each already checked against its recorded digest. ffmpeg
     /// build-depends on some of them and takes those from this list, not from the
     /// output directory. It therefore never compiles against another lock's libraries.
     pub userspace_debs: &'a [PathBuf],
-    /// Build FFmpeg under `--enable-nonfree` — the resolution's
-    /// [`ffmpeg_nonfree`](boot2deb_core::ResolvedImage::ffmpeg_nonfree), passed through
-    /// rather than re-derived so the stage cannot disagree with what was resolved.
-    ///
-    /// It is not in the lock because it is not a source pin. It is an axis of the
-    /// build point, resolved from the selected features exactly like the feature list
-    /// itself. The provenance manifest records it there. `true` produces a `.deb`
-    /// that cannot be redistributed.
-    pub nonfree: bool,
-    /// The userspace trees this build compiles, as the SoC declares them and resolution
-    /// narrowed them.
-    ///
-    /// The whole set, not only the ones ffmpeg links. A tree ffmpeg ignores still
-    /// decides what the *userspace* stage layered over the shared sandbox base
-    /// ([`layer_packages`](crate::build::userspace::layer_packages)). This stage's key
-    /// folds those packages' output signatures. Recomputing them here from a smaller
-    /// set would name `.deb`s that were never built.
-    pub trees: &'a [UserspaceTree],
+    /// What this FFmpeg is configured with and links.
+    pub selection: Selection<'a>,
     /// Scratch directory. The ffmpeg tree, `pkg-stage`, and the built `.deb` live
     /// under `<work>/ffmpeg/`.
     pub work_dir: &'a Path,
@@ -488,13 +564,6 @@ pub struct FfmpegOptions<'a> {
     /// disable output caching. On a hit the `ffmpeg-rk` deb is restored. On a miss it
     /// is stored after the build.
     pub store: Option<&'a Path>,
-    /// The prebuilt libraries this build links, from
-    /// [`ResolvedImage::ffmpeg_libs`](boot2deb_core::ResolvedImage::ffmpeg_libs).
-    ///
-    /// They decide a `./configure` flag and a pair of build-root packages each, the
-    /// same three things a linked [`UserspaceTree`] decides. The packages are resolved
-    /// out of [`extra_debs`](Self::extra_debs) rather than the suite.
-    pub libs: &'a [FfmpegLib],
     /// Materialized paths of the locked `extra_debs` that target this stage, which
     /// join this build's own userspace `.deb`s in the pool the build root resolves
     /// against.
@@ -530,49 +599,21 @@ pub fn build_ffmpeg(
     let stage_root = stage_dir(opts.work_dir);
     let tree = tree_dir(opts.work_dir);
 
-    // ffmpeg build-depends on the userspace debs, so a media-accel build always
-    // contains both pin sets; the CLI schedules this stage only then. Reaching it
-    // without pins is an internal scheduling bug.
-    let ffmpeg = lock
-        .ffmpeg
-        .as_ref()
-        .ok_or(EngineError::MissingMediaAccelPins { stage: "ffmpeg" })?;
-    if lock.userspace.is_empty() {
-        return Err(EngineError::MissingMediaAccelPins { stage: "ffmpeg" });
-    }
-    let userspace = &lock.userspace;
-
-    // The applied patch series identities for the signatures: ffmpeg's own tree
-    // series, plus — for the userspace-dependency fold — the `userspace` scope
-    // (the MPP CMA fix). Pinned by commit, or fingerprinted from the live checkout in
-    // co-dev mode so an edited patch restamps the tree/deb. The `*_fp` locals
-    // outlive the borrowed `SeriesIdentity`.
-    let ffmpeg_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Ffmpeg);
-    let us_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Userspace);
-    let (ffmpeg_patches, us_patches) = (
-        build::series_identity(opts.patches, &ffmpeg_fp),
-        build::series_identity(opts.patches, &us_fp),
-    );
+    let pins = pins(lock)?;
+    let suite = build::image_suite(lock, NODE)?;
 
     // Tier-2 output cache: restore the `ffmpeg-rk` deb and skip the whole
     // fetch/patch/configure/compile — the largest single-node payoff (the ~70 min
     // qemu build). Checked before the userspace-deb dependency: a cached ffmpeg
     // needs neither the sandbox nor the userspace `.deb`s (the userspace dep identity
     // in the key is recomputed from the lock, not read from the built debs).
-    let key = OutputKeyInputs {
-        arch,
-        sandbox_id: &env.sandbox_id,
-        trees: opts.trees,
-        nonfree: opts.nonfree,
-        patches: ffmpeg_patches,
-        us_patches,
-        libs: opts.libs,
-    };
-    let out_man = output_manifest(lock, ffmpeg, userspace, &key);
+    let selection = &opts.selection;
+    let dev = build::dev_patches(opts.patches);
+    let keys = keys(lock, selection, dev, arch, env)?;
     if let Some([deb]) = build::restore_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &keys.output.signature(),
         opts.out_dir,
         &["deb"],
         &step,
@@ -586,22 +627,46 @@ pub fn build_ffmpeg(
 
     // Fail fast on the build-time dependency (the userspace `.deb`s) before the
     // expensive source fetch, so a forgotten userspace stage errors immediately.
-    let debs = required_userspace_debs(opts.userspace_debs, opts.trees)?;
-    // The ffmpeg node runs only for a media-accel image build, which resolves a suite;
-    // the pool and the layer are both stamped with it.
-    let suite = lock
-        .rootfs
-        .as_ref()
-        .expect("the ffmpeg node runs only for an image build, which pins a rootfs")
-        .suite
-        .as_str();
+    let pool = BuildPool {
+        selection: *selection,
+        userspace_debs: opts.userspace_debs,
+        extra_debs: opts.extra_debs,
+    };
+    pool.debs()?;
 
     // Tier-1 reuse of the fetched+patched tree: a lock bump (base commit
     // or patch pin) rebuilds it; configure/compile re-run regardless.
-    let man = clone_manifest(lock, ffmpeg, ffmpeg_patches);
-    let reused = build::reuse_or_refresh_tree(&tree, &man, "ffmpeg", &step, || {
-        fetch_and_patch(ffmpeg, opts, &tree, &step)
-    })?;
+    let reused = build::reuse_or_refresh_tree(
+        &tree,
+        &keys.tree,
+        "ffmpeg",
+        &step,
+        || {
+            build::clone_pinned(
+                &ClonePinned {
+                    source: opts.base_src,
+                    reference: &pins.base.reference,
+                    commit: &pins.base.commit,
+                    mode: CloneMode::Fetch,
+                    tree: &tree,
+                    what: "ffmpeg base",
+                },
+                &step,
+            )
+        },
+        // The series' ffmpeg scope: the materialized nyanmisaka graft and the NV15 fix.
+        || {
+            build::apply_series_scope(
+                &ApplyScope {
+                    tree: &tree,
+                    patches: opts.patches,
+                    scope: Scope::Ffmpeg,
+                    target: &format!("ffmpeg-rk @ {}", pins.base.reference),
+                },
+                &step,
+            )
+        },
+    )?;
     if reused {
         // `./configure` and `make` write into the source tree, and `make` relinks only
         // what it sees as changed. A new set of flags over old objects would give a
@@ -611,77 +676,75 @@ pub fn build_ffmpeg(
     step.progress(30);
 
     step.log(format!("sandbox: {}", sandbox.describe()));
-    sandbox.ensure_ready(&step)?;
-    // The build's own userspace `.deb`s as a trusted `file://` pool, so ffmpeg's layer
-    // resolves them the way it resolves anything else — the package *and* its transitive
-    // dependencies, in one resolution. This is ffmpeg's own pool, assembled from the
-    // packages it build-depends on. The rootfs node's pool is a per-build snapshot of
-    // every published package that it clears and rewrites on each run, so it cannot
-    // keep anything.
     // Deterministic build timestamp from the locked base commit; the tree's HEAD is a
     // `git am` patch commit stamped now, so read the base explicitly. It dates both the
-    // pool's `Release` — without which a publish takes the wall clock and is not
-    // byte-reproducible — and the compile itself.
-    let source_date_epoch = git::commit_epoch(&tree, &ffmpeg.base.commit)?;
-    let pool_dir = stage_root.join("build-pool");
-    // The pinned `extra_debs` this stage was given join the pool beside them, so a
-    // library Debian does not include is resolved by name with its own dependencies
-    // rather than unpacked into the root behind the resolver's back — the same
-    // contract the build's own `.deb`s get.
-    let mut debs = debs;
-    debs.extend(opts.extra_debs.iter().cloned());
-    let pool = LocalDistsRepo::assemble(
-        &pool_dir,
-        &debs,
+    // pool's `Release` and the compile itself.
+    let source_date_epoch = git::commit_epoch(&tree, &pins.base.commit)?;
+    let pool = pool.assemble(
+        &stage_root.join("build-pool"),
         suite,
         arch,
         Some(source_date_epoch),
         &step,
     )?;
-    let packages = layer_packages(opts.trees, opts.nonfree, opts.libs, suite);
+    let packages = layer_packages(selection, suite);
     let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
-    let root = sandbox.build_root(
+    // The ffmpeg stage root is the one bind: the build tree, pkg-stage and the produced
+    // `.deb` are all under it.
+    let root = build::stage_root(
+        sandbox,
         &BuildRootSpec {
             packages: &packages,
-            pool: Some(pool.file_url()),
-            stage: "ffmpeg",
+            pool: pool.as_ref().map(LocalDistsRepo::file_url),
+            stage: NODE,
         },
+        std::slice::from_ref(&stage_root),
         &step,
     )?;
     step.progress(45);
 
-    // Bind the ffmpeg stage root so the build tree, pkg-stage, and produced .deb
-    // are all visible inside the sandbox at their host paths.
-    let binds = [stage_root.clone()];
     let pkg_stage = stage_root.join("pkg-stage");
     // A stale pkg-stage from an interrupted run would poison `make install`.
-    let _ = std::fs::remove_dir_all(&pkg_stage);
+    build::remove_tree(&pkg_stage)?;
 
     let build_env = [(
         "SOURCE_DATE_EPOCH".to_string(),
         source_date_epoch.to_string(),
     )];
 
-    configure(
-        &root,
-        &tree,
-        &binds,
-        &build_env,
-        &configure_flags(opts.trees, opts.nonfree, opts.libs, suite),
-        &step,
-    )?;
+    let flags = configure_flags(selection, suite);
+    configure(&root, &tree, &build_env, &flags, &step)?;
     step.progress(55);
-    compile(
+    // The build is target-native in there (the sandbox is a target-arch userland, reached
+    // via qemu-user on a cross host), so there is no `CROSS_COMPILE`, unlike in the kernel
+    // and u-boot stages.
+    //
+    // It is the build's one parallel command in a freshly mounted overlay, and the only
+    // place a header has ever gone missing that was not, so it runs under
+    // [`the lookup probe`](crate::build::probe) — free on success, and the difference
+    // between a transient and a durably wrong mount when it is not.
+    build::run_in_root(
         &root,
-        env,
         &tree,
-        &stage_root.join(LOOKUP_PROBE_REPORT),
-        &binds,
+        &build::make_argv(&tree, env.jobs()),
         &build_env,
+        "ffmpeg make",
+        Some(&stage_root.join(LOOKUP_PROBE_REPORT)),
         &step,
     )?;
     step.progress(85);
-    install_to_stage(&root, &tree, &pkg_stage, &binds, &step)?;
+    let mut install = build::make_argv(&tree, 1);
+    install.push("install".to_string());
+    install.push(format!("DESTDIR={}", pkg_stage.display()));
+    build::run_in_root(
+        &root,
+        &tree,
+        &install,
+        &[],
+        "ffmpeg make install",
+        None,
+        &step,
+    )?;
     // The staged tree must be able to run from where it will be installed before it is
     // worth archiving: a missing RUNPATH is invisible to `make install` and fatal on
     // the board. Checked here, so the stage fails rather than shipping.
@@ -692,33 +755,32 @@ pub fn build_ffmpeg(
     // Derive the runtime Depends from what the built binaries actually link
     // (`dpkg-shlibdeps`), rather than a hand-maintained soname list — so the deb
     // tracks whatever library versions the target suite currently ships.
-    let depends = resolve_depends(&root, &stage_root, &pkg_stage, arch, &binds, &step)?;
+    let depends = resolve_depends(&root, &stage_root, &pkg_stage, arch, &step)?;
     // A missing `shlibs` entry does not fail `dpkg-shlibdeps`; it silently drops the
     // dependency. So the run's exit status proves nothing about the one thing the pool
     // exists to deliver, and the resolved text is checked instead.
-    assert_userspace_depends(&depends, opts.trees, opts.libs)?;
+    assert_userspace_depends(&depends, selection.trees, selection.libs)?;
     step.progress(90);
 
-    let version = deb_version(ffmpeg);
-    let control = control_text(
-        arch,
-        &version,
-        &depends,
-        &configure_flags(opts.trees, opts.nonfree, opts.libs, suite),
-    );
-    write_control(&pkg_stage, &control)?;
-    let deb_name = format!("{PKG_NAME}_{version}_{arch}.deb");
-    let deb_in_stage = stage_root.join(&deb_name);
-    package_deb(&root, &pkg_stage, &deb_in_stage, &build_env, &binds, &step)?;
-
+    // Archived in the root that compiled the tree, which is where `dpkg-shlibdeps` ran.
+    let version = deb_version(pins);
+    let deb_in_stage = build::write_deb(
+        Archiver::BuildRoot(&root.root),
+        &stage_root,
+        &pkg_stage,
+        &control(arch, &version, &depends, &flags),
+        &[],
+        source_date_epoch,
+        &step,
+    )?;
     let deb = stage_artifact(opts.out_dir, &deb_in_stage)?;
-    step.log(format!("staged {deb_name}"));
+    step.log(format!("staged {}", deb.display()));
 
     // Store the deb under the output signature.
     build::store_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
+        &keys.output.signature(),
         &[("deb", deb.as_path())],
         &step,
     )?;
@@ -727,135 +789,120 @@ pub fn build_ffmpeg(
     Ok(FfmpegArtifacts { deb })
 }
 
-/// The build-shaped half of the ffmpeg output key: everything that decides the produced
-/// `.deb` and is not already in the lock.
+/// The lock's FFmpeg pins.
 ///
-/// A struct rather than six positional arguments, for the reason
-/// [`rootcache::CacheKeyInputs`](crate::rootcache::CacheKeyInputs) gives. Most of these
-/// are `&str`- or `bool`-shaped, so a swapped pair would silently change every key
-/// rather than fail to compile. A wrong key here restores a deb built from something
-/// else.
-#[derive(Clone, Copy)]
-pub struct OutputKeyInputs<'a> {
-    /// The Debian architecture the deb is built for.
-    pub arch: &'a str,
-    /// The sandbox instance that compiles it: which mirror its userland came from, and
-    /// which `qemu-user` runs its compiler.
-    pub sandbox_id: &'a str,
-    /// The userspace trees this build compiles, as the SoC declares them and resolution
-    /// narrowed them. They decide the configure flags, the layered build-deps and the
-    /// folded dependency signatures at once. The key therefore contains the set rather
-    /// than a flag per tree.
-    pub trees: &'a [UserspaceTree],
-    /// The license flavor — `--enable-nonfree`. It moves both folded inputs at once
-    /// (the ordered `configure_flags` and the `build_deps` set), so the key separates
-    /// the two flavors without a term of its own.
-    pub nonfree: bool,
-    /// The ffmpeg patch series' identity.
-    pub patches: SeriesIdentity<'a>,
-    /// The userspace patch series' identity, folded through MPP's dep signature.
-    pub us_patches: SeriesIdentity<'a>,
-    /// The prebuilt libraries this build links. They move the configure flags and the
-    /// layered build-deps together, and their bytes are folded separately from the
-    /// lock. A re-cut deb of the same library therefore rebuilds rather than restores.
-    pub libs: &'a [FfmpegLib],
+/// # Errors
+///
+/// [`EngineError::MissingMediaAccelPins`] for a lock without them, or without the
+/// userspace pins every media-accel lock has beside them. The caller schedules this stage
+/// only for a build whose lock has both.
+pub(crate) fn pins(lock: &Lock) -> Result<&FfmpegPins, EngineError> {
+    match &lock.ffmpeg {
+        Some(pins) if !lock.userspace.is_empty() => Ok(pins),
+        _ => Err(EngineError::MissingMediaAccelPins { stage: NODE }),
+    }
 }
 
-/// The Tier-2 output signature manifest of the `ffmpeg-rk` deb. It folds the
-/// Tier-1 tree signature ([`clone_manifest`]) as a dependency (base commit + patch
-/// series), then the inputs the sandbox build adds:
+/// What the `ffmpeg-rk` package is built from.
 ///
-/// - The `./configure` feature flags (order-sensitive)
-/// - The target arch
-/// - The base ref, which becomes the deb version
-/// - The **suite**
-/// - The host's sandbox identity and what is layered over it
-///
-/// Unlike the host-cross kernel/u-boot nodes, ffmpeg compiles inside the target-arch
-/// sandbox, whose toolchain is the suite's `gcc`. The suite stands in for that
-/// toolchain identity, and the runtime `Depends` `dpkg-shlibdeps` resolves against the
-/// suite's libraries. The residual within-suite `gcc` point-release drift is bounded
-/// and these accel debs are not byte-gated, so a hit restores a functionally
-/// equivalent deb. `--no-artifact-cache` forces a rebuild.
-///
-/// It also folds the Tier-2 output signatures of the **MPP** and **RGA** userspace
-/// packages ffmpeg build-depends on (`--enable-rkmpp`/`--enable-rkrga`), recomputed
-/// from the lock. The built ffmpeg deb links against those `.deb`s. A change to a
-/// userspace pin, patch series, suite, or arch must invalidate the cached deb rather
-/// than restore a stale one. Only
-/// MPP has the `userspace` patch scope, so its dep folds `us_patches`
-/// while RGA is unpatched. Folding the lock-derived dep *signatures* (not the built
-/// deb bytes) keeps the key computable without the userspace `.deb`s present.
-///
-/// Public so `why-rebuild` ([`crate::plan`]) asks the artifact store the same
-/// question this stage does, rather than reimplementing the key it is asking under.
-pub fn output_manifest(
+/// The linked userspace trees are here by the digest the lock records for each, and the
+/// prebuilt libraries by their sha256, so a re-cut `.deb` of the same library is another
+/// build.
+pub(crate) fn inputs(lock: &Lock, selection: &Selection) -> Result<Inputs, EngineError> {
+    // Destructured in full, so a field added to the model is a compile error here until
+    // its part in the digest and the cache key is decided.
+    let FfmpegPins {
+        base,
+        // Provenance of the graft patches. The build does not fetch it.
+        rockchip: _,
+        // In the package's version, so in the key, and moved on by the digest.
+        revision: _,
+        inputs_sha256: _,
+    } = pins(lock)?;
+    let suite = build::image_suite(lock, NODE)?;
+    let mut inputs = Inputs::new(NodeKind::Ffmpeg);
+    inputs
+        .one("ref", &base.reference)
+        .one("commit", &base.commit)
+        .one("suite", suite)
+        .patches(lock.patches.as_ref(), build::kernel_series_version(lock))
+        .ordered("configure_flag", configure_flags(selection, suite))
+        .set("build_dep", layer_packages(selection, suite))
+        .set("lib_deb", lib_debs(lock))
+        .ordered(
+            "linked",
+            linked_pins(lock, selection.trees).map(|(_, pin)| &pin.inputs_sha256),
+        );
+    Ok(inputs)
+}
+
+/// The [`inputs`] a lock's digest covers, or `None` for a lock that pins no FFmpeg. The
+/// trees are the ones a build compiles without being asked, since the lock does not record
+/// what a run asks for.
+pub(crate) fn recorded_inputs(
     lock: &Lock,
-    ffmpeg: &FfmpegPins,
-    userspace: &[PackagePin],
-    key: &OutputKeyInputs,
-) -> crate::signature::SignatureManifest {
-    let &OutputKeyInputs {
-        arch,
-        sandbox_id,
-        trees,
-        nonfree,
-        patches,
-        us_patches,
-        libs,
-    } = key;
-    // The ffmpeg node runs only for a media-accel image build, which resolves a suite.
-    let suite = lock
-        .rootfs
-        .as_ref()
-        .expect("the ffmpeg node runs only for an image build, which pins a rootfs")
-        .suite
-        .as_str();
-    let us_inputs = crate::build::userspace::PatchInputs::from_lock(lock, us_patches);
-    let mut b = crate::signature::SignatureBuilder::new("ffmpeg:out", OUTPUT_STAGE_VERSION);
-    b.fold_dep(&clone_manifest(lock, ffmpeg, patches).signature())
-        .fold_scalar("version", &deb_version(ffmpeg))
-        .fold_ordered(
-            "configure_flags",
-            &configure_flags(trees, nonfree, libs, suite),
-        )
-        // The bytes behind the prebuilt libraries, from the lock rather than from the
-        // staged files: the key has to be computable without materializing anything,
-        // and the pin *is* the content hash. A re-cut deb of the same library is a
-        // different build, so the cached one must not be restored for it.
-        .fold_set("ffmpeg_libs", &lib_debs(lock))
-        .fold_scalar("pkg_name", PKG_NAME)
-        .fold_scalar("arch", arch)
-        .fold_scalar("suite", suite)
-        // The sandbox instance that compiles this deb — which mirror its userland came
-        // from, and which `qemu-user` runs its compiler. See
-        // [`BuildEnv::sandbox_id`](crate::build::BuildEnv::sandbox_id).
-        .fold_scalar("sandbox", sandbox_id)
-        // What was layered over that sandbox, from the same function that stages it.
-        // `./configure` is a probe suite, so every entry decides whether a codec is
-        // compiled in.
-        .fold_set("build_deps", &layer_packages(trees, nonfree, libs, suite));
-    // Fold a dependency only for a tree this build has. Folding the absent ones as
-    // empty would make two SoCs with different hardware hash alike; omitting them
-    // keeps the signature a statement about what was actually linked. The configure
-    // flags already record *which* trees those were, so the two cannot disagree.
-    for (tree, pin) in linked_pins(trees, userspace) {
-        let dep = crate::build::userspace::output_manifest_for(
-            pin,
-            suite,
-            arch,
-            sandbox_id,
-            trees,
-            crate::build::userspace::receives_userspace_patches(tree).then_some(&us_inputs),
-        )
-        .signature();
-        b.fold_dep(&dep);
+    image: &ResolvedImage,
+) -> Result<Option<Inputs>, EngineError> {
+    if lock.ffmpeg.is_none() {
+        return Ok(None);
     }
-    b.manifest()
+    let trees: Vec<UserspaceTree> = image
+        .userspace
+        .iter()
+        .filter(|t| !t.optional)
+        .cloned()
+        .collect();
+    inputs(lock, &Selection::of(image, &trees)).map(Some)
+}
+
+/// The cache keys of the `ffmpeg-rk` package.
+///
+/// The tree key folds the base commit, which content-addresses the source, and the patch
+/// series with the kernel version that selects from it.
+///
+/// The output key folds the tree key and the package's inputs. The build host then adds
+/// `arch` and [`BuildEnv::sandbox_id`], which identifies the root it compiles in.
+/// Last come the output keys of the userspace packages it links. The `.deb` links
+/// against those, so one built from another sandbox's libraries is another package. They
+/// are computed from the lock, so the key needs none of the built `.deb`s.
+///
+/// `dev` is the patches checkout of a co-development build.
+pub fn keys(
+    lock: &Lock,
+    selection: &Selection,
+    dev: Option<&Path>,
+    arch: &str,
+    env: &BuildEnv,
+) -> Result<Keys, EngineError> {
+    let pins = pins(lock)?;
+    let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
+    b.fold_scalar("ffmpeg.base.commit", &pins.base.commit);
+    build::fold_patch_series(
+        &mut b,
+        lock.patches.as_ref(),
+        build::kernel_series_version(lock),
+        &[Scope::Ffmpeg],
+        dev,
+    );
+    let tree = b.manifest();
+    let mut b = SignatureBuilder::new("ffmpeg:out", OUTPUT_STAGE_VERSION);
+    b.fold_dep(&tree.signature());
+    inputs(lock, selection)?.fold_into(&mut b);
+    b.fold_scalar("version", &deb_version(pins))
+        .fold_scalar("arch", arch)
+        .fold_scalar("sandbox", &env.sandbox_id);
+    for (tree, pin) in linked_pins(lock, selection.trees) {
+        let linked = userspace::keys(lock, tree, pin, selection.trees, dev, arch, env)?;
+        b.fold_dep(&linked.output.signature());
+    }
+    Ok(Keys {
+        tree,
+        output: b.manifest(),
+    })
 }
 
 /// The sha256 of each prebuilt library the lock pins for ffmpeg to link, in lock order.
-pub(crate) fn lib_debs(lock: &Lock) -> Vec<&str> {
+fn lib_debs(lock: &Lock) -> Vec<&str> {
     lock.extra_debs
         .iter()
         .filter(|d| d.wanted_at(ExtraDebTarget::Ffmpeg))
@@ -863,90 +910,16 @@ pub(crate) fn lib_debs(lock: &Lock) -> Vec<&str> {
         .collect()
 }
 
-/// Each userspace tree ffmpeg links, with the lock's pin for it.
+/// Each userspace tree FFmpeg links, with the lock's pin for it. A tree the build does not
+/// have is left out rather than keyed as empty, which would make two SoCs with different
+/// hardware key alike.
 fn linked_pins<'a>(
+    lock: &'a Lock,
     trees: &'a [UserspaceTree],
-    userspace: &'a [PackagePin],
-) -> Vec<(&'a UserspaceTree, &'a PackagePin)> {
-    linked_userspace(trees)
-        .into_iter()
-        .filter_map(|tree| Some((tree, userspace.iter().find(|p| p.name == tree.name)?)))
-        .collect()
-}
-
-/// The Tier-1 signature manifest of the fetched+patched ffmpeg tree: the
-/// base commit and the patch series (`build::fold_patch_series`) that together
-/// determine the tree. The kernel version is one of the inputs, because it selects which
-/// of the series' patches apply. The source URL is excluded (the commit
-/// content-addresses the base).
-///
-/// The [`SeriesIdentity`] fold covers the pinned patch commit and, in co-dev mode, the
-/// live-series fingerprint. A co-dev build therefore never shares a stamp
-/// with a pinned one, and an edited patch restamps. Public so `why-rebuild`
-/// ([`crate::plan`]) recomputes the same signature it stamps here. Takes the
-/// [`FfmpegPins`] beside the [`Lock`] they came from, since it is only meaningful for a
-/// media-accel build (one that has ffmpeg pins).
-pub fn clone_manifest(
-    lock: &Lock,
-    ffmpeg: &FfmpegPins,
-    patches: SeriesIdentity,
-) -> crate::signature::SignatureManifest {
-    let mut b = crate::signature::SignatureBuilder::new("ffmpeg", CLONE_STAGE_VERSION);
-    let FfmpegPins {
-        base,
-        // Provenance of the graft patches. The build does not fetch it.
-        rockchip: _,
-        // What the output key folds, as the package's version.
-        revision: _,
-        // The digest of the inputs this manifest and the output key fold one by one.
-        inputs_sha256: _,
-    } = ffmpeg;
-    b.fold_scalar("ffmpeg.base.commit", &base.commit);
-    build::fold_patch_series(
-        &mut b,
-        lock.patches.as_ref(),
-        build::kernel_series_version(lock),
-        patches,
-    );
-    b.manifest()
-}
-
-/// Fetch the base at its locked commit and `git am` the series' ffmpeg series —
-/// the materialized nyanmisaka graft plus the NV15 fix — leaving the tree at
-/// the fully-assembled source the build compiles.
-///
-/// On any failure the partial tree is removed, so a re-run after a failed `git am`
-/// starts clean rather than silently reusing a half-applied series (the reuse
-/// check in [`build_ffmpeg`] only ever sees a completed tree). The graft is part of
-/// the series' ffmpeg scope; no kernel-range gate here — that guards the kernel
-/// node, and the series is already validated there.
-fn fetch_and_patch(
-    ffmpeg: &FfmpegPins,
-    opts: &FfmpegOptions,
-    tree: &Path,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let target = format!("ffmpeg-rk @ {}", ffmpeg.base.reference);
-    let spec = ClonePinned {
-        source: opts.base_src,
-        reference: &ffmpeg.base.reference,
-        commit: &ffmpeg.base.commit,
-        mode: CloneMode::Fetch,
-        tree,
-        what: "ffmpeg base",
-        patches: opts.patches,
-        scope: PatchScope::Ffmpeg,
-        target: &target,
-        gate_reference: None,
-    };
-    let n = build::clone_pinned(&spec, step)?;
-    if let Some(p) = opts.patches {
-        step.log(format!(
-            "applied {n} ffmpeg patch(es) ({})",
-            p.pin.series.join(", ")
-        ));
-    }
-    Ok(())
+) -> impl Iterator<Item = (&'a UserspaceTree, &'a PackagePin)> {
+    let linked = linked_userspace(trees);
+    userspace::pinned(lock, trees)
+        .filter(move |(tree, _)| linked.iter().any(|l| l.name == tree.name))
 }
 
 /// Run `configure` with the resolved flags inside the sandbox.
@@ -956,9 +929,8 @@ fn fetch_and_patch(
 /// program path is resolved against the *parent* process's cwd, not the run's
 /// working dir, so it would misfire on the native path.
 fn configure(
-    root: &BuildRoot,
+    root: &CompileRoot,
     tree: &Path,
-    binds: &[PathBuf],
     env: &[(String, String)],
     flags: &[String],
     step: &Step,
@@ -968,107 +940,7 @@ fn configure(
         format!("--prefix={INSTALL_PREFIX}"),
     ];
     argv.extend(flags.iter().cloned());
-    let spec = SandboxRun {
-        work: tree,
-        binds,
-        env,
-        argv: &argv,
-        context: "ffmpeg ./configure",
-        probe: None,
-    };
-    root.run(&spec, step)
-}
-
-/// Run `make -j` inside the sandbox. The build is target-native there (the sandbox
-/// is a target-arch userland, reached via qemu-user on a cross host), so no
-/// `CROSS_COMPILE` — unlike the kernel and u-boot stages, which cross-compile in a
-/// host-arch root.
-///
-/// This is the build's one parallel command in a freshly mounted overlay, and the only
-/// place a header has ever gone missing that was not, so it runs under
-/// [`the lookup probe`](crate::build::probe) — free on success, and the difference
-/// between a transient and a durably wrong mount when it is not.
-fn compile(
-    root: &BuildRoot,
-    env: &BuildEnv,
-    tree: &Path,
-    report: &Path,
-    binds: &[PathBuf],
-    run_env: &[(String, String)],
-    step: &Step,
-) -> Result<(), EngineError> {
-    let make = vec!["make".to_string(), format!("-j{}", env.jobs())];
-    let spec = SandboxRun {
-        work: tree,
-        binds,
-        env: run_env,
-        argv: &make,
-        context: "ffmpeg make",
-        probe: Some(report),
-    };
-    root.run(&spec, step)
-}
-
-/// Run `make install DESTDIR=<pkg_stage>` inside the sandbox, staging the install
-/// tree under the prefix for packaging.
-fn install_to_stage(
-    root: &BuildRoot,
-    tree: &Path,
-    pkg_stage: &Path,
-    binds: &[PathBuf],
-    step: &Step,
-) -> Result<(), EngineError> {
-    let argv = vec![
-        "make".to_string(),
-        "install".to_string(),
-        format!("DESTDIR={}", pkg_stage.display()),
-    ];
-    let spec = SandboxRun {
-        work: tree,
-        binds,
-        env: &[],
-        argv: &argv,
-        context: "ffmpeg make install",
-        probe: None,
-    };
-    root.run(&spec, step)
-}
-
-/// Build the `.deb` from the staged install tree with `dpkg-deb`, run in the build
-/// root — the same root that compiled the tree, so the archiver is the suite's rather
-/// than the host's.
-///
-/// No `fakeroot`: the root maps the caller to uid 0
-/// ([`sandbox`](crate::sandbox) module docs), so a tree `make install` staged is
-/// already `root:root` where it is archived, and `dpkg-deb` records the ownership a
-/// `.deb` must have with nothing faking anything.
-///
-/// `build_env` contains `SOURCE_DATE_EPOCH` (the locked base commit's committer
-/// date), so `dpkg-deb` clamps every archive member's mtime to it — the `.deb`
-/// is byte-reproducible rather than stamped with the build clock.
-fn package_deb(
-    root: &BuildRoot,
-    pkg_stage: &Path,
-    deb_out: &Path,
-    build_env: &[(String, String)],
-    binds: &[PathBuf],
-    step: &Step,
-) -> Result<(), EngineError> {
-    let argv = vec![
-        "dpkg-deb".to_string(),
-        "--build".to_string(),
-        pkg_stage.to_string_lossy().into_owned(),
-        deb_out.to_string_lossy().into_owned(),
-    ];
-    let spec = SandboxRun {
-        work: pkg_stage,
-        binds,
-        env: build_env,
-        argv: &argv,
-        context: "dpkg-deb --build ffmpeg-rk",
-        probe: None,
-    };
-    root.run(&spec, step)
+    build::run_in_root(root, tree, &argv, env, "ffmpeg ./configure", None, step)
 }
 
 /// Select the userspace `.deb`s ffmpeg build-depends on from `published`, the packages
@@ -1078,7 +950,7 @@ fn package_deb(
 ///
 /// [`EngineError::ArtifactMissing`] when a package ffmpeg build-depends on is not among
 /// them: the userspace stage published none by that name.
-pub(crate) fn required_userspace_debs(
+fn required_userspace_debs(
     published: &[PathBuf],
     trees: &[UserspaceTree],
 ) -> Result<Vec<PathBuf>, EngineError> {
@@ -1125,15 +997,14 @@ pub(crate) fn required_userspace_debs(
 /// hard error (no `--ignore-missing-info`): a missing dep must fail loud, not ship
 /// broken.
 fn resolve_depends(
-    root: &BuildRoot,
+    root: &CompileRoot,
     stage_root: &Path,
     pkg_stage: &Path,
     arch: &str,
-    binds: &[PathBuf],
     step: &Step,
 ) -> Result<String, EngineError> {
     let work = stage_root.join("shlibdeps");
-    let _ = std::fs::remove_dir_all(&work);
+    build::remove_tree(&work)?;
     let debian = work.join("debian");
     std::fs::create_dir_all(&debian).map_err(|s| EngineError::io(&debian, s))?;
     // Minimal source stanza — dpkg-shlibdeps reads the package name and arch from
@@ -1163,15 +1034,15 @@ fn resolve_depends(
         format!("-l{}", lib_dir.display()),
     ];
     argv.extend(bins.iter().map(|p| p.to_string_lossy().into_owned()));
-    let spec = SandboxRun {
-        work: &work,
-        binds,
-        env: &[],
-        argv: &argv,
-        context: "dpkg-shlibdeps ffmpeg-rk",
-        probe: None,
-    };
-    root.run(&spec, step)?;
+    build::run_in_root(
+        root,
+        &work,
+        &argv,
+        &[],
+        "dpkg-shlibdeps ffmpeg-rk",
+        None,
+        step,
+    )?;
 
     let vars = std::fs::read_to_string(&substvars).map_err(|s| EngineError::io(&substvars, s))?;
     let depends = parse_shlibs_depends(&vars).ok_or_else(|| EngineError::ArtifactMissing {
@@ -1291,29 +1162,23 @@ fn stage_path_symlinks(pkg_stage: &Path, step: &Step) -> Result<(), EngineError>
     Ok(())
 }
 
-/// The executables and private shared libraries under the install prefix that
-/// `dpkg-shlibdeps` scans: everything in `bin/` plus the versioned `.so.*` files
-/// in `lib/` (the unversioned `.so` symlinks and `pkgconfig/` are skipped). Sorted
-/// for a deterministic argv.
+/// The executables and private shared libraries under the install prefix: everything in
+/// `bin/`, and each versioned object in `lib/` once, as the file `libfoo.so.N.M.P`.
+/// Sorted for a deterministic argv.
+///
+/// The `libfoo.so.N` and `libfoo.so` beside it are symlinks to that file. Listing them as
+/// well would have every library read and scanned twice.
 fn scan_binaries(pkg_stage: &Path) -> Result<Vec<PathBuf>, EngineError> {
     let prefix = pkg_stage.join(&INSTALL_PREFIX[1..]);
     let mut out = Vec::new();
-    for e in read_dir_entries(&prefix.join("bin"))? {
-        let p = e.path();
-        if p.is_file() {
-            out.push(p);
-        }
-    }
-    for e in read_dir_entries(&prefix.join("lib"))? {
-        let p = e.path();
-        // Versioned shared objects — the `.so.` infix matches both the real
-        // `libfoo.so.N.M.P` and the `libfoo.so.N` SONAME symlink (which
-        // `is_file()` follows, so it is included too; harmless for shlibdeps).
-        // The unversioned `.so` dev symlink has no `.so.` infix and is excluded.
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if p.is_file() && name.contains(".so.") {
-            out.push(p);
+    for (dir, infix) in [("bin", ""), ("lib", ".so.")] {
+        for entry in read_dir_entries(&prefix.join(dir))? {
+            // The entry's own type, so a symlink is not a file.
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|s| EngineError::io(&path, s))?;
+            if kind.is_file() && entry.file_name().to_string_lossy().contains(infix) {
+                out.push(path);
+            }
         }
     }
     out.sort();
@@ -1373,21 +1238,7 @@ fn parse_shlibs_depends(substvars: &str) -> Option<String> {
     })
 }
 
-/// Write the `DEBIAN/control` file into the staged package tree.
-///
-/// The dir and file are mode-normalized (0755/0644) so the host umask does not leak
-/// into the packaged control metadata. Only the metadata this code writes is
-/// normalized — the `make install` payload has its own explicit install modes.
-fn write_control(pkg_stage: &Path, control: &str) -> Result<(), EngineError> {
-    let debian = pkg_stage.join("DEBIAN");
-    std::fs::create_dir_all(&debian).map_err(|source| EngineError::io(&debian, source))?;
-    build::set_mode(&debian, 0o755)?;
-    let path = debian.join("control");
-    std::fs::write(&path, control).map_err(|source| EngineError::io(&path, source))?;
-    build::set_mode(&path, 0o644)
-}
-
-/// The `DEBIAN/control` contents for `arch` at `version`, with the
+/// The `DEBIAN/control` fields for `arch` at `version`, with the
 /// `dpkg-shlibdeps`-derived runtime `depends` and the `flags` this build's
 /// `./configure` ran with. Pure, so the control stanza is testable.
 ///
@@ -1396,25 +1247,36 @@ fn write_control(pkg_stage: &Path, control: &str) -> Result<(), EngineError> {
 /// ([`configure_flags`]): a part with no vendor MPP builds no rkmpp encoder, and a
 /// stanza naming one would be describing a different deb. Deriving both from the
 /// same list is what keeps `apt show ffmpeg-rk` and the binary in agreement.
-fn control_text(arch: &str, version: &str, depends: &str, flags: &[String]) -> String {
+fn control<'a>(
+    arch: &'a str,
+    version: &'a str,
+    depends: &'a str,
+    flags: &[String],
+) -> ControlStanza<'a> {
     let has = |flag: &str| flags.iter().any(|f| f == flag);
-
-    let mut caps: Vec<&str> = Vec::new();
-    if has("--enable-v4l2-request") {
-        caps.push("* -hwaccel v4l2request decode, through the kernel's stateless V4L2 API");
-    }
-    if has("--enable-rkmpp") {
-        caps.push("* h264_rkmpp / hevc_rkmpp encode via MPP userspace");
-    }
-    if has("--enable-rkrga") {
-        caps.push("* scale_rkrga / vpp_rkrga via librga");
-    }
-    if has("--enable-vulkan") {
-        caps.push("* Vulkan filters and swscale's Vulkan backend");
-    }
-    if has("--enable-libplacebo") {
-        caps.push("* the libplacebo renderer");
-    }
+    let mut description: Vec<String> = [
+        (
+            "--enable-v4l2-request",
+            "* -hwaccel v4l2request decode, through the kernel's stateless V4L2 API",
+        ),
+        (
+            "--enable-rkmpp",
+            "* h264_rkmpp / hevc_rkmpp encode via MPP userspace",
+        ),
+        ("--enable-rkrga", "* scale_rkrga / vpp_rkrga via librga"),
+        (
+            "--enable-vulkan",
+            "* Vulkan filters and swscale's Vulkan backend",
+        ),
+        ("--enable-libplacebo", "* the libplacebo renderer"),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| has(flag))
+    .map(|(_, line)| line.to_string())
+    .collect();
+    description.push(format!(
+        "Installs to {INSTALL_PREFIX} so it coexists with the system FFmpeg."
+    ));
 
     // The synopsis lists the hardware paths the flags actually delivered. An ffmpeg
     // with neither is still a complete FFmpeg, so it says so rather than claiming an
@@ -1425,21 +1287,15 @@ fn control_text(arch: &str, version: &str, depends: &str, flags: &[String]) -> S
         (false, true) => "FFmpeg with Rockchip MPP hardware encode",
         (false, false) => "FFmpeg built for this board",
     };
-
-    let body: String = caps.iter().map(|c| format!("\x20{c}\n")).collect();
-    let maintainer = build::DEB_MAINTAINER;
-    format!(
-        "Package: {PKG_NAME}\n\
-         Version: {version}\n\
-         Section: video\n\
-         Priority: optional\n\
-         Architecture: {arch}\n\
-         Depends: {depends}\n\
-         Maintainer: {maintainer}\n\
-         Description: {synopsis}\n\
-        {body}\
-        \x20Installs to {INSTALL_PREFIX} so it coexists with the system FFmpeg.\n"
-    )
+    ControlStanza {
+        package: PKG_NAME,
+        version,
+        section: "video",
+        architecture: arch,
+        depends: Some(depends),
+        synopsis: synopsis.to_string(),
+        description,
+    }
 }
 
 /// The Debian version of the `ffmpeg-rk` deb, `<release>-<revision>` (`9.1-1`): the
@@ -1460,11 +1316,19 @@ fn deb_version(ffmpeg: &FfmpegPins) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::model::UserspaceTree;
+    use crate::test_support::{cross_build_env, rk1_lock};
 
     /// A build with no prebuilt ffmpeg library — what every case here but the
     /// prebuilt-library tests is.
     const NO_LIBS: &[FfmpegLib] = &[];
+
+    fn sel<'a>(trees: &'a [UserspaceTree], nonfree: bool, libs: &'a [FfmpegLib]) -> Selection<'a> {
+        Selection {
+            trees,
+            nonfree,
+            libs,
+        }
+    }
 
     /// The suite most builds here run on, and one whose archive satisfies every
     /// [`SUITE_LIBS`] entry.
@@ -1530,14 +1394,14 @@ mod tests {
     #[test]
     fn configure_flags_follow_the_socs_declared_trees() {
         // Everything declared: the full vendor pipeline.
-        let full = configure_flags(&all_trees(), false, NO_LIBS, TEST_SUITE);
+        let full = configure_flags(&sel(&all_trees(), false, NO_LIBS), TEST_SUITE);
         assert!(full.contains(&"--enable-rkmpp".to_string()));
         assert!(full.contains(&"--enable-rkrga".to_string()));
 
         // librga without MPP yields *neither* rkmpp nor rkrga: ffmpeg's own configure
         // rejects rkrga without rkmpp, so asking for it would fail the build. librga is
         // still built and shipped — it just is not an ffmpeg filter.
-        let rga = configure_flags(&rga_only(), false, NO_LIBS, TEST_SUITE);
+        let rga = configure_flags(&sel(&rga_only(), false, NO_LIBS), TEST_SUITE);
         assert!(!rga.contains(&"--enable-rkmpp".to_string()));
         assert!(!rga.contains(&"--enable-rkrga".to_string()));
 
@@ -1546,7 +1410,7 @@ mod tests {
         for flags in [
             &full,
             &rga,
-            &configure_flags(&no_trees(), false, NO_LIBS, TEST_SUITE),
+            &configure_flags(&sel(&no_trees(), false, NO_LIBS), TEST_SUITE),
         ] {
             assert!(flags.contains(&"--enable-v4l2-request".to_string()));
         }
@@ -1559,7 +1423,7 @@ mod tests {
     fn every_build_decodes_av1_in_software() {
         for nonfree in [false, true] {
             for trees in [all_trees(), rga_only(), no_trees()] {
-                let flags = configure_flags(&trees, nonfree, NO_LIBS, TEST_SUITE);
+                let flags = configure_flags(&sel(&trees, nonfree, NO_LIBS), TEST_SUITE);
                 assert!(flags.contains(&"--enable-libdav1d".to_string()));
             }
         }
@@ -1578,18 +1442,18 @@ mod tests {
         let placebo = "--enable-libplacebo".to_string();
         let dev = "libplacebo-dev".to_string();
         for suite in ["forky", "sid", "resolute"] {
-            assert!(configure_flags(&all_trees(), false, NO_LIBS, suite).contains(&placebo));
-            assert!(layer_packages(&all_trees(), false, NO_LIBS, suite).contains(&dev));
+            assert!(configure_flags(&sel(&all_trees(), false, NO_LIBS), suite).contains(&placebo));
+            assert!(layer_packages(&sel(&all_trees(), false, NO_LIBS), suite).contains(&dev));
         }
-        let trixie = configure_flags(&all_trees(), false, NO_LIBS, "trixie");
+        let trixie = configure_flags(&sel(&all_trees(), false, NO_LIBS), "trixie");
         assert!(!trixie.contains(&placebo));
-        assert!(!layer_packages(&all_trees(), false, NO_LIBS, "trixie").contains(&dev));
+        assert!(!layer_packages(&sel(&all_trees(), false, NO_LIBS), "trixie").contains(&dev));
 
         for suite in ["forky", "trixie"] {
-            let flags = configure_flags(&all_trees(), false, NO_LIBS, suite);
+            let flags = configure_flags(&sel(&all_trees(), false, NO_LIBS), suite);
             assert!(flags.contains(&"--enable-vulkan".to_string()));
             assert!(!flags.iter().any(|f| f == "--enable-libshaderc"));
-            let packages = layer_packages(&all_trees(), false, NO_LIBS, suite);
+            let packages = layer_packages(&sel(&all_trees(), false, NO_LIBS), suite);
             assert!(packages.contains(&"glslc".to_string()));
             assert!(packages.contains(&"spirv-headers".to_string()));
         }
@@ -1605,7 +1469,7 @@ mod tests {
     /// left to the flag list being read correctly.
     #[test]
     fn the_default_flavor_is_free_and_the_nonfree_flags_move_together() {
-        let free = configure_flags(&all_trees(), false, NO_LIBS, TEST_SUITE);
+        let free = configure_flags(&sel(&all_trees(), false, NO_LIBS), TEST_SUITE);
         for flag in NONFREE_CONFIGURE_FLAGS {
             assert!(
                 !free.contains(&(*flag).to_string()),
@@ -1621,7 +1485,7 @@ mod tests {
         // ffmpeg's configure rejects `--enable-libfdk-aac` against `--enable-gpl`
         // without `--enable-nonfree`, so a flavor including one and not the other
         // does not configure at all.
-        let nonfree = configure_flags(&all_trees(), true, NO_LIBS, TEST_SUITE);
+        let nonfree = configure_flags(&sel(&all_trees(), true, NO_LIBS), TEST_SUITE);
         for flag in NONFREE_CONFIGURE_FLAGS {
             assert!(nonfree.contains(&(*flag).to_string()));
         }
@@ -1631,8 +1495,8 @@ mod tests {
         // not disturb what the SoC's declared trees derive.
         for trees in [all_trees(), rga_only(), no_trees()] {
             let (free, nonfree) = (
-                configure_flags(&trees, false, NO_LIBS, TEST_SUITE),
-                configure_flags(&trees, true, NO_LIBS, TEST_SUITE),
+                configure_flags(&sel(&trees, false, NO_LIBS), TEST_SUITE),
+                configure_flags(&sel(&trees, true, NO_LIBS), TEST_SUITE),
             );
             for flag in ["--enable-rkmpp", "--enable-rkrga", "--enable-v4l2-request"] {
                 assert_eq!(
@@ -1652,8 +1516,8 @@ mod tests {
     /// probe. Asserted from the same constants both sides read.
     #[test]
     fn the_license_flavor_moves_the_build_deps_with_the_flags() {
-        let free = layer_packages(&all_trees(), false, NO_LIBS, TEST_SUITE);
-        let nonfree = layer_packages(&all_trees(), true, NO_LIBS, TEST_SUITE);
+        let free = layer_packages(&sel(&all_trees(), false, NO_LIBS), TEST_SUITE);
+        let nonfree = layer_packages(&sel(&all_trees(), true, NO_LIBS), TEST_SUITE);
         for pkg in NONFREE_DEPS {
             assert!(
                 !free.contains(&(*pkg).to_string()),
@@ -1676,7 +1540,7 @@ mod tests {
         // `librga2` in its Depends rejects a correct build, and layering librga-dev
         // puts headers in the root that no `./configure` probe reads.
         let rga = rga_only();
-        assert!(!configure_flags(&rga, false, NO_LIBS, TEST_SUITE)
+        assert!(!configure_flags(&sel(&rga, false, NO_LIBS), TEST_SUITE)
             .contains(&"--enable-rkrga".to_string()));
         assert!(userspace_dep_prefixes(&rga).is_empty());
         assert!(userspace_layer_packages(&rga).is_empty());
@@ -1759,7 +1623,7 @@ mod tests {
         // suite's own FFmpeg, so a global search path would shadow it system-wide.
         let want = "--extra-ldflags=-Wl,-rpath,/opt/ffmpeg-rk/lib".to_string();
         for trees in [all_trees(), rga_only(), no_trees()] {
-            assert!(configure_flags(&trees, false, NO_LIBS, TEST_SUITE).contains(&want));
+            assert!(configure_flags(&sel(&trees, false, NO_LIBS), TEST_SUITE).contains(&want));
         }
         // The flag must name the same prefix the tree installs to, or the objects
         // would resolve against a directory the deb never ships.
@@ -1880,13 +1744,6 @@ mod tests {
             .is_empty());
     }
 
-    fn lock_with(base_commit: &str, patches_commit: &str) -> Lock {
-        let mut lock = crate::test_support::rk1_lock();
-        lock.ffmpeg.as_mut().unwrap().base.commit = base_commit.into();
-        lock.patches.as_mut().unwrap().commit = patches_commit.into();
-        lock
-    }
-
     #[test]
     fn unreadable_scan_dir_is_an_error_not_an_empty_scan() {
         use std::os::unix::fs::PermissionsExt;
@@ -1912,108 +1769,74 @@ mod tests {
         result.unwrap_err();
     }
 
-    #[test]
-    fn clone_manifest_tracks_base_commit_and_patch_pin() {
-        let sig = |bc: &str, pc: &str, patches| {
-            let lock = lock_with(bc, pc);
-            let ff = lock.ffmpeg.as_ref().unwrap();
-            clone_manifest(&lock, ff, patches).signature
-        };
-        let base = sig("bc1", "pc1", SeriesIdentity::Pinned);
-        assert_eq!(base, sig("bc1", "pc1", SeriesIdentity::Pinned));
-        // A base-tree bump or a patch-pin bump each invalidate the reused tree.
-        assert_ne!(base, sig("bc2", "pc1", SeriesIdentity::Pinned));
-        assert_ne!(base, sig("bc1", "pc2", SeriesIdentity::Pinned));
-        // Co-dev mode splits the key; a co-dev content change restamps.
-        let empty: Vec<String> = vec![];
-        assert_ne!(base, sig("bc1", "pc1", SeriesIdentity::Dev(&empty)));
-        let fp1 = vec!["media-accel/ffmpeg/0001.patch=aaa".to_string()];
-        let fp2 = vec!["media-accel/ffmpeg/0001.patch=bbb".to_string()];
-        assert_ne!(
-            sig("bc1", "pc1", SeriesIdentity::Dev(&fp1)),
-            sig("bc1", "pc1", SeriesIdentity::Dev(&fp2))
-        );
+    /// The keys of a build of `lock` that links the RK3588 stack.
+    fn keys_of(lock: &Lock) -> Keys {
+        let trees = all_trees();
+        let env = cross_build_env();
+        keys(lock, &sel(&trees, false, NO_LIBS), None, "arm64", &env).unwrap()
     }
 
-    /// A stand-in for [`BuildEnv::sandbox_id`](crate::build::BuildEnv::sandbox_id) in
-    /// the signature tests.
-    const SANDBOX: &str = "http://deb.debian.org/debian | qemu-aarch64 version 9.2.0";
-
+    /// Each input reaches the keys of what it changes: the pins the source tree, and
+    /// everything the package, which links the userspace packages too.
     #[test]
-    fn output_manifest_covers_tree_arch_and_suite() {
-        let sig = |lock: &Lock, arch: &str| {
-            let ff = lock.ffmpeg.as_ref().unwrap();
-            let us = &lock.userspace;
-            output_manifest(
-                lock,
-                ff,
-                us,
-                &OutputKeyInputs {
-                    arch,
-                    sandbox_id: SANDBOX,
-                    trees: &all_trees(),
-                    nonfree: false,
-                    patches: SeriesIdentity::Pinned,
-                    us_patches: SeriesIdentity::Pinned,
-                    libs: NO_LIBS,
-                },
-            )
-            .signature
-            .clone()
+    fn each_input_moves_the_keys_of_what_it_reaches() {
+        let base = keys_of(&rk1_lock());
+        // Whether the tree key and the output key differ from the base's.
+        let moved = |keys: Keys| {
+            [
+                keys.tree.signature() != base.tree.signature(),
+                keys.output.signature() != base.output.signature(),
+            ]
         };
-        let base = sig(&lock_with("bc1", "pc1"), "arm64");
-        // Stable under identical inputs.
-        assert_eq!(base, sig(&lock_with("bc1", "pc1"), "arm64"));
-        // A base/patch pin bump changes the output signature through the tree dep.
-        assert_ne!(base, sig(&lock_with("bc2", "pc1"), "arm64"));
-        assert_ne!(base, sig(&lock_with("bc1", "pc2"), "arm64"));
-        // Arch splits the key (a hit must not restore a foreign-arch deb).
-        assert_ne!(base, sig(&lock_with("bc1", "pc1"), "armhf"));
-        // The suite decides the sandbox's userland, so it splits the key...
-        let mut sid = lock_with("bc1", "pc1");
-        sid.rootfs.as_mut().unwrap().suite = "sid".into();
-        assert_ne!(base, sig(&sid, "arm64"));
-        // ...and so does the sandbox instance within one suite: a snapshot-pinned
-        // userland compiles this deb with a different gcc than the live mirror's.
-        let lock = lock_with("bc1", "pc1");
-        assert_ne!(
-            base,
-            output_manifest(
-                &lock,
-                lock.ffmpeg.as_ref().unwrap(),
-                &lock.userspace,
-                &OutputKeyInputs {
-                    arch: "arm64",
-                    sandbox_id: "https://snapshot.debian.org/archive/debian/20260628T083000Z/",
-                    trees: &all_trees(),
-                    nonfree: false,
-                    patches: SeriesIdentity::Pinned,
-                    us_patches: SeriesIdentity::Pinned,
-                    libs: NO_LIBS,
-                },
-            )
-            .signature
+        let edited = |edit: &dyn Fn(&mut Lock)| {
+            let mut lock = rk1_lock();
+            edit(&mut lock);
+            moved(keys_of(&lock))
+        };
+        assert_eq!(edited(&|_| {}), [false; 2]);
+        assert_eq!(
+            edited(&|l| l.ffmpeg.as_mut().unwrap().base.commit = "0".repeat(40)),
+            [true; 2]
         );
-        // Co-dev mode never shares an output entry with a pinned build.
-        let dev_lock = lock_with("bc1", "pc1");
-        assert_ne!(
-            base,
-            output_manifest(
-                &dev_lock,
-                dev_lock.ffmpeg.as_ref().unwrap(),
-                &dev_lock.userspace,
-                &OutputKeyInputs {
-                    arch: "arm64",
-                    sandbox_id: SANDBOX,
-                    trees: &all_trees(),
-                    nonfree: false,
-                    patches: SeriesIdentity::Dev(&[]),
-                    us_patches: SeriesIdentity::Dev(&[]),
-                    libs: NO_LIBS,
-                },
-            )
-            .signature
+        assert_eq!(
+            edited(&|l| l.patches.as_mut().unwrap().commit = "0".repeat(40)),
+            [true; 2]
         );
+        // The suite decides the root's libraries, and the revision the version.
+        assert_eq!(
+            edited(&|l| l.rootfs.as_mut().unwrap().suite = "sid".into()),
+            [false, true]
+        );
+        assert_eq!(
+            edited(&|l| l.ffmpeg.as_mut().unwrap().revision += 1),
+            [false, true]
+        );
+        for linked in ["mpp", "librga"] {
+            let bump = |l: &mut Lock| {
+                let mut pins = l.userspace.iter_mut();
+                pins.find(|p| p.name == linked).unwrap().commit = "0".repeat(40);
+            };
+            assert_eq!(edited(&bump), [false, true], "{linked}");
+        }
+
+        let lock = rk1_lock();
+        let trees = all_trees();
+        let selection = sel(&trees, false, NO_LIBS);
+        let env = cross_build_env();
+        let foreign = keys(&lock, &selection, None, "armhf", &env).unwrap();
+        assert_eq!(moved(foreign), [false, true]);
+        // A co-development build shares nothing with a pinned one, whatever is in its
+        // checkout.
+        let checkout = tempfile::tempdir().unwrap();
+        let dev = keys(&lock, &selection, Some(checkout.path()), "arm64", &env).unwrap();
+        assert_eq!(moved(dev), [true; 2]);
+        // Another sandbox of the same suite compiles it with another gcc.
+        let env = BuildEnv {
+            sandbox_id: "target-b".into(),
+            ..env
+        };
+        let sandbox = keys(&lock, &selection, None, "arm64", &env).unwrap();
+        assert_eq!(moved(sandbox), [false, true]);
     }
 
     /// A library supplied as pinned bytes goes to the same three places a compiled
@@ -2025,12 +1848,12 @@ mod tests {
             flag: "--enable-libdavs2".into(),
             links: vec!["libdavs2-16".into(), "libdavs2-dev".into()],
         }];
-        let flags = configure_flags(&all_trees(), false, &libs, TEST_SUITE);
+        let flags = configure_flags(&sel(&all_trees(), false, &libs), TEST_SUITE);
         assert!(flags.contains(&"--enable-libdavs2".to_string()));
 
         // Both halves are layered: a `-dev` alone gives headers and a `.pc` file with
         // no `shlibs`, and the dependency is then dropped rather than failing.
-        let packages = layer_packages(&all_trees(), false, &libs, TEST_SUITE);
+        let packages = layer_packages(&sel(&all_trees(), false, &libs), TEST_SUITE);
         assert!(packages.contains(&"libdavs2-16".to_string()));
         assert!(packages.contains(&"libdavs2-dev".to_string()));
 
@@ -2060,85 +1883,24 @@ mod tests {
     /// The two license flavors of one recipe never share a cached `.deb`.
     ///
     /// They are the same source tree at the same pins built two ways, so nothing about
-    /// the *sources* separates them — only the configure surface and the build root do,
-    /// and both are folded. Without this a `+ffmpeg-nonfree` build would restore the
-    /// free deb from the artifact store (or the reverse, which is the dangerous
-    /// direction: an image that must not be redistributed shipped as one that may).
+    /// the *sources* separates them. Without this a `+ffmpeg-nonfree` build would restore
+    /// the free deb from the artifact store, or the reverse, which is the dangerous
+    /// direction: an image that must not be redistributed shipped as one that may.
     #[test]
     fn the_two_license_flavors_never_share_an_output_entry() {
-        let lock = lock_with("bc1", "pc1");
-        let sig = |nonfree| {
-            output_manifest(
-                &lock,
-                lock.ffmpeg.as_ref().unwrap(),
-                &lock.userspace,
-                &OutputKeyInputs {
-                    arch: "arm64",
-                    sandbox_id: SANDBOX,
-                    trees: &all_trees(),
-                    nonfree,
-                    patches: SeriesIdentity::Pinned,
-                    us_patches: SeriesIdentity::Pinned,
-                    libs: NO_LIBS,
-                },
-            )
-            .signature
-            .clone()
+        let (lock, trees, env) = (rk1_lock(), all_trees(), cross_build_env());
+        let output = |nonfree| {
+            let keys = keys(&lock, &sel(&trees, nonfree, NO_LIBS), None, "arm64", &env);
+            keys.unwrap().output.signature()
         };
-        assert_ne!(sig(false), sig(true));
-        // And each is stable, so the separation is the flavor and not noise.
-        assert_eq!(sig(false), sig(false));
-        assert_eq!(sig(true), sig(true));
-    }
-
-    #[test]
-    fn output_manifest_folds_userspace_dependency_identity() {
-        // ffmpeg links against the MPP + RGA userspace debs, so a change to
-        // either userspace pin must invalidate the cached ffmpeg deb.
-        let sig = |lock: &Lock| {
-            let ff = lock.ffmpeg.as_ref().unwrap();
-            let us = &lock.userspace;
-            output_manifest(
-                lock,
-                ff,
-                us,
-                &OutputKeyInputs {
-                    arch: "arm64",
-                    sandbox_id: SANDBOX,
-                    trees: &all_trees(),
-                    nonfree: false,
-                    patches: SeriesIdentity::Pinned,
-                    us_patches: SeriesIdentity::Pinned,
-                    libs: NO_LIBS,
-                },
-            )
-            .signature
-            .clone()
-        };
-        let base = sig(&lock_with("bc1", "pc1"));
-        // An MPP pin bump (ffmpeg base/patch/suite/arch unchanged) splits the key.
-        let mut mpp_bump = lock_with("bc1", "pc1");
-        mpp_bump
-            .userspace
-            .iter_mut()
-            .find(|p| p.name == "mpp")
-            .expect("the fixture pins mpp")
-            .commit = "m2".into();
-        assert_ne!(base, sig(&mpp_bump));
-        // An RGA pin bump likewise splits it.
-        let mut rga_bump = lock_with("bc1", "pc1");
-        rga_bump
-            .userspace
-            .iter_mut()
-            .find(|p| p.name == "librga")
-            .expect("the fixture pins librga")
-            .commit = "r2".into();
-        assert_ne!(base, sig(&rga_bump));
+        assert_ne!(output(false), output(true));
+        assert_eq!(output(true), output(true));
     }
 
     #[test]
     fn deb_version_is_the_release_and_the_lock_revision() {
-        let mut pins = lock_with("abcdef01234567890", "pc1").ffmpeg.unwrap();
+        let mut pins = rk1_lock().ffmpeg.unwrap();
+        pins.base.commit = "abcdef01234567890".into();
         let mut version = |reference: &str, revision: u32| {
             pins.base.reference = reference.into();
             pins.revision = revision;
@@ -2153,12 +1915,13 @@ mod tests {
 
     #[test]
     fn control_text_has_arch_version_and_runtime_deps() {
-        let c = control_text(
+        let c = control(
             "arm64",
             "8.1-19-g942418aa06",
             "librockchip-mpp1, librga2, libc6",
-            &configure_flags(&all_trees(), false, NO_LIBS, TEST_SUITE),
-        );
+            &configure_flags(&sel(&all_trees(), false, NO_LIBS), TEST_SUITE),
+        )
+        .text();
         assert!(c.contains("Package: ffmpeg-rk"));
         assert!(c.contains("Version: 8.1-19-g942418aa06"));
         assert!(c.contains("Architecture: arm64"));
@@ -2174,12 +1937,13 @@ mod tests {
     /// case that previously shipped an RK3588 MPP description on an RK3576 deb.
     #[test]
     fn control_text_describes_only_the_flags_the_build_ran_with() {
-        let rga = control_text(
+        let rga = control(
             "arm64",
             "1.0",
             "libc6",
-            &configure_flags(&rga_only(), false, NO_LIBS, TEST_SUITE),
-        );
+            &configure_flags(&sel(&rga_only(), false, NO_LIBS), TEST_SUITE),
+        )
+        .text();
         assert!(rga.contains("Description: FFmpeg with V4L2 stateless hardware decode\n"));
         assert!(rga
             .lines()
@@ -2187,24 +1951,26 @@ mod tests {
         assert!(!rga.contains("rkmpp"));
         assert!(!rga.contains("rkrga"));
 
-        let full = control_text(
+        let full = control(
             "arm64",
             "1.0",
             "libc6",
-            &configure_flags(&all_trees(), false, NO_LIBS, TEST_SUITE),
-        );
+            &configure_flags(&sel(&all_trees(), false, NO_LIBS), TEST_SUITE),
+        )
+        .text();
         assert!(full
             .contains("Description: FFmpeg with V4L2 stateless decode and Rockchip MPP encode\n"));
         assert!(full.lines().any(|l| l.starts_with(" * h264_rkmpp")));
         assert!(full.lines().any(|l| l.starts_with(" * scale_rkrga")));
 
         // No SoC tree at all is still a complete FFmpeg, and says so.
-        let none = control_text(
+        let none = control(
             "arm64",
             "1.0",
             "libc6",
-            &configure_flags(&no_trees(), false, NO_LIBS, TEST_SUITE),
-        );
+            &configure_flags(&sel(&no_trees(), false, NO_LIBS), TEST_SUITE),
+        )
+        .text();
         assert!(none.contains("Description: FFmpeg with V4L2 stateless hardware decode\n"));
         assert!(!none.contains("rkmpp"));
     }

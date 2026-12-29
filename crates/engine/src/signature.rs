@@ -323,6 +323,18 @@ pub fn write_manifest(tree: &Path, manifest: &SignatureManifest) -> Result<(), E
     std::fs::write(&p, text).map_err(|s| EngineError::io(&p, s))
 }
 
+/// Remove a tree's stamp, where an absent one is already removed.
+///
+/// Whatever replaces or changes a stamped tree does this first. An interruption then
+/// leaves a tree with no stamp, which no build reuses.
+pub fn remove_manifest(tree: &Path) -> Result<(), EngineError> {
+    let p = stamp_path(tree);
+    match std::fs::remove_file(&p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(EngineError::io(&p, e)),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a `tree` can be soundly reused: it exists **and** its stamp rolls to the
 /// same signature as the freshly recomputed `expected` manifest. A missing tree,
 /// missing/unparseable stamp, or any signature mismatch is `false` — the caller then

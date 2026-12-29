@@ -16,7 +16,7 @@
 //!
 //! # What "the same root" means, and what it does not
 //!
-//! The root is **re-staged, not attached to**. A [`BuildRoot`] is disposable by
+//! The root is **re-staged, not attached to**. A [`BuildRoot`](crate::sandbox::BuildRoot) is disposable by
 //! construction. Its overlay upper is discarded when the stage that declared it ends,
 //! including when it ends in a failure.
 //!
@@ -68,12 +68,11 @@
 //! The user-facing description of the command is the CLI reference page,
 //! `docs/src/reference/cli.md`.
 
-use crate::build::{ffmpeg, kernel, kmod, tfa, uboot, userspace};
+use crate::build::{self, ffmpeg, kernel, kmod, tfa, uboot, userspace};
 use crate::error::{cage_message, EngineError};
 use crate::event::{EventSink, Step};
 use crate::lockfile::LockFile;
-use crate::repo::LocalDistsRepo;
-use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, PackagingSandbox, SandboxRun};
+use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox, SandboxRun};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::ResolvedBuild;
 use ferroday_cage::relay::{install_panic_restore, Relay, RelayError, Signals};
@@ -233,6 +232,10 @@ pub struct ShellOptions<'a> {
     /// That is the same dependency and the same set the ffmpeg stage has. Empty for
     /// every other stage.
     pub userspace_debs: &'a [PathBuf],
+    /// The prebuilt `.deb`s the build adds to that pool for the libraries the suite's
+    /// archive lacks, materialized by the caller as `build` materializes them. Read only
+    /// by [`ShellStage::Ffmpeg`]. Empty for every other stage.
+    pub extra_debs: &'a [PathBuf],
     /// Further host paths to bind at their host path, for inputs that live outside the
     /// work dir. Those are the config root's kernel fragments and board device trees,
     /// which a compile in this root reads by absolute path.
@@ -291,15 +294,6 @@ pub fn open(
     let work = start_dir(opts);
     let mut binds = vec![opts.work_dir.to_path_buf()];
     binds.extend(opts.binds.iter().cloned());
-    let context = format!("open a shell in the {} root", opts.stage.as_str());
-    let spec = SandboxRun {
-        work: &work,
-        binds: &binds,
-        env: &env,
-        argv: &argv,
-        context: &context,
-        probe: None,
-    };
 
     let sandbox: Option<&dyn BuildSandbox> = match opts.stage.root() {
         RootKind::Packaging => None,
@@ -329,7 +323,7 @@ pub fn open(
 
     // Held for the whole session: dropping a build root discards the overlay upper the
     // session is running in, which would pull the filesystem out from under it.
-    let held: Option<BuildRoot>;
+    let held: Option<CompileRoot>;
     let profile = match sandbox {
         None => {
             held = None;
@@ -339,26 +333,46 @@ pub fn open(
         }
         Some(sandbox) => {
             step.log(format!("root: {}", sandbox.describe()));
-            sandbox.ensure_ready(&step)?;
             // Assembled before the layer, as the ffmpeg stage assembles it: the layer
             // resolves this build's own `.deb`s out of it like any other package.
-            let pool = ffmpeg_pool(build, lock, opts, &step)?;
+            let pool = match opts.stage {
+                ShellStage::Ffmpeg => ffmpeg_pool(build, opts)?.assemble(
+                    &opts.work_dir.join("shell").join("ffmpeg-pool"),
+                    build::image_suite(lock, ffmpeg::NODE)?,
+                    build.arch.debian_arch(),
+                    // A session is not an artifact anything reproduces.
+                    None,
+                    &step,
+                )?,
+                _ => None,
+            };
             let packages = layer_packages(build, lock, opts)?;
             let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
-            let root = sandbox.build_root(
+            let root = build::stage_root(
+                sandbox,
                 &BuildRootSpec {
                     packages: &packages,
-                    pool: pool.as_ref().map(LocalDistsRepo::file_url),
+                    pool: pool.as_ref().map(|pool| pool.file_url()),
                     stage: opts.stage.layer_stage(),
                 },
+                &binds,
                 &step,
             )?;
-            let profile = root.profile();
+            let profile = root.root.profile();
             held = Some(root);
             profile
         }
     };
 
+    let context = format!("open a shell in the {} root", opts.stage.as_str());
+    let spec = SandboxRun {
+        work: &work,
+        binds: held.as_ref().map_or(&binds, |root| &root.binds),
+        env: &env,
+        argv: &argv,
+        context: &context,
+        probe: None,
+    };
     // The one deviation from the build profile — see the [module docs](self).
     let cage = crate::sandbox::build_cage(profile.stdin(Stdio::Inherit), &spec)?;
     step.log(format!(
@@ -468,7 +482,7 @@ fn stage_env(
             revision,
             &[
                 &kernel::tree_dir(opts.work_dir),
-                &crate::build::kmod::stage_dir(opts.work_dir),
+                &kmod::stage_dir(opts.work_dir),
             ],
         ),
         _ => Vec::new(),
@@ -479,9 +493,7 @@ fn stage_env(
         opts.stage,
         ShellStage::Kernel | ShellStage::Kmod | ShellStage::Uboot | ShellStage::Tfa
     ) {
-        if let Some(prefix) = cross_compile {
-            env.push(("CROSS_COMPILE".to_string(), prefix.to_string()));
-        }
+        env.extend(build::cross_env(cross_compile));
     }
     env
 }
@@ -509,84 +521,41 @@ fn layer_packages(
         ShellStage::Ffmpeg => {
             // Read for its error, not its value: a session in the ffmpeg root is only
             // meaningful over a lock that pins the userspace `.deb`s it layers.
-            userspace_pins(lock)?;
-            let suite = lock
-                .rootfs
-                .as_ref()
-                .ok_or(EngineError::MissingPin {
-                    what: "rootfs",
-                    stage: "ffmpeg",
-                })?
-                .suite
-                .as_str();
-            ffmpeg::layer_packages(
-                trees,
-                build.image.as_ref().is_some_and(|i| i.ffmpeg_nonfree),
-                build.image.as_ref().map_or(&[][..], |i| &i.ffmpeg_libs),
-                suite,
-            )
+            ffmpeg::pins(lock)?;
+            let suite = build::image_suite(lock, ffmpeg::NODE)?;
+            ffmpeg::layer_packages(&ffmpeg_selection(build, opts)?, suite)
         }
         // Never layered — the packaging root's contents are fixed at bootstrap.
         ShellStage::Packaging => Vec::new(),
     })
 }
 
-/// The trusted `file://` pool [`ShellStage::Ffmpeg`]'s layer resolves this build's own
-/// userspace `.deb`s from, or `None` for every other stage and for a SoC that declares
-/// no userspace trees to build.
-///
-/// Assembled into the session's own directory rather than reusing the ffmpeg stage's,
-/// for the reason the session stages its layer under its own name: a build running
-/// beside it is using that one. `None` for the release date, so the pool takes the publish
-/// time — the repository is trusted-unsigned and resolved by digest, so nothing reads
-/// it, and a session is not an artifact anything reproduces.
-fn ffmpeg_pool(
-    build: &ResolvedBuild,
-    lock: &Lock,
-    opts: &ShellOptions,
-    step: &Step,
-) -> Result<Option<LocalDistsRepo>, EngineError> {
-    if opts.stage != ShellStage::Ffmpeg {
-        return Ok(None);
-    }
-    // Read for its error: a session in the ffmpeg root is only meaningful over a lock
-    // that pins the userspace `.deb`s in the pool.
-    userspace_pins(lock)?;
-    let debs = ffmpeg::required_userspace_debs(opts.userspace_debs, opts.userspace)?;
-    if debs.is_empty() {
-        return Ok(None);
-    }
-    let suite = lock
-        .rootfs
-        .as_ref()
-        .ok_or(EngineError::MissingPin {
-            what: "rootfs",
-            stage: "ffmpeg",
-        })?
-        .suite
-        .as_str();
-    let dir = opts.work_dir.join("shell").join("ffmpeg-pool");
-    Ok(Some(LocalDistsRepo::assemble(
-        &dir,
-        &debs,
-        suite,
-        build.arch.debian_arch(),
-        None,
-        step,
-    )?))
+/// What the ffmpeg a session diagnoses links: the image's libraries and license flavor,
+/// and the userspace trees the build compiles.
+fn ffmpeg_selection<'a>(
+    build: &'a ResolvedBuild,
+    opts: &ShellOptions<'a>,
+) -> Result<ffmpeg::Selection<'a>, EngineError> {
+    let image = build::nodes::media_accel(build)
+        .map_err(|why| build::NodeKind::Ffmpeg.not_applicable(why))?;
+    Ok(ffmpeg::Selection::of(image, opts.userspace))
 }
 
-/// The lock's userspace pins, which decide which of this build's own packages the
-/// ffmpeg root layers.
+/// The pool [`ShellStage::Ffmpeg`]'s layer resolves this build's own packages from, which
+/// is the ffmpeg stage's.
 ///
-/// The caller schedules the media-accel stages only for a build whose lock contains
-/// them, so reaching this without pins is a scheduling bug rather than a
-/// misconfiguration — the same contract the ffmpeg stage itself states.
-fn userspace_pins(lock: &Lock) -> Result<&[boot2deb_core::lock::PackagePin], EngineError> {
-    if lock.userspace.is_empty() {
-        return Err(EngineError::MissingMediaAccelPins { stage: "ffmpeg" });
-    }
-    Ok(&lock.userspace)
+/// It is written to the session's own directory rather than over the stage's, for the
+/// reason the session stages its layer under its own name: a build running beside it is
+/// using that one.
+fn ffmpeg_pool<'a>(
+    build: &'a ResolvedBuild,
+    opts: &ShellOptions<'a>,
+) -> Result<ffmpeg::BuildPool<'a>, EngineError> {
+    Ok(ffmpeg::BuildPool {
+        selection: ffmpeg_selection(build, opts)?,
+        userspace_debs: opts.userspace_debs,
+        extra_debs: opts.extra_debs,
+    })
 }
 
 /// Refuse a session with no terminal on the caller's end.
@@ -683,6 +652,7 @@ mod tests {
             stage,
             work_dir,
             userspace_debs: &[],
+            extra_debs: &[],
             binds: &[],
             argv,
             env: &[],
@@ -726,7 +696,10 @@ mod tests {
         );
         assert_eq!(
             layer(ShellStage::Ffmpeg),
-            ffmpeg::layer_packages(&trees, false, &[], &lock.rootfs.as_ref().unwrap().suite)
+            ffmpeg::layer_packages(
+                &ffmpeg::Selection::of(build.image.as_ref().unwrap(), &trees),
+                &lock.rootfs.as_ref().unwrap().suite
+            )
         );
         // The packaging root is never layered.
         assert!(layer(ShellStage::Packaging).is_empty());
@@ -911,37 +884,66 @@ mod tests {
         assert_eq!(argv(&opts(ShellStage::Kernel, &dir, &named, &[])), named);
     }
 
-    /// Only the ffmpeg root resolves a pool, and only where the build has userspace
-    /// packages of its own to resolve out of one.
+    /// Every package the session layers that no suite has is in its pool. The libraries the
+    /// `avs-decode` feature links are prebuilt packages, so they are there only when the
+    /// session is given the build's `extra_debs`.
     #[test]
-    fn no_stage_but_ffmpeg_assembles_a_pool() {
-        let build = rk1_build();
-        let tmp = tempfile::tempdir().unwrap();
-        let lock = rk1_lock();
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "test");
-        for stage in [
-            ShellStage::Kernel,
-            ShellStage::Uboot,
-            ShellStage::Kmod,
-            ShellStage::Userspace,
-            ShellStage::Packaging,
-        ] {
-            let o = opts(stage, tmp.path(), &[], &[]);
-            assert!(ffmpeg_pool(&build, &lock, &o, &step).unwrap().is_none());
-        }
-        // ffmpeg with no built userspace `.deb`s to resolve says which stage to run
-        // first rather than assembling an empty pool. The session has to be told which
-        // trees the build compiled, since that is what decides the files it looks for.
+    fn every_local_package_the_ffmpeg_session_layers_is_in_its_pool() {
+        const RECIPE: &str = "turing-rk1/forky+media-accel-rockchip+jellyfin+\
+                              jellyfin-v4l2request+vulkan+avs-decode";
+        let build = crate::test_support::build_of(RECIPE);
+        let lock = crate::test_support::lock_of(RECIPE);
         let trees = rk1_trees(&build);
-        let o = opts(ShellStage::Ffmpeg, tmp.path(), &[], &trees);
+        let image = build.image.as_ref().unwrap();
+        assert!(!image.ffmpeg_libs.is_empty(), "the recipe links a library");
+
+        // One published `.deb` for each userspace package, and the lock's own prebuilt
+        // ones for this stage.
+        let userspace_debs: Vec<PathBuf> = trees
+            .iter()
+            .flat_map(|t| &t.debs)
+            .map(|deb| PathBuf::from(format!("/out/{deb}_1_arm64.deb")))
+            .collect();
+        let extra_debs: Vec<PathBuf> = lock
+            .extra_debs
+            .iter()
+            .filter(|d| d.wanted_at(boot2deb_core::model::ExtraDebTarget::Ffmpeg))
+            .map(|d| PathBuf::from(d.path.as_ref().or(d.url.as_ref()).unwrap()))
+            .collect();
+        let dir = PathBuf::from("/nonexistent");
+        let mut o = opts(ShellStage::Ffmpeg, &dir, &[], &trees);
+        o.userspace_debs = &userspace_debs;
+        o.extra_debs = &extra_debs;
+
+        let pool = ffmpeg_pool(&build, &o).unwrap().debs().unwrap();
+        let in_pool = |package: &str| {
+            pool.iter().any(|deb| {
+                let name = deb.file_name().unwrap().to_str().unwrap();
+                name.split_once('_').is_some_and(|(p, _)| p == package)
+            })
+        };
+        let layered = layer_packages(&build, &lock, &o).unwrap();
+        let local = ffmpeg::linked_userspace(&trees)
+            .into_iter()
+            .flat_map(|t| &t.links)
+            .chain(image.ffmpeg_libs.iter().flat_map(|l| &l.links));
+        for package in local {
+            assert!(layered.contains(package), "{package} is not layered");
+            assert!(in_pool(package), "{package} is not in the pool: {pool:?}");
+        }
+    }
+
+    /// A session with no built userspace `.deb`s to resolve says which stage to run first
+    /// rather than assembling an empty pool.
+    #[test]
+    fn an_ffmpeg_session_needs_the_userspace_packages_built() {
+        let build = rk1_build();
+        let dir = PathBuf::from("/nonexistent");
+        let trees = rk1_trees(&build);
+        let o = opts(ShellStage::Ffmpeg, &dir, &[], &trees);
         assert!(matches!(
-            ffmpeg_pool(&build, &lock, &o, &step),
+            ffmpeg_pool(&build, &o).unwrap().debs(),
             Err(EngineError::ArtifactMissing { .. })
         ));
-        // Told nothing, it looks for nothing and assembles no pool — which is right for
-        // a SoC that declares no userspace tree at all.
-        let none = opts(ShellStage::Ffmpeg, tmp.path(), &[], &[]);
-        assert!(ffmpeg_pool(&build, &lock, &none, &step).unwrap().is_none());
     }
 }

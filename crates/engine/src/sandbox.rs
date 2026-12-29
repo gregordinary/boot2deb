@@ -338,13 +338,15 @@ pub struct SandboxRun<'a> {
 ///
 /// Passing them together is also what keeps a stage's several `make` runs agreeing on
 /// what is visible. A per-call bind list would leave that to each call site to get right.
-pub struct CompileRoot<'a> {
+///
+/// [`build::stage_root`] makes one.
+pub struct CompileRoot {
     /// The layered root the command runs in: the shared base plus this stage's
     /// increment.
-    pub root: &'a BuildRoot,
+    pub root: BuildRoot,
     /// Host paths exposed inside at their own absolute path, so a build that writes
     /// beside its source tree writes back to the host.
-    pub binds: &'a [PathBuf],
+    pub binds: Vec<PathBuf>,
 }
 
 /// What a stage needs in its build root: the packages to layer over the base, and

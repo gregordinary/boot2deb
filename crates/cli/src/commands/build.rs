@@ -683,7 +683,13 @@ fn run_point(
     // Fail fast if the config drifted since `update`: the lock's resolved-derived axes
     // (kernel id, patch series, suite, extra_debs) must still match a fresh resolve,
     // or the build would mix new resolved axes with stale pins.
-    crate::config::check_lock(root, &lock, &resolved)?;
+    // The DTB fast path compiles a source that is being edited and publishes no package,
+    // so what the lock records of the kernel's configuration is not its to match.
+    if matches!(args.stage, StageArg::Dtb) {
+        crate::config::check_lock_for_dtb(&lock, &resolved)?;
+    } else {
+        crate::config::check_lock(root, &lock, &resolved)?;
+    }
     // Validate the cheap local config invariants (image geometry, kernel-fragment
     // and apt-keyring existence) up front, so a bad layout or a missing file fails
     // before any stage runs rather than deep in the pipeline.
@@ -1350,12 +1356,10 @@ fn run_point(
                     // image contains is a property of the build point and belongs in the
                     // recipe or its variant reference, where it is recorded, rather than
                     // in a shell history.
-                    nonfree: ib.image.ffmpeg_nonfree,
-                    trees: &userspace,
+                    selection: ffmpeg::Selection::of(ib.image, &userspace),
                     work_dir: &work_dir,
                     out_dir: &out_dir,
                     store: artifact_store.as_deref(),
-                    libs: &ib.image.ffmpeg_libs,
                     extra_debs: &ffmpeg_extra_debs,
                 };
                 let artifacts = ffmpeg::build_ffmpeg(
@@ -2640,11 +2644,11 @@ fn publish_root_manifest(
 /// Materialize the locked `extra_debs` that `target` wants, verified against their
 /// pinned hashes, and return their paths in the store.
 ///
-/// One function for both consumers — the ffmpeg stage's build pool and the image's
-/// local apt repo — so the two cannot disagree about which entry belongs where.
+/// One function for every consumer — the ffmpeg stage's build pool, a session in that
+/// stage's root, and the image's local apt repo — so they cannot disagree about which entry belongs where.
 /// A set with nothing for this target stages no step at all: an empty `extra-debs`
 /// step in a build that pins none would read as work that was skipped.
-fn materialize_extra_debs(
+pub(crate) fn materialize_extra_debs(
     lock: &boot2deb_core::lock::Lock,
     root: &ConfigRoot,
     target: ExtraDebTarget,

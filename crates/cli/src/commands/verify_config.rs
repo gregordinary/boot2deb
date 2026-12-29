@@ -13,9 +13,10 @@ use crate::config::{
 use crate::fsutil::absolutize;
 use crate::render::{print_event_at, print_event_beside_json, Verbosity};
 use boot2deb_core::model::Overrides;
-use boot2deb_core::{load_series, resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_core::series::Scope;
+use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot, SeriesSet};
 use boot2deb_engine::event::{Event, Step};
-use boot2deb_engine::sandbox::{BuildSandbox, RootlessSandbox, SandboxRole};
+use boot2deb_engine::sandbox::{RootlessSandbox, SandboxRole};
 use boot2deb_engine::srcfetch::CachedTree;
 use boot2deb_engine::{kconfig, pins, EventSink};
 use serde_json::json;
@@ -135,16 +136,16 @@ pub(crate) fn run(
                              not the pinned one"
                         );
                     }
-                    // Load and envelope-gate every composed series before fetching, so
-                    // a series that does not cover the locked kernel fails fast; the
-                    // config gate then compiles against the full composed series.
-                    let mut loaded = Vec::with_capacity(pin.series.len());
-                    for name in &pin.series {
-                        let series = load_series(patches_root.path(), name)?;
-                        series.ensure_applies(name, &kernel_pin.reference)?;
-                        loaded.push((name.clone(), series));
-                    }
-                    Some((patches_root, loaded))
+                    // Composed before the fetch, so a series that does not cover the
+                    // locked kernel fails fast. The gate then configures against
+                    // exactly the patches a build of this kernel applies.
+                    let set = SeriesSet::load(patches_root.path(), &pin.series)?;
+                    let kernel_series: Vec<String> = set
+                        .compose(Scope::Kernel, &kernel_pin.reference)?
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                    Some((patches_root, kernel_series))
                 }
                 None => None,
             };
@@ -166,19 +167,7 @@ pub(crate) fn run(
             if let Some((patches_root, series)) = series {
                 let target = format!("{} @ {}", kernel_pin.id, kernel_pin.reference);
                 let step = Step::start(&sink, "apply-patches");
-                // The config gate compiles against what this kernel actually gets, so
-                // every series' kernel series is concatenated in order and narrowed
-                // by the locked kernel exactly as a build narrows it — release-strict,
-                // since the lock pins a released tag.
-                let mut kernel_series: Vec<&str> = Vec::new();
-                for (name, series) in &series {
-                    kernel_series.extend(series.series_for(
-                        boot2deb_core::series::Scope::Kernel,
-                        name,
-                        &kernel_pin.reference,
-                        boot2deb_core::RangeMatch::Release,
-                    )?);
-                }
+                let kernel_series: Vec<&str> = series.iter().map(String::as_str).collect();
                 let n = boot2deb_engine::srcfetch::apply_kernel_series(
                     tree.path(),
                     &kernel_pin.commit,
@@ -236,26 +225,23 @@ pub(crate) fn run(
         boot2deb_engine::sandbox::build_root_uppers(&work_dir),
     );
     let gate_step = Step::start(&sink, "config-root");
-    cross_sandbox.ensure_ready(&gate_step)?;
-    let config_root = cross_sandbox.build_root(
+    // The tree, plus each fragment: `merge_config.sh` opens the fragments from inside
+    // the root by path. The work dir too: the `O=` out-of-tree builds write into it, and a
+    // path the cage cannot see is a path `make` reports as missing.
+    let tree = absolutize(tree);
+    let mut binds = vec![tree.clone(), work_dir.clone()];
+    binds.extend(fragments.iter().cloned());
+    let config_root = boot2deb_engine::build::stage_root(
+        &cross_sandbox,
         &boot2deb_engine::sandbox::BuildRootSpec {
             packages: boot2deb_engine::build::kernel::BUILD_DEPS,
             pool: None,
             stage: "verify-config",
         },
+        &binds,
         &gate_step,
     )?;
     gate_step.finish();
-
-    // The tree, plus each fragment: `merge_config.sh` opens the fragments from inside
-    // the root by the absolute path this side hands it. Absolute throughout — a bind is
-    // established inside at its own path, and `--root .` makes both of these relative by
-    // default.
-    let tree = absolutize(tree);
-    // The work dir is bound too: the `O=` out-of-tree builds write into it, and a path
-    // the cage cannot see is a path `make` reports as missing.
-    let mut binds = vec![tree.clone(), work_dir.clone()];
-    binds.extend(fragments.iter().map(|f| absolutize(f.clone())));
 
     let inputs = kconfig::ConfigInputs {
         tree: &tree,
@@ -263,10 +249,7 @@ pub(crate) fn run(
         cross_compile: cross.as_deref(),
         base_defconfig: &kernel.base_defconfig,
         fragments: &fragments,
-        cr: &boot2deb_engine::sandbox::CompileRoot {
-            root: &config_root,
-            binds: &binds,
-        },
+        cr: &config_root,
     };
 
     let result = run_config_gate(

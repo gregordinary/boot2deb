@@ -55,9 +55,8 @@ pub(crate) fn predict(
     build: &ResolvedBuild,
     opts: &PredictOptions,
 ) -> Result<Vec<NodePlan>> {
-    // The kernel tree signature folds the board's device-tree sources, so the
-    // prediction resolves them — an edited board `.dts` must be reported as a rebuild,
-    // not a reuse.
+    // The kernel's *output* signature folds the board's device-tree sources, so an edited
+    // board `.dts` is an artifact-cache miss.
     let device_dts = device_dts_paths(root, build)?;
     // The kernel's *output* signature folds each kconfig fragment's content, so an
     // edited fragment is an artifact-cache miss even with the tree untouched.
@@ -83,17 +82,9 @@ pub(crate) fn predict(
     Ok(plan::plan_nodes(&plan::PlanInputs {
         lock,
         work_dir: &opts.work_dir,
-        patches_dev: opts.patches_path.is_some(),
-        // Co-dev predictions fold the live-series fingerprint, so pass the checkout
-        // the build reads its patches from; `None` in pinned mode.
-        patches_root: opts.patches_path.as_deref(),
+        patches_dev: opts.patches_path.as_deref(),
         userspace: &userspace,
         device_dts: &device_dts,
-        device_kmods: build
-            .image
-            .as_ref()
-            .map(|i| i.device_kmods.as_slice())
-            .unwrap_or(&[]),
         kmod_local_patches: &kmod_local_patches,
         build,
         env: &env,
@@ -102,7 +93,7 @@ pub(crate) fn predict(
         // An app's key folds the SDK tarball this host runs. A host with no Debian
         // name has no tarball either, and no app node matches then, as for a build.
         host_arch: host_deb_arch.unwrap_or_default(),
-    }))
+    })?)
 }
 
 /// The [`BuildEnv`] a build of `lock` assembles, because the output signatures fold it.
@@ -203,7 +194,6 @@ pub(crate) fn run(
             ArtifactStatus::Hit => "  [artifact cache hit — compile skipped]",
             ArtifactStatus::Miss => "",
             ArtifactStatus::Disabled => "",
-            ArtifactStatus::Unknown => "  [artifact cache: not predictable offline]",
         };
         if reason.is_empty() {
             println!("  {:<18} {verb}{tier2}", node.node);
@@ -231,7 +221,6 @@ fn artifact_token(status: ArtifactStatus) -> &'static str {
         ArtifactStatus::Hit => "hit",
         ArtifactStatus::Miss => "miss",
         ArtifactStatus::Disabled => "disabled",
-        ArtifactStatus::Unknown => "unknown",
     }
 }
 
@@ -250,11 +239,11 @@ fn node_json(node: &NodePlan) -> serde_json::Value {
         "unstamped": matches!(node.status, NodeStatus::Unstamped),
         "changes": changes,
         "artifact": artifact_token(node.artifact),
-        "keys": node.keys.as_ref().map(|keys| {
-            keys.iter()
-                .map(|k| json!({"node": k.node, "signature": k.signature}))
-                .collect::<Vec<_>>()
-        }),
+        "keys": node
+            .keys
+            .iter()
+            .map(|k| json!({"node": k.node, "signature": k.signature}))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -350,7 +339,7 @@ mod tests {
             tree: PathBuf::from("/w").join(name),
             status: NodeStatus::Reuse,
             artifact,
-            keys: None,
+            keys: Vec::new(),
         }
     }
 
@@ -397,7 +386,7 @@ mod tests {
     fn the_json_node_contains_both_verdicts_and_the_full_store_keys() {
         let mut n = node("kmod:aic8800", ArtifactStatus::Miss);
         n.status = NodeStatus::Unstamped;
-        n.keys = Some(vec![
+        n.keys = vec![
             boot2deb_engine::artstore::StoreKey {
                 node: "kmod:aic8800".into(),
                 signature: "a".repeat(64),
@@ -406,7 +395,7 @@ mod tests {
                 node: "kmod-fw:aic8800".into(),
                 signature: "b".repeat(64),
             },
-        ]);
+        ];
         let v = node_json(&n);
         assert_eq!(v["tree_status"], "rebuild");
         assert_eq!(v["unstamped"], true);
@@ -414,9 +403,6 @@ mod tests {
         // Whole signatures: a caller matches them against the store's directory names.
         assert_eq!(v["keys"][1]["node"], "kmod-fw:aic8800");
         assert_eq!(v["keys"][1]["signature"], "b".repeat(64));
-        // A key that could not be computed is null, not an empty list: "no keys" and
-        // "unknown keys" mean different things to a store sweep.
-        assert!(node_json(&node("ffmpeg", ArtifactStatus::Unknown))["keys"].is_null());
     }
 
     #[test]

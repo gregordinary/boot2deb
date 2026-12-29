@@ -67,7 +67,7 @@ pub struct ConfigInputs<'a> {
     /// Its binds include the tree and the out-of-tree config directory, plus each
     /// fragment. A fragment lives in the config root, outside the work dir, and is
     /// read from inside by absolute path.
-    pub cr: &'a CompileRoot<'a>,
+    pub cr: &'a CompileRoot,
 }
 
 impl<'a> ConfigInputs<'a> {
@@ -209,7 +209,7 @@ pub struct Kbuild<'a> {
     /// `CROSS_COMPILE=` prefix, or `None` on a native build.
     pub cross_compile: Option<&'a str>,
     /// The build root the `make` runs in.
-    pub cr: &'a CompileRoot<'a>,
+    pub cr: &'a CompileRoot,
 }
 
 /// Run `make -C <tree> O=<out> ARCH=<arch> [CROSS_COMPILE=<prefix>] -- <target>` for
@@ -227,19 +227,17 @@ fn make_target(kb: Kbuild, out: &Path, target: &str, step: &Step) -> Result<(), 
     } = kb;
     crate::build::reject_unsafe_make_target("make target", target)?;
     let context = format!("make {target} for {}", tree.display());
-    let mut argv = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        tree.display().to_string(),
-        format!("O={}", out.display()),
-        format!("ARCH={arch}"),
-    ];
-    if let Some(prefix) = cross_compile {
-        argv.push(format!("CROSS_COMPILE={prefix}"));
-    }
+    let mut argv = crate::build::make_argv(tree, 1);
+    argv.push(format!("O={}", out.display()));
+    argv.push(format!("ARCH={arch}"));
+    argv.extend(
+        crate::build::cross_env(cross_compile)
+            .into_iter()
+            .map(|(var, prefix)| format!("{var}={prefix}")),
+    );
     argv.push("--".to_string());
     argv.push(target.to_string());
-    crate::build::run_in_root(cr, tree, &argv, &[], &context, step)
+    crate::build::run_in_root(cr, tree, &argv, &[], &context, None, step)
 }
 
 /// Run the tree's `scripts/kconfig/merge_config.sh -O <out> <base> <frags…>` to
@@ -288,10 +286,8 @@ fn run_merge_config(
     // merge_config.sh runs `make … alldefconfig` internally; pass CROSS_COMPILE via
     // the environment so that inner make resolves toolchain-probed symbols against
     // the target compiler, matching the base and the compile stage.
-    if let Some(prefix) = cross_compile {
-        env.push(("CROSS_COMPILE".to_string(), prefix.to_string()));
-    }
-    crate::build::run_in_root(cr, tree, &argv, &env, &context, step)
+    env.extend(crate::build::cross_env(cross_compile));
+    crate::build::run_in_root(cr, tree, &argv, &env, &context, None, step)
 }
 
 /// Concatenate and parse the fragment files into one requested-value map

@@ -11,7 +11,7 @@
 //! build system.
 //!
 //! **No `.deb` is archived on the host.** The userspace and ffmpeg stages compile *and*
-//! package inside a target-arch [`BuildSandbox`](crate::sandbox::BuildSandbox). The
+//! package inside a target-arch [`BuildSandbox`]. The
 //! u-boot and kmod stages stage their trees on the host, where layout, control text and
 //! mode normalization are pure and testable. They then archive them through one
 //! `dpkg-deb --build` in the host-arch [`PackagingSandbox`]. Only the kernel is still
@@ -24,18 +24,24 @@ mod elf;
 pub mod ffmpeg;
 pub mod kernel;
 pub mod kmod;
+pub(crate) mod nodes;
 pub(crate) mod probe;
 pub mod rkboot;
 pub mod tfa;
 pub mod uboot;
 pub mod userspace;
 
+pub use nodes::{node, nodes, Node, NodeKind};
+
 use crate::error::EngineError;
 use crate::event::{Step, Stream};
-use crate::sandbox::{CompileRoot, PackagingSandbox, SandboxRole, SandboxRun};
+use crate::sandbox::{
+    BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox, SandboxRole, SandboxRun,
+};
+use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
 use crate::{git, patches};
-use boot2deb_core::lock::Lock;
-use boot2deb_core::PatchSeries;
+use boot2deb_core::lock::{Lock, PatchesPin};
+use boot2deb_core::series::{Scope, SeriesSet};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -248,6 +254,44 @@ impl BuildEnv {
                 .unwrap_or(1)
         })
     }
+
+    /// The environment that tells a `make` which cross compiler to use.
+    pub fn cross_env(&self) -> Vec<(String, String)> {
+        cross_env(self.cross_compile.as_deref())
+    }
+
+    /// Fold what every cross-compiled output depends on besides its own inputs: whether
+    /// the compile is cross, and the identity of the root the compiler is a package of.
+    fn fold_cross(&self, b: &mut SignatureBuilder) {
+        b.fold_scalar("cross", self.cross_compile.as_deref().unwrap_or(""))
+            .fold_scalar("toolchain", &self.toolchain_id);
+    }
+}
+
+/// `CROSS_COMPILE` as a one-entry environment, or empty where the cross root is already
+/// the target's architecture and the compile is native.
+///
+/// A `Vec` rather than an `Option` because every caller concatenates it onto the
+/// invocation's own variables, and an empty list concatenates without a branch.
+pub(crate) fn cross_env(prefix: Option<&str>) -> Vec<(String, String)> {
+    prefix
+        .map(|prefix| ("CROSS_COMPILE".to_string(), prefix.to_string()))
+        .into_iter()
+        .collect()
+}
+
+/// The two cache keys of one compile node, computed together.
+///
+/// Each stage module has a `keys` function that returns this. The stage builds and
+/// stores under it and [`plan`](crate::plan) predicts from it. What a build does and what
+/// `why-rebuild` says it will do are therefore one value.
+#[derive(Debug, Clone)]
+pub struct Keys {
+    /// The Tier-1 manifest, stamped beside the fetched and patched source tree.
+    pub tree: SignatureManifest,
+    /// The Tier-2 manifest the artifact store has the node's outputs under. It folds
+    /// `tree`, then everything else that affects the produced bytes.
+    pub output: SignatureManifest,
 }
 
 /// The lock's kernel pin, or a typed error if this build compiles no kernel.
@@ -275,15 +319,68 @@ pub(crate) fn uboot_pin(lock: &Lock) -> Result<&boot2deb_core::lock::UbootPin, E
     })
 }
 
-/// Run one command inside a provisioned build root, with `work` as its working directory
-/// and `binds` the host paths it must see.
+/// The suite of the image `stage` builds packages for.
 ///
-/// The compile counterpart of [`run`], and the choke point every kernel, u-boot and
-/// out-of-tree-module invocation goes through. It exists as a named function rather than
-/// as three hand-built [`SandboxRun`]s so those three stages cannot drift in what a
+/// # Errors
+///
+/// [`EngineError::MissingPin`] for a lock with no `[rootfs]` table. Only an image has the
+/// packages a caller builds, and an image's lock pins its suite, so the lock and the
+/// config have drifted apart.
+pub(crate) fn image_suite<'a>(lock: &'a Lock, stage: &'static str) -> Result<&'a str, EngineError> {
+    match &lock.rootfs {
+        Some(rootfs) => Ok(&rootfs.suite),
+        None => Err(EngineError::MissingPin {
+            what: "rootfs",
+            stage,
+        }),
+    }
+}
+
+/// Set up the build root a stage compiles in. It is the sandbox's base with the packages
+/// `spec` declares layered over it, and its commands see the host paths in `binds`.
+///
+/// Every stage gets its root here, on the first command it has to run, so a stage whose
+/// outputs are all cached provisions nothing.
+///
+/// The binds are made absolute. A bind is established inside the root at its own path,
+/// and a cage has no working directory to resolve a relative one against. The default
+/// `--root .` makes config-tree paths relative.
+pub fn stage_root(
+    sandbox: &dyn BuildSandbox,
+    spec: &BuildRootSpec,
+    binds: &[PathBuf],
+    step: &Step,
+) -> Result<CompileRoot, EngineError> {
+    sandbox.ensure_ready(step)?;
+    let root = sandbox.build_root(spec, step)?;
+    let binds = binds
+        .iter()
+        .map(|path| std::path::absolute(path).map_err(|s| EngineError::io(path, s)))
+        .collect::<Result<_, _>>()?;
+    Ok(CompileRoot { root, binds })
+}
+
+/// `make` in `tree` with `jobs` parallel jobs, ready for its variables and targets.
+pub(crate) fn make_argv(tree: &Path, jobs: usize) -> Vec<String> {
+    vec![
+        "make".to_string(),
+        "-C".to_string(),
+        tree.display().to_string(),
+        format!("-j{jobs}"),
+    ]
+}
+
+/// Run one command inside a provisioned build root, with `work` as its working directory.
+///
+/// The compile counterpart of [`run`], and the choke point every compile and every
+/// target-arch packaging command goes through. It exists as a named function rather than
+/// as a [`SandboxRun`] built in each stage so the stages cannot drift in what a
 /// compile is: the same root, the same cage profile, the same isolated network, and the
 /// same rule that a host path is visible inside at its own absolute path — which is what
 /// lets `make` write its output back beside the source tree on the host.
+///
+/// `probe` is where the lookup probe appends what the command searched for and did not
+/// find ([`SandboxRun::probe`]), for the stages that are instrumented.
 ///
 /// Nothing normalizes the environment here, unlike [`run`], because there is nothing to
 /// normalize: the cage composes the command's environment from
@@ -296,16 +393,17 @@ pub(crate) fn run_in_root(
     argv: &[String],
     env: &[(String, String)],
     context: &str,
+    probe: Option<&Path>,
     step: &Step,
 ) -> Result<(), EngineError> {
     cr.root.run(
         &SandboxRun {
             work,
-            binds: cr.binds,
+            binds: &cr.binds,
             env,
             argv,
             context,
-            probe: None,
+            probe,
         },
         step,
     )
@@ -826,74 +924,7 @@ pub(crate) enum CloneMode {
     Fetch,
 }
 
-/// Which of a [`PatchSeries`]'s per-tree series is applied — by [`clone_pinned`]
-/// (kernel/u-boot/ffmpeg) or by the userspace stage via [`apply_series_scope`].
-#[derive(Clone, Copy)]
-pub(crate) enum PatchScope {
-    /// The kernel-tree series.
-    Kernel,
-    /// The u-boot-tree series.
-    Uboot,
-    /// The ffmpeg-tree series.
-    Ffmpeg,
-    /// The userspace-tree series (the MPP CMA fix). Applies to the MPP
-    /// tree; librga/libmali have no userspace patch and never use this scope.
-    Userspace,
-    /// An application's own tree.
-    App,
-    /// The tree holding an application's Debian packaging.
-    AppPackaging,
-}
-
-impl PatchScope {
-    /// The core [`Scope`](boot2deb_core::series::Scope) this maps onto.
-    fn core_scope(&self) -> boot2deb_core::series::Scope {
-        use boot2deb_core::series::Scope;
-        match self {
-            PatchScope::Kernel => Scope::Kernel,
-            PatchScope::Uboot => Scope::Uboot,
-            PatchScope::Ffmpeg => Scope::Ffmpeg,
-            PatchScope::Userspace => Scope::Userspace,
-            PatchScope::App => Scope::App,
-            PatchScope::AppPackaging => Scope::AppPackaging,
-        }
-    }
-
-    /// The series' ordered patch list for this scope, narrowed to the entries
-    /// `kernel_version` selects (see
-    /// [`series_for`](boot2deb_core::PatchSeries::series_for)).
-    ///
-    /// Release-strict: a build resolves an actual kernel tag, and an `-rc` must not
-    /// silently satisfy an envelope that claims released kernels only.
-    fn series<'a>(
-        &self,
-        series: &'a PatchSeries,
-        name: &str,
-        version: &str,
-    ) -> Result<Vec<&'a str>, EngineError> {
-        Ok(series.series_for(
-            self.core_scope(),
-            name,
-            version,
-            boot2deb_core::RangeMatch::Release,
-        )?)
-    }
-
-    /// The tree label used in patch-apply messages.
-    fn tree_label(&self) -> &'static str {
-        match self {
-            PatchScope::Kernel => "kernel",
-            PatchScope::Uboot => "uboot",
-            PatchScope::Ffmpeg => "ffmpeg",
-            PatchScope::Userspace => "userspace",
-            PatchScope::App => "app",
-            PatchScope::AppPackaging => "app packaging",
-        }
-    }
-}
-
-/// The inputs for [`clone_pinned`]: where to clone the source from and how, plus
-/// the patch series to apply on top.
+/// The inputs for [`clone_pinned`]: where to obtain a source tree from, and how.
 pub(crate) struct ClonePinned<'a> {
     /// Clone source (git URL or local path).
     pub source: &'a str,
@@ -903,24 +934,11 @@ pub(crate) struct ClonePinned<'a> {
     pub commit: &'a str,
     /// How to obtain the tree.
     pub mode: CloneMode,
-    /// Destination tree path. The caller checks reuse first, so this must not
-    /// already exist.
+    /// Destination tree path, which does not exist yet.
     pub tree: &'a Path,
     /// Label for a [`EngineError::CommitMismatch`] (e.g. `"kernel"`, `"u-boot"`,
     /// `"ffmpeg base"`).
     pub what: &'a str,
-    /// The patch series to apply on top, or `None` when the resolved kernel lists no
-    /// patch series. The tree is then compiled exactly as cloned.
-    pub patches: Option<PatchSource<'a>>,
-    /// Which per-tree series to apply.
-    pub scope: PatchScope,
-    /// Message label for the patched tree (e.g. `"kernel @ v7.1.1"`).
-    pub target: &'a str,
-    /// When `Some`, gate the series' declared envelope against this ref before
-    /// applying. That is the declared-intent gate. The ref belongs to the *scope's
-    /// own* axis: the kernel tag for the kernel-family scopes, the u-boot tag for
-    /// [`PatchScope::Uboot`]. A u-boot series makes no claim about a kernel.
-    pub gate_reference: Option<&'a str>,
 }
 
 /// A resolved `patches` checkout together with the pin and series it supplies.
@@ -936,7 +954,7 @@ pub struct PatchSource<'a> {
     /// The lock's pin: which series, at which `patches`-repo commit. Borrowed from
     /// the lock rather than copied field-by-field, so the same value feeds both the
     /// apply step and the signature fold.
-    pub pin: &'a boot2deb_core::lock::PatchesPin,
+    pub pin: &'a PatchesPin,
     /// The checkout was chosen explicitly via `--patches-path` for co-development:
     /// a pin mismatch is a loud warning rather than an error.
     pub dev: bool,
@@ -950,25 +968,18 @@ pub struct PatchSource<'a> {
     pub version: &'a str,
 }
 
-/// Clone/fetch the pinned source into `tree`, verify it sits at the locked commit,
-/// enforce the patches-checkout pin, and apply the locked series in place —
-/// leaving `tree` at the fully-patched source the build compiles. Returns the
-/// number of patches applied.
-///
-/// On **any** failure the partial `tree` is removed, so a resume's `tree.exists()`
-/// check never trusts a half-cloned or half-patched tree. This is the one
-/// place the patches pin is enforced: a drifted `patches` checkout would silently
-/// apply a different series than the lock pins.
-pub(crate) fn clone_pinned(spec: &ClonePinned, step: &Step) -> Result<usize, EngineError> {
-    let result = clone_pinned_inner(spec, step);
-    if result.is_err() {
-        // Never leave a partially-built tree a later run would reuse as "ready".
-        let _ = std::fs::remove_dir_all(spec.tree);
-    }
-    result
+/// The checkout a co-development build reads its patches from, or `None` for one that
+/// applies the pinned series or none. It is what a stage's `keys` take, since only then
+/// do the files on disk rather than the pinned commit identify the patches.
+pub(crate) fn dev_patches<'a>(patches: Option<PatchSource<'a>>) -> Option<&'a Path> {
+    patches.filter(|p| p.dev).map(|p| p.root)
 }
 
-fn clone_pinned_inner(spec: &ClonePinned, step: &Step) -> Result<usize, EngineError> {
+/// Clone or fetch the pinned source into `tree` and verify it sits at the locked commit.
+///
+/// A failure can leave a partial tree. [`reuse_or_refresh_tree`], which every caller
+/// runs under, removes it.
+pub(crate) fn clone_pinned(spec: &ClonePinned, step: &Step) -> Result<(), EngineError> {
     match spec.mode {
         CloneMode::Shallow => {
             clone_shallow(spec.source, spec.reference, spec.tree, step)?;
@@ -987,28 +998,17 @@ fn clone_pinned_inner(spec: &ClonePinned, step: &Step) -> Result<usize, EngineEr
                 });
             }
         }
-        // fetch_commit verifies the commit itself (and cleans up its own partial dir).
-        CloneMode::Fetch => {
-            fetch_commit(
-                spec.source,
-                spec.reference,
-                spec.commit,
-                spec.what,
-                spec.tree,
-                step,
-            )?;
-        }
+        // fetch_commit verifies the commit itself.
+        CloneMode::Fetch => fetch_commit(
+            spec.source,
+            spec.reference,
+            spec.commit,
+            spec.what,
+            spec.tree,
+            step,
+        )?,
     }
-    apply_series_scope(
-        &ApplyScope {
-            tree: spec.tree,
-            patches: spec.patches,
-            scope: spec.scope,
-            target: spec.target,
-            gate_reference: spec.gate_reference,
-        },
-        step,
-    )
+    Ok(())
 }
 
 /// The inputs for [`apply_series_scope`]: an already-checked-out `tree` plus the
@@ -1020,77 +1020,46 @@ pub(crate) struct ApplyScope<'a> {
     /// The series to apply, or `None` when the build's kernel lists no patch series.
     pub patches: Option<PatchSource<'a>>,
     /// Which per-tree series to apply.
-    pub scope: PatchScope,
+    pub scope: Scope,
     /// Message label for the patched tree (e.g. `"kernel @ v7.1.1"`).
     pub target: &'a str,
-    /// When `Some`, gate the series' declared envelope against this ref before
-    /// applying. That is the declared-intent gate. The ref belongs to the *scope's
-    /// own* axis: the kernel tag for the kernel-family scopes, the u-boot tag for
-    /// [`PatchScope::Uboot`]. A u-boot series makes no claim about a kernel.
-    pub gate_reference: Option<&'a str>,
 }
 
-/// Enforce the patches-checkout pin, load the series, optionally gate its
-/// declared kernel range, and apply the series' `scope` series onto an
-/// already-checked-out `tree` in place — leaving the fully-patched source the build
-/// compiles. Returns the number of patches applied.
+/// Enforce the patches-checkout pin, compose the pinned series for `scope`, and apply
+/// it onto an already-checked-out `tree` in place, leaving the fully-patched source the
+/// build compiles.
+///
+/// Every stage patches its tree here. The composition is
+/// [`SeriesSet::compose`], so a series whose declared range does not cover the scope's
+/// version refuses the build before the tree is touched.
 ///
 /// A build whose kernel lists no patch series (`spec.patches` is `None`) applies
-/// nothing and reads no `patches` checkout: it returns `0` before any pin check, so a
-/// fully-upstream board builds with the `patches` repo absent entirely.
+/// nothing and reads no `patches` checkout, so a fully-upstream board builds with the
+/// `patches` repo absent entirely.
 ///
-/// Shared by [`clone_pinned`] (which clones/fetches first) and the userspace stage
-/// (which fetches its own tree but applies its `userspace` scope the same way),
-/// so the pin enforcement and verify-applies gate are one implementation.
-/// The caller is responsible for removing a partial tree on failure — [`clone_pinned`] and the
-/// userspace stage both do (a resume must never reuse a half-patched tree).
-pub(crate) fn apply_series_scope(spec: &ApplyScope, step: &Step) -> Result<usize, EngineError> {
+/// A failure leaves the tree half patched. [`reuse_or_refresh_tree`] removes it.
+pub(crate) fn apply_series_scope(spec: &ApplyScope, step: &Step) -> Result<(), EngineError> {
     let Some(patches) = spec.patches else {
-        return Ok(0);
+        step.log(format!("{}: no patch series to apply", spec.target));
+        return Ok(());
     };
     verify_patches_pin(patches.root, &patches.pin.commit, patches.dev, step)?;
-    // Load every named series up front so each one's borrowed patch list outlives the
-    // concatenation below, then apply them in the order the kernel names them: series
-    // A's scope list, then B's. All come from the one pinned checkout, so a single pin
-    // check and one ordered apply pass cover the composed set.
-    let loaded: Vec<(&str, PatchSeries)> = patches
-        .pin
-        .series
-        .iter()
-        .map(|name| {
-            Ok((
-                name.as_str(),
-                boot2deb_core::load_series(patches.root, name)?,
-            ))
-        })
-        .collect::<Result<_, EngineError>>()?;
-    if let Some(reference) = spec.gate_reference {
-        // Declared-intent gate before touching the tree, against the envelope for this
-        // scope: the u-boot scope gates on the u-boot version, the rest on the kernel.
-        // Every composed series is gated; one that does not cover this version fails here.
-        for &(name, ref series) in &loaded {
-            match spec.scope {
-                PatchScope::Uboot => series.ensure_applies_uboot(name, reference)?,
-                PatchScope::App | PatchScope::AppPackaging => {
-                    series.ensure_applies_app(name, reference)?
-                }
-                PatchScope::Kernel | PatchScope::Ffmpeg | PatchScope::Userspace => {
-                    series.ensure_applies(name, reference)?
-                }
-            }
-        }
-    }
-    let mut labels: Vec<&str> = Vec::new();
-    for &(name, ref series) in &loaded {
-        labels.extend(spec.scope.series(series, name, patches.version)?);
-    }
-    patches::apply_tree(
+    let set = SeriesSet::load(patches.root, &patches.pin.series)?;
+    let labels = set.compose(spec.scope, patches.version)?;
+    let n = patches::apply_tree(
         patches.root,
         &labels,
         spec.tree,
-        spec.scope.tree_label(),
+        spec.scope.as_str(),
         spec.target,
-    )
+    )?;
+    step.log(format!(
+        "{}: applied {n} {} patch(es) ({})",
+        spec.target,
+        spec.scope.as_str(),
+        patches.pin.series.join(", ")
+    ));
+    Ok(())
 }
 
 /// Enforce the patches-checkout pin: its HEAD must equal the lock's
@@ -1150,11 +1119,29 @@ pub(crate) fn role_path(restored: &[(String, PathBuf)], role: &str) -> Option<Pa
         .map(|(_, p)| p.clone())
 }
 
-/// Tier-2 early exit shared by the compile stages: restore `node`'s stored
-/// outputs into `out_dir` when the store has signature `sig` with **every**
-/// role in `roles`, returning the restored paths in `roles` order. A miss, a
-/// partial entry (any role absent), or a disabled store (`None`) returns `None`
-/// — the caller then builds and stores.
+/// The files of `node`'s cache entry under `sig`, copied into `dest`, in `roles` order.
+///
+/// `None` with the store off, on a miss, and for an entry without **every** role in
+/// `roles`. The caller then makes the outputs itself.
+pub(crate) fn restore_entry(
+    store_root: Option<&Path>,
+    node: &str,
+    sig: &Signature,
+    dest: &Path,
+    roles: &[&str],
+) -> Result<Option<Vec<PathBuf>>, EngineError> {
+    let Some(root) = store_root else {
+        return Ok(None);
+    };
+    let store = crate::artstore::ArtifactStore::open(root)?;
+    let Some(files) = store.restore(node, sig.as_str(), dest)? else {
+        return Ok(None);
+    };
+    Ok(roles.iter().map(|role| role_path(&files, role)).collect())
+}
+
+/// Tier-2 early exit shared by the compile stages: [`restore_entry`] into `out_dir`, and
+/// the step's record that it restored rather than compiled.
 ///
 /// One implementation for every stage keeps the restore semantics provably
 /// identical (all-roles-or-nothing, same log shape); per-stage copies of this
@@ -1162,25 +1149,14 @@ pub(crate) fn role_path(restored: &[(String, PathBuf)], role: &str) -> Option<Pa
 pub(crate) fn restore_stage_outputs(
     store_root: Option<&Path>,
     node: &str,
-    sig: &crate::signature::Signature,
+    sig: &Signature,
     out_dir: &Path,
     roles: &[&str],
     step: &Step,
 ) -> Result<Option<Vec<PathBuf>>, EngineError> {
-    let Some(root) = store_root else {
+    let Some(paths) = restore_entry(store_root, node, sig, out_dir, roles)? else {
         return Ok(None);
     };
-    let store = crate::artstore::ArtifactStore::open(root)?;
-    let Some(files) = store.restore(node, sig.as_str(), out_dir)? else {
-        return Ok(None);
-    };
-    let mut paths = Vec::with_capacity(roles.len());
-    for role in roles {
-        match role_path(&files, role) {
-            Some(p) => paths.push(p),
-            None => return Ok(None),
-        }
-    }
     // This node came back whole, so the step did not compile it: recorded here rather
     // than at each caller, which is what keeps the claim identical across the stages.
     // Its counterpart in [`store_stage_outputs`] records the other half.
@@ -1209,7 +1185,7 @@ pub(crate) fn restore_stage_outputs(
 pub(crate) fn store_stage_outputs(
     store_root: Option<&Path>,
     node: &str,
-    sig: &crate::signature::Signature,
+    sig: &Signature,
     files: &[(&str, &Path)],
     step: &Step,
 ) -> Result<(), EngineError> {
@@ -1223,21 +1199,30 @@ pub(crate) fn store_stage_outputs(
     Ok(())
 }
 
-/// Tier-1 gate shared by the compile stages: keep the fetched+patched tree at
-/// `tree` only when it is stamped with `man`'s signature; otherwise remove the
-/// stale tree, run `refresh` to re-materialize it, and stamp it.
-/// Returns `true` when the tree was reused — a stage whose configure step must
+/// Tier-1 gate shared by the compile stages: keep the source tree at `tree` only when it
+/// is stamped with `man`'s signature. Otherwise discard it, materialize it again and
+/// stamp it. Returns `true` when the tree was reused — a stage whose configure step must
 /// clean a previously-built tree keys on it.
+///
+/// `fetch` fills an absent `tree` with the pinned source, and `apply` puts the build's
+/// patches on it. They are separate because a changed patch series leaves the fetched
+/// half valid.
+///
+/// **A tree is stamped or absent, never half made.** The stamp goes before the tree it
+/// describes, and a failed `fetch` or `apply` takes the tree with it. So neither an
+/// interrupted run nor a failing patch can leave a tree beside a stamp that is not its
+/// own, and no stage or fetcher cleans up after itself.
 ///
 /// A lock or patch bump changes the signature, so a stale tree is rebuilt
 /// rather than silently reused; the compile steps re-run regardless, so the
 /// signature covers only the tree-shaping fetch/patch inputs.
 pub(crate) fn reuse_or_refresh_tree(
     tree: &Path,
-    man: &crate::signature::SignatureManifest,
+    man: &SignatureManifest,
     what: &str,
     step: &Step,
-    refresh: impl FnOnce() -> Result<(), EngineError>,
+    fetch: impl FnOnce() -> Result<(), EngineError>,
+    apply: impl FnOnce() -> Result<(), EngineError>,
 ) -> Result<bool, EngineError> {
     if crate::signature::is_fresh(tree, man) {
         step.log(format!(
@@ -1252,11 +1237,48 @@ pub(crate) fn reuse_or_refresh_tree(
             "{what} tree at {} is stale (inputs changed) — rebuilding",
             tree.display()
         ));
-        std::fs::remove_dir_all(tree).map_err(|s| EngineError::io(tree, s))?;
     }
-    refresh()?;
+    crate::signature::remove_manifest(tree)?;
+    remove_tree(tree)?;
+    if let Err(e) = fetch().and_then(|()| apply()) {
+        // The cause is what the caller needs. A tree this cannot remove is unstamped,
+        // so the next run discards it.
+        let _ = remove_tree(tree);
+        return Err(e);
+    }
     crate::signature::write_manifest(tree, man)?;
     Ok(false)
+}
+
+/// A directory that exists for one step of a stage and is removed when the step is over,
+/// including on the `?` of a step that fails partway through it.
+pub(crate) struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    /// `path`, emptied of what an interrupted run left there. The step creates it.
+    pub(crate) fn new(path: PathBuf) -> Result<Self, EngineError> {
+        remove_tree(&path)?;
+        Ok(ScratchDir(path))
+    }
+
+    /// Where it is.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Remove the directory tree at `path`, where an absent one is already removed.
+pub(crate) fn remove_tree(path: &Path) -> Result<(), EngineError> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(EngineError::io(path, e)),
+        _ => Ok(()),
+    }
 }
 
 /// Reset a reused git tree to the source it was stamped as: its `HEAD`, which contains
@@ -1285,125 +1307,58 @@ pub(crate) fn file_fingerprint(path: &Path) -> Result<String, EngineError> {
     Ok(crate::blobs::sha256_hex(&bytes))
 }
 
-/// How the applied patch series is identified in a Tier-1 tree signature.
-///
-/// In pinned mode `lock.patches.commit` content-addresses the whole `patches` repo,
-/// so the folded commit alone identifies the exact series.
-///
-/// In co-dev (`--patches-path`) mode the pin is advisory, and a mismatch only warns
-/// (`verify_patches_pin`). The on-disk files, not the commit, are what get applied.
-/// The ordered content fingerprint of the live series is folded instead, so an edited
-/// patch restamps the tree rather than restoring a stale one.
-#[derive(Clone, Copy)]
-pub enum SeriesIdentity<'a> {
-    /// Pinned mode: the folded `patches.commit` is the series identity.
-    Pinned,
-    /// Co-dev mode: the ordered `label=sha256` fingerprint of the on-disk series
-    /// (`patch_series_fingerprint`).
-    Dev(&'a [String]),
-}
-
-/// The ordered content fingerprint of the patch series a `scope` applies from a live
+/// The ordered content fingerprint of the patch series `scopes` apply from a live
 /// `patches_root` checkout — for each patches-repo-relative label across every named
 /// series' scope list, in series-then-list order, `"<label>=<sha256 of its bytes>"`.
 ///
-/// Folded into a Tier-1 tree signature only in co-dev mode ([`SeriesIdentity::Dev`]);
-/// in pinned mode `lock.patches.commit` already content-addresses the series.
 /// Best-effort by design: a series that cannot be loaded contributes nothing and an
 /// unreadable patch file folds a stable `<unreadable>` sentinel, so computing a
 /// signature never fails here — a genuinely broken series fails loudly at apply time
 /// ([`apply_series_scope`]) instead, and no successful build could have stamped a
 /// tree for it to falsely reuse.
-pub(crate) fn patch_series_fingerprint(
+fn patch_series_fingerprint(
     patches_root: &Path,
     series: &[String],
-    scope: PatchScope,
+    scopes: &[Scope],
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for name in series {
-        let Ok(series) = boot2deb_core::load_series(patches_root, name) else {
-            continue;
-        };
-        // Unfiltered on purpose: this keys a cache, and folding every entry — including
-        // ones the current kernel does not select — only ever over-invalidates. The
-        // range is folded beside the digest because editing a range changes which
-        // patches apply without changing any file's content. Labels are repo-relative
-        // paths, unique per series, so concatenating series never collides.
-        out.extend(series.scope(scope.core_scope()).iter().map(|entry| {
-            let label = entry.path();
-            let digest = std::fs::read(patches_root.join(label))
-                .map(|bytes| crate::blobs::sha256_hex(&bytes))
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            match entry.kernels() {
-                Some(range) => format!("{label}@{range}={digest}"),
-                None => format!("{label}={digest}"),
-            }
-        }));
+    for scope in scopes {
+        for name in series {
+            let Ok(series) = boot2deb_core::load_series(patches_root, name) else {
+                continue;
+            };
+            // Unfiltered on purpose: this keys a cache, and folding every entry —
+            // including ones the current kernel does not select — only ever
+            // over-invalidates. The range is folded beside the digest because editing a
+            // range changes which patches apply without changing any file's content.
+            // Labels are repo-relative paths, unique per series, so concatenating series
+            // never collides.
+            out.extend(series.scope(*scope).iter().map(|entry| {
+                let label = entry.path();
+                let digest = std::fs::read(patches_root.join(label))
+                    .map(|bytes| crate::blobs::sha256_hex(&bytes))
+                    .unwrap_or_else(|_| "<unreadable>".to_string());
+                match entry.kernels() {
+                    Some(range) => format!("{label}@{range}={digest}"),
+                    None => format!("{label}={digest}"),
+                }
+            }));
+        }
     }
     out
 }
 
-/// The co-dev content fingerprint of `scope`'s series, or empty when the build is in
-/// pinned mode or applies no patches at all. Paired with [`series_identity`], which
-/// borrows the result; the two are split so the `Vec` outlives the borrowing
-/// [`SeriesIdentity`]. Every compile stage computes its series identity through this
-/// pair, so "no patch series" is handled once rather than per stage.
-pub(crate) fn dev_series_fingerprint(
-    patches: Option<PatchSource>,
-    scope: PatchScope,
-) -> Vec<String> {
-    match patches {
-        Some(p) if p.dev => patch_series_fingerprint(p.root, &p.pin.series, scope),
-        _ => Vec::new(),
-    }
-}
-
-/// The [`SeriesIdentity`] a stage folds into its Tier-1 signature, given `fp` from
-/// [`dev_series_fingerprint`]. A build with no patch source reports `Pinned`, which
-/// [`fold_patch_series`] then ignores in favour of its `patches = "none"` scalar —
-/// there is no series to be pinned or co-developed.
-pub(crate) fn series_identity<'a>(
-    patches: Option<PatchSource>,
-    fp: &'a [String],
-) -> SeriesIdentity<'a> {
-    if patches.is_some_and(|p| p.dev) {
-        SeriesIdentity::Dev(fp)
-    } else {
-        SeriesIdentity::Pinned
-    }
-}
-
-/// The ordered content fingerprint of a board's loose device-tree sources — for each
-/// resolved `device_dts` path, in order, `"<dt_dir>/<basename>=<sha256 of its bytes>"`.
-///
-/// Folded into the kernel's Tier-1 tree signature, because these files are copied into
-/// the tree. Editing the board `.dts` must restamp the tree, so the next build
-/// re-copies and recompiles rather than reusing a stale one.
-///
-/// The basename and the kernel's DT directory are what decide where a source is copied.
-/// Moving a source within the config root therefore changes nothing about the resulting
-/// tree, and a change of `dt_dir` does.
-///
-/// Best-effort like the patch-series fingerprint. An unreadable file folds a stable
-/// `<unreadable>` sentinel, so computing a signature never fails, and the copy then
-/// fails loudly at [`kernel::build_kernel`] time.
-pub fn device_dts_fingerprint(dt_dir: &str, sources: &[PathBuf]) -> Vec<String> {
-    sources
-        .iter()
-        .map(|path| {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let digest = std::fs::read(path)
-                .map(|bytes| crate::blobs::sha256_hex(&bytes))
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            format!("{dt_dir}/{name}={digest}")
-        })
-        .collect()
-}
-
 /// Fold the applied patch series' identity into a Tier-1 tree signature: the ordered
-/// series names, the pinned commit and `version`, then either the pinned marker or
-/// (co-dev) the live-series fingerprint. Shared by every compile stage's
-/// `clone_manifest` so the pinned-vs-co-dev discipline is one implementation.
+/// series names, the pinned commit and `version`, then what the patches are read from.
+/// Shared by every compile stage, so the pinned-vs-co-dev discipline is one
+/// implementation.
+///
+/// `dev` is the checkout of a co-development build ([`dev_patches`]). Without one,
+/// `patches.commit` content-addresses the whole `patches` repo and identifies the
+/// series by itself. With one the pin is advisory and the files on disk are what get
+/// applied, so the fingerprint of the patches `scopes` list is folded as well. An edited
+/// patch then restamps the tree, and a co-dev tree never shares a stamp with a pinned
+/// one.
 ///
 /// `version` is the one the series' per-entry ranges select against, the value
 /// [`PatchSource::version`] contains for the scope. One series at one commit applies
@@ -1414,10 +1369,11 @@ pub fn device_dts_fingerprint(dt_dir: &str, sources: &[PathBuf]) -> Vec<String> 
 /// keeps its signature from ever colliding with a patched tree's. Folding the series
 /// list in order means adding or reordering a composed series restamps the tree.
 pub(crate) fn fold_patch_series(
-    b: &mut crate::signature::SignatureBuilder,
-    pin: Option<&boot2deb_core::lock::PatchesPin>,
+    b: &mut SignatureBuilder,
+    pin: Option<&PatchesPin>,
     version: &str,
-    patches: SeriesIdentity,
+    scopes: &[Scope],
+    dev: Option<&Path>,
 ) {
     let Some(pin) = pin else {
         b.fold_scalar("patches", "none");
@@ -1426,14 +1382,12 @@ pub(crate) fn fold_patch_series(
     b.fold_ordered("patches.series", &pin.series);
     b.fold_scalar("patches.commit", &pin.commit);
     b.fold_scalar("patches.version", version);
-    match patches {
-        SeriesIdentity::Pinned => {
-            b.fold_scalar("patches_dev", "0");
-        }
-        SeriesIdentity::Dev(fingerprint) => {
-            b.fold_scalar("patches_dev", "1");
-            b.fold_ordered("patch_series", fingerprint);
-        }
+    b.fold_scalar("patches_dev", if dev.is_some() { "1" } else { "0" });
+    if let Some(root) = dev {
+        b.fold_ordered(
+            "patch_series",
+            &patch_series_fingerprint(root, &pin.series, scopes),
+        );
     }
 }
 
@@ -1504,8 +1458,8 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<(), EngineError> {
 }
 
 /// The compressor the `.deb`s boot2deb archives *itself* are built with, stated rather
-/// than inherited: the u-boot and kmod packages through [`archive_deb`], and the kernel
-/// through its `KDEB_COMPRESS` (see [`kernel::kbuild_env`]).
+/// than inherited: the u-boot, kmod and ffmpeg packages through [`write_deb`], and the
+/// kernel through its `KDEB_COMPRESS` (see [`kernel::kbuild_env`]).
 ///
 /// `dpkg-deb`'s default compressor is a *distribution* choice, not a `dpkg` constant:
 /// Debian's dpkg defaults to `xz`, Ubuntu-derived dpkg to `zstd`. Stating it is what
@@ -1515,83 +1469,206 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<(), EngineError> {
 /// 1.15.6 can read, so a stated `xz` is the portable choice as well as the reproducible
 /// one.
 ///
-/// **Not** every `.deb` in the image: the userspace and ffmpeg packages are archived by
-/// `dpkg-buildpackage`/`dpkg-deb` inside the build sandbox without these flags, so they
-/// take that root's own default. That is a weaker guarantee but not a host-dependent
-/// one — the root is provisioned from the build's pinned mirror list like any other
-/// input.
+/// **Not** every `.deb` in the image: the userspace and app packages are archived by
+/// their own `dpkg-buildpackage` without these flags, so they take the build root's
+/// default. That is a weaker guarantee but not a host-dependent one — the root is
+/// provisioned from the build's pinned mirror list like any other input.
 pub(crate) const DEB_COMPRESSOR: &str = "xz";
 /// Compression level for [`DEB_COMPRESSOR`]. Stated for the same reason as the
 /// compressor: it is a `dpkg-deb` default, and a default is a thing that can move.
 const DEB_COMPRESS_LEVEL: &str = "6";
 
-/// Archive an already-staged package tree into `deb_out`, running `dpkg-deb --build` in
-/// the build's [`PackagingSandbox`].
+/// The `DEBIAN/control` of a package this build writes itself.
 ///
-/// Everything that shapes the archive bytes beyond the staged content itself is nailed
-/// down here:
+/// One writer for every such package, so they state their fields in one order and the
+/// maintainer once.
+pub(crate) struct ControlStanza<'a> {
+    /// The package name.
+    pub package: &'a str,
+    /// The Debian version.
+    pub version: &'a str,
+    /// The archive section (`kernel`, `admin`, `video`).
+    pub section: &'a str,
+    /// The Debian architecture, or `all`.
+    pub architecture: &'a str,
+    /// The `Depends:` value, or `None` for a package that needs nothing.
+    pub depends: Option<&'a str>,
+    /// The one-line synopsis.
+    pub synopsis: String,
+    /// The extended description, one entry per line, without the space each line is
+    /// indented by in the file.
+    pub description: Vec<String>,
+}
+
+impl ControlStanza<'_> {
+    /// The archive's file name, `<package>_<version>_<architecture>.deb`.
+    pub(crate) fn file_name(&self) -> String {
+        format!(
+            "{}_{}_{}.deb",
+            self.package, self.version, self.architecture
+        )
+    }
+
+    /// The control file's text.
+    pub(crate) fn text(&self) -> String {
+        let depends = self
+            .depends
+            .map(|d| format!("Depends: {d}\n"))
+            .unwrap_or_default();
+        let description: String = self.description.iter().map(|l| format!(" {l}\n")).collect();
+        format!(
+            "Package: {}\n\
+             Version: {}\n\
+             Section: {}\n\
+             Priority: optional\n\
+             Architecture: {}\n\
+             {depends}\
+             Maintainer: {DEB_MAINTAINER}\n\
+             Description: {}\n\
+             {description}",
+            self.package, self.version, self.section, self.architecture, self.synopsis,
+        )
+    }
+}
+
+/// The root a staged package tree is archived in.
+#[derive(Clone, Copy)]
+pub(crate) enum Archiver<'a> {
+    /// The build's host-arch packaging root, for a tree staged on the host.
+    Packaging(&'a PackagingSandbox),
+    /// The target-arch build root the tree was compiled in.
+    BuildRoot(&'a BuildRoot),
+}
+
+/// Write `control` and the maintainer `scripts` (name, text) into the staged package
+/// tree `pkg_stage`, archive it, and return the `.deb`, which is written into `work`.
 ///
-/// - **The tool.** `dpkg-deb` and its `liblzma` come from the packaging root — a
-///   sha256-pinned package resolved from the build's own mirror list — so the archiver
-///   is an input the lock describes rather than whatever the build host installed.
-/// - **Ownership.** The root maps the caller to uid 0, so the host-staged tree stats as
+/// `work` is the directory that contains `pkg_stage`, and the one host path the run
+/// sees. The payload's own modes are the caller's to set ([`normalize_data_tree`]). The
+/// `DEBIAN` directory's are set here, so the host umask does not leak into it.
+///
+/// Everything that shapes the archive bytes beyond the staged content itself is fixed
+/// here:
+///
+/// - **The tool.** `dpkg-deb` and its `liblzma` come from the `archiver`'s root, a
+///   sha256-pinned package resolved from the build's own mirror list. The archiver is
+///   therefore an input the lock describes rather than whatever the build host
+///   installed.
+/// - **Ownership.** The root maps the caller to uid 0, so the staged tree stats as
 ///   `root:root` inside and is archived with the ownership a `.deb` must have. No
 ///   `fakeroot`: there is nothing left to fake.
-/// - **Time.** `source_date_epoch` (a locked commit's committer date) makes `dpkg-deb`
-///   clamp every member's mtime to it, so the `.deb` contains the lock's timestamp rather
-///   than the build clock. Passed as an environment variable because that is the only
-///   interface `dpkg-deb` has for it.
+/// - **Time.** `epoch` (a locked commit's committer date) makes `dpkg-deb` clamp every
+///   member's mtime to it, so the `.deb` contains the lock's timestamp rather than the
+///   build clock. Passed as an environment variable because that is the only interface
+///   `dpkg-deb` has for it.
 /// - **The compression.** [`DEB_COMPRESSOR`] and [`DEB_COMPRESS_LEVEL`], stated rather
 ///   than left to the root's own default.
 ///
-/// `binds` are the host paths the run needs to see — the staged tree and wherever
-/// `deb_out` is written — exposed inside at their host path. Mode normalization
-/// ([`normalize_data_tree`]) and the control text stay on the host side, in the stage
-/// that knows what it is packaging.
-///
-/// Neither the kernel's `.deb` nor ffmpeg's comes through here: `make bindeb-pkg` runs
-/// `dpkg-buildpackage` inside the kernel tree, and the ffmpeg deb is archived by the
-/// *build* sandbox's own `dpkg`, in the target-arch root it was compiled in.
-pub(crate) fn archive_deb(
-    root: &PackagingSandbox,
+/// The kernel's packages do not come through here: `make bindeb-pkg` runs
+/// `dpkg-buildpackage` inside the kernel tree.
+pub(crate) fn write_deb(
+    archiver: Archiver,
+    work: &Path,
     pkg_stage: &Path,
-    deb_out: &Path,
-    binds: &[PathBuf],
-    source_date_epoch: u64,
-    context: &str,
+    control: &ControlStanza,
+    scripts: &[(&str, String)],
+    epoch: u64,
     step: &Step,
+) -> Result<PathBuf, EngineError> {
+    write_control(pkg_stage, control, scripts)?;
+    let deb_out = work.join(control.file_name());
+    let argv = [
+        "dpkg-deb",
+        "--build",
+        "-Z",
+        DEB_COMPRESSOR,
+        "-z",
+        DEB_COMPRESS_LEVEL,
+        &pkg_stage.to_string_lossy(),
+        &deb_out.to_string_lossy(),
+    ]
+    .map(str::to_string);
+    let run = SandboxRun {
+        // The staged tree, which `dpkg-deb` never writes into.
+        work: pkg_stage,
+        binds: &[work.to_path_buf()],
+        env: &[("SOURCE_DATE_EPOCH".to_string(), epoch.to_string())],
+        argv: &argv,
+        context: &format!("dpkg-deb --build {}", control.package),
+        probe: None,
+    };
+    match archiver {
+        Archiver::Packaging(root) => {
+            root.ensure_ready(step)?;
+            // Which root archived it, on the line before it happens: the archiver is an
+            // input to the output, so a build log that does not name it cannot answer
+            // what produced the `.deb` it just published.
+            step.log(format!("archiving in the {} root", root.describe()));
+            root.run(&run, step)?;
+        }
+        Archiver::BuildRoot(root) => root.run(&run, step)?,
+    }
+    Ok(deb_out)
+}
+
+/// Write the `DEBIAN` directory of a staged package tree: the control file at `0644` and
+/// each maintainer script at `0755`.
+fn write_control(
+    pkg_stage: &Path,
+    control: &ControlStanza,
+    scripts: &[(&str, String)],
 ) -> Result<(), EngineError> {
-    let argv = vec![
-        "dpkg-deb".to_string(),
-        "--build".to_string(),
-        "-Z".to_string(),
-        DEB_COMPRESSOR.to_string(),
-        "-z".to_string(),
-        DEB_COMPRESS_LEVEL.to_string(),
-        pkg_stage.to_string_lossy().into_owned(),
-        deb_out.to_string_lossy().into_owned(),
+    let debian = pkg_stage.join("DEBIAN");
+    std::fs::create_dir_all(&debian).map_err(|s| EngineError::io(&debian, s))?;
+    set_mode(&debian, 0o755)?;
+    let control = [("control", control.text(), 0o644)];
+    let scripts = scripts
+        .iter()
+        .map(|(name, text)| (*name, text.clone(), 0o755));
+    for (name, text, mode) in control.into_iter().chain(scripts) {
+        let path = debian.join(name);
+        std::fs::write(&path, text).map_err(|s| EngineError::io(&path, s))?;
+        set_mode(&path, mode)?;
+    }
+    Ok(())
+}
+
+/// The environment of a `dpkg-buildpackage` run, followed by the stage's own `extra`
+/// variables.
+///
+/// `noddebs` and `nocheck`, because nothing installs a debug-symbol package and a
+/// target-arch test suite runs under emulation. Neither reaches an installed package:
+/// `dh_strip` strips and links the binaries the same either way.
+///
+/// `jobs` is the build's parallelism and `epoch` the locked commit's date, which the
+/// packages' members and changelog are stamped with.
+pub(crate) fn dpkg_buildpackage_env(
+    jobs: usize,
+    epoch: u64,
+    extra: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "DEB_BUILD_OPTIONS".to_string(),
+            format!("{DEB_BUILD_OPTIONS} parallel={jobs}"),
+        ),
+        ("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()),
     ];
-    let env = [(
-        "SOURCE_DATE_EPOCH".to_string(),
-        source_date_epoch.to_string(),
-    )];
-    // Which root archived it, on the line before it happens: the whole point of the
-    // move is that this is an input to the output, so a build log that does not name it
-    // cannot answer what produced the `.deb` it just published. The compile stages log
-    // their sandbox the same way.
-    step.log(format!("archiving in the {} root", root.describe()));
-    root.run(
-        &SandboxRun {
-            // The staged tree, which every bind already covers and which `dpkg-deb`
-            // never writes into.
-            work: pkg_stage,
-            binds,
-            env: &env,
-            argv: &argv,
-            context,
-            probe: None,
-        },
-        step,
+    env.extend(extra);
+    env
+}
+
+/// What every `dpkg-buildpackage` run leaves out ([`dpkg_buildpackage_env`]).
+const DEB_BUILD_OPTIONS: &str = "noddebs nocheck";
+
+/// The `debian/changelog` entry a package built from a git pin is versioned by, dated at
+/// `epoch` and followed by a newline. `what` is the pin as `<name> <ref> (<commit>)`,
+/// with anything else the entry says after it.
+pub(crate) fn changelog_entry(source: &str, version: &str, what: &str, epoch: u64) -> String {
+    format!(
+        "{source} ({version}) unstable; urgency=medium\n\n  \
+         * Built by boot2deb from {what}.\n\n -- {DEB_MAINTAINER}  {}\n",
+        boot2deb_core::datetime::format_rfc2822(epoch)
     )
 }
 
@@ -1715,6 +1792,7 @@ pub(crate) fn purge_stage_debs(dir: &Path, prefixes: &[&str]) -> Result<(), Engi
 mod tests {
     use super::*;
     use crate::event::{Event, StepOutcome};
+    use crate::test_support::null_step;
     use std::cell::RefCell;
 
     fn clone_failure(stderr: &str) -> EngineError {
@@ -1826,8 +1904,7 @@ mod tests {
         git(&src, &["commit", "-qm", "c"]);
         let sha = crate::git::rev_parse_head(&src).unwrap();
 
-        let sink = |_: Event| {};
-        let step = Step::start(&sink, "t");
+        let step = null_step();
         // reference == commit, as the userspace/ffmpeg pins are recorded in the lock.
         fetch_commit(src.to_str().unwrap(), &sha, &sha, "mpp", &dst, &step).unwrap();
 
@@ -1866,8 +1943,7 @@ mod tests {
 
         // A well-formed SHA the source does not contain (an orphaned/never-present pin).
         let orphan = "0123456789abcdef0123456789abcdef01234567";
-        let sink = |_: Event| {};
-        let step = Step::start(&sink, "t");
+        let step = null_step();
         let err = fetch_commit(
             src.to_str().unwrap(),
             orphan,
@@ -1944,8 +2020,7 @@ mod tests {
 
     #[test]
     fn run_maps_nonzero_exit_to_command_failed_with_stderr_tail() {
-        let sink = |_: Event| {};
-        let step = Step::start(&sink, "t");
+        let step = null_step();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo boom >&2; exit 3"]);
         let err = run(cmd, "sh", "failing", &step).unwrap_err();
@@ -2006,44 +2081,54 @@ mod tests {
     fn reuse_or_refresh_tree_reuses_stamped_and_rebuilds_stale() {
         let tmp = tempfile::tempdir().unwrap();
         let tree = tmp.path().join("tree");
-        let sink = |_e: Event| {};
-        let step = Step::start(&sink, "test");
+        let step = null_step();
         let man_for = |pin: &str| {
-            let mut b = crate::signature::SignatureBuilder::new("t", 1);
+            let mut b = SignatureBuilder::new("t", 1);
             b.fold_scalar("pin", pin);
             b.manifest()
         };
         let ran = std::cell::Cell::new(0);
 
-        // Absent tree: refresh runs and the tree is stamped; not a reuse.
+        // `reuse_or_refresh_tree` for `man`, with a fetch that writes one file.
+        let refresh = |man: &SignatureManifest, apply: &dyn Fn() -> Result<(), EngineError>| {
+            let fetch = || {
+                ran.set(ran.get() + 1);
+                assert!(!tree.exists(), "a stale tree goes before the fetch");
+                assert!(!crate::signature::stamp_path(&tree).exists());
+                std::fs::create_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))?;
+                std::fs::write(tree.join("f"), "fetched").map_err(|s| EngineError::io(&tree, s))
+            };
+            reuse_or_refresh_tree(&tree, man, "test", &step, fetch, apply)
+        };
+        let applied = || std::fs::write(tree.join("f"), "patched").map_err(|_| unreachable!());
+
+        // Absent tree: fetched, then patched, and stamped; not a reuse.
         let man_v1 = man_for("v1");
-        let reused = reuse_or_refresh_tree(&tree, &man_v1, "test", &step, || {
-            ran.set(ran.get() + 1);
-            std::fs::create_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))?;
-            std::fs::write(tree.join("f"), "v1").map_err(|s| EngineError::io(&tree, s))
-        })
-        .unwrap();
-        assert!(!reused);
+        assert!(!refresh(&man_v1, &applied).unwrap());
+        assert_eq!(ran.get(), 1);
+        assert_eq!(std::fs::read_to_string(tree.join("f")).unwrap(), "patched");
+
+        // Unchanged signature: reused, nothing runs.
+        assert!(refresh(&man_v1, &|| unreachable!()).unwrap());
         assert_eq!(ran.get(), 1);
 
-        // Unchanged signature: reused, refresh not called.
-        let reused = reuse_or_refresh_tree(&tree, &man_v1, "test", &step, || {
-            ran.set(ran.get() + 1);
-            Ok(())
-        })
-        .unwrap();
-        assert!(reused);
-        assert_eq!(ran.get(), 1);
-
-        // Pin bump: the stale tree is removed *before* refresh re-materializes it.
-        let reused = reuse_or_refresh_tree(&tree, &man_for("v2"), "test", &step, || {
-            ran.set(ran.get() + 1);
-            assert!(!tree.exists(), "stale tree must be removed before refresh");
-            std::fs::create_dir_all(&tree).map_err(|s| EngineError::io(&tree, s))
-        })
-        .unwrap();
-        assert!(!reused);
+        // Pin bump: made again.
+        assert!(!refresh(&man_for("v2"), &applied).unwrap());
         assert_eq!(ran.get(), 2);
+
+        // A patch that does not apply leaves neither the tree nor a stamp, so no later run
+        // takes a half-patched tree for either pin's.
+        let failed = refresh(&man_v1, &|| {
+            Err(EngineError::ArtifactMissing {
+                what: "a hunk".into(),
+                location: "f".into(),
+            })
+        });
+        assert!(failed.is_err());
+        assert!(!tree.exists());
+        assert!(!crate::signature::stamp_path(&tree).exists());
+        assert!(!refresh(&man_for("v2"), &applied).unwrap());
+        assert_eq!(ran.get(), 4);
     }
 
     #[test]
@@ -2051,9 +2136,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store_root = tmp.path().join("store");
         let out = tmp.path().join("out");
-        let sink = |_e: Event| {};
-        let step = Step::start(&sink, "test");
-        let sig = crate::signature::SignatureBuilder::new("t", 1).finish();
+        let step = null_step();
+        let sig = SignatureBuilder::new("t", 1).finish();
         let empty: &[(&str, &Path)] = &[];
 
         // Disabled store (None): storing is a no-op, restoring always misses.
@@ -2103,8 +2187,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store_root = tmp.path().join("store");
         let out = tmp.path().join("out");
-        let sig_a = crate::signature::SignatureBuilder::new("node-a", 1).finish();
-        let sig_b = crate::signature::SignatureBuilder::new("node-b", 1).finish();
+        let sig_a = SignatureBuilder::new("node-a", 1).finish();
+        let sig_b = SignatureBuilder::new("node-b", 1).finish();
         let deb = tmp.path().join("x.deb");
         std::fs::write(&deb, b"x").unwrap();
 
@@ -2218,8 +2302,7 @@ mod tests {
         let commit = git(&["rev-parse", "HEAD"]).to_uppercase();
 
         let tree = tmp.path().join("tree");
-        let sink = |_e: Event| {};
-        let step = Step::start(&sink, "test");
+        let step = null_step();
         let spec = ClonePinned {
             source: origin.to_str().unwrap(),
             reference: "v1",
@@ -2227,10 +2310,6 @@ mod tests {
             mode: CloneMode::Shallow,
             tree: &tree,
             what: "test",
-            patches: None,
-            scope: PatchScope::Kernel,
-            target: "test @ v1",
-            gate_reference: None,
         };
         clone_pinned(&spec, &step).expect("uppercase pin must match the same object");
     }
@@ -2287,8 +2366,7 @@ mod tests {
         git(&["commit", "-qm", "c"]);
         let head = git::rev_parse_head(repo).unwrap();
 
-        let sink = |_: Event| {};
-        let step = Step::start(&sink, "t");
+        let step = null_step();
 
         // Matching pin on a clean tree: OK.
         verify_patches_pin(repo, &head, false, &step).unwrap();
@@ -2438,8 +2516,7 @@ mod tests {
         // in-envelope run has to reach a tree it can actually inspect.
         let tree = tempfile::tempdir().unwrap();
         commit_all(tree.path());
-        let sink = |_: Event| {};
-        let step = Step::start(&sink, "t");
+        let step = null_step();
         let scope = |version: &'static str| ApplyScope {
             tree: tree.path(),
             patches: Some(PatchSource {
@@ -2448,12 +2525,11 @@ mod tests {
                 dev: false,
                 version,
             }),
-            scope: PatchScope::Uboot,
+            scope: Scope::Uboot,
             target: "u-boot",
-            gate_reference: Some(version),
         };
         // In envelope: the (empty) series applies, so nothing is rejected.
-        assert_eq!(apply_series_scope(&scope("v2026.04"), &step).unwrap(), 0);
+        apply_series_scope(&scope("v2026.04"), &step).unwrap();
         // Out of envelope: refused before the tree is touched.
         let err = apply_series_scope(&scope("v2027.04"), &step).unwrap_err();
         assert!(
@@ -2720,8 +2796,7 @@ mod tests {
         std::fs::write(tree.join("targets"), "one\n").unwrap();
         std::fs::write(tree.join("patched.o"), "object").unwrap();
         std::fs::write(tree.join("stray"), "").unwrap();
-        let sink = |_e: Event| {};
-        restore_pristine_tree(tree, "mpp", &Step::start(&sink, "t")).unwrap();
+        restore_pristine_tree(tree, "mpp", &null_step()).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(tree.join("targets")).unwrap(),
@@ -2743,8 +2818,8 @@ mod tests {
             commit: "p1".into(),
         };
         let sig = |pin: Option<&boot2deb_core::lock::PatchesPin>, version: &str| {
-            let mut b = crate::signature::SignatureBuilder::new("t", 1);
-            fold_patch_series(&mut b, pin, version, SeriesIdentity::Pinned);
+            let mut b = SignatureBuilder::new("t", 1);
+            fold_patch_series(&mut b, pin, version, &[Scope::Kernel], None);
             b.manifest().signature()
         };
         assert_ne!(sig(Some(&pin), "v7.3"), sig(Some(&pin), "v7.4"));
@@ -2752,17 +2827,77 @@ mod tests {
         assert_eq!(sig(None, "v7.3"), sig(None, "v7.4"));
     }
 
-    /// A board's own device tree is copied into the directory the build names, so one
-    /// source under two directories is two trees.
+    /// Every field is under its own name, a package without dependencies has no `Depends`,
+    /// and the description's lines are continuations of its field.
     #[test]
-    fn a_device_tree_source_is_identified_by_directory_and_content() {
+    fn a_control_stanza_has_every_field_once() {
+        let stanza = |depends| ControlStanza {
+            package: "aic8800-firmware",
+            version: "1:1.0-2",
+            section: "kernel",
+            architecture: "all",
+            depends,
+            synopsis: "firmware".into(),
+            description: vec!["One line.".into(), "Another.".into()],
+        };
+        let text = stanza(Some("kmod")).text();
+        assert_eq!(
+            text,
+            "Package: aic8800-firmware\nVersion: 1:1.0-2\nSection: kernel\n\
+             Priority: optional\nArchitecture: all\nDepends: kmod\n\
+             Maintainer: boot2deb <boot2deb@localhost>\nDescription: firmware\n \
+             One line.\n Another.\n"
+        );
+        assert!(!stanza(None).text().contains("Depends"));
+        assert!(stanza(None).file_name().ends_with("_all.deb"));
+    }
+
+    /// The maintainer scripts are executable beside a control file that is not, and a
+    /// staging tree that a second run reuses has only its own.
+    #[test]
+    fn the_control_directory_has_the_scripts_as_programs() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let dts = tmp.path().join("board.dts");
-        std::fs::write(&dts, "/dts-v1/;").unwrap();
-        let sources = [dts.clone()];
-        let base = device_dts_fingerprint("rockchip", &sources);
-        assert_ne!(base, device_dts_fingerprint("nvidia", &sources));
-        std::fs::write(&dts, "/dts-v1/; / {};").unwrap();
-        assert_ne!(base, device_dts_fingerprint("rockchip", &sources));
+        let control = ControlStanza {
+            package: "p",
+            version: "1",
+            section: "misc",
+            architecture: "all",
+            depends: None,
+            synopsis: "s".into(),
+            description: Vec::new(),
+        };
+        write_control(tmp.path(), &control, &[("postinst", "#!/bin/sh\n".into())]).unwrap();
+        let mode = |name: &str| {
+            let file = tmp.path().join("DEBIAN").join(name);
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode("control"), 0o644);
+        assert_eq!(mode("postinst"), 0o755);
+    }
+
+    #[test]
+    fn a_dpkg_buildpackage_run_skips_debug_packages_and_tests() {
+        let env = dpkg_buildpackage_env(4, 1700, [("A".to_string(), "b".to_string())]);
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).unwrap().1.as_str();
+        assert_eq!(get("DEB_BUILD_OPTIONS"), "noddebs nocheck parallel=4");
+        assert_eq!(get("SOURCE_DATE_EPOCH"), "1700");
+        assert_eq!(get("A"), "b");
+    }
+
+    /// The scratch directory starts empty and is gone after the step, whichever way the
+    /// step ends.
+    #[test]
+    fn a_scratch_directory_lasts_for_its_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("left"), "").unwrap();
+        {
+            let scratch = ScratchDir::new(path.clone()).unwrap();
+            assert!(!scratch.path().exists(), "a killed run's files are gone");
+            std::fs::create_dir(scratch.path()).unwrap();
+        }
+        assert!(!path.exists());
     }
 }

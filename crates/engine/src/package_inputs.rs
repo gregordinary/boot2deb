@@ -1,46 +1,201 @@
-//! What each package compiled from a git pin is built from, as one digest per pin.
+//! What each compiled package is built from, stated once per stage.
 //!
-//! A lock records the digest beside the pin's `revision`
-//! ([`PackagePin::inputs_sha256`], [`FfmpegPins::inputs_sha256`],
-//! [`PackagePin::inputs_sha256`], [`AppPin::inputs_sha256`]). [`record`] writes them for
-//! `update`, whose [`Lock::carry_package_revisions`] then moves a revision on where the
-//! digest moved. [`check`] recomputes them for `build`.
+//! Every stage module has an `inputs` function that returns an `Inputs`. Those are the
+//! labeled values of the lock and the config tree that decide the package's bytes. Two
+//! things read them:
 //!
-//! A digest covers the pin, the lock's other pins that reach the package, and the
-//! package's settings in the config tree. Two hosts compute one digest from one lock,
-//! because it leaves out what the machine or the command line decides:
+//! - The lock records their digest beside the pin's `revision`
+//!   ([`KernelPin::config_sha256`], [`UbootPin::config_sha256`],
+//!   [`PackagePin::inputs_sha256`], [`FfmpegPins::inputs_sha256`],
+//!   [`AppPin::inputs_sha256`]). [`record`] writes the package digests for `update`,
+//!   whose [`Lock::carry_package_revisions`] then moves a revision on where the digest
+//!   moved. [`check`] recomputes them for `build`.
+//! - The stage's `keys` folds the same records into the output signature, then the terms
+//!   only the build host has. So an input the cache is keyed on cannot be one the lock
+//!   does not notice.
+//!
+//! Two hosts compute one digest from one lock, because `inputs` leaves out what the
+//! machine or the command line decides:
 //!
 //! - The sandbox and toolchain identities, and the job count.
 //! - A `--patches-path` checkout.
 //! - An optional tree a run asks for with `--userspace`.
 //!
-//! Pure, apart from reading the modules' local patch files.
+//! Pure, apart from reading the config tree's own files: the kernel's fragments and
+//! device-tree sources, and the modules' local patches.
 
-use crate::build::{self, app, ffmpeg, userspace};
+use crate::build::{app, ffmpeg, kmod, userspace, NodeKind};
 use crate::error::EngineError;
+use crate::signature::SignatureBuilder;
 use boot2deb_core::hex::short;
-use boot2deb_core::lock::{AppPin, DotnetPins, FfmpegPins, Lock, NugetPin, PackagePin, PatchesPin};
-use boot2deb_core::model::{App, AppBuild, KmodFirmware, ResolvedKmod, UserspaceTree};
+#[cfg(doc)]
+use boot2deb_core::lock::{AppPin, FfmpegPins, KernelPin, PackagePin, UbootPin};
+use boot2deb_core::lock::{Lock, PatchesPin};
 use boot2deb_core::pins::{PinKind, SourcePin};
-use boot2deb_core::{ResolvedBuild, ResolvedImage};
+use boot2deb_core::ResolvedBuild;
 use std::path::PathBuf;
 
-/// Named values, in the order a digest covers them.
-type Inputs = Vec<(&'static str, String)>;
-
-/// The sha256 of `inputs`, as 64 lowercase hex.
+/// What one package is built from, as labeled records in a fixed order.
 ///
-/// Each value is written under its name with its length, so no two lists of values
-/// digest alike, wherever their text breaks.
-pub(crate) fn digest<V: AsRef<str>>(inputs: &[(&str, V)]) -> String {
-    let text: String = inputs
-        .iter()
-        .map(|(name, value)| {
-            let value = value.as_ref();
-            format!("{name} {} {value}\n", value.len())
-        })
-        .collect();
-    crate::blobs::sha256_hex(text.as_bytes())
+/// A record is one value, a list whose order the build depends on, or a set. A set's
+/// order never reaches its readers: both see it sorted and without repeats.
+#[derive(Debug, Clone)]
+pub(crate) struct Inputs {
+    node: NodeKind,
+    records: Vec<Input>,
+}
+
+/// One record of an [`Inputs`].
+#[derive(Debug, Clone)]
+struct Input {
+    label: &'static str,
+    shape: Shape,
+    /// The values as the stage gave them.
+    values: Vec<String>,
+}
+
+/// How the values of an [`Input`] are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    One,
+    Ordered,
+    Set,
+}
+
+impl Input {
+    /// The values both readers see.
+    fn canonical(&self) -> Vec<&str> {
+        let mut values: Vec<&str> = self.values.iter().map(String::as_str).collect();
+        if self.shape == Shape::Set {
+            values.sort_unstable();
+            values.dedup();
+        }
+        values
+    }
+}
+
+/// How a lock's digest covers a record, where that is not the way the cache key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The digest leaves the record out.
+    Omitted,
+    /// The digest covers the values in the order the config gives them.
+    AsAuthored,
+}
+
+/// Every record a lock's digest covers differently from the cache key, by node and label.
+///
+/// This table and [`UNFRAMED`] are the only two differences between the readers of an
+/// [`Inputs`]. Removing an entry changes the digests of the locks its node has, so it
+/// goes with an `update` of each of them.
+const RECORDED_APART: &[(NodeKind, &str, Recorded)] = &[
+    (NodeKind::Kernel, "kernel_arch", Recorded::Omitted),
+    (NodeKind::Kernel, "kbuild_image", Recorded::Omitted),
+    (NodeKind::Kernel, "dt_dir", Recorded::Omitted),
+    (NodeKind::Kernel, "build_dep", Recorded::Omitted),
+    (NodeKind::Uboot, "build_dep", Recorded::Omitted),
+    (NodeKind::Userspace, "deb", Recorded::AsAuthored),
+    (NodeKind::Ffmpeg, "build_dep", Recorded::AsAuthored),
+    (NodeKind::Ffmpeg, "lib_deb", Recorded::AsAuthored),
+];
+
+/// The node whose digest text has each value without its length ([`Inputs::digest`]).
+const UNFRAMED: Option<NodeKind> = Some(NodeKind::Kernel);
+
+impl Inputs {
+    /// No records yet, for the package of `node`.
+    pub(crate) fn new(node: NodeKind) -> Self {
+        Inputs {
+            node,
+            records: Vec::new(),
+        }
+    }
+
+    /// Add one value.
+    pub(crate) fn one(&mut self, label: &'static str, value: impl Into<String>) -> &mut Self {
+        self.push(label, Shape::One, [value])
+    }
+
+    /// Add a list whose order the build depends on.
+    pub(crate) fn ordered<V: Into<String>>(
+        &mut self,
+        label: &'static str,
+        values: impl IntoIterator<Item = V>,
+    ) -> &mut Self {
+        self.push(label, Shape::Ordered, values)
+    }
+
+    /// Add a list whose order the build does not depend on.
+    pub(crate) fn set<V: Into<String>>(
+        &mut self,
+        label: &'static str,
+        values: impl IntoIterator<Item = V>,
+    ) -> &mut Self {
+        self.push(label, Shape::Set, values)
+    }
+
+    /// Add a patch series pin, and the `version` that selects the entries that apply. A
+    /// tree with no series adds nothing.
+    pub(crate) fn patches(&mut self, pin: Option<&PatchesPin>, version: &str) -> &mut Self {
+        if let Some(pin) = pin {
+            self.ordered("patches.series", &pin.series)
+                .one("patches.commit", &pin.commit)
+                .one("patches.version", version);
+        }
+        self
+    }
+
+    fn push<V: Into<String>>(
+        &mut self,
+        label: &'static str,
+        shape: Shape,
+        values: impl IntoIterator<Item = V>,
+    ) -> &mut Self {
+        self.records.push(Input {
+            label,
+            shape,
+            values: values.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
+    /// The sha256 a lock records, as 64 lowercase hex.
+    ///
+    /// Each value is written under its label with its length, so no two lists of values
+    /// digest alike, wherever their text breaks. A list with no values writes nothing.
+    pub(crate) fn digest(&self) -> String {
+        let mut text = String::new();
+        for record in &self.records {
+            let recorded = RECORDED_APART
+                .iter()
+                .find(|(node, label, _)| *node == self.node && *label == record.label)
+                .map(|(_, _, recorded)| recorded);
+            let values = match recorded {
+                Some(Recorded::Omitted) => continue,
+                Some(Recorded::AsAuthored) => record.values.iter().map(String::as_str).collect(),
+                None => record.canonical(),
+            };
+            for value in values {
+                let label = record.label;
+                text.push_str(&if UNFRAMED == Some(self.node) {
+                    format!("{label} {value}\n")
+                } else {
+                    format!("{label} {} {value}\n", value.len())
+                });
+            }
+        }
+        crate::blobs::sha256_hex(text.as_bytes())
+    }
+
+    /// Fold every record into a cache key.
+    pub(crate) fn fold_into(&self, b: &mut SignatureBuilder) {
+        for record in &self.records {
+            match (record.shape, record.canonical().as_slice()) {
+                (Shape::One, [value]) => b.fold_scalar(record.label, value),
+                (_, values) => b.fold_ordered(record.label, values),
+            };
+        }
+    }
 }
 
 /// Write the digest of every userspace, FFmpeg, module and app pin of `lock` into it,
@@ -63,13 +218,15 @@ pub fn record(
     };
     // The trees come first: ffmpeg's digest covers those of the trees it links.
     for i in 0..lock.userspace.len() {
-        if let Some(inputs) = userspace_inputs(lock, &lock.userspace[i], &image.userspace) {
-            lock.userspace[i].inputs_sha256 = digest(&inputs);
+        let trees = userspace::recorded_trees(&image.userspace, &lock.userspace[i].name);
+        if let Some(tree) = trees.iter().find(|t| t.name == lock.userspace[i].name) {
+            let inputs = userspace::inputs(lock, tree, &lock.userspace[i], &trees)?;
+            lock.userspace[i].inputs_sha256 = inputs.digest();
         }
     }
-    if let Some(inputs) = lock.ffmpeg.as_ref().map(|f| ffmpeg_inputs(lock, f, image)) {
+    if let Some(inputs) = ffmpeg::recorded_inputs(lock, image)? {
         if let Some(pin) = lock.ffmpeg.as_mut() {
-            pin.inputs_sha256 = digest(&inputs);
+            pin.inputs_sha256 = inputs.digest();
         }
     }
     for pin in &mut lock.kmods {
@@ -80,16 +237,11 @@ pub fn record(
             .iter()
             .find(|(name, _)| name == &pin.name)
             .map_or(&[][..], |(_, files)| files);
-        let local = local
-            .iter()
-            .map(|p| build::file_fingerprint(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        pin.inputs_sha256 = digest(&kmod_inputs(pin, kmod, &local));
+        pin.inputs_sha256 = kmod::inputs(pin, kmod, local)?.digest();
     }
-    let suite = suite(lock).to_string();
-    for pin in &mut lock.apps {
-        if let Some(app) = image.apps.iter().find(|a| a.name == pin.name) {
-            pin.inputs_sha256 = digest(&app_inputs(pin, app, &suite));
+    for i in 0..lock.apps.len() {
+        if let Some(app) = image.apps.iter().find(|a| a.name == lock.apps[i].name) {
+            lock.apps[i].inputs_sha256 = app::inputs(lock, app, &lock.apps[i])?.digest();
         }
     }
     Ok(())
@@ -142,252 +294,12 @@ fn digests(lock: &Lock) -> Vec<SourcePin> {
     pins
 }
 
-/// The suite the packages are built for, empty for a lock that pins no rootfs.
-fn suite(lock: &Lock) -> &str {
-    lock.rootfs.as_ref().map_or("", |r| r.suite.as_str())
-}
-
-/// Add each of `values` to `inputs` under one name.
-fn push_all<V: Into<String>>(
-    inputs: &mut Inputs,
-    name: &'static str,
-    values: impl IntoIterator<Item = V>,
-) {
-    inputs.extend(values.into_iter().map(|v| (name, v.into())));
-}
-
-/// Add a patch series pin to `inputs`, and `version`, which selects the entries that
-/// apply.
-fn push_patches(inputs: &mut Inputs, pin: Option<&PatchesPin>, version: &str) {
-    if let Some(pin) = pin {
-        push_all(inputs, "patches.series", &pin.series);
-        inputs.push(("patches.commit", pin.commit.clone()));
-        inputs.push(("patches.version", version.to_string()));
-    }
-}
-
-/// The trees a build compiles without being asked: every one that is not
-/// [`optional`](UserspaceTree::optional).
-fn default_trees(trees: &[UserspaceTree]) -> Vec<UserspaceTree> {
-    trees.iter().filter(|t| !t.optional).cloned().collect()
-}
-
-/// What the packages of one userspace tree are built from, or `None` where `trees` does
-/// not declare it.
-fn userspace_inputs(lock: &Lock, pin: &PackagePin, trees: &[UserspaceTree]) -> Option<Inputs> {
-    let tree = trees.iter().find(|t| t.name == pin.name)?;
-    // Destructured in full, so a field added to either model is a compile error here
-    // until its part in the digest is decided. The same holds in every function below.
-    let UserspaceTree {
-        debs,
-        targets_filter,
-        patched,
-        // The stage's layer, below.
-        build_deps: _,
-        // How ffmpeg uses the package, which is ffmpeg's own input.
-        links: _,
-        ffmpeg_flag: _,
-        ffmpeg_requires: _,
-        // Whether a run compiles the tree, which changes nothing in its packages.
-        optional: _,
-        // The pin's.
-        name: _,
-        git: _,
-        git_ref: _,
-    } = tree;
-    let PackagePin {
-        name,
-        reference,
-        commit,
-        // The commit identifies the tree, wherever it was fetched from.
-        source: _,
-        revision: _,
-        inputs_sha256: _,
-    } = pin;
-    let mut inputs: Inputs = vec![
-        ("name", name.clone()),
-        ("ref", reference.clone()),
-        ("commit", commit.clone()),
-        ("suite", suite(lock).to_string()),
-        ("relax_cflags", userspace::RELAX_CFLAGS.to_string()),
-    ];
-    push_all(&mut inputs, "deb", debs);
-    push_all(&mut inputs, "targets_filter", targets_filter);
-    // The layer is shared by the stage, so it is the one of a run that compiles this
-    // tree and the ones no run leaves out.
-    let mut layer = default_trees(trees);
-    if tree.optional {
-        layer.push(tree.clone());
-    }
-    push_all(&mut inputs, "build_dep", userspace::layer_packages(&layer));
-    if *patched {
-        push_patches(
-            &mut inputs,
-            lock.patches.as_ref(),
-            build::kernel_series_version(lock),
-        );
-    }
-    Some(inputs)
-}
-
-/// What the `ffmpeg-rk` package is built from.
-fn ffmpeg_inputs(lock: &Lock, pin: &FfmpegPins, image: &ResolvedImage) -> Inputs {
-    let FfmpegPins {
-        base,
-        // Provenance of the graft patches. The build does not fetch it.
-        rockchip: _,
-        revision: _,
-        inputs_sha256: _,
-    } = pin;
-    let suite = suite(lock);
-    let trees = default_trees(&image.userspace);
-    let (nonfree, libs) = (image.ffmpeg_nonfree, &image.ffmpeg_libs);
-    let mut inputs: Inputs = vec![
-        ("ref", base.reference.clone()),
-        ("commit", base.commit.clone()),
-        ("suite", suite.to_string()),
-    ];
-    push_patches(
-        &mut inputs,
-        lock.patches.as_ref(),
-        build::kernel_series_version(lock),
-    );
-    push_all(
-        &mut inputs,
-        "configure_flag",
-        ffmpeg::configure_flags(&trees, nonfree, libs, suite),
-    );
-    push_all(
-        &mut inputs,
-        "build_dep",
-        ffmpeg::layer_packages(&trees, nonfree, libs, suite),
-    );
-    push_all(&mut inputs, "lib_deb", ffmpeg::lib_debs(lock));
-    for tree in ffmpeg::linked_userspace(&trees) {
-        if let Some(linked) = lock.userspace.iter().find(|p| p.name == tree.name) {
-            inputs.push(("linked", linked.inputs_sha256.clone()));
-        }
-    }
-    inputs
-}
-
-/// What the module packages and the firmware package of one driver are built from.
-/// `local_patches` is the fingerprint of each local patch file, in apply order.
-///
-/// The kernel is not among them. A module package has the kernel's release in its name,
-/// so another kernel is another package.
-fn kmod_inputs(pin: &PackagePin, kmod: &ResolvedKmod, local_patches: &[String]) -> Inputs {
-    let ResolvedKmod {
-        name,
-        subdir,
-        patch_dir,
-        repo_patches,
-        make_args,
-        modules,
-        firmware,
-        // By content, as `local_patches`.
-        local_patches: _,
-        // Shown to the operator. No package contains it.
-        description: _,
-        // The pin's.
-        git: _,
-        git_ref: _,
-    } = kmod;
-    let PackagePin {
-        name: _,
-        reference,
-        commit,
-        source: _,
-        revision: _,
-        inputs_sha256: _,
-    } = pin;
-    let mut inputs: Inputs = vec![
-        ("name", name.clone()),
-        ("ref", reference.clone()),
-        ("commit", commit.clone()),
-        ("subdir", subdir.clone()),
-        ("patch_dir", patch_dir.clone()),
-    ];
-    push_all(&mut inputs, "repo_patch", repo_patches);
-    push_all(&mut inputs, "local_patch", local_patches);
-    push_all(&mut inputs, "make_arg", make_args);
-    push_all(&mut inputs, "module", modules);
-    if let Some(KmodFirmware { subdir, install }) = firmware {
-        inputs.push(("firmware.subdir", subdir.clone()));
-        inputs.push(("firmware.install", install.clone()));
-    }
-    inputs
-}
-
-/// What an app's package is built from.
-fn app_inputs(pin: &AppPin, app: &App, suite: &str) -> Inputs {
-    let App {
-        deb,
-        build,
-        // The pin's, below.
-        name: _,
-        git: _,
-        git_ref: _,
-        patch_series: _,
-        patches_url: _,
-        patches_ref: _,
-    } = app;
-    let AppPin {
-        name,
-        reference,
-        commit,
-        patches,
-        dotnet,
-        source: _,
-        revision: _,
-        inputs_sha256: _,
-    } = pin;
-    let mut inputs: Inputs = vec![
-        ("name", name.clone()),
-        ("ref", reference.clone()),
-        ("commit", commit.clone()),
-        ("suite", suite.to_string()),
-        ("deb", deb.clone()),
-    ];
-    push_patches(&mut inputs, patches.as_ref(), reference);
-    let AppBuild::DotnetDeb(build) = build;
-    inputs.push(("source_dir", build.source_dir.clone()));
-    inputs.push(("project", build.project.clone()));
-    push_all(
-        &mut inputs,
-        "build_dep",
-        app::layer_packages().iter().copied(),
-    );
-    inputs.push((
-        "msbuild_targets",
-        crate::blobs::sha256_hex(app::REPRODUCIBLE_TARGETS.as_bytes()),
-    ));
-    if let Some(DotnetPins {
-        packaging,
-        sdk,
-        nuget:
-            NugetPin {
-                // The sidecar's name, which follows the lock's.
-                manifest: _,
-                manifest_sha256,
-            },
-    }) = dotnet
-    {
-        inputs.push(("packaging.commit", packaging.commit.clone()));
-        inputs.push(("sdk.version", sdk.version.clone()));
-        for (arch, sha512) in &sdk.sha512 {
-            inputs.push(("sdk.sha512", format!("{arch} {sha512}")));
-        }
-        inputs.push(("nuget", manifest_sha256.clone()));
-    }
-    inputs
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::repo_root;
-    use boot2deb_core::{resolve_recipe, Overrides};
+    use crate::test_support::{build_of, kernel_files, lock_of};
+    use boot2deb_core::model::{AppBuild, UserspaceTree};
+    use boot2deb_core::ResolvedImage;
 
     /// The recipe with an app that has a patch series beside every other kind of pin
     /// but a module.
@@ -397,12 +309,7 @@ mod tests {
     const KMOD: &str = "h96-max-m9/media-accel";
 
     fn point(recipe: &str) -> (Lock, ResolvedBuild) {
-        let root = repo_root();
-        (
-            root.lock(&boot2deb_core::BuildPoint::parse(recipe).unwrap())
-                .unwrap(),
-            resolve_recipe(&root, recipe, &Overrides::default()).unwrap(),
-        )
+        (lock_of(recipe), build_of(recipe))
     }
 
     /// The packages whose digest moves when `edit` changes the lock or the build.
@@ -433,10 +340,71 @@ mod tests {
 
     #[test]
     fn a_digest_separates_values_that_join_alike() {
+        let digest = |records: &[(&'static str, &str)]| {
+            let mut inputs = Inputs::new(NodeKind::App);
+            for (label, value) in records {
+                inputs.one(label, *value);
+            }
+            inputs.digest()
+        };
         let one = digest(&[("a", "x\nb 1 y")]);
         assert_ne!(one, digest(&[("a", "x"), ("b", "y")]));
         assert_ne!(digest(&[("a", "x")]), digest(&[("b", "x")]));
         assert_eq!(one.len(), 64);
+    }
+
+    /// The lock's digest and the cache key read one list, so a set is the same set to
+    /// both, and a list whose order matters moves both.
+    #[test]
+    fn a_set_has_no_order_for_either_reader() {
+        let read = |add: &dyn Fn(&mut Inputs)| {
+            let mut inputs = Inputs::new(NodeKind::App);
+            add(&mut inputs);
+            let mut b = SignatureBuilder::new("n", 1);
+            inputs.fold_into(&mut b);
+            (inputs.digest(), b.finish())
+        };
+        assert_eq!(
+            read(&|i| {
+                i.set("dep", ["b", "a", "b"]);
+            }),
+            read(&|i| {
+                i.set("dep", ["a", "b"]);
+            })
+        );
+        let forward = read(&|i| {
+            i.ordered("flag", ["a", "b"]);
+        });
+        let back = read(&|i| {
+            i.ordered("flag", ["b", "a"]);
+        });
+        assert_ne!(forward.0, back.0);
+        assert_ne!(forward.1, back.1);
+    }
+
+    /// Every entry of the table is a record some stage has. An entry for a label that is
+    /// gone would be a difference nobody could remove.
+    #[test]
+    fn each_record_a_lock_covers_apart_is_one_its_stage_has() {
+        let (lock, build) = point(KMOD);
+        let image = build.image.as_ref().unwrap();
+        let kernel = image.kernel.compiled().unwrap();
+        let (fragments, dts) = kernel_files(&build);
+        let trees = &image.userspace;
+        let all = [
+            crate::build::kernel::inputs(&build, kernel, &fragments, &dts).unwrap(),
+            crate::build::uboot::inputs(&build, build.rkbin_boot().unwrap()),
+            userspace::inputs(&lock, &trees[0], &lock.userspace[0], trees).unwrap(),
+            ffmpeg::recorded_inputs(&lock, image).unwrap().unwrap(),
+        ];
+        for (node, label, _) in RECORDED_APART {
+            let inputs = all.iter().find(|i| i.node == *node).unwrap();
+            assert!(
+                inputs.records.iter().any(|r| r.label == *label),
+                "{} has no record {label}",
+                node.as_str()
+            );
+        }
     }
 
     #[test]

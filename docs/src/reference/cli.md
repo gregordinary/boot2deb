@@ -383,7 +383,8 @@ does not have is also an error.
 
 `--stage dtb` takes seconds, which suits work on a device tree. It takes longer if the work
 directory has no kernel source yet. The file it writes is identical to the one in the kernel
-package.
+package. You can edit the device tree and run it again without `update`. The other stages need
+`update` after such an edit, because the kernel package then gets a new version.
 
 On a Rockchip board, `--stage uboot` also writes `<build>-boot.img`. You can flash this image to
 eMMC or SPI on its own. A build's file names replace the `/` in its name with `-`, as in

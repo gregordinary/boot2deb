@@ -664,7 +664,7 @@ pub(crate) fn print_build(b: &ResolvedBuild, layers: &Described, kernel_config: 
             // The digest a lock records for the u-boot package's configuration inputs,
             // so a reader can hold the config tree against `[uboot] config_sha256`
             // without building.
-            if let Some(digest) = boot2deb_engine::pins::uboot_config_digest(b) {
+            if let Some(digest) = boot2deb_engine::build::uboot::config_digest(b) {
                 println!("u-boot config: sha256 {digest}");
             }
         }

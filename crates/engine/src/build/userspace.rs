@@ -13,14 +13,15 @@
 //! `debian/targets` is filtered to the board's Mali variant to avoid compiling the
 //! full variant matrix.
 
-use crate::build::{
-    self, deb_names, stage_artifact, BuildEnv, PatchScope, PatchSource, SeriesIdentity,
-};
+use crate::build::{self, deb_names, stage_artifact, BuildEnv, Keys, NodeKind, PatchSource};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
-use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
+use crate::package_inputs::Inputs;
+use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot};
+use crate::signature::SignatureBuilder;
 use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::UserspaceTree;
+use boot2deb_core::series::Scope;
 use std::path::{Path, PathBuf};
 
 /// Stage-recipe version for a userspace tree signature: bump when the
@@ -39,7 +40,7 @@ pub fn stage_dir(work_dir: &Path) -> PathBuf {
 /// Stage-recipe version for a userspace **output** signature (Tier-2 artifact cache):
 /// bump when the build/package logic changes a package's `.deb`s in a way the
 /// folded inputs do not already capture.
-const OUTPUT_STAGE_VERSION: u32 = 4;
+const OUTPUT_STAGE_VERSION: u32 = 5;
 
 /// Where the lookup probe appends, relative to the stage root — a bound host path, so
 /// the record outlives the cage that wrote it and is not itself in the overlay under
@@ -59,8 +60,8 @@ const USERSPACE_DEPS: &[&str] = &[
 
 /// The build-dependency set this stage layers over the sandbox base.
 ///
-/// One function, read by the [`BuildRootSpec`] that stages the layer *and* by
-/// [`output_manifest_for`], which keys every package of the stage on it. A package
+/// One function, read by the [`BuildRootSpec`] that stages the layer *and* by the
+/// input list, which every package of the stage is keyed on. A package
 /// therefore cannot reach a `./configure` without reaching the key. [`crate::shell`]
 /// reads it too, so an interactive session starts in the root this stage compiles in
 /// rather than one that resembles it.
@@ -71,8 +72,7 @@ const USERSPACE_DEPS: &[&str] = &[
 /// `meson` runs probe. That is true whether or not the tree that asked for them is
 /// being built.
 ///
-/// De-duplicated and sorted, so two trees naming one dependency layer it once and the
-/// declaration order cannot move a cache key.
+/// De-duplicated and sorted, so two trees naming one dependency layer it once.
 pub fn layer_packages(trees: &[UserspaceTree]) -> Vec<String> {
     let mut deps: Vec<String> = USERSPACE_DEPS.iter().map(|d| (*d).to_string()).collect();
     for t in trees {
@@ -90,8 +90,23 @@ pub fn layer_packages(trees: &[UserspaceTree]) -> Vec<String> {
 pub(crate) const RELAX_CFLAGS: &str =
     "-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration";
 
+/// The trees of `trees` that `lock` pins, each with its pin, in the order the SoC declares
+/// them.
+///
+/// A tree the lock does not pin is not a missing input. The SoC declares no such tree, or
+/// this build did not ask for an optional one, and nothing downstream expects its `.deb`.
+pub fn pinned<'a>(
+    lock: &'a Lock,
+    trees: &'a [UserspaceTree],
+) -> impl Iterator<Item = (&'a UserspaceTree, &'a PackagePin)> {
+    trees.iter().filter_map(|tree| {
+        let pin = lock.userspace.iter().find(|p| p.name == tree.name)?;
+        Some((tree, pin))
+    })
+}
+
 /// One buildable userspace package: the tree as the SoC declares it, where to fetch it,
-/// and the exact commit the lock pins.
+/// the exact commit the lock pins, and the keys it is cached under.
 ///
 /// The declaration is kept whole rather than copied field by field, so a tree that
 /// gains an option is passed to the stage without this type changing.
@@ -102,6 +117,8 @@ struct Package<'a> {
     source: &'a str,
     /// The lock's pin for it.
     pin: &'a PackagePin,
+    /// Its [`keys`].
+    keys: Keys,
 }
 
 impl Package<'_> {
@@ -176,76 +193,33 @@ pub fn build_userspace(
     if lock.userspace.is_empty() {
         return Err(EngineError::MissingMediaAccelPins { stage: "userspace" });
     }
-    let userspace = &lock.userspace;
-
-    // One entry per tree the build resolved *and* the lock pinned. A tree the SoC does
-    // not declare is not a missing input — it is a part that has no such tree (no vendor
-    // `mpp_service` to talk to, or a GPU whose userspace is Mesa from the mirror) — and
-    // an optional tree this build did not ask for is likewise simply absent. Either way
-    // nothing downstream expects its `.deb`.
-    let packages: Vec<Package> = opts
-        .trees
-        .iter()
-        .filter_map(|tree| {
-            let pin = userspace.iter().find(|p| p.name == tree.name)?;
-            Some(Package {
+    let dev = build::dev_patches(opts.patches);
+    let packages = pinned(lock, opts.trees)
+        .map(|(tree, pin)| {
+            let source = opts
+                .sources
+                .iter()
+                .find(|(name, _)| name == &tree.name)
+                .map_or(tree.git.as_str(), |(_, src)| src.as_str());
+            Ok(Package {
                 tree,
-                source: opts
-                    .sources
-                    .iter()
-                    .find(|(name, _)| name == &tree.name)
-                    .map(|(_, src)| src.as_str())
-                    .unwrap_or(&tree.git),
+                source,
                 pin,
+                keys: keys(lock, tree, pin, opts.trees, dev, arch, env)?,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, EngineError>>()?;
 
-    // Patch context: the series' `userspace` scope — the MPP CMA fix — is
-    // applied to the MPP tree; librga/libmali build unpatched upstream. The series +
-    // its pin are the same for the whole build; [`receives_userspace_patches`] decides
-    // which package's tree gets the series (and folds it into that tree's signature).
-    // In co-dev mode the userspace series fingerprint is folded into the MPP tree
-    // signature so an edited userspace patch restamps it; `series_fp` lives
-    // in the ctx so the borrowed [`SeriesIdentity::Dev`] outlives the package loop.
-    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Userspace);
-    let patch_ctx = UserspacePatchCtx {
-        patches: opts.patches,
-        series_fp,
-    };
-
-    // Tier-2 output cache: restore every package it has before anything is compiled, so
-    // a fully-cached userspace stage skips the sandbox bootstrap entirely (the real
-    // payoff after a `clean --sandbox`). `package_output_manifest` is the key.
-    let store = opts
-        .store
-        .map(crate::artstore::ArtifactStore::open)
-        .transpose()?;
-    // The userspace node runs only for a media-accel image build, which pins a rootfs.
-    let suite = lock
-        .rootfs
-        .as_ref()
-        .expect("the userspace node runs only for an image build, which pins a rootfs")
-        .suite
-        .as_str();
-    let out_sigs: Vec<String> = packages
-        .iter()
-        .map(|p| {
-            let pi = patch_ctx.inputs_for(lock, p.tree);
-            package_output_manifest(p, suite, arch, &env.sandbox_id, opts.trees, pi.as_ref())
-                .signature()
-                .as_str()
-                .to_string()
-        })
-        .collect();
     step.log(format!("sandbox: {}", sandbox.describe()));
     std::fs::create_dir_all(&stage_root).map_err(|s| EngineError::io(&stage_root, s))?;
-    // What each package actually restores, and not what the store seems to contain:
-    // whether a compile is owed is decided once the bytes have verified.
+    // Restore every package the store has before anything is compiled, so a fully-cached
+    // stage skips the sandbox bootstrap entirely. What each package actually restores
+    // decides, and not what the store seems to contain: whether a compile is owed is
+    // known once the bytes have verified.
     let mut to_build = Vec::new();
-    for (pkg, sig) in packages.iter().zip(&out_sigs) {
-        if !restore_package(store.as_ref(), pkg, sig, &stage_root, &step)? {
-            to_build.push((pkg, sig));
+    for pkg in &packages {
+        if !restore_package(opts.store, pkg, &stage_root, &step)? {
+            to_build.push(pkg);
         }
     }
 
@@ -256,11 +230,11 @@ pub fn build_userspace(
     if to_build.is_empty() {
         step.log("all userspace packages cached — skipping sandbox setup");
     } else {
-        sandbox.ensure_ready(&step)?;
         step.progress(15);
         let deps = layer_packages(opts.trees);
         let deps: Vec<&str> = deps.iter().map(String::as_str).collect();
-        let root = sandbox.build_root(
+        let root = build::stage_root(
+            sandbox,
             &BuildRootSpec {
                 packages: &deps,
                 // The userspace packages build against the suite alone: they are the
@@ -269,17 +243,15 @@ pub fn build_userspace(
                 pool: None,
                 stage: "userspace",
             },
+            std::slice::from_ref(&stage_root),
             &step,
         )?;
         step.progress(25);
         // Coarse progress across 25..90.
         let span = 65usize;
-        for (i, (pkg, sig)) in to_build.iter().enumerate() {
-            build_one(pkg, lock, &stage_root, env, &root, &patch_ctx, &step)?;
-            step.compiled();
-            if let Some(s) = store.as_ref() {
-                store_package(s, pkg, &node_name(pkg), sig, &stage_root, &step)?;
-            }
+        for (i, pkg) in to_build.iter().enumerate() {
+            build_one(pkg, &stage_root, env, &root, opts.patches, &step)?;
+            store_package(opts.store, pkg, &stage_root, &step)?;
             step.progress((25 + span * (i + 1) / to_build.len()) as u8);
         }
     }
@@ -293,29 +265,24 @@ pub fn build_userspace(
 /// Restore one package's `.deb`s from the artifact store into `stage_root`, returning
 /// whether they are all there. With no store nothing is restored.
 fn restore_package(
-    store: Option<&crate::artstore::ArtifactStore>,
+    store: Option<&Path>,
     pkg: &Package,
-    sig: &str,
     stage_root: &Path,
     step: &Step,
 ) -> Result<bool, EngineError> {
-    let Some(store) = store else {
-        return Ok(false);
-    };
     // The restore is written beside whatever is already in the shared stage dir, and
     // `collect` copies *every* matching name — sweep the package's own `.deb`s first so
     // a leftover from a build at different pins cannot ride along with the restored set.
     build::purge_stage_debs(stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
-    if store.restore(&node_name(pkg), sig, stage_root)?.is_none()
-        || !package_staged(stage_root, pkg)?
-    {
-        return Ok(false);
-    }
-    // Per package, not per step: this stage is the one that can restore some of its
-    // `.deb`s and compile the rest, so it reports both.
-    step.restored();
-    step.log(format!("{}: restored from artifact cache", pkg.name()));
-    Ok(true)
+    let restored = build::restore_stage_outputs(
+        store,
+        &node_name(pkg.name()),
+        &pkg.keys.output.signature(),
+        stage_root,
+        &["deb"],
+        step,
+    )?;
+    Ok(restored.is_some() && package_staged(stage_root, pkg)?)
 }
 
 /// Fetch (if needed), apply the package's patch scope, and build one package in `root`,
@@ -331,38 +298,44 @@ fn restore_package(
 /// removed before the build and a run without the store packages everything again.
 fn build_one(
     pkg: &Package,
-    lock: &Lock,
     stage_root: &Path,
     env: &BuildEnv,
-    root: &BuildRoot,
-    patches: &UserspacePatchCtx,
+    root: &CompileRoot,
+    patches: Option<PatchSource>,
     step: &Step,
 ) -> Result<(), EngineError> {
     let tree = stage_root.join(pkg.name());
     build::purge_stage_debs(stage_root, &prefix_refs(&pkg.deb_prefixes()))?;
-    let man = package_signature(pkg, patches.inputs_for(lock, pkg.tree).as_ref());
-    let reused = build::reuse_or_refresh_tree(&tree, &man, pkg.name(), step, || {
-        build::fetch_commit(
-            pkg.source,
-            &pkg.pin.reference,
-            &pkg.pin.commit,
-            &format!("userspace {}", pkg.name()),
-            &tree,
-            step,
-        )?;
-        // Apply the series' `userspace` scope onto the fetched base — the MPP CMA
-        // fix, mirroring the kernel/ffmpeg stages' clone→apply flow. Only
-        // MPP is patched; librga/libmali are unpatched upstream. The series is
-        // materialized in the patches repo (durable base + patch), so the pin
-        // is a re-fetchable tag rather than a locally-authored commit.
-        if receives_userspace_patches(pkg.tree) {
-            apply_patches(pkg, &tree, patches, step).inspect_err(|_| {
-                // Never leave a half-patched, unstamped tree a resume would trust.
-                let _ = std::fs::remove_dir_all(&tree);
-            })?;
-        }
-        Ok(())
-    })?;
+    let reused = build::reuse_or_refresh_tree(
+        &tree,
+        &pkg.keys.tree,
+        pkg.name(),
+        step,
+        || {
+            build::fetch_commit(
+                pkg.source,
+                &pkg.pin.reference,
+                &pkg.pin.commit,
+                &format!("userspace {}", pkg.name()),
+                &tree,
+                step,
+            )
+        },
+        || {
+            if !pkg.tree.patched {
+                return Ok(());
+            }
+            build::apply_series_scope(
+                &build::ApplyScope {
+                    tree: &tree,
+                    patches,
+                    scope: Scope::Userspace,
+                    target: &format!("{} @ {}", pkg.name(), pkg.pin.reference),
+                },
+                step,
+            )
+        },
+    )?;
     if reused {
         // An earlier build's objects, and its filtered `debian/targets`, which a second
         // filter would narrow again rather than read whole.
@@ -378,26 +351,20 @@ fn build_one(
     // read the base pin explicitly (still reachable after `git am`), not HEAD.
     let epoch = crate::git::commit_epoch(&tree, &pkg.pin.commit)?;
     revise_changelog(&tree, pkg.pin, epoch)?;
-    let dpkg_env = dpkg_env(env.jobs(), epoch);
-    let build: Vec<String> = ["dpkg-buildpackage", "-us", "-uc", "-b"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let argv = ["dpkg-buildpackage", "-us", "-uc", "-b"].map(str::to_string);
     // The stage that has never lost a header, instrumented on the same terms as the one
     // that has: this root is layered and emulated exactly as ffmpeg's is, and it stays
     // a control only for as long as something is watching it.
     let report = stage_root.join(LOOKUP_PROBE_REPORT);
-    let binds = [stage_root.to_path_buf()];
-    let context = format!("dpkg-buildpackage {}", pkg.name());
-    let spec = SandboxRun {
-        work: &tree,
-        binds: &binds,
-        env: &dpkg_env,
-        argv: &build,
-        context: &context,
-        probe: Some(&report),
-    };
-    root.run(&spec, step)?;
+    build::run_in_root(
+        root,
+        &tree,
+        &argv,
+        &dpkg_env(env.jobs(), epoch),
+        &format!("dpkg-buildpackage {}", pkg.name()),
+        Some(&report),
+        step,
+    )?;
     if !package_staged(stage_root, pkg)? {
         return Err(EngineError::ArtifactMissing {
             what: format!(
@@ -443,16 +410,13 @@ fn revised_changelog(text: &str, pin: &PackagePin, epoch: u64) -> Option<String>
     if source.is_empty() || version.is_empty() {
         return None;
     }
-    Some(format!(
-        "{source} ({version}+b2d{}) unstable; urgency=medium\n\n  \
-         * Built by boot2deb from {} {} ({}).\n\n -- {}  {}\n\n{text}",
-        pin.revision,
-        pin.name,
-        pin.reference,
-        pin.commit,
-        build::DEB_MAINTAINER,
-        boot2deb_core::datetime::format_rfc2822(epoch)
-    ))
+    let entry = build::changelog_entry(
+        source,
+        &format!("{version}+b2d{}", pin.revision),
+        &format!("{} {} ({})", pin.name, pin.reference, pin.commit),
+        epoch,
+    );
+    Some(format!("{entry}\n{text}"))
 }
 
 /// Copy every produced `.deb` from `stage_root` into `out_dir`, in package order.
@@ -493,252 +457,132 @@ fn collect(
     Ok(UserspaceArtifacts { debs })
 }
 
-/// Whether a userspace tree receives the series' `userspace` patch scope.
-///
-/// The tree says so itself ([`UserspaceTree::patched`]) rather than the stage comparing
-/// a name. On the RK35xx family that is MPP alone, the CMA fix (`allocator_dma_heap`),
-/// and librga builds unpatched upstream. A second family's patched tree needs a config
-/// edit and no code. Read by the stage *and* by `why-rebuild` ([`crate::plan`]), so the
-/// two agree on which tree's signature folds the series.
-pub fn receives_userspace_patches(tree: &UserspaceTree) -> bool {
-    tree.patched
-}
-
-/// The patch inputs folded into a userspace package's tree signature when it
-/// receives the `userspace` scope. They are the series name, its pinned commit, and
-/// the applied-series identity. This mirrors how the kernel/ffmpeg tree signatures fold
-/// their series (`build::fold_patch_series`). A package that has no patch folds
-/// none of this.
-pub struct PatchInputs<'a> {
-    /// The lock's patch pin (series + `patches` repo commit), or `None` when the
-    /// build's kernel lists no patch series and nothing is applied.
-    pub pin: Option<&'a boot2deb_core::lock::PatchesPin>,
-    /// The kernel version the series' per-entry ranges select against
-    /// ([`PatchSource::version`]).
-    pub version: &'a str,
-    /// The applied series' identity: pinned by commit, or (co-dev) the live-series
-    /// fingerprint so an edited userspace patch restamps the MPP tree.
-    pub patches: SeriesIdentity<'a>,
-}
-
-impl<'a> PatchInputs<'a> {
-    /// The inputs `lock` pins for the `userspace` scope. This stage, the ffmpeg stage
-    /// and [`crate::plan`] all read them here, so the three compute one key.
-    pub fn from_lock(lock: &'a Lock, patches: SeriesIdentity<'a>) -> PatchInputs<'a> {
-        PatchInputs {
-            pin: lock.patches.as_ref(),
-            version: build::kernel_series_version(lock),
-            patches,
-        }
-    }
-}
-
-/// The userspace stage's patch context: the checkout + pin to apply from — shared
-/// across the packages, applied only to the ones [`receives_userspace_patches`]
-/// selects. `None` when the build's kernel lists no patch series.
-struct UserspacePatchCtx<'a> {
-    /// The checkout and pin the `userspace` scope is read from, or `None` when the
-    /// build applies no patches.
-    patches: Option<build::PatchSource<'a>>,
-    /// The co-dev live-series fingerprint of the `userspace` scope (empty in pinned
-    /// mode), folded into the MPP tree signature so an edited userspace patch restamps
-    /// it.
-    series_fp: Vec<String>,
-}
-
-impl UserspacePatchCtx<'_> {
-    /// The [`PatchInputs`] a package folds into its signature — `Some` iff it
-    /// receives the userspace scope, `None` otherwise.
-    fn inputs_for<'s>(&'s self, lock: &'s Lock, tree: &UserspaceTree) -> Option<PatchInputs<'s>> {
-        receives_userspace_patches(tree).then(|| {
-            PatchInputs::from_lock(lock, build::series_identity(self.patches, &self.series_fp))
-        })
-    }
-}
-
-/// Apply the series' `userspace` scope onto `pkg`'s fetched tree in place,
-/// via the shared [`apply_series_scope`](crate::build::apply_series_scope) — the
-/// same pin-enforcement + verify-applies gate the kernel/ffmpeg stages use. No
-/// kernel-range gate here (that guards the kernel node; the series is validated
-/// there). Logs the applied count.
-fn apply_patches(
-    pkg: &Package,
-    tree: &Path,
-    ctx: &UserspacePatchCtx,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let target = format!("{} @ {}", pkg.name(), pkg.pin.reference);
-    let n = build::apply_series_scope(
-        &build::ApplyScope {
-            tree,
-            patches: ctx.patches,
-            scope: build::PatchScope::Userspace,
-            target: &target,
-            gate_reference: None,
-        },
-        step,
-    )?;
-    if let Some(p) = ctx.patches {
-        step.log(format!(
-            "{}: applied {n} userspace patch(es) ({})",
-            pkg.name(),
-            p.pin.series.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-/// Tier-1 signature manifest of a fetched userspace source tree. It is keyed by
-/// package `name` and its locked `commit`, which content-addresses the fetched tree.
-/// A package that receives the `userspace` scope also folds the patch series with its
-/// pinned commit and the kernel version that selects from it. A patch change therefore restamps the tree just as a pin bump does.
-/// Public and parameterized so `why-rebuild` ([`crate::plan`]) recomputes the same
-/// per-package signature this stage stamps — the node is `userspace:<name>`.
-pub fn signature_manifest(
-    name: &str,
-    commit: &str,
-    patches: Option<&PatchInputs>,
-) -> crate::signature::SignatureManifest {
-    let mut b =
-        crate::signature::SignatureBuilder::new(&format!("userspace:{name}"), FETCH_STAGE_VERSION);
-    b.fold_scalar("commit", commit);
-    if let Some(p) = patches {
-        build::fold_patch_series(&mut b, p.pin, p.version, p.patches);
-    }
-    b.manifest()
-}
-
-/// The signature manifest for a resolved [`Package`], via [`signature_manifest`]; the
-/// caller passes the package's [`PatchInputs`] (`Some` for MPP, `None` otherwise).
-fn package_signature(
-    pkg: &Package,
-    patches: Option<&PatchInputs>,
-) -> crate::signature::SignatureManifest {
-    signature_manifest(pkg.name(), &pkg.pin.commit, patches)
-}
-
-/// The artifact-store node name for a package's `.deb`s, e.g. `userspace:mpp`
-/// (matching the Tier-1 per-package node name).
-fn node_name(pkg: &Package) -> String {
-    node_name_for(pkg.name())
-}
-
-/// The same, from a bare tree name — for [`why-rebuild`](crate::plan), which predicts
-/// against the store before any `Package` exists.
-///
-/// Public because the prediction and the store lookup must be the *same string*. The
-/// store is keyed by `(node, signature)`, so a prediction computed under a different
-/// name would answer a question about an entry no build ever wrote.
-pub fn node_name_for(name: &str) -> String {
+/// The artifact-store node a userspace tree's `.deb`s are cached under, such as
+/// `userspace:mpp`, which is also the node of its tree signature.
+pub fn node_name(name: &str) -> String {
     format!("userspace:{name}")
 }
 
-/// The Tier-2 output signature manifest of a userspace package's `.deb`s from
-/// primitives. It folds the Tier-1 fetch signature ([`signature_manifest`], the
-/// commit + MPP patch series) as a dependency, then the build recipe:
-///
-/// - The gcc-14 warning relaxation
-/// - The target arch
-/// - The **suite**
-/// - `sandbox`
-///
-/// The package compiles inside the target-arch sandbox, so what produced it is that
-/// sandbox's toolchain.
-///
-/// The suite identifies the userland. `sandbox`
-/// ([`BuildEnv::sandbox_id`](crate::build::BuildEnv::sandbox_id)) identifies the
-/// *instance* of it — which mirror it was bootstrapped from, and which `qemu-user`
-/// executes its compiler. A snapshot-pinned build and a live-mirror build therefore
-/// never restore each other's `.deb`s. Libmali also folds its variant filter.
-///
-/// On a signature hit the store restores this package's `.deb`s rather than
-/// rebuilding. A patch change moves this output signature through the folded tree
-/// dependency. A tree with a `targets_filter` folds that too, since it decides what
-/// was compiled.
-///
-/// Public and keyed by the lock pin (not a `Package`). The ffmpeg stage recomputes the
-/// mpp/librga dependency signatures from the lock and folds them into its own output
-/// key. An ffmpeg build links against those `.deb`s, so a change to them must
-/// invalidate the cached ffmpeg deb.
-pub fn output_manifest_for(
-    pin: &PackagePin,
-    suite: &str,
-    arch: &str,
-    sandbox_id: &str,
-    trees: &[UserspaceTree],
-    patches: Option<&PatchInputs>,
-) -> crate::signature::SignatureManifest {
-    let name = pin.name.as_str();
-    let tree_sig = signature_manifest(name, &pin.commit, patches).signature();
-    let mut b = crate::signature::SignatureBuilder::new(
-        &format!("userspace:{name}:out"),
-        OUTPUT_STAGE_VERSION,
-    );
-    b.fold_dep(&tree_sig)
-        // Every package's version ends in it.
-        .fold_scalar("revision", &pin.revision.to_string())
-        .fold_scalar("relax_cflags", RELAX_CFLAGS)
-        .fold_scalar("suite", suite)
-        .fold_scalar("arch", arch)
-        .fold_scalar("sandbox", sandbox_id)
-        // The base root's identity above covers what the sandbox is; this covers what
-        // was layered over it. Both reach the compile, so both reach the key — see
-        // [`layer_packages`] for why one tree's `build_deps` are an input to every
-        // package of the stage rather than to its own alone.
-        .fold_set("build_deps", &layer_packages(trees));
-    if let Some(tree) = trees.iter().find(|t| t.name == name) {
-        // Destructured in full, so a field added to the model is a compile error here
-        // until its part in the key is decided.
-        let UserspaceTree {
-            debs,
-            targets_filter,
-            // The stage's layer, folded above for every tree at once.
-            build_deps: _,
-            // Whether `patches` is given at all.
-            patched: _,
-            // The node's name, and the lock's pin.
-            name: _,
-            git: _,
-            git_ref: _,
-            // How ffmpeg uses the package, which is an input of ffmpeg's own key.
-            links: _,
-            ffmpeg_flag: _,
-            ffmpeg_requires: _,
-            // Whether the tree is in the build, which its presence here already says.
-            optional: _,
-        } = tree;
-        // The packages an entry contains, so one stored for a shorter list is not asked
-        // for the rest.
-        b.fold_ordered("debs", debs);
-        if let Some(variant) = targets_filter {
-            b.fold_scalar("targets_filter", variant);
-        }
-    }
-    b.manifest()
+/// The trees whose build dependencies a lock's digest of `name` covers: every one a build
+/// compiles without being asked, and `name` itself where it is
+/// [`optional`](UserspaceTree::optional). Which optional trees a run asks for is the
+/// command line's, and the lock does not record it.
+pub(crate) fn recorded_trees(trees: &[UserspaceTree], name: &str) -> Vec<UserspaceTree> {
+    trees
+        .iter()
+        .filter(|t| !t.optional || t.name == name)
+        .cloned()
+        .collect()
 }
 
-/// The Tier-2 output signature manifest of a resolved [`Package`]'s `.deb`s, via
-/// [`output_manifest_for`] with the package's pin.
-fn package_output_manifest(
-    pkg: &Package,
-    suite: &str,
-    arch: &str,
-    sandbox_id: &str,
+/// What the packages of `tree` are built from. `trees` are the ones whose build
+/// dependencies share its root.
+pub(crate) fn inputs(
+    lock: &Lock,
+    tree: &UserspaceTree,
+    pin: &PackagePin,
     trees: &[UserspaceTree],
-    patches: Option<&PatchInputs>,
-) -> crate::signature::SignatureManifest {
-    output_manifest_for(pkg.pin, suite, arch, sandbox_id, trees, patches)
+) -> Result<Inputs, EngineError> {
+    // Destructured in full, so a field added to either model is a compile error here
+    // until its part in the digest and the cache key is decided.
+    let UserspaceTree {
+        debs,
+        targets_filter,
+        patched,
+        // The stage's layer, below.
+        build_deps: _,
+        // How ffmpeg uses the package, which is ffmpeg's own input.
+        links: _,
+        ffmpeg_flag: _,
+        ffmpeg_requires: _,
+        // Whether a run compiles the tree, which changes nothing in its packages.
+        optional: _,
+        // The pin's.
+        name: _,
+        git: _,
+        git_ref: _,
+    } = tree;
+    let PackagePin {
+        name,
+        reference,
+        commit,
+        // The commit identifies the tree, wherever it was fetched from.
+        source: _,
+        // In the packages' version, so in the key, and moved on by the digest.
+        revision: _,
+        inputs_sha256: _,
+    } = pin;
+    let mut inputs = Inputs::new(NodeKind::Userspace);
+    inputs
+        .one("name", name)
+        .one("ref", reference)
+        .one("commit", commit)
+        .one("suite", build::image_suite(lock, "userspace")?)
+        .one("relax_cflags", RELAX_CFLAGS)
+        .set("deb", debs)
+        .ordered("targets_filter", targets_filter)
+        .set("build_dep", layer_packages(trees));
+    if *patched {
+        inputs.patches(lock.patches.as_ref(), build::kernel_series_version(lock));
+    }
+    Ok(inputs)
+}
+
+/// The cache keys of one userspace tree's packages.
+///
+/// The tree key folds the commit, which content-addresses the fetched source, and the
+/// patch series where the tree declares [`patched`](UserspaceTree::patched).
+///
+/// The output key folds the tree key and the package's inputs. The build host then adds
+/// `arch` and [`BuildEnv::sandbox_id`], which identifies the root the packages compile in.
+/// That covers the mirror the root came from and the `qemu-user` that runs its compiler.
+/// A snapshot-pinned build and a live-mirror build therefore never restore each other's
+/// `.deb`s.
+///
+/// `trees` are the ones this run compiles. The layer of every one of them is in the root,
+/// so a tree's build dependencies are an input to each package of the stage. `dev` is the
+/// patches checkout of a co-development build.
+pub fn keys(
+    lock: &Lock,
+    tree: &UserspaceTree,
+    pin: &PackagePin,
+    trees: &[UserspaceTree],
+    dev: Option<&Path>,
+    arch: &str,
+    env: &BuildEnv,
+) -> Result<Keys, EngineError> {
+    let node = node_name(&tree.name);
+    let mut b = SignatureBuilder::new(&node, FETCH_STAGE_VERSION);
+    b.fold_scalar("commit", &pin.commit);
+    if tree.patched {
+        build::fold_patch_series(
+            &mut b,
+            lock.patches.as_ref(),
+            build::kernel_series_version(lock),
+            &[Scope::Userspace],
+            dev,
+        );
+    }
+    let source = b.manifest();
+    let mut b = SignatureBuilder::new(&format!("{node}:out"), OUTPUT_STAGE_VERSION);
+    b.fold_dep(&source.signature());
+    inputs(lock, tree, pin, trees)?.fold_into(&mut b);
+    b.fold_scalar("revision", &pin.revision.to_string())
+        .fold_scalar("arch", arch)
+        .fold_scalar("sandbox", &env.sandbox_id);
+    Ok(Keys {
+        tree: source,
+        output: b.manifest(),
+    })
 }
 
 /// Store the package's freshly-built `.deb`s (selected from `stage_root` by its name
-/// prefixes) under `(node, sig)` in the artifact store, so a later build restores
-/// them instead of rebuilding. All share the role `deb` — [`collect`]
-/// re-selects them on restore, so their order/role beyond presence does not matter.
+/// prefixes) in the artifact store, so a later build restores them instead of
+/// rebuilding. All share the role `deb` — [`collect`] re-selects them on restore, so
+/// their order/role beyond presence does not matter.
 fn store_package(
-    store: &crate::artstore::ArtifactStore,
+    store: Option<&Path>,
     pkg: &Package,
-    node: &str,
-    sig: &str,
     stage_root: &Path,
     step: &Step,
 ) -> Result<(), EngineError> {
@@ -747,14 +591,14 @@ fn store_package(
         .iter()
         .map(|n| stage_root.join(n))
         .collect();
-    let refs: Vec<(&str, &Path)> = paths.iter().map(|p| ("deb", p.as_path())).collect();
-    store.put(node, sig, &refs)?;
-    step.log(format!(
-        "{}: stored {} .deb(s) to the artifact cache",
-        pkg.name(),
-        refs.len()
-    ));
-    Ok(())
+    let files: Vec<(&str, &Path)> = paths.iter().map(|p| ("deb", p.as_path())).collect();
+    build::store_stage_outputs(
+        store,
+        &node_name(pkg.name()),
+        &pkg.keys.output.signature(),
+        &files,
+        step,
+    )
 }
 
 /// True only if **all** of `pkg`'s `.deb`s sit in `stage_root`: the check that a build or
@@ -771,18 +615,11 @@ fn package_staged(stage_root: &Path, pkg: &Package) -> Result<bool, EngineError>
         .all(|prefix| names.iter().any(|n| n.starts_with(prefix))))
 }
 
-/// The env for a `dpkg-buildpackage` run: the gcc-14 warning relaxation, a
-/// `parallel=` matching the resolved job count, and the locked commit's
-/// `SOURCE_DATE_EPOCH` for a reproducible build timestamp. Pure, so it is testable.
+/// The env for a `dpkg-buildpackage` run: the shared one and the gcc-14 warning
+/// relaxation. Pure, so it is testable.
 fn dpkg_env(jobs: usize, source_date_epoch: u64) -> Vec<(String, String)> {
-    vec![
-        ("DEB_CFLAGS_APPEND".to_string(), RELAX_CFLAGS.to_string()),
-        ("DEB_BUILD_OPTIONS".to_string(), format!("parallel={jobs}")),
-        (
-            "SOURCE_DATE_EPOCH".to_string(),
-            source_date_epoch.to_string(),
-        ),
-    ]
+    let relax = ("DEB_CFLAGS_APPEND".to_string(), RELAX_CFLAGS.to_string());
+    build::dpkg_buildpackage_env(jobs, source_date_epoch, [relax])
 }
 
 /// Borrow a prefix list as `&str`s, for the helpers that take a slice of them.
@@ -837,6 +674,10 @@ fn keep_variant_lines(content: &str, variant: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::sandbox::BuildRoot;
+    use crate::signature::Signature;
+    use crate::test_support::{cross_build_env, null_step, rk1_lock, UnusedSandbox};
 
     /// A tree fixture: the declaration the SoC would author, minus the options a
     /// signature test does not exercise.
@@ -867,7 +708,50 @@ mod tests {
             inputs_sha256: "0".repeat(64),
         }
     }
-    use super::*;
+
+    /// The RK1's lock with one tree pinned, at `commit`.
+    fn lock_at(name: &str, commit: &str) -> Lock {
+        Lock {
+            userspace: vec![pin_at(name, commit)],
+            ..rk1_lock()
+        }
+    }
+
+    /// The keys of the one tree `lock` pins, in a run that compiles `trees`.
+    fn keys_of(lock: &Lock, trees: &[UserspaceTree]) -> Keys {
+        keys_with(lock, trees, None, "arm64", &cross_build_env())
+    }
+
+    fn keys_with(
+        lock: &Lock,
+        trees: &[UserspaceTree],
+        dev: Option<&Path>,
+        arch: &str,
+        env: &BuildEnv,
+    ) -> Keys {
+        let (tree, pin) = pinned(lock, trees).next().unwrap();
+        keys(lock, tree, pin, trees, dev, arch, env).unwrap()
+    }
+
+    fn output(lock: &Lock, trees: &[UserspaceTree]) -> Signature {
+        keys_of(lock, trees).output.signature()
+    }
+
+    fn source(lock: &Lock, trees: &[UserspaceTree]) -> Signature {
+        keys_of(lock, trees).tree.signature()
+    }
+
+    /// A package of `tree` for the tests of what happens to its `.deb`s, which read no
+    /// key.
+    fn package<'a>(tree: &'a UserspaceTree, pin: &'a PackagePin) -> Package<'a> {
+        let lock = lock_at(&tree.name, "c");
+        Package {
+            tree,
+            source: "",
+            pin,
+            keys: keys_of(&lock, std::slice::from_ref(tree)),
+        }
+    }
 
     #[test]
     fn select_debs_matches_prefixes() {
@@ -899,7 +783,7 @@ mod tests {
             .any(|(k, v)| k == "DEB_CFLAGS_APPEND" && v.contains("incompatible-pointer-types")));
         assert!(env
             .iter()
-            .any(|(k, v)| k == "DEB_BUILD_OPTIONS" && v == "parallel=8"));
+            .any(|(k, v)| k == "DEB_BUILD_OPTIONS" && v == "noddebs nocheck parallel=8"));
         // The locked commit's epoch is passed in for a reproducible timestamp.
         assert!(env
             .iter()
@@ -973,13 +857,12 @@ rockchip-mpp (1.5.0-1) stable; urgency=medium
     /// at one revision is never restored for another.
     #[test]
     fn a_new_revision_moves_the_output_key() {
-        let sig = |revision: u32| {
-            let mut pin = pin_at("mpp", "c1");
-            pin.revision = revision;
-            output_manifest_for(&pin, "forky", "arm64", SANDBOX, &[tree("mpp")], None).signature
-        };
-        assert_ne!(sig(1), sig(2));
-        assert_eq!(sig(1), sig(1));
+        let trees = [tree("mpp")];
+        let one = lock_at("mpp", "c");
+        let mut two = one.clone();
+        two.userspace[0].revision = 2;
+        assert_ne!(output(&one, &trees), output(&two, &trees));
+        assert_eq!(source(&one, &trees), source(&two, &trees));
     }
 
     #[test]
@@ -998,129 +881,60 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
     }
 
     #[test]
-    fn package_signature_tracks_commit_and_name() {
-        let (mpp_tree, rga_tree) = (tree("mpp"), tree("librga"));
-        let pin_a = pin_at("mpp", "c1");
-        let pin_b = pin_at("mpp", "c2");
-        let rga_pin = pin_at("librga", "c1");
-        let mpp_a = Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: &pin_a,
-        };
-        let mpp_a2 = Package {
-            tree: &mpp_tree,
-            source: "x",
-            pin: &pin_a,
-        };
-        let mpp_b = Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: &pin_b,
-        };
-        let rga_a = Package {
-            tree: &rga_tree,
-            source: "",
-            pin: &rga_pin,
-        };
-        // Same commit → same signature (source/prefixes are not tree-shaping).
-        assert_eq!(
-            package_signature(&mpp_a, None),
-            package_signature(&mpp_a2, None)
-        );
-        // A commit bump invalidates the reused tree + debs.
-        assert_ne!(
-            package_signature(&mpp_a, None),
-            package_signature(&mpp_b, None)
-        );
-        // Different packages at the same commit never collide.
-        assert_ne!(
-            package_signature(&mpp_a, None),
-            package_signature(&rga_a, None)
-        );
+    fn the_tree_key_tracks_the_commit_and_the_name() {
+        let base = source(&lock_at("librga", "c1"), &[tree("librga")]);
+        assert_eq!(base, source(&lock_at("librga", "c1"), &[tree("librga")]));
+        // Where the commit is fetched from is not what it contains.
+        let mut mirror = lock_at("librga", "c1");
+        mirror.userspace[0].source = "another".into();
+        assert_eq!(base, source(&mirror, &[tree("librga")]));
+        assert_ne!(base, source(&lock_at("librga", "c2"), &[tree("librga")]));
+        assert_ne!(base, source(&lock_at("libmali", "c1"), &[tree("libmali")]));
     }
 
+    /// The tree says itself whether it receives the series, so an unpatched one is keyed
+    /// on none of it.
     #[test]
-    fn patch_series_folds_into_the_patched_package_signature() {
-        // The tree says so itself, rather than the stage comparing a name.
-        assert!(receives_userspace_patches(&tree("mpp")));
-        assert!(!receives_userspace_patches(&tree("librga")));
-        assert!(!receives_userspace_patches(&tree("libmali")));
+    fn the_patch_series_is_an_input_of_the_patched_tree_only() {
+        let moved = |name: &str, edit: &dyn Fn(&mut Lock)| {
+            let lock = lock_at(name, "c1");
+            let mut edited = lock.clone();
+            edit(&mut edited);
+            source(&lock, &[tree(name)]) != source(&edited, &[tree(name)])
+        };
+        let commit = |l: &mut Lock| l.patches.as_mut().unwrap().commit = "1".repeat(40);
+        let version = |l: &mut Lock| l.kernel.as_mut().unwrap().reference = "v7.5".into();
+        for edit in [&commit as &dyn Fn(&mut Lock), &version, &|l| {
+            l.patches = None
+        }] {
+            assert!(moved("mpp", edit));
+            assert!(!moved("librga", edit));
+        }
 
-        let mpp_tree = tree("mpp");
-        let pin = pin_at("mpp", "750e76ec2d9287babfaf08c8bf395ebc5e8778ea");
-        let mpp = Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: &pin,
+        // A co-development checkout is identified by the files in it.
+        let patches = tempfile::tempdir().unwrap();
+        let series = patches.path().join("series");
+        std::fs::create_dir_all(&series).unwrap();
+        let lock = lock_at("mpp", "c1");
+        for name in &lock.patches.as_ref().unwrap().series {
+            std::fs::write(
+                series.join(format!("{name}.toml")),
+                "userspace = [\"001.patch\"]\n",
+            )
+            .unwrap();
+        }
+        let trees = [tree("mpp")];
+        let dev = || {
+            let dev = Some(patches.path());
+            keys_with(&lock, &trees, dev, "arm64", &cross_build_env())
+                .tree
+                .signature()
         };
-        let pin_at = |commit: &str| boot2deb_core::lock::PatchesPin {
-            series: vec!["rk3588-accel".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: commit.into(),
-        };
-        let (pin1, pin2) = (pin_at("p1"), pin_at("p2"));
-        let p1 = PatchInputs {
-            pin: Some(&pin1),
-            version: "v7.4",
-            patches: SeriesIdentity::Pinned,
-        };
-        let p2 = PatchInputs {
-            pin: Some(&pin2),
-            version: "v7.4",
-            patches: SeriesIdentity::Pinned,
-        };
-        let empty: Vec<String> = vec![];
-        let p1_dev = PatchInputs {
-            pin: Some(&pin1),
-            version: "v7.4",
-            patches: SeriesIdentity::Dev(&empty),
-        };
-        // Folding a patch series changes the tree signature vs an unpatched fetch...
-        assert_ne!(
-            package_signature(&mpp, None),
-            package_signature(&mpp, Some(&p1))
-        );
-        // ...a patch-pin bump changes it again (a patch change restamps the tree)...
-        assert_ne!(
-            package_signature(&mpp, Some(&p1)),
-            package_signature(&mpp, Some(&p2))
-        );
-        // ...and a co-dev build never shares a stamp with a pinned one.
-        assert_ne!(
-            package_signature(&mpp, Some(&p1)),
-            package_signature(&mpp, Some(&p1_dev))
-        );
-        // ...and a co-dev userspace-patch content change restamps the MPP tree.
-        let fp1 = vec!["media-accel/userspace/001.patch=aaa".to_string()];
-        let fp2 = vec!["media-accel/userspace/001.patch=bbb".to_string()];
-        let dev1 = PatchInputs {
-            pin: Some(&pin1),
-            version: "v7.4",
-            patches: SeriesIdentity::Dev(&fp1),
-        };
-        let dev2 = PatchInputs {
-            pin: Some(&pin1),
-            version: "v7.4",
-            patches: SeriesIdentity::Dev(&fp2),
-        };
-        assert_ne!(
-            package_signature(&mpp, Some(&dev1)),
-            package_signature(&mpp, Some(&dev2))
-        );
-        // A build with no patch series signs distinctly from every patched variant and
-        // from an unpatched fetch — its MPP tree really is unpatched, but the node still
-        // records that the scope was considered.
-        let none = PatchInputs {
-            pin: None,
-            version: "v7.4",
-            patches: SeriesIdentity::Pinned,
-        };
-        assert_ne!(
-            package_signature(&mpp, Some(&none)),
-            package_signature(&mpp, Some(&p1))
-        );
+        std::fs::write(patches.path().join("001.patch"), "one").unwrap();
+        let one = dev();
+        assert_ne!(one, source(&lock, &trees));
+        std::fs::write(patches.path().join("001.patch"), "two").unwrap();
+        assert_ne!(one, dev());
     }
 
     #[test]
@@ -1149,13 +963,8 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let mut mpp_tree = tree("mpp");
         mpp_tree.debs = vec!["librockchip-mpp1".into()];
         let pin = pin_at("mpp", "c");
-        let mpp = Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: &pin,
-        };
-        let sink = |_e: crate::event::Event| {};
-        let step = Step::start(&sink, "userspace");
+        let mpp = package(&mpp_tree, &pin);
+        let step = null_step();
         let artifacts = collect(&[mpp], &stage_root, &out_dir, &step).unwrap();
 
         assert_eq!(
@@ -1174,11 +983,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let mut mpp_tree = tree("mpp");
         mpp_tree.debs = vec!["librockchip-mpp1".into(), "librockchip-mpp-dev".into()];
         let pin = pin_at("mpp", "c");
-        let mpp = Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: &pin,
-        };
+        let mpp = package(&mpp_tree, &pin);
         // Only the runtime lib present: the package is incomplete.
         std::fs::write(stage_root.join("librockchip-mpp1_1.5.0_arm64.deb"), b"x").unwrap();
         assert!(!package_staged(&stage_root, &mpp).unwrap());
@@ -1206,20 +1011,8 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         rga_tree.debs = vec!["librga2".into(), "librga-dev".into()];
         let mpp_pin = pin_at("mpp", "c");
         let rga_pin = pin_at("librga", "c");
-        let packages = vec![
-            Package {
-                tree: &mpp_tree,
-                source: "",
-                pin: &mpp_pin,
-            },
-            Package {
-                tree: &rga_tree,
-                source: "",
-                pin: &rga_pin,
-            },
-        ];
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "userspace");
+        let packages = vec![package(&mpp_tree, &mpp_pin), package(&rga_tree, &rga_pin)];
+        let step = null_step();
         let arts = collect(&packages, &stage_root, &out, &step).unwrap();
         assert_eq!(arts.debs.len(), 3);
         // mpp deb staged before the rga debs (package order preserved).
@@ -1232,94 +1025,37 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         assert!(arts.debs.iter().all(|p| p.exists()));
     }
 
-    /// A stand-in for [`BuildEnv::sandbox_id`] in the signature tests: whatever it
-    /// says, the same value must key the same and a different one must not.
-    const SANDBOX: &str = "http://deb.debian.org/debian | qemu-aarch64 version 9.2.0";
-
-    #[test]
-    fn package_output_manifest_covers_commit_suite_and_arch() {
-        let mpp_tree = tree("mpp");
-        let mpp = |p| Package {
-            tree: &mpp_tree,
-            source: "",
-            pin: p,
-        };
-        let p1 = pin_at("mpp", "c1");
-        let trees = [mpp_tree.clone()];
-        let sig = |pkg: &Package, suite: &str, arch: &str| {
-            package_output_manifest(pkg, suite, arch, SANDBOX, &trees, None).signature
-        };
-        let base = sig(&mpp(&p1), "forky", "arm64");
-        // Stable under identical inputs.
-        assert_eq!(base, sig(&mpp(&p1), "forky", "arm64"));
-        // A source-pin bump changes the output signature through the fetch dependency.
-        let p2 = pin_at("mpp", "c2");
-        assert_ne!(base, sig(&mpp(&p2), "forky", "arm64"));
-        // Suite (the sandbox toolchain proxy) and arch each split the key.
-        assert_ne!(base, sig(&mpp(&p1), "sid", "arm64"));
-        assert_ne!(base, sig(&mpp(&p1), "forky", "armhf"));
-        // A patch series changes the output signature through the tree dependency.
-        let pc1 = boot2deb_core::lock::PatchesPin {
-            series: vec!["rk3588-accel".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: "pc1".into(),
-        };
-        let patches = PatchInputs {
-            pin: Some(&pc1),
-            version: "v7.4",
-            patches: SeriesIdentity::Pinned,
-        };
-        assert_ne!(
-            base,
-            package_output_manifest(&mpp(&p1), "forky", "arm64", SANDBOX, &trees, Some(&patches))
-                .signature
-        );
-        // Distinct packages never share an output entry (their node names differ).
-        let rga_tree = tree("librga");
-        let rga_pin = pin_at("librga", "c1");
-        let rga = Package {
-            tree: &rga_tree,
-            source: "",
-            pin: &rga_pin,
-        };
-        assert_ne!(base, sig(&rga, "forky", "arm64"));
-    }
-
-    /// The sandbox that compiled a package is part of that package's identity.
+    /// Every term of the output key: what the lock pins, the suite and architecture the
+    /// package is for, and the root it compiles in.
     ///
-    /// The suite says which userland it is but does not identify the instance of it: a
-    /// snapshot-pinned sandbox and a live-mirror one have the same suite and can
-    /// contain different compilers, and on a cross host the `qemu-user` that executes
-    /// that compiler is an input too. Both travel in the one `sandbox` scalar, so it
-    /// is asserted as one: change it, and the store must not restore the other
-    /// sandbox's `.deb`s.
+    /// The suite says which userland that root is and does not identify the instance of
+    /// it. A snapshot-pinned sandbox and a live-mirror one have the same suite and can
+    /// contain different compilers.
     #[test]
-    fn the_sandbox_that_compiled_a_package_splits_its_output_key() {
+    fn the_output_key_covers_the_pins_the_suite_the_arch_and_the_sandbox() {
         let trees = [tree("mpp")];
-        let sig = |sandbox: &str| {
-            output_manifest_for(
-                &pin_at("mpp", "c1"),
-                "forky",
-                "arm64",
-                sandbox,
-                &trees,
-                None,
-            )
-            .signature
+        let lock = lock_at("mpp", "c1");
+        let env = cross_build_env();
+        let base = output(&lock, &trees);
+        assert_eq!(base, output(&lock, &trees));
+        assert_ne!(base, output(&lock_at("mpp", "c2"), &trees));
+        let mut sid = lock.clone();
+        sid.rootfs.as_mut().unwrap().suite = "sid".into();
+        assert_ne!(base, output(&sid, &trees));
+        let with = |arch: &str, env: &BuildEnv| {
+            keys_with(&lock, &trees, None, arch, env).output.signature()
         };
-        let base = sig(SANDBOX);
-        assert_eq!(base, sig(SANDBOX), "stable under an identical sandbox");
-        // A snapshot-pinned userland is a different compiler than the live mirror's.
-        assert_ne!(
-            base,
-            sig("https://snapshot.debian.org/archive/debian/20260628T083000Z/")
-        );
-        // So is the same userland under a different interpreter.
-        assert_ne!(
-            base,
-            sig("http://deb.debian.org/debian | qemu-aarch64 version 10.0.0")
-        );
+        assert_eq!(base, with("arm64", &env));
+        assert_ne!(base, with("armhf", &env));
+        let snapshot = BuildEnv {
+            sandbox_id: "target-b".into(),
+            ..env
+        };
+        assert_ne!(base, with("arm64", &snapshot));
+        // A patch series changes the output through the tree.
+        let mut patched = lock.clone();
+        patched.patches.as_mut().unwrap().commit = "1".repeat(40);
+        assert_ne!(base, output(&patched, &trees));
     }
 
     /// What was *layered over* the sandbox splits the key too, for every package of the
@@ -1339,8 +1075,14 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         let narrow = [tree("mpp"), tree("librga")];
         let wide = [tree("mpp"), tree("librga"), mali];
         let sig = |name: &str, trees: &[UserspaceTree]| {
-            output_manifest_for(&pin_at(name, "c1"), "forky", "arm64", SANDBOX, trees, None)
-                .signature
+            let lock = lock_at(name, "c1");
+            let env = cross_build_env();
+            // Keyed for a tree whether or not `trees` has it: the layer is what differs.
+            let tree = tree(name);
+            keys(&lock, &tree, &lock.userspace[0], trees, None, "arm64", &env)
+                .unwrap()
+                .output
+                .signature()
         };
         for name in ["mpp", "librga", "libmali"] {
             assert_ne!(
@@ -1394,8 +1136,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         sandbox_id: &str,
         sandbox: &dyn BuildSandbox,
     ) -> Result<UserspaceArtifacts, EngineError> {
-        let mut lock = crate::test_support::rk1_lock();
-        lock.userspace = vec![pin_at("librga", "c1")];
+        let lock = lock_at("librga", "c1");
         let trees = [tree("librga")];
         let out_dir = work.join("out");
         let opts = UserspaceOptions {
@@ -1407,11 +1148,8 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
             store,
         };
         let env = BuildEnv {
-            cross_compile: None,
-            jobs: None,
-            toolchain_id: String::new(),
             sandbox_id: sandbox_id.into(),
-            packaging_id: String::new(),
+            ..cross_build_env()
         };
         let sink = |_e: crate::event::Event| {};
         build_userspace(&lock, &opts, "arm64", &env, sandbox, &sink)
@@ -1437,22 +1175,25 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
 
         // Stored under sandbox A's key, it is restored for A and for nothing else.
         let store = crate::artstore::ArtifactStore::open(&store_root).unwrap();
-        let sig = output_manifest_for(
-            &pin_at("librga", "c1"),
-            &crate::test_support::rk1_lock().rootfs.unwrap().suite,
-            "arm64",
-            "A",
+        let env = BuildEnv {
+            sandbox_id: "A".into(),
+            ..cross_build_env()
+        };
+        let sig = keys_with(
+            &lock_at("librga", "c1"),
             &[tree("librga")],
             None,
+            "arm64",
+            &env,
         )
+        .output
         .signature();
         let source = tmp.path().join("liblibrga_1_arm64.deb");
         std::fs::write(&source, b"from sandbox A").unwrap();
         store
-            .put(&node_name_for("librga"), sig.as_str(), &[("deb", &source)])
+            .put(&node_name("librga"), sig.as_str(), &[("deb", &source)])
             .unwrap();
-        let unused = crate::test_support::UnusedSandbox;
-        let built = run_stage(&work, Some(&store_root), "A", &unused).unwrap();
+        let built = run_stage(&work, Some(&store_root), "A", &UnusedSandbox).unwrap();
         assert_eq!(std::fs::read(&built.debs[0]).unwrap(), b"from sandbox A");
         assert!(deb.exists());
         assert!(compiles(run_stage(
@@ -1482,17 +1223,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
     fn the_declared_packages_split_the_output_key() {
         let mut longer = tree("librga");
         longer.debs.push("librga-dev".into());
-        let sig = |t: UserspaceTree| {
-            output_manifest_for(
-                &pin_at("librga", "c1"),
-                "forky",
-                "arm64",
-                SANDBOX,
-                &[t],
-                None,
-            )
-            .signature
-        };
-        assert_ne!(sig(tree("librga")), sig(longer));
+        let lock = lock_at("librga", "c1");
+        assert_ne!(output(&lock, &[tree("librga")]), output(&lock, &[longer]));
     }
 }

@@ -219,6 +219,13 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A step whose events go nowhere, for a test that asserts on what a function did
+    /// rather than on what it reported.
+    pub(crate) fn null_step() -> Step<'static> {
+        fn ignore(_: crate::event::Event) {}
+        Step::start(&ignore, "test")
+    }
+
     pub(crate) use boot2deb_core::testsupport::repo_root;
 
     /// The recipe both fixtures below are the two halves of: the resolved build and
@@ -226,23 +233,70 @@ pub(crate) mod test_support {
     /// asserts against a combination no build has.
     pub(crate) const RK1_MEDIA_ACCEL: &str = "turing-rk1/media-accel-forky";
 
+    /// A shipped recipe, resolved as `build` resolves it.
+    pub(crate) fn build_of(recipe: &str) -> ResolvedBuild {
+        resolve_with(recipe, &Overrides::default())
+    }
+
+    /// The same under `overrides`, as command-line flags give them.
+    pub(crate) fn resolve_with(recipe: &str, overrides: &Overrides) -> ResolvedBuild {
+        resolve_recipe(&repo_root(), recipe, overrides).unwrap_or_else(|e| panic!("{recipe}: {e}"))
+    }
+
     /// The resolved `turing-rk1/media-accel-forky` build, for stage tests that need
     /// real device / offset / soc values *and* the media userspace + ffmpeg pins.
     pub(crate) fn rk1_build() -> ResolvedBuild {
-        resolve_recipe(&repo_root(), RK1_MEDIA_ACCEL, &Overrides::default()).unwrap()
+        build_of(RK1_MEDIA_ACCEL)
     }
 
-    /// That recipe's **committed** lock, for tests that need a lock containing every pin
-    /// table a media-accel build has — the kernel and patches pins, the userspace
-    /// sources, ffmpeg's base, and the rootfs suite.
+    /// The kconfig fragments and the device-tree sources a build of the shipped tree
+    /// configures its kernel from, in the order the configuration names them.
+    pub(crate) fn kernel_files(build: &ResolvedBuild) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let find = |rel: &str| {
+            repo_root()
+                .find_asset(rel)
+                .unwrap_or_else(|| panic!("{rel}"))
+        };
+        let kernel = build.image.as_ref().and_then(|i| i.kernel.compiled());
+        (
+            kernel
+                .iter()
+                .flat_map(|k| &k.config_fragments)
+                .map(|name| find(&format!("fragments/{name}.config")))
+                .collect(),
+            build.device_dts.iter().map(|rel| find(rel)).collect(),
+        )
+    }
+
+    /// The [`BuildEnv`](crate::build::BuildEnv) of a cross build in roots that no test
+    /// provisions, for the tests that compute cache keys.
+    pub(crate) fn cross_build_env() -> crate::build::BuildEnv {
+        crate::build::BuildEnv {
+            cross_compile: Some("aarch64-linux-gnu-".into()),
+            jobs: None,
+            toolchain_id: "cross-a".into(),
+            sandbox_id: "target-a".into(),
+            packaging_id: "packaging-a".into(),
+        }
+    }
+
+    /// The **committed** lock of a shipped recipe.
     ///
     /// The shipped file rather than a fixture assembled here: a synthetic lock is a
     /// second statement of what a lock looks like, and it drifts by staying valid while
     /// the real ones change.
-    pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
+    pub(crate) fn lock_of(recipe: &str) -> boot2deb_core::lock::Lock {
+        let point = boot2deb_core::BuildPoint::parse(recipe).unwrap();
         repo_root()
-            .lock(&boot2deb_core::BuildPoint::parse(RK1_MEDIA_ACCEL).unwrap())
-            .unwrap()
+            .lock(&point)
+            .unwrap_or_else(|e| panic!("{recipe}: {e}"))
+    }
+
+    /// The lock [`rk1_build`] builds from, for tests that need every pin table a
+    /// media-accel build has: the kernel and patches pins, the userspace sources,
+    /// ffmpeg's base, and the rootfs suite.
+    pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
+        lock_of(RK1_MEDIA_ACCEL)
     }
 
     /// Make `dir` a git repository with one commit of everything in it, dated

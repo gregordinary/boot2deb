@@ -21,7 +21,7 @@ use crate::sandboxes::{host_deb_arch, keyring, roots_when_busy, RootInputs};
 use crate::workdir::open_session;
 use boot2deb_core::inventory::Stage;
 use boot2deb_core::lock::SnapshotMode;
-use boot2deb_core::model::{Overrides, ResolvedBuild};
+use boot2deb_core::model::{ExtraDebTarget, Overrides, ResolvedBuild};
 use boot2deb_core::{resolve_recipe, ConfigRoot};
 use boot2deb_engine::event::Event;
 use boot2deb_engine::sandbox::BusyBase;
@@ -155,6 +155,12 @@ pub(crate) fn run(
         Vec::new()
     };
     let sink = move |e: Event| print_event_at(verbosity, &e);
+    // The prebuilt libraries the build adds to the same pool.
+    let extra_debs = if stage == ShellStage::Ffmpeg {
+        super::build::materialize_extra_debs(&lock, root, ExtraDebTarget::Ffmpeg, &sink)?
+    } else {
+        Vec::new()
+    };
     let code = boot2deb_engine::shell::open(
         &resolved,
         &lock,
@@ -162,6 +168,7 @@ pub(crate) fn run(
             stage,
             work_dir: &work_dir,
             userspace_debs: &userspace_debs,
+            extra_debs: &extra_debs,
             binds: &binds,
             argv: &args.command,
             env: &env,

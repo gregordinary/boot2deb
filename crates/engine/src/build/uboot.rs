@@ -4,7 +4,7 @@
 //! the raw-gap payloads (`idbloader.img`, `u-boot.itb`).
 //!
 //! The BL31 is the rkbin blob, verified like the TPL, or the `bl31.elf` the
-//! [`tfa`](crate::build::tfa) stage builds. This stage runs that one itself, after
+//! [`tfa`] stage builds. This stage runs that one itself, after
 //! its own artifact-cache probe misses, so a cached u-boot never builds TF-A. Either
 //! way the BL31 is passed to `make` as `BL31=`.
 //!
@@ -15,14 +15,18 @@
 
 use crate::blobs;
 use crate::build::{
-    self, stage_artifact, BuildEnv, CloneMode, ClonePinned, PatchScope, PatchSource, SeriesIdentity,
+    self, stage_artifact, tfa, ApplyScope, Archiver, BuildEnv, CloneMode, ClonePinned,
+    ControlStanza, Keys, NodeKind, PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
-use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
+use crate::package_inputs::Inputs;
+use crate::sandbox::{BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
+use crate::signature::SignatureBuilder;
 use boot2deb_core::kconfig::{KernelConfig, Value};
 use boot2deb_core::lock::{blob_pin_file, GitPin, Lock};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
+use boot2deb_core::series::Scope;
 use boot2deb_core::size::parse_size;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
@@ -132,8 +136,8 @@ pub struct UbootOptions<'a> {
     ///
     /// Provisioned lazily by this stage rather than by the caller. A build that
     /// restores its u-boot artifacts from the cache never archives anything, and does
-    /// not pay for a bootstrap. Its identity is folded into [`output_manifest`] for the
-    /// same reason the toolchain's is: it decides the output bytes.
+    /// not pay for a bootstrap. Its identity is folded into the output key ([`keys`]) for
+    /// the same reason the toolchain's is: it decides the output bytes.
     pub packaging: &'a PackagingSandbox,
     /// The build point's
     /// [artifact stem](boot2deb_core::buildpoint::BuildPoint::artifact_stem) — every
@@ -162,16 +166,6 @@ const MASKROM_USB472: &str = "u-boot-rockchip-usb472.bin";
 /// BootROM to RAM-boot this u-boot. Staged alongside the raw payloads (pyrographer
 /// sends the raw pair; rkdeveloptool takes the merged file).
 const MASKROM_LOADER: &str = "u-boot-rockchip-maskrom.bin";
-
-/// The Tier-2 restore's private staging dir, removed when it goes out of scope —
-/// including on the `?` of a publish that fails partway through it.
-struct RestoreDir(PathBuf);
-
-impl Drop for RestoreDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The maskrom USB boot images: the CODE471/CODE472 payloads the BootROM download
 /// protocol takes. They run this u-boot from RAM over USB, with nothing written to
@@ -222,21 +216,10 @@ pub fn build_uboot(
     env: &BuildEnv,
     sink: &dyn EventSink,
 ) -> Result<UbootArtifacts, EngineError> {
-    // Narrow the build once: everything below reads the u-boot defconfig, the rkbin
-    // blob set, and the raw-gap offsets, which only this boot method has.
-    let boot = build.rkbin_boot().ok_or(EngineError::StageNotApplicable {
-        stage: "uboot",
-        why: "this board's boot method builds no bootloader — its firmware is its own",
-    })?;
+    let boot = build::nodes::uboot(build).map_err(|why| NodeKind::Uboot.not_applicable(why))?;
     let uboot = build::uboot_pin(lock)?;
-    let step = Step::start(sink, "uboot");
+    let step = Step::start(sink, NODE);
     let tree = tree_dir(opts.work_dir);
-
-    // The applied patch series' identity for the Tier-1/Tier-2 signatures:
-    // pinned by `patches.commit`, or the live-series fingerprint in co-dev mode so an
-    // edited u-boot patch restamps the tree. `series_fp` outlives `patches`.
-    let series_fp = build::dev_series_fingerprint(opts.patches, PatchScope::Uboot);
-    let patches = build::series_identity(opts.patches, &series_fp);
 
     // Tier-2 output cache: restore the payloads + deb and skip the whole
     // clone/blob-verify/configure/compile when the output signature is stored. The
@@ -247,16 +230,13 @@ pub fn build_uboot(
     // one entry serves every build point whose inputs match), while `out_dir` has
     // names for this point. Staging also keeps [`maskrom_in`]'s discovery honest — it
     // sees only what this signature restored, never a leftover from another build.
-    let out_man = output_manifest(build, boot, lock, env, patches)?;
-    // Emptied before the probe and dropped after it, hit or miss, so a partial restore
-    // leaves nothing a later run could read as this signature's output.
-    let restored = RestoreDir(opts.work_dir.join("uboot-restore"));
-    let _ = std::fs::remove_dir_all(&restored.0);
+    let keys = keys(build, lock, build::dev_patches(opts.patches), env)?;
+    let restored = build::ScratchDir::new(opts.work_dir.join("uboot-restore"))?;
     if let Some([idbloader, uboot_itb, deb]) = build::restore_stage_outputs(
         opts.store,
         NODE,
-        &out_man.signature(),
-        &restored.0,
+        &keys.output.signature(),
+        restored.path(),
         &["idbloader", "uboot_itb", "deb"],
         &step,
     )?
@@ -267,7 +247,7 @@ pub fn build_uboot(
         // The deb contains a package name and version of its own, so it publishes
         // unrenamed: the stage's inventory entry, not the file name, scopes a `.deb`.
         let deb = stage_artifact(opts.out_dir, deb)?;
-        let maskrom = match maskrom_in(&restored.0) {
+        let maskrom = match maskrom_in(restored.path()) {
             Some(m) => Some(MaskromImages {
                 usb471: publish(opts, &m.usb471)?,
                 usb472: publish(opts, &m.usb472)?,
@@ -291,10 +271,36 @@ pub fn build_uboot(
     // Tier-1 reuse of the cloned+patched tree: a lock bump rebuilds it.
     // configure() distcleans + reconfigures a *reused* tree (keyed on the returned
     // flag) and compile() re-runs regardless.
-    let man = clone_manifest(lock, patches)?;
-    let reused = build::reuse_or_refresh_tree(&tree, &man, "u-boot", &step, || {
-        clone_and_patch(lock, opts, &tree, &step)
-    })?;
+    let reused = build::reuse_or_refresh_tree(
+        &tree,
+        &keys.tree,
+        "u-boot",
+        &step,
+        || {
+            build::clone_pinned(
+                &ClonePinned {
+                    source: opts.source,
+                    reference: &uboot.reference,
+                    commit: &uboot.commit,
+                    mode: CloneMode::Shallow,
+                    tree: &tree,
+                    what: "u-boot",
+                },
+                &step,
+            )
+        },
+        || {
+            build::apply_series_scope(
+                &ApplyScope {
+                    tree: &tree,
+                    patches: opts.patches,
+                    scope: Scope::Uboot,
+                    target: &format!("u-boot @ {}", uboot.reference),
+                },
+                &step,
+            )
+        },
+    )?;
     step.progress(20);
 
     // Verify blobs against the lock and stage the verified bytes into a private
@@ -326,13 +332,13 @@ pub fn build_uboot(
             )
         }
         Bl31::Tfa(_) => {
-            let pin = crate::build::tfa::tfa_pin(lock)?;
+            let pin = tfa::tfa_pin(lock)?;
             // Built into this stage's work dir, which its compile root binds, so `make`
             // reads `bl31.elf` at the path returned here.
-            let tfa = crate::build::tfa::build_tfa(
+            let tfa = tfa::build_tfa(
                 build,
                 lock,
-                &crate::build::tfa::TfaOptions {
+                &tfa::TfaOptions {
                     source: opts.tfa_source,
                     work_dir: opts.work_dir,
                     cross: opts.cross,
@@ -361,11 +367,20 @@ pub fn build_uboot(
     let blobs = BlobPaths { atf, tpl, bl32 };
     // Everything from here compiles, so the cross root is stood up here rather than at
     // the top of the stage: a Tier-2 hit returns without ever provisioning one.
-    let (root, binds) = compile_root(opts, &step)?;
-    let cr = CompileRoot {
-        root: &root,
-        binds: &binds,
-    };
+    //
+    // The work dir is the one bind. The tree is under it, and so are the verified blob
+    // payloads `make` reads by absolute path.
+    let cr = build::stage_root(
+        opts.cross,
+        &BuildRootSpec {
+            packages: UBOOT_BUILD_DEPS,
+            // Nothing this build produced: u-boot build-depends only on the archive.
+            pool: None,
+            stage: NODE,
+        },
+        &[opts.work_dir.to_path_buf()],
+        &step,
+    )?;
     configure(boot, env, &cr, &tree, &blobs, reused, &step)?;
     // Read once, here: the checks below and the maskrom loader's chip code are all
     // about the configuration the compile is given.
@@ -427,7 +442,7 @@ pub fn build_uboot(
         outputs.push(("maskrom_loader", tree.join(MASKROM_LOADER)));
     }
     let outputs: Vec<(&str, &Path)> = outputs.iter().map(|(r, p)| (*r, p.as_path())).collect();
-    build::store_stage_outputs(opts.store, NODE, &out_man.signature(), &outputs, &step)?;
+    build::store_stage_outputs(opts.store, NODE, &keys.output.signature(), &outputs, &step)?;
     step.progress(100);
     step.finish();
     Ok(UbootArtifacts {
@@ -438,139 +453,99 @@ pub fn build_uboot(
     })
 }
 
-/// The Tier-2 output signature manifest of the u-boot payloads + deb.
-///
-/// It folds the Tier-1 tree signature ([`clone_manifest`]) as a dependency, then every
-/// other input that shapes the output:
-///
-/// - The board defconfig.
-/// - The sha256-pinned rkbin blob hashes. A blob change means a new signature and so a
-///   rebuild, which is why a hit implies the same verified blobs.
-/// - The BL31: the provider, then the rkbin blob's hash or the
-///   [`tfa`](crate::build::tfa::output_manifest) stage's input signature. Inputs
-///   rather than `bl31.elf`'s bytes, so a hit is decided without building TF-A.
-/// - The deb's packaged fields: device, description, SoC, arch, the raw offsets, and
-///   the deb version ([`Lock::uboot_deb_version`]). Its revision is a lock value of
-///   its own, so two locks with every other input equal still archive two debs when
-///   their revisions differ.
-/// - Whether the build is cross, and the host toolchain identity.
-/// - The identity of the packaging root that archives the deb.
-///
-/// On a signature hit the artifact store restores the payloads + deb rather than
-/// rebuilding, so the key must cover everything that can change them.
-/// Public so `why-rebuild` ([`crate::plan`]) asks the artifact store the same
-/// question this stage does, rather than reimplementing the key it is asking under.
-pub fn output_manifest(
-    build: &ResolvedBuild,
-    boot: &ResolvedRkbinBoot,
-    lock: &Lock,
-    env: &BuildEnv,
-    patches: SeriesIdentity,
-) -> Result<crate::signature::SignatureManifest, EngineError> {
-    // Fold the Tier-1 tree signature (containing the co-dev series fingerprint, if any),
-    // so a co-dev build never shares an output entry with a pinned one and an edited
-    // patch invalidates the cached deb.
-    let tree_sig = clone_manifest(lock, patches)?.signature();
-    let mut b = crate::signature::SignatureBuilder::new("uboot:out", OUTPUT_STAGE_VERSION);
-    b.fold_dep(&tree_sig)
-        .fold_scalar("uboot_defconfig", &boot.uboot_defconfig)
-        .fold_scalar("bl31", boot.bl31.provider().as_str());
-    match &boot.bl31 {
-        Bl31::Rkbin { .. } => {
-            b.fold_scalar("blob.atf", atf_pin(lock)?);
-        }
-        Bl31::Tfa(src) => {
-            b.fold_dep(&crate::build::tfa::output_manifest(src, lock, env)?.signature());
-        }
+/// What the `u-boot-<device>` package is built from besides its pins. The lock records
+/// the u-boot commit, its series and the rkbin blobs as values of their own, and moves the
+/// package's revision on for those as it does for this list.
+pub(crate) fn inputs(build: &ResolvedBuild, boot: &ResolvedRkbinBoot) -> Inputs {
+    let mut inputs = Inputs::new(NodeKind::Uboot);
+    inputs
+        .one("device", &build.device)
+        .one("description", &build.description)
+        .one("soc", build.soc.as_str())
+        .one("boot_method", build.boot_method.as_str())
+        .one("arch", build.arch.as_str())
+        .one("uboot_defconfig", &boot.uboot_defconfig)
+        .one("offset.idbloader", &boot.offsets.idbloader)
+        .one("offset.uboot_itb", &boot.offsets.uboot_itb);
+    if let Some(tfa) = boot.bl31.tfa() {
+        inputs
+            .one("tfa.plat", &tfa.plat)
+            .set("tfa.submodule", &tfa.submodules);
     }
+    // u-boot's makefiles probe for what is present (`pkg-config --cflags gnutls` decides
+    // how `mkeficapsule` is built), so a package added to or removed from this list is a
+    // different build.
+    inputs.set("build_dep", UBOOT_BUILD_DEPS.iter().copied());
+    inputs
+}
+
+/// The digest a lock records for the u-boot package's configuration inputs
+/// ([`UbootPin::config_sha256`](boot2deb_core::lock::UbootPin::config_sha256)), as 64
+/// lowercase hex. It is `None` for a build that compiles no u-boot.
+///
+/// Pure, so `update` and `build` reach the same answer from the same resolved build.
+pub fn config_digest(build: &ResolvedBuild) -> Option<String> {
+    let boot = build::nodes::uboot(build).ok()?;
+    Some(inputs(build, boot).digest())
+}
+
+/// The cache keys of the u-boot payloads and their package.
+///
+/// The tree key folds the u-boot commit, which content-addresses the source, and the
+/// u-boot patch series with the ref that selects from it. That series is `[uboot_patches]`,
+/// an independent axis from the kernel's `[patches]`. Folding the kernel's pin would make
+/// every u-boot series on one u-boot commit share a key. Blobs and the defconfig are not
+/// in it, since they are read by the compile, which runs on every invocation.
+///
+/// The output key folds the tree key and the package's inputs, then:
+///
+/// - The BL31: the provider, then the rkbin blob's hash or the [`tfa`]
+///   stage's output key. Inputs rather than `bl31.elf`'s bytes, so a hit is decided
+///   without building TF-A.
+/// - The other sha256-pinned blobs. A hit therefore implies the same verified blobs.
+/// - The deb version ([`Lock::uboot_deb_version`]). Its revision is a lock value of its
+///   own, so two locks with every other input equal still archive two debs when their
+///   revisions differ.
+/// - What the build host adds: the identities of the cross root and of the packaging root
+///   that archives the deb. A different `dpkg-deb`, or the same one resolved from a
+///   different point in the archive, is a different output.
+///
+/// `dev` is the patches checkout of a co-development build.
+pub fn keys(
+    build: &ResolvedBuild,
+    lock: &Lock,
+    dev: Option<&Path>,
+    env: &BuildEnv,
+) -> Result<Keys, EngineError> {
+    let boot = build::nodes::uboot(build).map_err(|why| NodeKind::Uboot.not_applicable(why))?;
+    let pin = build::uboot_pin(lock)?;
+    let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
+    b.fold_scalar("uboot.commit", &pin.commit);
+    build::fold_patch_series(
+        &mut b,
+        lock.uboot_patches.as_ref(),
+        &pin.reference,
+        &[Scope::Uboot],
+        dev,
+    );
+    let tree = b.manifest();
+    let mut b = SignatureBuilder::new("uboot:out", OUTPUT_STAGE_VERSION);
+    b.fold_dep(&tree.signature());
+    inputs(build, boot).fold_into(&mut b);
+    b.fold_scalar("bl31", boot.bl31.provider().as_str());
+    match &boot.bl31 {
+        Bl31::Rkbin { .. } => b.fold_scalar("blob.atf", atf_pin(lock)?),
+        Bl31::Tfa(_) => b.fold_dep(&tfa::keys(build, lock, env)?.output.signature()),
+    };
     b.fold_scalar("blob.tpl", tpl_pin(lock).unwrap_or(""))
         .fold_scalar("blob.bl32", bl32_pin(lock).unwrap_or(""))
-        .fold_scalar("device", &build.device)
-        .fold_scalar("description", &build.description)
-        .fold_scalar("soc", build.soc.as_str())
-        .fold_scalar("boot_method", build.boot_method.as_str())
-        .fold_scalar("arch", build.arch.as_str())
-        .fold_scalar("offset.idbloader", &boot.offsets.idbloader)
-        .fold_scalar("offset.uboot_itb", &boot.offsets.uboot_itb)
         .fold_scalar("deb_version", &deb_version(lock)?)
-        .fold_scalar("cross", env.cross_compile.as_deref().unwrap_or(""))
-        .fold_scalar("toolchain", &env.toolchain_id)
-        // The base root's identity above covers what the toolchain is; this covers what
-        // was layered over it. Both reach the compile, so both reach the key — u-boot's
-        // makefiles probe for what is present (`pkg-config --cflags gnutls` decides how
-        // `mkeficapsule` is built), so a package added to or removed from this list is a
-        // different build.
-        .fold_set("build_deps", UBOOT_BUILD_DEPS)
-        // The root that archives the deb decides its bytes as surely as the compiler
-        // decides the payloads' — a different `dpkg-deb`, or the same one resolved from
-        // a different point in the archive, is a different output.
         .fold_scalar("packaging", &env.packaging_id);
-    Ok(b.manifest())
-}
-
-/// The Tier-1 signature manifest of the cloned and patched u-boot tree. It folds the
-/// pinned inputs that determine its content: the u-boot commit and the patch series
-/// (`build::fold_patch_series`). The u-boot ref is one of them, because it selects
-/// patches from the series. The source URL is excluded, since the commit
-/// content-addresses the tree.
-///
-/// The [`SeriesIdentity`] fold covers the pinned patch commit and, in co-dev mode, the
-/// live-series fingerprint. A co-dev build therefore never shares a stamp with a
-/// pinned one, and an edited patch restamps.
-///
-/// Blobs and the defconfig are not folded here. They gate compile, which re-runs on
-/// every invocation, rather than the tree reuse. Public so `why-rebuild`
-/// ([`crate::plan`]) recomputes the same signature it stamps here.
-pub fn clone_manifest(
-    lock: &Lock,
-    patches: SeriesIdentity,
-) -> Result<crate::signature::SignatureManifest, EngineError> {
-    let pin = build::uboot_pin(lock)?;
-    let mut b = crate::signature::SignatureBuilder::new("uboot", CLONE_STAGE_VERSION);
-    b.fold_scalar("uboot.commit", &pin.commit);
-    // The u-boot tree is patched by the *u-boot* series (`[uboot_patches]`), an
-    // independent axis from the kernel's `[patches]`. Folding the wrong pin here would
-    // make every u-boot series on one u-boot commit share a signature — the display,
-    // util, and loader builds would collide in the artifact cache.
-    build::fold_patch_series(&mut b, lock.uboot_patches.as_ref(), &pin.reference, patches);
-    Ok(b.manifest())
-}
-
-/// Shallow-clone the pinned u-boot, verify the commit, enforce the patches pin,
-/// and apply any locked u-boot patches. A failure removes the partial tree so
-/// a resume never reuses a half-patched u-boot (via [`build::clone_pinned`]).
-///
-/// The declared-intent gate runs against the u-boot ref, not the kernel's: u-boot
-/// is its own axis, so a series that claims `applies_to_uboot = ">=2026.01"` is
-/// making a claim about `pin.reference` and nothing else.
-fn clone_and_patch(
-    lock: &Lock,
-    opts: &UbootOptions,
-    tree: &Path,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let pin = build::uboot_pin(lock)?;
-    let target = format!("u-boot @ {}", pin.reference);
-    let spec = ClonePinned {
-        source: opts.source,
-        reference: &pin.reference,
-        commit: &pin.commit,
-        mode: CloneMode::Shallow,
+    env.fold_cross(&mut b);
+    Ok(Keys {
         tree,
-        what: "u-boot",
-        patches: opts.patches,
-        scope: PatchScope::Uboot,
-        target: &target,
-        gate_reference: Some(&pin.reference),
-    };
-    let n = build::clone_pinned(&spec, step)?;
-    if let (Some(p), 1..) = (opts.patches, n) {
-        step.log(format!(
-            "applied {n} u-boot patches ({})",
-            p.pin.series.join(", ")
-        ));
-    }
-    Ok(())
+        output: b.manifest(),
+    })
 }
 
 /// Configure the board defconfig (`make <defconfig>`), `distclean`ing first only
@@ -585,22 +560,15 @@ fn configure(
     step: &Step,
 ) -> Result<(), EngineError> {
     if reused {
-        let argv = vec![
-            "make".to_string(),
-            "-C".to_string(),
-            tree.display().to_string(),
-            "distclean".to_string(),
-        ];
-        build::run_in_root(cr, tree, &argv, &cross(env), "make distclean", step)?;
+        let mut argv = build::make_argv(tree, env.jobs());
+        argv.push("distclean".to_string());
+        let vars = env.cross_env();
+        build::run_in_root(cr, tree, &argv, &vars, "make distclean", None, step)?;
     }
     // The defconfig comes from config; validate it and pass it after `--` so make
     // cannot read it as an option or a `FOO=bar` variable assignment.
     build::reject_unsafe_make_target("uboot_defconfig", &boot.uboot_defconfig)?;
-    let mut argv = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        tree.display().to_string(),
-    ];
+    let mut argv = build::make_argv(tree, env.jobs());
     blob_vars(&mut argv, blobs);
     argv.push("--".to_string());
     argv.push(boot.uboot_defconfig.clone());
@@ -608,8 +576,9 @@ fn configure(
         cr,
         tree,
         &argv,
-        &cross(env),
+        &env.cross_env(),
         &format!("make {}", boot.uboot_defconfig),
+        None,
         step,
     )
 }
@@ -628,19 +597,14 @@ fn compile(
     source_date_epoch: u64,
     step: &Step,
 ) -> Result<(), EngineError> {
-    let mut argv = vec![
-        "make".to_string(),
-        "-C".to_string(),
-        tree.display().to_string(),
-        format!("-j{}", env.jobs()),
-    ];
+    let mut argv = build::make_argv(tree, env.jobs());
     blob_vars(&mut argv, blobs);
-    let mut vars = cross(env);
+    let mut vars = env.cross_env();
     vars.push((
         "SOURCE_DATE_EPOCH".to_string(),
         source_date_epoch.to_string(),
     ));
-    build::run_in_root(cr, tree, &argv, &vars, "make u-boot", step)
+    build::run_in_root(cr, tree, &argv, &vars, "make u-boot", None, step)
 }
 
 /// The lock's rkbin BL31 pin, which a build on the `rkbin` provider requires.
@@ -905,36 +869,6 @@ fn maskrom_in(dir: &Path) -> Option<MaskromImages> {
     })
 }
 
-/// Stand up the build root this stage compiles in, and the host paths its commands must
-/// see: the work dir (the tree and everything the build writes beside it) and the
-/// verified blob payloads, which `make` reads by absolute path from a staging directory
-/// under that same work dir.
-fn compile_root(
-    opts: &UbootOptions,
-    step: &Step,
-) -> Result<(BuildRoot, Vec<PathBuf>), EngineError> {
-    opts.cross.ensure_ready(step)?;
-    let root = opts.cross.build_root(
-        &BuildRootSpec {
-            packages: UBOOT_BUILD_DEPS,
-            // Nothing this build produced: u-boot build-depends only on the archive.
-            pool: None,
-            stage: "uboot",
-        },
-        step,
-    )?;
-    Ok((root, vec![opts.work_dir.to_path_buf()]))
-}
-
-/// `CROSS_COMPILE` as a one-entry environment, or empty where the cross root is already
-/// the target's architecture and the compile is native.
-fn cross(env: &BuildEnv) -> Vec<(String, String)> {
-    env.cross_compile
-        .iter()
-        .map(|prefix| ("CROSS_COMPILE".to_string(), prefix.clone()))
-        .collect()
-}
-
 /// Canonicalize a blob path so `make -C <tree>` (which changes directory) still
 /// resolves it. The file exists (verify just read it), so this cannot 404.
 fn absolute(path: PathBuf) -> Result<PathBuf, EngineError> {
@@ -957,19 +891,6 @@ struct Payloads<'a> {
     idbloader: &'a Path,
     /// The u-boot FIT, written at the `uboot_itb` offset.
     uboot_itb: &'a Path,
-}
-
-/// What identifies the produced `.deb`: its package name, its version, its architecture.
-///
-/// A struct for the same reason [`Payloads`] is one: three `&str`s in a row that a
-/// swap would silently reorder into a package nobody can install.
-struct DebIdentity<'a> {
-    /// `u-boot-<device>`.
-    pkg: &'a str,
-    /// The Debian version, the lock's [`uboot_deb_version`](Lock::uboot_deb_version).
-    version: &'a str,
-    /// The Debian architecture the payloads are for.
-    arch: &'a str,
 }
 
 /// The BL31 inside `u-boot.itb`, as the u-boot deb describes it: its `README.Debian`
@@ -1002,7 +923,7 @@ enum DebBl31<'a> {
 ///
 /// The tree is staged on the host, since a data-only archive resolves no
 /// dependencies, so nothing here needs a target-arch root. It is archived by
-/// [`build::archive_deb`] in the build's host-arch packaging root, which is what
+/// [`build::write_deb`] in the build's host-arch packaging root, which is what
 /// makes the `.deb` a function of the lock rather than of the build host's `dpkg`.
 // One argument per thing the deb is made of; each is its own type, so a swap does
 // not compile.
@@ -1019,20 +940,15 @@ fn package_deb(
 ) -> Result<PathBuf, EngineError> {
     let pkg = package_name(&build.device);
     let version = deb_version(lock)?;
-    let arch = build.arch.debian_arch();
 
     // Assemble under a clean pkg-stage (a stale tree would ship leftover files).
     let pkg_stage = opts.work_dir.join("uboot-deb");
-    let _ = std::fs::remove_dir_all(&pkg_stage);
+    build::remove_tree(&pkg_stage)?;
     stage_tree(
         &pkg_stage,
         build,
         boot,
-        &DebIdentity {
-            pkg: &pkg,
-            version: &version,
-            arch,
-        },
+        &pkg,
         payloads,
         &copyright_text(&pkg, lock, bl31)?,
         bl31,
@@ -1041,30 +957,24 @@ fn package_deb(
     // into the packaged tree — the u-boot deb is data-only, so this is byte-safe and
     // makes the .deb reproducible across hosts.
     build::normalize_data_tree(&pkg_stage)?;
-
-    let deb_name = format!("{pkg}_{version}_{arch}.deb");
-    let deb_in_stage = opts.work_dir.join(&deb_name);
-    opts.packaging.ensure_ready(step)?;
-    // One bind covers both ends: the staged tree and the archive are both under the
-    // stage's work dir, exposed inside at their host path.
-    build::archive_deb(
-        opts.packaging,
+    let deb_in_stage = build::write_deb(
+        Archiver::Packaging(opts.packaging),
+        opts.work_dir,
         &pkg_stage,
-        &deb_in_stage,
-        &[opts.work_dir.to_path_buf()],
+        &control(&pkg, &version, build),
+        &[],
         source_date_epoch,
-        "dpkg-deb --build u-boot",
         step,
     )?;
 
     let deb = stage_artifact(opts.out_dir, &deb_in_stage)?;
-    step.log(format!("staged {deb_name}"));
+    step.log(format!("staged {}", deb.display()));
     Ok(deb)
 }
 
 /// Lay out the u-boot deb's file tree under `pkg_stage`: the two payloads and
-/// their `install.conf` under `/usr/lib/u-boot/<device>/`, the `README.Debian`
-/// and `copyright` under `/usr/share/doc/<pkg>/`, and the `DEBIAN/control`. Split
+/// their `install.conf` under `/usr/lib/u-boot/<device>/`, and the `README.Debian`
+/// and `copyright` under `/usr/share/doc/<pkg>/`. Split
 /// from [`package_deb`] so the layout is testable without `dpkg-deb`. The offsets are
 /// parsed from the build's authored strings, so a malformed offset is a
 /// typed [`ConfigError`](boot2deb_core::ConfigError) here rather than a bad deb.
@@ -1072,12 +982,11 @@ fn stage_tree(
     pkg_stage: &Path,
     build: &ResolvedBuild,
     boot: &ResolvedRkbinBoot,
-    id: &DebIdentity,
+    pkg: &str,
     payloads: Payloads,
     copyright: &str,
     bl31: &DebBl31,
 ) -> Result<(), EngineError> {
-    let &DebIdentity { pkg, version, arch } = id;
     let Payloads {
         idbloader,
         uboot_itb,
@@ -1112,10 +1021,6 @@ fn stage_tree(
     write_file(&doc_dir.join("README.Debian"), &readme)?;
     write_file(&doc_dir.join("copyright"), copyright)?;
 
-    let debian = pkg_stage.join("DEBIAN");
-    std::fs::create_dir_all(&debian).map_err(|s| EngineError::io(&debian, s))?;
-    let control = control_text(pkg, version, arch, &build.description, build.soc.as_str());
-    write_file(&debian.join("control"), &control)?;
     Ok(())
 }
 
@@ -1238,24 +1143,27 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
     Ok(s)
 }
 
-/// The `DEBIAN/control` stanza. Pure, so it is testable. No `Depends:` — the
-/// package ships only data files — and no maintainer script.
-fn control_text(pkg: &str, version: &str, arch: &str, description: &str, soc: &str) -> String {
-    let maintainer = build::DEB_MAINTAINER;
-    format!(
-        "Package: {pkg}\n\
-         Version: {version}\n\
-         Section: admin\n\
-         Priority: optional\n\
-         Architecture: {arch}\n\
-         Maintainer: {maintainer}\n\
-         Description: U-Boot bootloader payloads for {description}\n\
-        \x20Stages the SPL (idbloader.img) and U-Boot FIT (u-boot.itb) for the\n\
-        \x20{soc} under /usr/lib/u-boot, with the raw offsets recorded in\n\
-        \x20install.conf. It does NOT flash the bootloader: it lives in a raw gap\n\
-        \x20outside any filesystem, so writing it is left to the image build or the\n\
-        \x20documented manual dd (see /usr/share/doc/{pkg}/README.Debian).\n"
-    )
+/// The `DEBIAN/control` fields. Pure, so it is testable. No `Depends:`, because the
+/// package ships only data files.
+fn control<'a>(pkg: &'a str, version: &'a str, build: &ResolvedBuild) -> ControlStanza<'a> {
+    ControlStanza {
+        package: pkg,
+        version,
+        section: "admin",
+        architecture: build.arch.debian_arch(),
+        depends: None,
+        synopsis: format!("U-Boot bootloader payloads for {}", build.description),
+        description: vec![
+            "Stages the SPL (idbloader.img) and U-Boot FIT (u-boot.itb) for the".into(),
+            format!(
+                "{} under /usr/lib/u-boot, with the raw offsets recorded in",
+                build.soc
+            ),
+            "install.conf. It does NOT flash the bootloader: it lives in a raw gap".into(),
+            "outside any filesystem, so writing it is left to the image build or the".into(),
+            format!("documented manual dd (see /usr/share/doc/{pkg}/README.Debian)."),
+        ],
+    }
 }
 
 /// The `install.conf` recording the payloads' raw byte offsets and the BL31
@@ -1338,7 +1246,11 @@ fn dd_command(payload: &str, offset: u64) -> String {
 mod tests {
     use super::*;
     use crate::sandbox::{SandboxRun, SandboxSpec};
-    use crate::test_support::{rk1_build, UnusedSandbox};
+    use crate::test_support::{
+        build_of, cross_build_env, null_step, resolve_with, rk1_build, rk1_lock, UnusedSandbox,
+        RK1_MEDIA_ACCEL,
+    };
+    use boot2deb_core::model::{Bl31, Bl31Provider, Overrides, ResolvedBoot, TfaSource};
     use std::cell::RefCell;
 
     /// An [`EventSink`] retaining every log line, so a command run inside the packaging
@@ -1380,22 +1292,22 @@ mod tests {
         })
     }
 
-    // The `patches_commit` is the *u-boot* patch pin, since that is what the u-boot
-    // tree signature tracks. The kernel `[patches]` pin is held fixed so the tests can
-    // also assert the u-boot signature is independent of it.
-    fn lock_with(uboot_commit: &str, patches_commit: &str) -> Lock {
-        let mut lock = crate::test_support::rk1_lock();
-        // The refs the version and copyright assertions below state.
+    /// The RK1's committed lock with one readable value in each pin the package text
+    /// quotes.
+    fn lock_at(uboot_commit: &str) -> Lock {
+        let mut lock = rk1_lock();
         let uboot = lock.uboot.as_mut().unwrap();
         uboot.reference = "v2026.04".into();
-        uboot.revision = 1;
         uboot.commit = uboot_commit.into();
-        lock.blobs.as_mut().unwrap().atf =
-            Some(format!("rk3588_bl31_v1.56.elf@sha256:{}", "0".repeat(64)));
-        let patches = lock.uboot_patches.as_mut().unwrap();
-        patches.series = vec!["rk3576-util".into()];
-        patches.commit = patches_commit.into();
+        uboot.revision = 1;
+        let blobs = lock.blobs.as_mut().unwrap();
+        blobs.atf = Some(format!("rk3588_bl31_v1.56.elf@sha256:{}", "0".repeat(64)));
         lock
+    }
+
+    /// The keys of the RK1's u-boot in a run with the usual roots.
+    fn keys_of(lock: &Lock) -> Keys {
+        keys(&rk1_build(), lock, None, &cross_build_env()).unwrap()
     }
 
     #[test]
@@ -1426,137 +1338,88 @@ mod tests {
         );
     }
 
+    /// The tree key follows u-boot's own pins and none of the kernel's: with the kernel's
+    /// series in it, every u-boot series on one commit would share a tree.
     #[test]
-    fn clone_manifest_tracks_pin_and_dev_inputs() {
-        let sig = |uc, pc, patches| {
-            clone_manifest(&lock_with(uc, pc), patches)
-                .unwrap()
-                .signature
+    fn the_tree_key_covers_the_uboot_pins_and_not_the_kernels() {
+        let moved = |edit: &dyn Fn(&mut Lock)| {
+            let lock = lock_at("uc1");
+            let mut edited = lock.clone();
+            edit(&mut edited);
+            keys_of(&lock).tree.signature() != keys_of(&edited).tree.signature()
         };
-        let base = sig("uc1", "pc1", SeriesIdentity::Pinned);
-        assert_eq!(base, sig("uc1", "pc1", SeriesIdentity::Pinned));
-        // A u-boot bump or a u-boot-patches-pin bump each invalidate the reused tree.
-        assert_ne!(base, sig("uc2", "pc1", SeriesIdentity::Pinned));
-        assert_ne!(base, sig("uc1", "pc2", SeriesIdentity::Pinned));
-        // The u-boot tree signature tracks `[uboot_patches]`, not the kernel `[patches]`
-        // pin: bumping the kernel patch commit must NOT move it (regression guard —
-        // folding the wrong pin collided every u-boot series in the artifact cache).
-        let mut kernel_bumped = lock_with("uc1", "pc1");
-        kernel_bumped.patches.as_mut().unwrap().commit = "kernel-pc-2".into();
-        assert_eq!(
-            base,
-            clone_manifest(&kernel_bumped, SeriesIdentity::Pinned)
-                .unwrap()
-                .signature
-        );
-        // And two different u-boot series at the same commit stay distinct.
-        let mut util = lock_with("uc1", "pc1");
-        util.uboot_patches.as_mut().unwrap().series = vec!["rk3576-util".into()];
-        let mut util_net = lock_with("uc1", "pc1");
-        util_net.uboot_patches.as_mut().unwrap().series = vec!["rk3576-util-net".into()];
-        assert_ne!(
-            clone_manifest(&util, SeriesIdentity::Pinned)
-                .unwrap()
-                .signature,
-            clone_manifest(&util_net, SeriesIdentity::Pinned)
-                .unwrap()
-                .signature
-        );
-        // Co-dev mode splits the key; a co-dev content change restamps.
-        let empty: Vec<String> = vec![];
-        assert_ne!(base, sig("uc1", "pc1", SeriesIdentity::Dev(&empty)));
-        let fp1 = vec!["uboot/010.patch=aaa".to_string()];
-        let fp2 = vec!["uboot/010.patch=bbb".to_string()];
-        assert_ne!(
-            sig("uc1", "pc1", SeriesIdentity::Dev(&fp1)),
-            sig("uc1", "pc1", SeriesIdentity::Dev(&fp2))
-        );
+        assert!(!moved(&|_| {}));
+        assert!(moved(&|l| l.uboot.as_mut().unwrap().commit = "uc2".into()));
+        // The ref selects patches from the series.
+        assert!(moved(
+            &|l| l.uboot.as_mut().unwrap().reference = "v2026.07".into()
+        ));
+        assert!(moved(
+            &|l| l.uboot_patches.as_mut().unwrap().commit = "1".repeat(40)
+        ));
+        assert!(moved(
+            &|l| l.uboot_patches.as_mut().unwrap().series = vec!["rk3576-util".into()]
+        ));
+        assert!(!moved(
+            &|l| l.patches.as_mut().unwrap().commit = "1".repeat(40)
+        ));
     }
 
     #[test]
-    fn output_manifest_covers_blobs_defconfig_and_toolchain() {
-        let build = rk1_build();
-        let env = |tc: &str| BuildEnv {
-            cross_compile: None,
-            jobs: None,
-            toolchain_id: tc.to_string(),
-            sandbox_id: String::new(),
-            packaging_id: String::new(),
+    fn the_output_key_covers_the_pins_the_blobs_the_version_and_the_roots() {
+        let base = keys_of(&lock_at("uc1")).output.signature();
+        let moved = |edit: &dyn Fn(&mut Lock)| {
+            let mut lock = lock_at("uc1");
+            edit(&mut lock);
+            keys_of(&lock).output.signature() != base
         };
-        let boot = build.rkbin_boot().unwrap();
-        let man = |lock: &Lock, env: &BuildEnv, patches| {
-            output_manifest(&build, boot, lock, env, patches)
-                .unwrap()
-                .signature
-        };
-        let base = man(
-            &lock_with("uc1", "pc1"),
-            &env("gcc-1"),
-            SeriesIdentity::Pinned,
-        );
-        // Stable under identical inputs.
-        assert_eq!(
-            base,
-            man(
-                &lock_with("uc1", "pc1"),
-                &env("gcc-1"),
-                SeriesIdentity::Pinned
-            )
-        );
-        // A u-boot pin bump changes the output signature through the tree dependency.
-        assert_ne!(
-            base,
-            man(
-                &lock_with("uc2", "pc1"),
-                &env("gcc-1"),
-                SeriesIdentity::Pinned
-            )
-        );
-        // A blob change → new signature (a hit must imply the same verified blobs).
-        let mut lock_blob = lock_with("uc1", "pc1");
-        lock_blob.blobs.as_mut().unwrap().atf = Some("different-atf-hash".into());
-        assert_ne!(base, man(&lock_blob, &env("gcc-1"), SeriesIdentity::Pinned));
+        assert!(!moved(&|_| {}));
+        assert!(moved(&|l| l.uboot.as_mut().unwrap().commit = "uc2".into()));
+        // A hit must imply the same verified blobs.
+        assert!(moved(
+            &|l| l.blobs.as_mut().unwrap().atf = Some("another-atf-hash".into())
+        ));
+        assert!(moved(
+            &|l| l.blobs.as_mut().unwrap().bl32 = Some("rk3576_bl32@sha256:cd".into())
+        ));
         // A revision that moved with every other input equal is another deb version.
-        let mut lock_rev = lock_with("uc1", "pc1");
-        lock_rev.uboot.as_mut().unwrap().revision = 2;
-        assert_ne!(base, man(&lock_rev, &env("gcc-1"), SeriesIdentity::Pinned));
-        // Adding/altering the BL32 blob also restamps (the OP-TEE payload is folded).
-        let mut lock_bl32 = lock_with("uc1", "pc1");
-        lock_bl32.blobs.as_mut().unwrap().bl32 = Some("rk3576_bl32@sha256:cd".into());
-        assert_ne!(base, man(&lock_bl32, &env("gcc-1"), SeriesIdentity::Pinned));
-        // Toolchain and co-dev mode each split the key.
-        assert_ne!(
-            base,
-            man(
-                &lock_with("uc1", "pc1"),
-                &env("gcc-2"),
-                SeriesIdentity::Pinned
-            )
-        );
-        let empty: Vec<String> = vec![];
-        assert_ne!(
-            base,
-            man(
-                &lock_with("uc1", "pc1"),
-                &env("gcc-1"),
-                SeriesIdentity::Dev(&empty)
-            )
-        );
+        assert!(moved(&|l| l.uboot.as_mut().unwrap().revision = 2));
+
+        for env in [
+            BuildEnv {
+                toolchain_id: "cross-b".into(),
+                ..cross_build_env()
+            },
+            BuildEnv {
+                packaging_id: "packaging-b".into(),
+                ..cross_build_env()
+            },
+            BuildEnv {
+                cross_compile: None,
+                ..cross_build_env()
+            },
+        ] {
+            let keys = keys(&rk1_build(), &lock_at("uc1"), None, &env).unwrap();
+            assert_ne!(keys.output.signature(), base);
+        }
+        // A setting of the board that the package contains.
+        let mut build = rk1_build();
+        build.description.push('x');
+        let keys = keys(&build, &lock_at("uc1"), None, &cross_build_env()).unwrap();
+        assert_ne!(keys.output.signature(), base);
     }
 
     /// A TF-A build point and its lock: the resolved RK1 with `bl31 = tfa`, and
-    /// [`lock_with`]'s pins with the rkbin BL31 traded for a `[tfa]` table.
+    /// [`lock_at`]'s pins with the rkbin BL31 traded for a `[tfa]` table.
     fn tfa_point(tfa_commit: &str) -> (ResolvedBuild, Lock) {
-        let build = boot2deb_core::resolve::resolve_recipe(
-            &crate::test_support::repo_root(),
-            crate::test_support::RK1_MEDIA_ACCEL,
-            &boot2deb_core::model::Overrides {
-                bl31: Some(boot2deb_core::model::Bl31Provider::Tfa),
+        let build = resolve_with(
+            RK1_MEDIA_ACCEL,
+            &Overrides {
+                bl31: Some(Bl31Provider::Tfa),
                 ..Default::default()
             },
-        )
-        .unwrap();
-        let mut lock = lock_with("uc1", "pc1");
+        );
+        let mut lock = lock_at("uc1");
         lock.blobs.as_mut().unwrap().atf = None;
         lock.tfa = Some(GitPin {
             source: "https://example.invalid/trusted-firmware-a.git".into(),
@@ -1567,49 +1430,21 @@ mod tests {
     }
 
     #[test]
-    fn the_output_signature_folds_the_bl31_provider_and_its_identity() {
-        let env = BuildEnv {
-            toolchain_id: "gcc-1".into(),
-            ..Default::default()
-        };
-        let rkbin = rk1_build();
-        let rkbin_sig = output_manifest(
-            &rkbin,
-            rkbin.rkbin_boot().unwrap(),
-            &lock_with("uc1", "pc1"),
-            &env,
-            SeriesIdentity::Pinned,
-        )
-        .unwrap()
-        .signature;
+    fn the_output_key_folds_the_bl31_provider_and_its_identity() {
+        let env = cross_build_env();
         let tfa_sig = |commit: &str| {
             let (build, lock) = tfa_point(commit);
-            output_manifest(
-                &build,
-                build.rkbin_boot().unwrap(),
-                &lock,
-                &env,
-                SeriesIdentity::Pinned,
-            )
-            .unwrap()
-            .signature
+            keys(&build, &lock, None, &env).unwrap().output.signature()
         };
         // The same u-boot with the other BL31 is a different output.
-        assert_ne!(rkbin_sig, tfa_sig("e"));
-        // A TF-A re-pin changes u-boot's key through the TF-A node's input signature.
+        assert_ne!(keys_of(&lock_at("uc1")).output.signature(), tfa_sig("e"));
+        // A TF-A re-pin changes u-boot's key through the TF-A node's own.
         assert_eq!(tfa_sig("e"), tfa_sig("e"));
         assert_ne!(tfa_sig("e"), tfa_sig("f"));
         // A `tfa` point whose lock still pins the rkbin BL31 (no `[tfa]`) is refused
         // rather than keyed as something it is not.
         let (build, _) = tfa_point("e");
-        assert!(output_manifest(
-            &build,
-            build.rkbin_boot().unwrap(),
-            &lock_with("uc1", "pc1"),
-            &env,
-            SeriesIdentity::Pinned,
-        )
-        .is_err());
+        assert!(keys(&build, &lock_at("uc1"), None, &env).is_err());
     }
 
     fn tfa_pin() -> GitPin {
@@ -1624,7 +1459,7 @@ mod tests {
     /// name has no version, and one with no u-boot fails on that first.
     #[test]
     fn the_deb_version_is_the_locks() {
-        let mut lock = lock_with("uc1", "pc1");
+        let mut lock = lock_at("uc1");
         assert_eq!(deb_version(&lock).unwrap(), "2026.04+rkbin1.56-1");
         lock.uboot.as_mut().unwrap().revision = 4;
         assert_eq!(deb_version(&lock).unwrap(), "2026.04+rkbin1.56-4");
@@ -1645,7 +1480,7 @@ mod tests {
 
     #[test]
     fn the_copyright_names_every_component_and_carries_tfas_license() {
-        let lock = lock_with("uc1", "pc1");
+        let lock = lock_at("uc1");
         let rkbin = copyright_text(
             "u-boot-turing-rk1",
             &lock,
@@ -1683,7 +1518,7 @@ mod tests {
 
     #[test]
     fn a_build_from_source_alone_ships_no_rkbin_text_and_passes_no_tpl() {
-        let mut lock = lock_with("uc1", "pc1");
+        let mut lock = lock_at("uc1");
         lock.blobs = None;
         lock.tfa = Some(tfa_pin());
         let pin = tfa_pin();
@@ -1750,22 +1585,16 @@ mod tests {
     }
 
     #[test]
-    fn control_text_has_fields_and_no_depends() {
-        let c = control_text(
-            "u-boot-turing-rk1",
-            "2026.04",
-            "arm64",
-            "Turing RK1 (RK3588)",
-            "rk3588",
-        );
-        assert!(c.contains("Package: u-boot-turing-rk1"));
-        assert!(c.contains("Version: 2026.04"));
-        assert!(c.contains("Architecture: arm64"));
+    fn the_control_file_has_every_field_and_no_depends() {
+        let text = control("u-boot-turing-rk1", "2026.04", &rk1_build()).text();
+        assert!(text.starts_with("Package: u-boot-turing-rk1\nVersion: 2026.04\n"));
+        assert!(text.contains("\nSection: admin\nPriority: optional\nArchitecture: arm64\n"));
         // Data-only package: no runtime deps, and it must never auto-flash.
-        assert!(!c.contains("Depends:"));
-        assert!(c.contains("does NOT flash"));
+        assert!(!text.contains("Depends:"));
+        assert!(text.contains("does NOT flash"));
         // Description continuation lines are space-prefixed per deb-control.
-        assert!(c.lines().any(|l| l.starts_with(" Stages the SPL")));
+        assert!(text.contains("\n Stages the SPL"));
+        assert!(text.ends_with("/README.Debian).\n"));
     }
 
     #[test]
@@ -1815,11 +1644,7 @@ mod tests {
             &pkg_stage,
             &build,
             boot,
-            &DebIdentity {
-                pkg: "u-boot-turing-rk1",
-                version: "2026.04",
-                arch: "arm64",
-            },
+            "u-boot-turing-rk1",
             Payloads {
                 idbloader: &idb,
                 uboot_itb: &itb,
@@ -1841,8 +1666,6 @@ mod tests {
         let conf = std::fs::read_to_string(libd.join("install.conf")).unwrap();
         assert!(conf.contains("idbloader_offset=32768")); // rk1: idbloader @ 32KiB
 
-        // control + doc present; no maintainer scripts (never auto-flash).
-        assert!(pkg_stage.join("DEBIAN/control").exists());
         assert!(pkg_stage
             .join("usr/share/doc/u-boot-turing-rk1/README.Debian")
             .exists());
@@ -1852,7 +1675,6 @@ mod tests {
             "COPYRIGHT"
         );
         assert!(conf.contains("bl31=rkbin"));
-        assert!(!pkg_stage.join("DEBIAN/postinst").exists());
     }
 
     /// End-to-end through a real packaging root: the staged tree becomes a `.deb`, that
@@ -1904,7 +1726,7 @@ mod tests {
             package_deb(
                 &build,
                 boot,
-                &lock_with("uc1", "pc1"),
+                &lock_at("uc1"),
                 &opts,
                 1_600_000_000,
                 Payloads {
@@ -1995,8 +1817,7 @@ mod tests {
         let out = tmp.path().join("out");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&out).unwrap();
-        let sink = |_: crate::event::Event| {};
-        let step = Step::start(&sink, "uboot");
+        let step = null_step();
         let opts = UbootOptions {
             source: "unused",
             patches: None,
@@ -2080,5 +1901,83 @@ mod tests {
             fdtfile_mismatch(&config, "rockchip/rk3576-generic.dtb"),
             None
         );
+    }
+
+    /// The u-boot digest moves with every unpinned input the package is built from,
+    /// stays the same for a resolved value the package does not read, and does not exist
+    /// for a board whose boot method compiles no u-boot.
+    #[test]
+    fn the_config_digest_covers_what_the_package_reads_and_no_more() {
+        let rkbin = rk1_build();
+        let base = config_digest(&rkbin).unwrap();
+        assert_eq!(base.len(), 64);
+        assert_eq!(config_digest(&rk1_build()).as_deref(), Some(base.as_str()));
+        let digest =
+            |build: &ResolvedBuild, edit: &dyn Fn(&mut ResolvedBuild, &mut ResolvedRkbinBoot)| {
+                let mut build = build.clone();
+                let mut boot = build.rkbin_boot().unwrap().clone();
+                edit(&mut build, &mut boot);
+                build.boot = ResolvedBoot::RockchipRkbin(Box::new(boot));
+                config_digest(&build).unwrap()
+            };
+        for moved in [
+            digest(&rkbin, &|_, b| {
+                b.uboot_defconfig = "rock5b-rk3588_defconfig".into()
+            }),
+            digest(&rkbin, &|_, b| b.offsets.idbloader = "64KiB".into()),
+            digest(&rkbin, &|_, b| b.offsets.uboot_itb = "16MiB".into()),
+            digest(&rkbin, &|r, _| r.description = "Another board".into()),
+            digest(&rkbin, &|r, _| r.device = "another-board".into()),
+        ] {
+            assert_ne!(moved, base);
+        }
+        // Where the partitions begin is the image's, not the package's.
+        assert_eq!(
+            digest(&rkbin, &|_, b| b.offsets.partitions = "32MiB".into()),
+            base
+        );
+        // A value's length is recorded with it, so two inputs cannot trade characters
+        // across their boundary and digest alike.
+        assert_ne!(
+            digest(&rkbin, &|_, b| {
+                b.offsets.idbloader = "32KiB 1".into();
+                b.offsets.uboot_itb = "MiB".into();
+            }),
+            digest(&rkbin, &|_, b| {
+                b.offsets.idbloader = "32KiB".into();
+                b.offsets.uboot_itb = "1 MiB".into();
+            }),
+        );
+
+        // Under TF-A the platform and the submodule set are inputs too, and the set's
+        // order is not.
+        let tfa = resolve_with(
+            RK1_MEDIA_ACCEL,
+            &Overrides {
+                bl31: Some(Bl31Provider::Tfa),
+                ..Default::default()
+            },
+        );
+        let tfa_base = config_digest(&tfa).unwrap();
+        let tfa_source = |edit: &dyn Fn(&mut TfaSource)| {
+            digest(&tfa, &|_, b| {
+                let mut src = b.bl31.tfa().unwrap().clone();
+                edit(&mut src);
+                b.bl31 = Bl31::Tfa(Box::new(src));
+            })
+        };
+        assert_eq!(tfa_source(&|_| {}), tfa_base);
+        assert_ne!(tfa_source(&|s| s.plat = "rk3576".into()), tfa_base);
+        assert_ne!(
+            tfa_source(&|s| s.submodules = vec!["contrib/dtc".into(), "x".into()]),
+            tfa_base
+        );
+        assert_eq!(
+            tfa_source(&|s| s.submodules = vec!["b".into(), "a".into()]),
+            tfa_source(&|s| s.submodules = vec!["a".into(), "b".into()])
+        );
+
+        let depthcharge = build_of("asus-c201/forky");
+        assert_eq!(config_digest(&depthcharge), None);
     }
 }

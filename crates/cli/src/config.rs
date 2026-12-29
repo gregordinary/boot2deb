@@ -15,6 +15,7 @@ use boot2deb_core::model::{Overrides, ResolvedBuild};
 use boot2deb_core::pins::SourcePin;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_device, resolve_recipe, BuildPoint, ConfigRoot, RangeMatch};
+use boot2deb_engine::build::{kernel, uboot};
 use boot2deb_engine::event::Step;
 use boot2deb_engine::rootfs;
 use boot2deb_engine::srcfetch::CachedTree;
@@ -366,11 +367,24 @@ pub(crate) fn check_lock(
     lock: &boot2deb_core::lock::Lock,
     build: &ResolvedBuild,
 ) -> Result<()> {
-    pins::check_lock_consistency(lock, build)?;
+    check_lock_for_dtb(lock, build)?;
     pins::check_kernel_config(lock, kernel_config_sha256(root, build)?.as_deref())?;
-    pins::check_uboot_config(lock, pins::uboot_config_digest(build).as_deref())?;
+    pins::check_uboot_config(lock, uboot::config_digest(build).as_deref())?;
     boot2deb_engine::package_inputs::check(lock, build, &kmod_local_patches(root, build)?)?;
     Ok(())
+}
+
+/// The part of [`check_lock`] that a build of the board's DTB alone needs: the axes a
+/// resolve decides, which select the source tree the DTB is compiled in.
+///
+/// The kernel's configuration digest covers the board's device-tree sources. Editing one
+/// and compiling it is what that build is for, and it makes no package whose version the
+/// lock would have to move on.
+pub(crate) fn check_lock_for_dtb(
+    lock: &boot2deb_core::lock::Lock,
+    build: &ResolvedBuild,
+) -> Result<()> {
+    Ok(pins::check_lock_consistency(lock, build)?)
 }
 
 /// The digest of a compiled kernel's configuration inputs, as the lock records it in
@@ -384,37 +398,11 @@ pub(crate) fn kernel_config_sha256(
     root: &ConfigRoot,
     build: &ResolvedBuild,
 ) -> Result<Option<String>> {
-    let Some(kernel) = build.image.as_ref().and_then(|i| i.kernel.compiled()) else {
-        return Ok(None);
-    };
-    let read =
-        |path: &PathBuf| std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()));
-    let fragments = fragment_paths(root, build)?
-        .iter()
-        .map(read)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let device_dts = device_dts_paths(root, build)?
-        .iter()
-        .map(read)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    // Each file under the name the config gives it, in the order it gives them.
-    let fragments: Vec<(&str, &[u8])> = kernel
-        .config_fragments
-        .iter()
-        .map(String::as_str)
-        .zip(fragments.iter().map(Vec::as_slice))
-        .collect();
-    let device_dts: Vec<(&str, &[u8])> = build
-        .device_dts
-        .iter()
-        .map(String::as_str)
-        .zip(device_dts.iter().map(Vec::as_slice))
-        .collect();
-    Ok(Some(boot2deb_engine::pins::kernel_config_digest(
-        &kernel.base_defconfig,
-        &fragments,
-        &device_dts,
-    )))
+    Ok(kernel::config_digest(
+        build,
+        &fragment_paths(root, build)?,
+        &device_dts_paths(root, build)?,
+    )?)
 }
 
 /// Resolve a build's `device_dts` entries to files along the config search path,
@@ -985,7 +973,7 @@ mod tests {
                 let build = resolve_recipe(&root, &recipe, &Overrides::default())
                     .unwrap_or_else(|e| panic!("{recipe}: {e}"));
                 assert_eq!(
-                    boot2deb_engine::pins::uboot_config_digest(&build).as_deref(),
+                    uboot::config_digest(&build).as_deref(),
                     Some(pin.config_sha256.as_str()),
                     "{recipe}: the u-boot configuration moved since the lock; run \
                      `boot2deb update {recipe}`"
