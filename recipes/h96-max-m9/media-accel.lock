@@ -2,12 +2,12 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3576-mainline-7.4"
+id = "rk3576-mainline"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 3
-config_sha256 = "a07629b7dcf57a571b513054a14d85c175efd080371d15d63a1e1e94b6d1e953"
+config_sha256 = "c17d3e491af3f151f599039cba4dd46731c7d25f485391da27336db6f7180c1f"
 
 [kernel.patches]
 series = ["rk3576-fixes", "rk3576-npu", "rk3576-rga", "rk3576-media"]

@@ -22,10 +22,10 @@ kernel_dtb              = "rockchip/rk3288-veyron-speedy.dtb"
 # slice when a recipe compiles the mainline kernel.
 
 # Three kernels, one default. Debian's own is what the board runs unless a recipe
-# says otherwise; `rk3288-mainline-7.4` is the compiled seam; `rk3288-libre-7.4` is
+# says otherwise; `rk3288-mainline` is the compiled seam; `rk3288-libre` is
 # that same kernel from the deblobbed tree, which also strips the nonfree firmware
 # out of the image and so costs the board its Broadcom Wi-Fi and Bluetooth.
-supported_kernels       = ["debian-armmp", "rk3288-mainline-7.4", "rk3288-libre-7.4"]
+supported_kernels       = ["debian-armmp", "rk3288-mainline", "rk3288-libre"]
 default_kernel          = "debian-armmp"
 supported_suites        = ["forky", "trixie"]
 hostname                = "asus-c201"

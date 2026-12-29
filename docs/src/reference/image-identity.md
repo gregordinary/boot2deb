@@ -56,7 +56,7 @@ loader = "extlinux"
 hostname = "turing-rk1"
 
 [kernel]
-id = "rk3588-mainline-7.4"
+id = "rk3588-mainline"
 flavor = "mainline"
 reference = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"

@@ -1942,10 +1942,10 @@ fn rk1_media_accel_recipe_resolves_expected_axes() {
         .rootfs_packages
         .contains(&"ffmpeg-rk".to_string()));
     assert_eq!(image_of(&b).rootfs_exclude, vec!["isc-dhcp-client"]);
-    assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.4");
+    assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline");
     assert_eq!(b.kernel_dtb, "rockchip/rk3588-turing-rk1.dtb");
-    // kernel fragments precede device fragments in apply order; the generated
-    // baseline is first, then the hardening and the curated rockchip slices.
+    // The generated baseline is first, then the hardening and the curated
+    // rockchip slices. The board adds no fragment of its own.
     let kernel = image_of(&b)
         .kernel
         .compiled()
@@ -1953,11 +1953,10 @@ fn rk1_media_accel_recipe_resolves_expected_axes() {
     assert_eq!(
         kernel.config_fragments,
         vec![
-            "base/debian-arm64-7.4",
+            "base/debian-arm64",
             "base/hardening-arm64",
             "soc/rk3588",
             "accel/full",
-            "device/turing-rk1"
         ]
     );
     // The boot half resolves as the rkbin variant, containing the u-boot source,
@@ -2050,7 +2049,7 @@ fn rk1_base_recipe_keeps_the_accel_kernel_but_no_media_userspace() {
         .compiled()
         .expect("the RK1 compiles its kernel");
     assert!(kernel.config_fragments.contains(&"accel/full".to_string()));
-    assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline-7.4");
+    assert_eq!(image_of(&b).kernel.id(), "rk3588-mainline");
 }
 
 #[test]
@@ -2098,7 +2097,7 @@ fn a_capability_feature_contributes_its_kernel_patch_series_and_fragment() {
     assert_eq!(
         k.config_fragments,
         vec![
-            "base/debian-arm64-7.4".to_string(),
+            "base/debian-arm64".to_string(),
             "base/hardening-arm64".to_string(),
             "soc/rk3576".to_string(),
             "device/h96-max-m9".to_string(),
@@ -2777,7 +2776,7 @@ fn a_device_kernel_cmdline_reaches_the_resolved_build() {
 fn unknown_kernel_is_rejected() {
     let root = repo_root();
     let ov = Overrides {
-        kernel: Some("rk3588-mainline-9.9".to_string()),
+        kernel: Some("rk3588-absent".to_string()),
         ..Default::default()
     };
     let err = resolve_device(&root, "turing-rk1", &ov).unwrap_err();

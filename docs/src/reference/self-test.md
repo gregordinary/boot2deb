@@ -17,7 +17,7 @@ sudo boot2deb-selftest
 ```
 
 ```
-turing-rk1 / forky / rk3588-mainline-7.4
+turing-rk1 / forky / rk3588-mainline
 
 boot-method-rockchip-rkbin
   ok      file              /boot/vmlinuz-*

@@ -1,4 +1,4 @@
-# kernels/rk3576-mainline-7.4.toml — mainline 7.4.x for RK3576 boards.
+# kernels/rk3576-mainline.toml — mainline 7.4.x for RK3576 boards.
 # The SoC is fully upstream, so the kernel tree is nearly pristine: HW decode
 # (VDPU383) is native mainline, and encode is absent from mainline (a
 # vendor-kernel dependency, out of scope). The SoC-wide series it applies is
@@ -11,6 +11,6 @@ flavor           = "mainline"
 source           = "linux-stable"        # 7.4.x releases live in linux-stable
 track            = "7.4.y"               # the lock pins the exact tag (update --kernel-ref)
 base_defconfig   = "defconfig"           # in-tree arm64 base; fragments merge onto it
-config_fragments = ["base/debian-arm64-7.4", "base/hardening-arm64", "soc/rk3576"]
+config_fragments = ["base/debian-arm64", "base/hardening-arm64", "soc/rk3576"]
 patch_series   = ["rk3576-fixes"]      # SoC-wide kernel fixes; a board adds its own via device_patch_series
 supported_socs   = ["rk3576"]

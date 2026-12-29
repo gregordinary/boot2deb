@@ -6,7 +6,7 @@
 # patch series is applied on top. This is the customization seam — pick this recipe
 # to change the kernel; pick asus-c201/forky to track Debian's.
 device     = "asus-c201"
-kernel     = "rk3288-mainline-7.4"
+kernel     = "rk3288-mainline"
 
 # The last pin that booted was v7.1.3, so this one has not been on the board. The pin is
 # v7.4, three generations on, and the `rk3288-fixes` series applies to all of it

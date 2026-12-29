@@ -6,7 +6,7 @@
 # profile is valid on both). Reach for asus-c201-libreboot/libre-forky when the
 # firmware has been replaced and the wider kernel slot is worth having.
 #
-# Choosing `rk3288-libre-7.4` is what makes this a libre build, and it is the only
+# Choosing `rk3288-libre` is what makes this a libre build, and it is the only
 # difference from asus-c201/mainline-forky: same 7.4 release, same defconfig and
 # fragments, same `rk3288-fixes` series, deblobbed tree. Resolution then drops the
 # SoC layer's `firmware-brcm80211` and its two vendored Broadcom blobs, and narrows
@@ -20,7 +20,7 @@
 # a network. Nothing else on the board is affected — display, GPU, video decode,
 # audio, storage, USB and the keyboard all run on firmware-free drivers.
 device     = "asus-c201"
-kernel     = "rk3288-libre-7.4"
+kernel     = "rk3288-libre"
 
 # The deblobbed 7.4 tree is byte-identical to the blobbed one everywhere this board's
 # drivers live. Under `drivers/gpu/drm/rockchip/` the deblob changes only the RK3399's

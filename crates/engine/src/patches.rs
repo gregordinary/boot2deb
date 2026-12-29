@@ -82,7 +82,7 @@ pub fn series_digest(
 ///
 /// - `patches_root` is the patches-repo checkout the labels are relative to.
 /// - `tree` labels the tree for messages (`"kernel"`, `"ffmpeg"`, …).
-/// - `target` labels what the tree is checked at (`"rk3588-mainline-7.1 @ v7.1.1"`).
+/// - `target` labels what the tree is checked at (`"rk3588-mainline @ v7.1.1"`).
 ///
 /// The checkout is restored to its starting commit either way, so a verify has no
 /// lasting effect. Returns the count that applied plus the collected failures —

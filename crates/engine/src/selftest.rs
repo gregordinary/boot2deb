@@ -91,7 +91,7 @@ mod tests {
         write(
             r,
             "etc/boot2deb/image.toml",
-            "device = \"turing-rk1\"\nsuite = \"forky\"\nid = \"rk3588-mainline-7.1\"\n",
+            "device = \"turing-rk1\"\nsuite = \"forky\"\nid = \"rk3588-mainline\"\n",
         );
         tmp
     }
@@ -140,7 +140,7 @@ mod tests {
         );
         assert_eq!(code, 0, "{out}");
         assert!(
-            out.contains("turing-rk1 / forky / rk3588-mainline-7.1"),
+            out.contains("turing-rk1 / forky / rk3588-mainline"),
             "{out}"
         );
         assert_eq!(out.matches("\n  ok      ").count(), 12, "{out}");

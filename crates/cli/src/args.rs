@@ -1252,7 +1252,7 @@ pub(crate) struct NewDeviceArgs {
     /// Boot method (e.g. rockchip-rkbin). Prompted/defaulted if omitted.
     #[arg(long)]
     pub(crate) boot_method: Option<String>,
-    /// Kernel definition id (e.g. rk3588-mainline-7.4). Must support the chosen
+    /// Kernel definition id (e.g. rk3588-mainline). Must support the chosen
     /// SoC. Prompted/defaulted if omitted.
     #[arg(long)]
     pub(crate) kernel: Option<String>,

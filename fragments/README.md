@@ -20,7 +20,7 @@ A fragment's name is its path without `.config`, such as `soc/rk3588`.
 
 | Fragment | Kind | Contents |
 |---|---|---|
-| `base/debian-arm64-7.4` | Generated | General arm64 options for a 7.4 kernel, as the difference from `defconfig`. Every compiled arm64 kernel uses it. Its header says where it differs from Debian's configuration. |
+| `base/debian-arm64` | Generated | General arm64 options for a 7.4 kernel, as the difference from `defconfig`. Every compiled arm64 kernel uses it. Its header says where it differs from Debian's configuration. |
 | `base/hardening-arm64` | Curated | The kernel hardening options, with Debian's values. Every compiled arm64 kernel uses it. |
 | `base/debian-armhf` | Generated | Debian's general armhf options, as the difference from `multi_v7_defconfig`, without the options `soc/rk3288` makes unusable. |
 | `base/debian-rpi` | Generated | Debian's general ARMv6 options, as the difference from `bcm2835_defconfig`. |
@@ -34,8 +34,6 @@ A fragment's name is its path without `.config`, such as `soc/rk3588`.
 | `accel/rk3576-npu` | Curated | The RK3576 NPU driver. |
 | `accel/rk3576-rga` | Curated | The RK3576 RGA driver, which the `rk3576-rga` patch series adds. |
 | `device/h96-max-m9` | Curated | The H96 MAX M9's Wi-Fi regulatory setting and infrared receiver. |
-| `device/nanopi-r6s` | Curated | The HDMI sound driver of the NanoPi R6S and R6C. |
-| `device/turing-rk1` | Curated | Empty. The Turing RK1 needs no options of its own. |
 
 ## Generated and curated fragments
 
@@ -82,8 +80,9 @@ To regenerate a base fragment:
 
 1. Take the difference between the new kernel's default configuration and Debian's.
    Use Debian's standard kernel, not the `-rt` one.
-2. Remove the options in the curated fragments, the probed options and the options with
-   no prompt.
+2. Remove the options that every kernel's curated fragments set, the probed options and
+   the options with no prompt. Keep an option that only some kernels set, because the
+   others get it from the base fragment.
 3. Run `olddefconfig` and add any option whose value changed. Repeat until nothing
    changes.
 4. Merge the result with its curated fragments. Remove each base line that the final

@@ -1,6 +1,6 @@
 # recipes/raspberrypi-zero-w/forky.toml — the Raspberry Pi Zero W image on Raspbian
 # forky. Raspbian's forky userland, NetworkManager with nmtui for the Wi-Fi, and the
-# bcm2835-mainline-7.4 kernel, which applies no patch series. The GPU firmware comes
+# bcm2835-mainline kernel, which applies no patch series. The GPU firmware comes
 # from Raspberry Pi's firmware release tag. Only what differs from the board's defaults
 # is stated; the exact resolution is written to the sibling .lock.
 device     = "raspberrypi-zero-w"

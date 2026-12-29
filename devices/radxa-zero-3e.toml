@@ -17,8 +17,8 @@ uboot_defconfig         = "radxa-zero-3-rk3566_defconfig"
 kernel_dtb              = "rockchip/rk3566-radxa-zero-3e.dtb"
 
 # No board kconfig: the SoC fragment covers every driver the board uses.
-supported_kernels       = ["rk3566-mainline-7.4"]
-default_kernel          = "rk3566-mainline-7.4"
+supported_kernels       = ["rk3566-mainline"]
+default_kernel          = "rk3566-mainline"
 
 # The BL31 is its own axis: rkbin's prebuilt one, or Trusted Firmware-A built from the
 # SoC layer's [tfa] source. The board defaults to rkbin, the BL31 the SoC's DDR init is

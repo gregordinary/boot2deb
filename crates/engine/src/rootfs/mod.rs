@@ -3022,7 +3022,7 @@ mod tests {
         let mut build = rk1();
         let mut lock = empty_lock();
         lock.kernel = Some(boot2deb_core::lock::KernelPin {
-            id: "rk3588-mainline-7.1".into(),
+            id: "rk3588-mainline".into(),
             source: "https://git.example/linux.git".into(),
             reference: "v7.1.6".into(),
             commit: "0".repeat(40),

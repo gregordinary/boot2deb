@@ -198,8 +198,8 @@ version. See [Moving a board to a newer kernel](../tutorials/newer-kernel.md).
 A compiled kernel can extend another definition and state only the difference:
 
 ```toml
-# kernels/rk3288-libre-7.4.toml
-extends = "rk3288-mainline-7.4"
+# kernels/rk3288-libre.toml
+extends = "rk3288-mainline"
 source  = { git = "git://linux-libre.fsfla.org/releases.git", ref = "sources/v7.4-gnu" }
 libre   = true
 expect  = []
@@ -212,7 +212,7 @@ drops the parent's checks for nonfree firmware.
 
 `libre = true` marks a compiled kernel whose source is
 [GNU Linux-libre](https://www.fsfla.org/ikiwiki/selibre/linux-libre/), which cannot load
-nonfree firmware. `kernels/rk3288-libre-7.4.toml` is the one that ships.
+nonfree firmware. `kernels/rk3288-libre.toml` is the one that ships.
 
 Selecting such a kernel also removes nonfree software from the rest of the image:
 

@@ -25,8 +25,8 @@ kernel_dtb              = "rockchip/rk3328-eaidk-310.dtb"
 device_dts              = ["devices/eaidk-310/dts/rk3328-eaidk-310.dts"]
 
 # No board kconfig: the SoC fragment and defconfig cover every driver the board uses.
-supported_kernels       = ["rk3328-mainline-7.4"]
-default_kernel          = "rk3328-mainline-7.4"
+supported_kernels       = ["rk3328-mainline"]
+default_kernel          = "rk3328-mainline"
 
 # The BL31 is its own axis: rkbin's prebuilt one, or Trusted Firmware-A built from the
 # SoC layer's [tfa] source. The board defaults to rkbin's, which socs/rk3328.toml names.

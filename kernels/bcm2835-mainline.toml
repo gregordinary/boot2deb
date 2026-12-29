@@ -1,4 +1,4 @@
-# kernels/bcm2835-mainline-7.4.toml — mainline Linux 7.4.y for the BCM2835.
+# kernels/bcm2835-mainline.toml — mainline Linux 7.4.y for the BCM2835.
 #
 # bcm2835_defconfig is the in-tree ARMv6 Raspberry Pi base; base/debian-rpi brings
 # Debian's modular policy for the same SoC and soc/bcm2835 names the drivers a board

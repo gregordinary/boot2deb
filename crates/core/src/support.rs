@@ -32,7 +32,7 @@ pub struct MatrixRow {
     pub device: String,
     /// Debian suite, or [`None`] for a u-boot-only recipe, which resolves no rootfs.
     pub suite: Option<String>,
-    /// Kernel definition id (e.g. `rk3588-mainline-7.1`), or [`None`] for a
+    /// Kernel definition id (e.g. `rk3588-mainline`), or [`None`] for a
     /// u-boot-only recipe, which resolves no kernel.
     pub kernel: Option<String>,
     /// The recipe's lock, which the other cells of the row are read from.
@@ -580,8 +580,8 @@ mod tests {
     #[test]
     fn cells_report_what_the_lock_pins() {
         use crate::testsupport::full_lock;
-        let compiled = row_of("turing-rk1/forky", Some("rk3588-mainline-7.4"), full_lock());
-        assert_eq!(cell(&compiled, "Kernel"), "rk3588-mainline-7.4 v7.1.1");
+        let compiled = row_of("turing-rk1/forky", Some("rk3588-mainline"), full_lock());
+        assert_eq!(cell(&compiled, "Kernel"), "rk3588-mainline v7.1.1");
         assert_eq!(cell(&compiled, "Patches"), "rk3588-accel main (pc)");
         assert_eq!(
             cell(&compiled, "U-boot"),
@@ -664,7 +664,7 @@ mod tests {
 
     const BASE: &str = "\
 [kernel]
-id = \"rk3588-mainline-7.1\"
+id = \"rk3588-mainline\"
 source = \"https://example.invalid/linux.git\"
 ref = \"v7.1.1\"
 commit = \"c9acdc466e9aa96352f658b9276aa8a45b8e817d\"
@@ -767,7 +767,7 @@ source_date_epoch = 1790347034
             ),
             (
                 |l| l.kernel.as_mut().unwrap().id = "other".into(),
-                "kernel definition rk3588-mainline-7.4 -> other",
+                "kernel definition rk3588-mainline -> other",
             ),
             (
                 |l| l.kernel.as_mut().unwrap().revision = 2,

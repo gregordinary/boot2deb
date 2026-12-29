@@ -2,12 +2,12 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3588-mainline-7.4"
+id = "rk3588-mainline"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
-revision = 2
-config_sha256 = "2e1be9c27182623814b11f2bd276214b8bcf367b59ce635ab617b2e926e60f47"
+revision = 3
+config_sha256 = "0052ea73748ef33264a6cf582984df95cc4c6f67f646b3414f4ef90e309cb842"
 
 [kernel.patches]
 series = ["rk3588-accel"]

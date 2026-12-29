@@ -232,7 +232,7 @@ pub enum EngineError {
     PatchDoesNotApply {
         /// Which source tree the series targets (e.g. `kernel`).
         tree: String,
-        /// The target the tree was checked at (e.g. `rk3588-mainline-7.1 @ v7.1.1`).
+        /// The target the tree was checked at (e.g. `rk3588-mainline @ v7.1.1`).
         target: String,
         /// The patch that failed (patches-repo-relative path).
         patch: String,

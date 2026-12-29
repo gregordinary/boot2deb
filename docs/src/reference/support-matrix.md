@@ -30,33 +30,33 @@ at the end of a build of that recipe.
 | `asus-c100p/forky` | asus-c100p | forky | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-c100p/trixie` | asus-c100p | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-c201-libreboot/forky` | asus-c201-libreboot | forky | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-31 |
-| `asus-c201-libreboot/libre-forky` | asus-c201-libreboot | forky | `rk3288-libre-7.4` `sources/v7.4-gnu` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
-| `asus-c201-libreboot/mainline-forky` | asus-c201-libreboot | forky | `rk3288-mainline-7.4` `v7.4` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
+| `asus-c201-libreboot/libre-forky` | asus-c201-libreboot | forky | `rk3288-libre` `sources/v7.4-gnu` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
+| `asus-c201-libreboot/mainline-forky` | asus-c201-libreboot | forky | `rk3288-mainline` `v7.4` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
 | `asus-c201/forky` | asus-c201 | forky | `debian-armmp` (from the suite) | none | none | none | none | `validated` | 2026-07-14 (`7d1c6f5ec599`) |
-| `asus-c201/libre-forky` | asus-c201 | forky | `rk3288-libre-7.4` `sources/v7.4-gnu` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
-| `asus-c201/mainline-forky` | asus-c201 | forky | `rk3288-mainline-7.4` `v7.4` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
+| `asus-c201/libre-forky` | asus-c201 | forky | `rk3288-libre` `sources/v7.4-gnu` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
+| `asus-c201/mainline-forky` | asus-c201 | forky | `rk3288-mainline` `v7.4` | `rk3288-fixes` `main` (`22821f8eeb92`) | none | none | none | `expected` | 2026-12-21 |
 | `asus-c201/trixie` | asus-c201 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/forky` | asus-chromebit-cs10 | forky | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
 | `asus-chromebit-cs10/trixie` | asus-chromebit-cs10 | trixie | `debian-armmp` (from the suite) | none | none | none | none | `expected` | 2026-07-20 |
-| `eaidk-310/forky` | eaidk-310 | forky | `rk3328-mainline-7.4` `v7.4` | `rk3328-fixes` `main` (`d916be88f42f`) | `eaidk-310-loader` `main` (`d916be88f42f`) | rkbin `rk322xh_bl31_v1.49.elf` | none | `expected` | 2026-12-28 |
-| `h96-max-m9/forky` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
-| `h96-max-m9/media-accel` | h96-max-m9 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes`, `rk3576-npu`, `rk3576-rga`, `rk3576-media` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
+| `eaidk-310/forky` | eaidk-310 | forky | `rk3328-mainline` `v7.4` | `rk3328-fixes` `main` (`d916be88f42f`) | `eaidk-310-loader` `main` (`d916be88f42f`) | rkbin `rk322xh_bl31_v1.49.elf` | none | `expected` | 2026-12-28 |
+| `h96-max-m9/forky` | h96-max-m9 | forky | `rk3576-mainline` `v7.4` | `rk3576-fixes`, `rk3576-npu` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
+| `h96-max-m9/media-accel` | h96-max-m9 | forky | `rk3576-mainline` `v7.4` | `rk3576-fixes`, `rk3576-npu`, `rk3576-rga`, `rk3576-media` `main` (`22821f8eeb92`) | `rk3576-display` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | `aic8800` `main` (`d0b8883ce132`) | `experimental` | 2026-12-28 |
 | `h96-max-m9/util` | h96-max-m9 | — | (u-boot only) | none | `h96-max-m9-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-22 |
-| `nanopi-r6c/forky` | nanopi-r6c | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
-| `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
-| `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
-| `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline-7.4` `v7.4` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-12-28 |
-| `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline-7.4` `v7.4` | none | none | none | none | `expected` | 2026-12-21 |
-| `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline-7.4` `v7.4` | `rk3576-fixes` `main` (`22821f8eeb92`) | `rk3576-loader` `main` (`22821f8eeb92`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-28 |
+| `nanopi-r6c/forky` | nanopi-r6c | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
+| `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
+| `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
+| `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline` `v7.4` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-12-28 |
+| `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline` `v7.4` | none | none | none | none | `expected` | 2026-12-21 |
+| `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline` `v7.4` | `rk3576-fixes` `main` (`22821f8eeb92`) | `rk3576-loader` `main` (`22821f8eeb92`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-28 |
 | `rk3576-generic/loader` | rk3576-generic | — | (u-boot only) | none | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
 | `rk3576-generic/util` | rk3576-generic | — | (u-boot only) | none | `rk3576-util` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
-| `turing-rk1/forky` | turing-rk1 | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
-| `turing-rk1/jellyfin-forky` | turing-rk1 | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
-| `turing-rk1/jellyfin-trixie` | turing-rk1 | trixie | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `experimental` | 2026-12-28 |
-| `turing-rk1/media-accel-forky` | turing-rk1 | forky | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
-| `turing-rk1/media-accel-trixie` | turing-rk1 | trixie | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
-| `turing-rk1/resolute` | turing-rk1 | resolute | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
-| `turing-rk1/trixie` | turing-rk1 | trixie | `rk3588-mainline-7.4` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/forky` | turing-rk1 | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/jellyfin-forky` | turing-rk1 | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/jellyfin-trixie` | turing-rk1 | trixie | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `experimental` | 2026-12-28 |
+| `turing-rk1/media-accel-forky` | turing-rk1 | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/media-accel-trixie` | turing-rk1 | trixie | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/resolute` | turing-rk1 | resolute | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
+| `turing-rk1/trixie` | turing-rk1 | trixie | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `turing-rk1-recovery` `main` (`22821f8eeb92`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-12-28 |
 | `turing-rk1/util` | turing-rk1 | — | (u-boot only) | none | `turing-rk1-util` `main` (`39729e50f85e`) | rkbin `rk3588_bl31_v1.56.elf` | none | `expected` | 2026-11-21 |
 
 ## Caveats

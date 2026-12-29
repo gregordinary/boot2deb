@@ -3,8 +3,8 @@ description             = "Raspberry Pi Zero W (BCM2835)"
 soc                     = "bcm2835"                # -> arch, dt_dir, GPU firmware
 boot_method             = "rpi-firmware"
 kernel_dtb              = "broadcom/bcm2835-rpi-zero-w.dtb"
-supported_kernels       = ["bcm2835-mainline-7.4"]
-default_kernel          = "bcm2835-mainline-7.4"
+supported_kernels       = ["bcm2835-mainline"]
+default_kernel          = "bcm2835-mainline"
 supported_suites        = ["forky"]
 hostname                = "raspberrypi-zero-w"
 

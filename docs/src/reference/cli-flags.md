@@ -100,7 +100,7 @@ Scaffold a new `devices/<name>.toml` (and, by default, a matching recipe) from t
 | `--description` | `<DESCRIPTION>` | Board description. Prompted if omitted on a terminal |
 | `--soc` | `<SOC>` | SoC (e.g. rk3588). Must already have a `socs/<soc>.toml`. Prompted if omitted on a terminal, and required otherwise |
 | `--boot-method` | `<BOOT_METHOD>` | Boot method (e.g. rockchip-rkbin). Prompted/defaulted if omitted |
-| `--kernel` | `<KERNEL>` | Kernel definition id (e.g. rk3588-mainline-7.4). Must support the chosen SoC. Prompted/defaulted if omitted |
+| `--kernel` | `<KERNEL>` | Kernel definition id (e.g. rk3588-mainline). Must support the chosen SoC. Prompted/defaulted if omitted |
 | `--suite` | `<SUITE>` | Default Debian suite. Prompted/defaulted (forky) if omitted |
 | `--layout` | `<LAYOUT>` | Default image layout (combined \| split). Prompted/defaulted if omitted |
 | `--hostname` | `<HOSTNAME>` | Default image hostname. Defaults to the device name |

@@ -10,7 +10,7 @@ the Veyron Chromebooks. Debian does not package either one. An image installs th
 | `BCM4354.hcd` | 81417 | `22cd1a7ba3b7872cb368eab61cc4640b6638c3c3e0b25277a3cc2803a3a1de45` | Bluetooth firmware patch |
 
 They are in the layer's `overlay-nonfree/` directory, which a
-[libre](../../kernels/rk3288-libre-7.4.toml) build leaves out. A GNU Linux-libre kernel
+[libre](../../kernels/rk3288-libre.toml) build leaves out. A GNU Linux-libre kernel
 cannot load either file.
 
 ## Boards

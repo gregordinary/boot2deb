@@ -386,7 +386,7 @@ mod tests {
             dev,
             Some(ovl),
             Some("my-board/forky"),
-            Some("rk3588-mainline-7.1"),
+            Some("rk3588-mainline"),
         );
         assert!(
             s.contains("boot2deb --overlay /o update my-board/forky --kernel-ref <tag>"),
@@ -396,7 +396,7 @@ mod tests {
             s.contains("boot2deb --overlay /o build my-board/forky"),
             "{s}"
         );
-        assert!(s.contains("rk3588-mainline-7.1"), "{s}");
+        assert!(s.contains("rk3588-mainline"), "{s}");
 
         // Scaffolded into the primary root: no flag to pass, and a distro-package
         // kernel pins no commit, so no ref placeholder either.
@@ -408,7 +408,7 @@ mod tests {
 
         // --no-recipe: nothing has been written that could be updated or built, so the
         // handoff stops rather than naming a reference that does not exist.
-        let s = next_steps(dev, None, None, Some("rk3588-mainline-7.1"));
+        let s = next_steps(dev, None, None, Some("rk3588-mainline"));
         assert!(s.contains("1. edit"), "{s}");
         assert!(!s.contains("update"), "{s}");
         assert!(!s.contains("build"), "{s}");

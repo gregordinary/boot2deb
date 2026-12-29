@@ -1252,7 +1252,7 @@ mod tests {
     fn lock_roundtrips_through_toml() {
         let lock = Lock {
             kernel: Some(KernelPin {
-                id: "rk3588-mainline-7.1".into(),
+                id: "rk3588-mainline".into(),
                 source: "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git".into(),
                 reference: "v7.1.1".into(),
                 commit: "c9acdc466e9aa96352f658b9276aa8a45b8e817d".into(),

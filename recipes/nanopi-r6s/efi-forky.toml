@@ -2,7 +2,7 @@
 # through UEFI: u-boot's EFI boot method starts GRUB from the image's EFI system
 # partition, at the removable-media path, and GRUB boots the kernel on the rootfs.
 #
-# Every other pin is the forky recipe's: the rk3588-mainline-7.4 kernel with the
+# Every other pin is the forky recipe's: the rk3588-mainline kernel with the
 # rk3588-accel series and the accel/full kconfig, u-boot v2026.10 from the board's own
 # defconfig with the RK3588 SPL clock fix, and Trusted Firmware-A as the BL31. Only what
 # differs from the board's defaults is stated; the exact resolution is written to the

@@ -77,7 +77,7 @@ pub struct Side {
 /// [`pins`](Side::pins).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelFacts {
-    /// Kernel definition id (`rk3588-mainline-7.1`).
+    /// Kernel definition id (`rk3588-mainline`).
     pub id: String,
     /// How it is obtained (`mainline`, `vendor`, `distro-package`). Recorded by a
     /// provenance manifest and by a resolve. A lock states it only implicitly, by
@@ -1161,7 +1161,7 @@ mod tests {
     fn base_lock() -> Lock {
         Lock {
             kernel: Some(KernelPin {
-                id: "rk3588-mainline-7.1".into(),
+                id: "rk3588-mainline".into(),
                 source: "https://example.invalid/linux.git".into(),
                 reference: "v7.1.5".into(),
                 commit: "a".repeat(40),
@@ -1708,7 +1708,7 @@ mod tests {
         let prov_side = Side {
             label: "turing-rk1-forky.provenance.toml".into(),
             kernel: Some(KernelFacts {
-                id: "rk3588-mainline-7.1".into(),
+                id: "rk3588-mainline".into(),
                 flavor: Some("mainline".into()),
                 ..KernelFacts::default()
             }),
@@ -1743,7 +1743,7 @@ mod tests {
         let old_lock = Side::from_lock("old.lock", &base_lock());
         let recipe = Side::from_lock("turing-rk1/forky", &base_lock()).merge(Side {
             kernel: Some(KernelFacts {
-                id: "rk3588-mainline-7.1".into(),
+                id: "rk3588-mainline".into(),
                 flavor: Some("mainline".into()),
                 ..KernelFacts::default()
             }),

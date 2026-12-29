@@ -570,7 +570,7 @@ boot2deb verify-patches turing-rk1/forky
 the kernel, u-boot, FFmpeg, the media libraries and any application the recipe compiles:
 
 ```
-verify-patches turing-rk1/forky: kernel series applies (34 patches) against rk3588-mainline-7.4 @ v7.4
+verify-patches turing-rk1/forky: kernel series applies (34 patches) against rk3588-mainline @ v7.4
 ```
 
 It stops at the first patch that fails. With `--keep-going`, it skips that patch and tries the

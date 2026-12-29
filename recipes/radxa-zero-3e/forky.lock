@@ -2,12 +2,12 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3566-mainline-7.4"
+id = "rk3566-mainline"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "8a6e9fc742a6286976c2a5ccb43541fc9927ec3c0537ed0a99384e1d099114bb"
+config_sha256 = "f702adf347316e229f40f08ef2e7a6fb33f62faf573a9f11edbdc86486a28b1d"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"

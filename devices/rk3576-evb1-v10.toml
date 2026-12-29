@@ -16,8 +16,8 @@ uboot_fdtfile           = "rockchip/rk3576-generic.dtb"
 
 # In mainline arch/arm64/boot/dts/rockchip/ — a plain mainline build produces it.
 kernel_dtb              = "rockchip/rk3576-evb1-v10.dtb"
-supported_kernels       = ["rk3576-mainline-7.4"]
-default_kernel          = "rk3576-mainline-7.4"
+supported_kernels       = ["rk3576-mainline"]
+default_kernel          = "rk3576-mainline"
 # The EVB defaults to the minimal rockusb loader u-boot — the dev-board bring-up
 # posture (flash over USB); the display/util variants are available too.
 supported_uboot_series = ["rk3576-loader", "rk3576-display", "rk3576-util"]

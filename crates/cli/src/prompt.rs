@@ -185,20 +185,20 @@ mod tests {
 
     #[test]
     fn ask_choice_over_discovered_ids_rejects_an_unknown_one() {
-        let kernels = vec!["rk3588-mainline-7.1".to_string()];
+        let kernels = vec!["rk3588-mainline".to_string()];
         let show = |k: &String| k.clone();
         let parse = |s: &str| Ok(s.to_string());
         assert_eq!(
             ask_choice(
                 "kernel",
-                Some("rk3588-mainline-7.1"),
+                Some("rk3588-mainline"),
                 &kernels,
                 false,
                 show,
                 parse
             )
             .unwrap(),
-            "rk3588-mainline-7.1"
+            "rk3588-mainline"
         );
         let err = ask_choice(
             "kernel",

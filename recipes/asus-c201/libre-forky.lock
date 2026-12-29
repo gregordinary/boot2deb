@@ -2,7 +2,7 @@
 # Exact resolved pins for the recipe. `boot2deb build` reads only this;
 # re-run `boot2deb update` to re-resolve within the recipe's constraints.
 [kernel]
-id = "rk3288-libre-7.4"
+id = "rk3288-libre"
 source = "git://linux-libre.fsfla.org/releases.git"
 ref = "sources/v7.4-gnu"
 commit = "e3a952346cdf82ca6bf0765f69f8eba643879bef"

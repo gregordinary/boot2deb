@@ -226,7 +226,7 @@ You can use these names:
 | `{{image.boot_method}}` | The boot method, such as `rockchip-rkbin` |
 | `{{image.suite}}` | The suite, such as `forky` |
 | `{{image.layout}}` | `combined` or `split` |
-| `{{image.kernel}}` | The kernel definition, such as `rk3588-mainline-7.4` |
+| `{{image.kernel}}` | The kernel definition, such as `rk3588-mainline` |
 | `{{image.recipe}}` | The recipe, such as `turing-rk1/forky` |
 | `{{image.rootfs_partuuid}}` | The root partition's PARTUUID, for `root=PARTUUID=` or `/etc/fstab` |
 | `{{image.rootfs_uuid}}` | The root filesystem's UUID, for `UUID=` |

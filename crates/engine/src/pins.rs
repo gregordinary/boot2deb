@@ -1379,7 +1379,7 @@ mod tests {
             &build,
             1_790_347_034,
             Some(KernelPin {
-                id: "rk3588-mainline-7.1".into(),
+                id: "rk3588-mainline".into(),
                 source: "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git".into(),
                 reference: "v7.1.1".into(),
                 commit: "c9acdc466e9aa96352f658b9276aa8a45b8e817d".into(),
@@ -1426,7 +1426,7 @@ mod tests {
             Vec::new(), // apps
         );
         let kernel_pin = lock.kernel.as_ref().unwrap();
-        assert_eq!(kernel_pin.id, "rk3588-mainline-7.1");
+        assert_eq!(kernel_pin.id, "rk3588-mainline");
         assert_eq!(
             kernel_pin.source,
             "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"

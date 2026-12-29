@@ -84,8 +84,12 @@ fn main() {
 /// The workspace root, two levels above this crate. `SOURCE_PATHS` are relative to it,
 /// and `git diff` resolves a pathspec against its working directory, so the diff runs
 /// from here rather than from the crate directory Cargo starts the script in.
+///
+/// Read when the script runs, not when it compiles: two checkouts that share a target
+/// directory share the compiled script.
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets it for a script");
+    Path::new(&crate_dir).join("../..")
 }
 
 /// Run `git <args>` in `dir` and return trimmed stdout, or `None` if git is absent,

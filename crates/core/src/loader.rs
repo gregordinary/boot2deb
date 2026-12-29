@@ -1156,12 +1156,7 @@ mod tests {
 
     #[test]
     fn valid_names_pass() {
-        for n in [
-            "turing-rk1",
-            "turing-rk1-forky",
-            "rk3588-mainline-7.1",
-            "a_b.c",
-        ] {
+        for n in ["turing-rk1", "turing-rk1-forky", "rk3588-mainline", "a_b.c"] {
             assert!(validate_name("kernel", n).is_ok(), "{n} should be valid");
         }
     }

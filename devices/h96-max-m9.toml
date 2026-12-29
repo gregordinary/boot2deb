@@ -85,8 +85,8 @@ packages                = [
     "libgbm1",
 ]
 
-supported_kernels       = ["rk3576-mainline-7.4"]
-default_kernel          = "rk3576-mainline-7.4"
+supported_kernels       = ["rk3576-mainline"]
+default_kernel          = "rk3576-mainline"
 # The u-boot variant is its own axis. This board uses the SoC-generic display
 # u-boot for its shipped image (rk3576-display), and a board-specific util tool
 # that adds this board's ethernet (h96-max-m9-util, a u-boot-only recipe). The

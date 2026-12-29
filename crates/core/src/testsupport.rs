@@ -102,7 +102,7 @@ pub fn sample_lock() -> Lock {
     };
     Lock {
         kernel: Some(KernelPin {
-            id: "rk3588-mainline-7.1".into(),
+            id: "rk3588-mainline".into(),
             source: "ks".into(),
             reference: "v7.1.1".into(),
             commit: "kc".into(),

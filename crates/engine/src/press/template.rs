@@ -78,7 +78,7 @@ pub enum ImageValue {
     Suite,
     /// Image layout (`combined` / `split`).
     Layout,
-    /// Kernel definition id (`rk3588-mainline-7.2`).
+    /// Kernel definition id (`rk3588-mainline`).
     Kernel,
     /// The build point this image was pressed from (`turing-rk1/forky`).
     Recipe,
@@ -379,7 +379,7 @@ mod tests {
                 hostname: "rk1-03".into(),
             },
             kernel: IdentityKernel {
-                id: "rk3588-mainline-7.2".into(),
+                id: "rk3588-mainline".into(),
                 flavor: "mainline".into(),
                 package: None,
                 reference: Some("v7.2".into()),
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(render("{{image.boot_method}}"), "rockchip-rkbin");
         assert_eq!(render("{{image.suite}}"), "forky");
         assert_eq!(render("{{image.layout}}"), "combined");
-        assert_eq!(render("{{image.kernel}}"), "rk3588-mainline-7.2");
+        assert_eq!(render("{{image.kernel}}"), "rk3588-mainline");
         assert_eq!(render("{{image.recipe}}"), "turing-rk1/forky");
 
         let identifiers = image_identity();

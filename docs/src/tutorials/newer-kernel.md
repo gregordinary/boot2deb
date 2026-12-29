@@ -17,14 +17,14 @@ Turing RK1 to a newer one, in either of two ways:
 | What | Where | When it changes |
 | --- | --- | --- |
 | The pinned version | The recipe's `.lock` | Every time |
-| The kernel definition | `kernels/<id>.toml` | For a new kernel version |
+| The kernel definition | `kernels/<name>.toml` | For a new kernel version |
 | The versions the patch series covers | The `patches` repository | For a new kernel version, once you've tested it |
 | The device's `supported_kernels` | `devices/<device>.toml` | For a new kernel version |
 | The `[support]` claim | The recipe | Once you've booted the new image |
 
 ## Move to a point release
 
-`kernels/rk3588-mainline-7.4.toml` tracks `7.4.y`, and the `rk3588-accel` series declares
+`kernels/rk3588-mainline.toml` tracks `7.4.y`, and the `rk3588-accel` series declares
 `applies_to_kernel = ">=7.4, <7.5"`. Any later 7.4 release fits both, so usually only the
 lock changes.
 
@@ -211,49 +211,46 @@ git -C ../patches push
 
 If you don't push, the lock you write next will pin a commit that only your checkout has.
 
-### 5. Write the kernel definition
+### 5. Write a kernel definition to test
 
-Each kernel version has its own definition. Copy `kernels/rk3588-mainline-7.4.toml` to
-`kernels/rk3588-mainline-7.5.toml`, then change the track and the base fragment:
+Every RK3588 board builds the version in `kernels/rk3588-mainline.toml`. Leave it alone
+until 7.5 has booted, and describe only what differs in `kernels/rk3588-mainline-next.toml`:
 
 ```toml
-flavor           = "mainline"
-source           = "linux-stable"
+extends          = "rk3588-mainline"
 track            = "7.5.y"
-base_defconfig   = "defconfig"
-config_fragments = ["base/debian-arm64-7.5", "base/hardening-arm64", "soc/rk3588", "accel/full"]
-patch_series     = ["rk3588-accel"]
-supported_socs   = ["rk3588"]
+config_fragments = ["base/debian-arm64-next", "base/hardening-arm64", "soc/rk3588", "accel/full"]
 ```
 
-Keep the `[[expect]]` blocks from the old file as well. They're the checks that the
+[`extends`](../reference/config-model.md#a-variant-of-another-kernel) takes everything else from
+`rk3588-mainline`, including the patch series and the checks that the
 [self-test](../reference/self-test.md) runs on the board.
 
-The `base/debian-arm64-7.5` fragment contains Debian's kernel options, and each kernel version
-needs its own. Generate it for 7.5 as described in the comment at the top of
-`fragments/base/debian-arm64-7.4.config`. The series keeps its name.
+The `base/debian-arm64` fragment contains Debian's kernel options, which change with each kernel
+version. Generate one for 7.5 as described in `fragments/README.md`, and save it as
+`fragments/base/debian-arm64-next.config`.
 
 Next, let the board use the new kernel, in `devices/turing-rk1.toml`:
 
 ```toml
-supported_kernels = ["rk3588-mainline-7.4", "rk3588-mainline-7.5"]
-default_kernel    = "rk3588-mainline-7.4"        # the one that has booted
+supported_kernels = ["rk3588-mainline", "rk3588-mainline-next"]
+default_kernel    = "rk3588-mainline"        # the one that has booted
 ```
 
 Check that it resolves:
 
 ```sh
-boot2deb resolve turing-rk1/forky --kernel rk3588-mainline-7.5
+boot2deb resolve turing-rk1/forky --kernel rk3588-mainline-next
 ```
 
 ### 6. Write a recipe for it
 
 Write a new recipe instead of editing `forky.toml`. The board then keeps a working recipe while
-you test the new one. Save this as `recipes/turing-rk1/forky-7.5.toml`:
+you test the new one. Save this as `recipes/turing-rk1/forky-next.toml`:
 
 ```toml
 device = "turing-rk1"
-kernel = "rk3588-mainline-7.5"
+kernel = "rk3588-mainline-next"
 
 [support]
 status = "experimental"     # nothing has booted this yet
@@ -263,10 +260,10 @@ date   = "<today>"          # YYYY-MM-DD
 Then pin it, check it and build it:
 
 ```sh
-boot2deb update         turing-rk1/forky-7.5 --kernel-ref v7.5
-boot2deb verify-patches turing-rk1/forky-7.5 --kernel-src ../linux
-boot2deb verify-config  turing-rk1/forky-7.5
-boot2deb build          turing-rk1/forky-7.5
+boot2deb update         turing-rk1/forky-next --kernel-ref v7.5
+boot2deb verify-patches turing-rk1/forky-next --kernel-src ../linux
+boot2deb verify-config  turing-rk1/forky-next
+boot2deb build          turing-rk1/forky-next
 ```
 
 If you pin 7.5 before you extend the series, `update` prints a note and still writes the lock.
@@ -281,7 +278,7 @@ asked for and didn't get. To see everything else that changed, compare the resul
 config:
 
 ```sh
-boot2deb verify-config turing-rk1/forky-7.5 \
+boot2deb verify-config turing-rk1/forky-next \
     --reference-config build/turing-rk1/forky/linux/.config
 ```
 
@@ -315,8 +312,11 @@ Once the new image has booted:
    branch can move. If a commit isn't on any branch or tag, it might disappear:
 
    ```sh
-   boot2deb verify-sources turing-rk1/forky-7.5
+   boot2deb verify-sources turing-rk1/forky-next
    ```
 
-4. **Delete the old version**, if you moved to a new one and don't need both. Delete the old
-   recipe and kernel definition, and take the kernel out of `supported_kernels`.
+4. **Make it the board's kernel.** Move the new track into `kernels/rk3588-mainline.toml` and
+   the new options into `fragments/base/debian-arm64.config`. Then delete the `-next` files, take
+   `rk3588-mainline-next` out of `supported_kernels`, and run `update` with the new
+   `--kernel-ref` for every recipe that uses the kernel. The other boards share the fragment, so
+   check each one with `verify-config`.

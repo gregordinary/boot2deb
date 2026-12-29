@@ -3529,7 +3529,7 @@ pub enum ResolvedKernel {
 }
 
 impl ResolvedKernel {
-    /// Kernel definition id (e.g. `rk3588-mainline-7.1`).
+    /// Kernel definition id (e.g. `rk3588-mainline`).
     pub fn id(&self) -> &str {
         match self {
             ResolvedKernel::Compiled(k) => &k.id,
@@ -3583,7 +3583,7 @@ impl ResolvedKernel {
 /// list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedCompiledKernel {
-    /// Kernel definition id (e.g. `rk3588-mainline-7.1`).
+    /// Kernel definition id (e.g. `rk3588-mainline`).
     pub id: String,
     /// Mainline vs. vendor.
     pub flavor: KernelFlavor,

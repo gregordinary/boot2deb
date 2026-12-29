@@ -210,7 +210,7 @@ lock records the revision, and a digest of the kernel's configuration:
 
 ```toml
 [kernel]
-id = "rk3588-mainline-7.4"
+id = "rk3588-mainline"
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"

@@ -1,6 +1,6 @@
-# kernels/rk3288-libre-7.4.toml — GNU Linux-libre 7.4.y for RK3288 boards.
+# kernels/rk3288-libre.toml — GNU Linux-libre 7.4.y for RK3288 boards.
 #
-# The same kernel as rk3288-mainline-7.4 — same release, same defconfig, same
+# The same kernel as rk3288-mainline — same release, same defconfig, same
 # fragments, same `rk3288-fixes` series — built from the deblobbed tree instead of
 # `linux-stable`. Everything that differs between the two is a property of the
 # source, which is what makes them comparable: if a board behaves differently on
@@ -27,7 +27,7 @@
 # firmware was removed still builds and still loads — it logs that the firmware is
 # not Free and stops, which is what every libre distribution ships and is more
 # informative than the driver silently not existing.
-extends = "rk3288-mainline-7.4"
+extends = "rk3288-mainline"
 
 # The tree is published as a git repository of released sources, tagged
 # `sources/v<version>-gnu` — that whole ref is what the lock pins and what git

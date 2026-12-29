@@ -222,13 +222,7 @@ mod tests {
 
     #[test]
     fn a_token_cannot_leave_its_directory_or_read_as_an_option() {
-        for good in [
-            "rk3588",
-            "a_b.c",
-            "rk3588-mainline-7.4",
-            "0001-x.patch",
-            "A",
-        ] {
+        for good in ["rk3588", "a_b.c", "rk3588-mainline", "0001-x.patch", "A"] {
             assert_eq!(bare_token(good), Ok(()), "{good}");
             assert_eq!(bare_file_name(good), Ok(()), "{good}");
         }

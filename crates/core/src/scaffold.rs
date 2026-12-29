@@ -434,7 +434,7 @@ mod tests {
             description: "H96 Max M9 (RK3588)".into(),
             soc: Soc::Rk3588,
             boot_method: BootMethod::RockchipRkbin,
-            kernel: "rk3588-mainline-7.1".into(),
+            kernel: "rk3588-mainline".into(),
             suite: "forky".into(),
             base_suite: Some("forky".into()),
             layout: None,
@@ -473,8 +473,8 @@ mod tests {
         // Parses as a DeviceLayer (all required keys present, no unknown fields).
         let parsed: crate::model::DeviceLayer = toml::from_str(&toml).unwrap();
         assert_eq!(parsed.soc, Soc::Rk3588);
-        assert_eq!(parsed.default_kernel, "rk3588-mainline-7.1");
-        assert_eq!(parsed.supported_kernels, vec!["rk3588-mainline-7.1"]);
+        assert_eq!(parsed.default_kernel, "rk3588-mainline");
+        assert_eq!(parsed.supported_kernels, vec!["rk3588-mainline"]);
         // The two unvalidated values are present (so it resolves) and TODO-flagged.
         assert!(toml.contains("uboot_defconfig"));
         assert!(toml.contains("# TODO:"));
