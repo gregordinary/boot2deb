@@ -13,8 +13,8 @@ use crate::render::{advise, warn};
 use boot2deb_core::assets::{self, BuildAssets};
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::pins::SourcePin;
-use boot2deb_core::series::Scope;
 use boot2deb_core::{
     resolve_device, resolve_recipe, BuildPoint, ConfigError, ConfigRoot, RangeMatch, SeriesSet,
 };
@@ -367,8 +367,9 @@ pub(crate) fn build_inputs(root: &ConfigRoot, reference: &str) -> Result<()> {
     preflight_config(root, &build)?;
     // The committed solved manifest is read only where the lock pins its digest: then a
     // build verifies the file against the pin before anything runs.
-    if let Some(rootfs) = lock.rootfs.as_ref().filter(|r| r.manifest_sha256.is_some()) {
-        root.lock_sibling(&point, &rootfs.manifest)?;
+    let rootfs = lock.rootfs.as_ref();
+    if rootfs.is_some_and(|r| r.manifest_sha256.is_some()) {
+        root.manifest_path(&point)?;
     }
     for app in &lock.apps {
         if let Some(dotnet) = &app.dotnet {
@@ -523,12 +524,12 @@ impl PatchesCheckout {
 }
 
 /// Resolve the patches source for a build, returning the checkout and
-/// whether it is a co-development checkout (a pin mismatch is downgraded to a
+/// whether it is a co-development checkout (patches that differ from the lock's are then a
 /// warning rather than a hard error). Precedence:
 ///
 /// 1. An explicit `--patches-path <dir>` — co-development from a working checkout.
 /// 2. The [default sibling checkout](default_patches_checkout) if it is a git
-///    checkout — the pin is enforced.
+///    checkout — a build refuses it where the patches it applies are not the lock's.
 /// 3. Auto-fetch the series at the lock's `patches.commit` from `--patches-url`,
 ///    else from the pin's own [`source`], into a durable commit-addressed cache
 ///    (`<root>/cache/patches/<commit>`), so a build with no local checkout resolves
@@ -539,16 +540,16 @@ impl PatchesCheckout {
 /// The URL comes from the *pin*, not from the current config, for two reasons.
 /// The commit is the lock's, so the repo must be too: re-pointing a kernel's
 /// `patches_url` after a lock was written would otherwise fetch the pinned commit
-/// from a different repo. And the pin is the only source both axes have — a
+/// from a different repo. And the pin is the only source every lock has — a
 /// `deliverable = "uboot"` recipe resolves no kernel at all
 /// ([`resolve_device`]), so a config-derived kernel URL leaves it with nothing to
 /// fetch from.
 ///
-/// [`source`]: boot2deb_core::lock::PatchesPin::source
+/// [`source`]: boot2deb_core::lock::GitPin::source
 pub(crate) fn resolve_patches_source(
     patches_path: Option<&Path>,
     patches_url: Option<&str>,
-    pin: &boot2deb_core::lock::PatchesPin,
+    pin: &boot2deb_core::lock::GitPin,
     root: &ConfigRoot,
     sink: &dyn EventSink,
 ) -> Result<(PatchesCheckout, bool)> {
@@ -573,13 +574,13 @@ pub(crate) fn resolve_patches_source(
     Ok((PatchesCheckout::Cached(dir), false))
 }
 
-/// A series that `lock` composes and that makes no claim about the version it pins.
+/// A series that a lock applies to a version the series makes no claim about.
 ///
 /// It displays as the finding itself. The caller adds what follows from it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unclaimed {
-    /// The axis: [`Scope::Kernel`] or [`Scope::Uboot`].
-    scope: Scope,
+    /// The source the series is applied to.
+    kind: PinKind,
     /// The series.
     series: String,
     /// The range of versions it claims.
@@ -590,18 +591,16 @@ pub(crate) struct Unclaimed {
 
 impl Unclaimed {
     /// What the version is of.
-    pub(crate) fn what(&self) -> &'static str {
-        match self.scope {
-            Scope::Uboot => "u-boot",
-            _ => "kernel",
-        }
+    pub(crate) fn what(&self) -> String {
+        self.kind.label()
     }
 
     /// How to find out whether the patches apply, and what to change then. It needs no
     /// re-pin of `recipe`.
     pub(crate) fn remedy(&self, recipe: &str) -> String {
-        let (candidate, claim) = match self.scope {
-            Scope::Uboot => (String::new(), "applies_to_uboot"),
+        let (candidate, claim) = match self.kind {
+            PinKind::Uboot => (String::new(), "applies_to_uboot"),
+            PinKind::App(_) => (String::new(), "applies_to_app"),
             _ => (
                 format!(" --kernel {} --kernel-path <checkout>", self.version),
                 "applies_to_kernel",
@@ -628,26 +627,32 @@ impl std::fmt::Display for Unclaimed {
     }
 }
 
-/// The series of `lock` that do not claim the kernel or the u-boot it pins, read from the
-/// `patches` checkout at `patches_root`. The kernel's are first.
+/// The series that `lock` applies to a version they make no claim about, read from the
+/// `patches` checkout at `patches_root`. They are in the order of the lock's sources.
+///
+/// Each source is asked about its own version. FFmpeg and the userspace trees take the
+/// kernel's series at the kernel's version, so the kernel's answer is theirs.
 ///
 /// `update` reports them, and `build` refuses the first of them.
 pub(crate) fn unclaimed_series(patches_root: &Path, lock: &Lock) -> Result<Vec<Unclaimed>> {
-    let kernel = lock.patches.as_ref().zip(lock.kernel.as_ref());
-    let uboot = lock.uboot_patches.as_ref().zip(lock.uboot.as_ref());
-    let axes = [
-        kernel.map(|(patches, pin)| (Scope::Kernel, patches, &pin.reference)),
-        uboot.map(|(patches, pin)| (Scope::Uboot, patches, &pin.reference)),
-    ];
     let mut unclaimed = Vec::new();
-    for (scope, patches, version) in axes.into_iter().flatten() {
-        let set = SeriesSet::load(patches_root, &patches.series)?;
-        let outside = set.outside(scope, version, RangeMatch::Release)?;
+    for pin in lock.source_pins() {
+        if pin.kind.patched_with() != &pin.kind {
+            continue;
+        }
+        // One range covers every scope of a source, so the first answers for all.
+        let scope = pin.kind.patch_scopes().first();
+        let version = lock.series_version(&pin.kind);
+        let (Some(scope), Some(version), Some(applied)) = (scope, version, &pin.patches) else {
+            continue;
+        };
+        let set = SeriesSet::load(patches_root, &applied.series)?;
+        let outside = set.outside(*scope, version, RangeMatch::Release)?;
         unclaimed.extend(outside.into_iter().map(|(series, declared)| Unclaimed {
-            scope,
+            kind: pin.kind.clone(),
             series: series.to_string(),
             declared: declared.to_string(),
-            version: version.clone(),
+            version: version.to_string(),
         }));
     }
     Ok(unclaimed)
@@ -673,35 +678,47 @@ mod tests {
     use boot2deb_core::testsupport::image_of;
     use boot2deb_engine::testrepo::TestRepo;
 
-    /// A lock pinning a version that a series does not claim is reported on the axis whose
+    /// A lock pinning a version that a series does not claim is reported on the source whose
     /// version it is, with the way to find out whether the patches apply.
     #[test]
-    fn a_pinned_version_outside_a_series_is_reported_on_its_axis() {
+    fn a_pinned_version_outside_a_series_is_reported_on_its_source() {
         let tmp = tempfile::tempdir().unwrap();
         let series = tmp.path().join("series");
         std::fs::create_dir(&series).unwrap();
-        std::fs::write(
-            series.join("narrow.toml"),
-            "applies_to_kernel = \"<7.2\"\napplies_to_uboot = \"<2020.01\"\n",
-        )
-        .unwrap();
-        std::fs::write(series.join("any.toml"), "kernel = []\n").unwrap();
-        let mut lock = repo_root()
-            .lock(&BuildPoint::parse("turing-rk1/forky").unwrap())
-            .unwrap();
-        let mut pin = |names: &[&str]| {
-            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            lock.patches.as_mut().unwrap().series = names.clone();
-            lock.uboot_patches.as_mut().unwrap().series = names;
+        for (name, manifest) in [
+            // The kernel range says nothing about the u-boot this one is applied to.
+            (
+                "rk3588-uboot-fixes",
+                "applies_to_kernel = \"<5.0\"\napplies_to_uboot = \">=2026.01, <2027.01\"\n",
+            ),
+            // No range at all claims every version.
+            ("turing-rk1-uboot", ""),
+            ("rk3588-accel", "applies_to_kernel = \">=7.0, <7.2\"\n"),
+            ("jellyfin", "applies_to_app = \">=12.4, <12.5\"\n"),
+        ] {
+            std::fs::write(series.join(format!("{name}.toml")), manifest).unwrap();
+        }
+        let mut lock = boot2deb_core::testsupport::full_lock();
+        let mut found = |kernel: &str, uboot: &str, app: &str| {
+            lock.kernel.as_mut().unwrap().reference = kernel.into();
+            lock.uboot.as_mut().unwrap().reference = uboot.into();
+            lock.apps[0].reference = app.into();
             unclaimed_series(tmp.path(), &lock).unwrap()
         };
-        assert!(pin(&["any"]).is_empty());
-        let found = pin(&["any", "narrow"]);
+        assert!(found("v7.1.5", "v2026.10", "v12.4").is_empty());
+        // A release candidate is in no range of releases.
+        assert_eq!(found("v7.1-rc5", "v2026.10", "v12.4").len(), 1);
+        // The kernel's is reported once, though FFmpeg and MPP take the same series.
+        let found = found("v7.2", "v2027.04", "v12.5");
         let what: Vec<_> = found.iter().map(|u| u.what()).collect();
-        assert_eq!(what, ["kernel", "u-boot"]);
-        assert!(found[0].to_string().contains("'narrow' (declared <7.2)"));
-        assert!(found[0].remedy("b/f").contains("--kernel v7."));
+        assert_eq!(what, ["kernel", "u-boot", "app:jellyfin"]);
+        assert_eq!(
+            found[0].to_string(),
+            "kernel v7.2 is outside series 'rk3588-accel' (declared >=7.0, <7.2)"
+        );
+        assert!(found[0].remedy("b/f").contains("--kernel v7.2 "));
         assert!(found[1].remedy("b/f").contains("applies_to_uboot"));
+        assert!(found[2].remedy("b/f").contains("applies_to_app"));
     }
 
     /// Every committed lock is exactly what `update` writes for its pins, and so is
@@ -824,9 +841,8 @@ mod tests {
     }
 
     /// A pin at `commit` naming `source`, for the auto-fetch precedence tests.
-    fn patches_pin(source: &str) -> boot2deb_core::lock::PatchesPin {
-        boot2deb_core::lock::PatchesPin {
-            series: vec!["rk3576-loader".to_string()],
+    fn patches_pin(source: &str) -> boot2deb_core::lock::GitPin {
+        boot2deb_core::lock::GitPin {
             source: source.to_string(),
             reference: "main".to_string(),
             commit: "7b3bcb9d59040f0f1a5c1f0b2e3d4c5a69788899".to_string(),
@@ -936,7 +952,7 @@ mod tests {
 
     /// The probed set is exactly what a build fetches. FFmpeg's Rockchip tree is not one,
     /// because the build compiles patches made from it and never clones it. The `patches`
-    /// pins need the check most, since `update` takes their commit from a local HEAD.
+    /// pin needs the check most, since `update` takes their commit from a local HEAD.
     #[test]
     fn git_pins_are_every_tree_a_build_fetches() {
         let root = repo_root();
@@ -952,7 +968,6 @@ mod tests {
                 "kernel",
                 "patches",
                 "u-boot",
-                "u-boot-patches",
                 "rkbin",
                 "mpp",
                 "librga",

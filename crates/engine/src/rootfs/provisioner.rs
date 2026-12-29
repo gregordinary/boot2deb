@@ -94,8 +94,8 @@ const LOCAL_REPO_NAME: &str = crate::repo::POOL_LABEL;
 /// this document fetches through the pool that run assembles for itself.
 const PUBLISHED_POOL_URL: &str = "file:///nonexistent/boot2deb-local";
 
-/// Header line of the solved rootfs manifest — the lock's `[rootfs].manifest`, whose
-/// sha256 covers this line too, so it is part of the pinned identity.
+/// Header line of the solved rootfs manifest. The lock's `[rootfs].manifest_sha256` covers
+/// this line too, so it is part of the pinned identity.
 const ROOTFS_MANIFEST_HEADER: &str =
     "Solved rootfs package manifest: installed name version arch sha256.";
 
@@ -745,8 +745,8 @@ fn plan_solved(plan: &Plan) -> Result<Vec<String>, EngineError> {
         .collect())
 }
 
-/// Write the content-pinned manifest from the resolved plan, the lock's
-/// `[rootfs].manifest`.
+/// Write the content-pinned manifest from the resolved plan, the file whose digest is the
+/// lock's `[rootfs].manifest_sha256`.
 fn write_plan_manifest(plan: &Plan, out: &Path, step: &Step) -> Result<(), EngineError> {
     let count = crate::manifest::write(ROOTFS_MANIFEST_HEADER, plan, out)?;
     step.log(format!(

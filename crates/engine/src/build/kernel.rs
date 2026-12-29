@@ -22,7 +22,7 @@
 
 use crate::build::{
     self, deb_names, file_fingerprint, nodes, pick_deb, stage_artifact, ApplyScope, BuildEnv,
-    NodeKind, PatchSource, ScratchDir,
+    NodeKind, PatchCheckout, PatchSource, ScratchDir,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
@@ -34,6 +34,7 @@ use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
 use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{KernelPin, Lock};
 use boot2deb_core::model::ResolvedCompiledKernel;
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
@@ -99,10 +100,9 @@ pub struct KernelOptions<'a> {
     /// Git URL or local path to clone the kernel from, at the locked ref. A local
     /// clone (e.g. `../linux`) makes the shallow clone near-instant.
     pub source: &'a str,
-    /// The patch series to apply, or `None` when the resolved kernel lists no patch
-    /// series. The tree is then compiled exactly as cloned, and the `patches` repo is
-    /// never read.
-    pub patches: Option<PatchSource<'a>>,
+    /// The checkout the kernel's series is read from, or `None` in a build that applies
+    /// none. The tree is then compiled exactly as cloned.
+    pub patches: Option<PatchCheckout<'a>>,
     /// Resolved kconfig fragment files in merge order (base → soc → accel →
     /// device), as produced from the resolved build's fragment names.
     pub fragments: &'a [PathBuf],
@@ -281,9 +281,8 @@ pub struct KernelKeys {
 /// `fragments` and `device_dts` are the files the build's configuration names, in its
 /// order. `dev` is the patches checkout of a co-development build. What each key folds:
 ///
-/// - The tree key folds the commit, the reference, and the patch series. The source URL
-///   is not in it, since a commit content-addresses the tree. The reference is, because
-///   the series selects its patches by it.
+/// - The tree key folds the commit and the digest of the patches applied to it. The source
+///   URL is not in it, since a commit content-addresses the tree.
 /// - Both others fold the tree key and the kernel's inputs, then the `LOCALVERSION`, which
 ///   contains the lock's revision, and the cross root's identity. `SOURCE_DATE_EPOCH` is
 ///   the commit's, which the tree key covers.
@@ -303,15 +302,8 @@ pub fn keys(
     let kernel = nodes::kernel(build).map_err(|why| NodeKind::Kernel.not_applicable(why))?;
     let pin = build::kernel_pin(lock)?;
     let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
-    b.fold_scalar("kernel.commit", &pin.commit)
-        .fold_scalar("kernel.reference", &pin.reference);
-    build::fold_patch_series(
-        &mut b,
-        lock.patches.as_ref(),
-        &pin.reference,
-        &[Scope::Kernel],
-        dev,
-    );
+    b.fold_scalar("kernel.commit", &pin.commit);
+    build::fold_patches(&mut b, lock, &PinKind::Kernel, dev)?;
     let tree = b.manifest();
     let output = |node: &str, inputs: &Inputs| {
         let mut b = SignatureBuilder::new(node, OUTPUT_STAGE_VERSION);
@@ -353,7 +345,7 @@ fn linked_inputs(
         patches_ref: _,
         libre: _,
     } = kernel;
-    let mut inputs = Inputs::new(NodeKind::Kernel);
+    let mut inputs = Inputs::new();
     inputs
         .one("base_defconfig", base_defconfig)
         .ordered("fragment", named_contents(config_fragments, fragments)?)
@@ -510,6 +502,7 @@ fn image_deb_release(deb: &Path) -> Option<&str> {
 struct Stage<'a> {
     build: &'a ResolvedBuild,
     kernel: &'a ResolvedCompiledKernel,
+    lock: &'a Lock,
     pin: &'a KernelPin,
     opts: &'a KernelOptions<'a>,
     env: &'a BuildEnv,
@@ -532,6 +525,7 @@ impl<'a> Stage<'a> {
         Ok(Stage {
             build,
             kernel,
+            lock,
             pin: build::kernel_pin(lock)?,
             opts,
             env,
@@ -574,7 +568,7 @@ impl<'a> Stage<'a> {
                 build::apply_series_scope(
                     &ApplyScope {
                         tree: &self.tree,
-                        patches: opts.patches,
+                        patches: PatchSource::of(self.lock, &PinKind::Kernel, opts.patches)?,
                         scope: Scope::Kernel,
                         target: &format!("{} @ {}", pin.id, pin.reference),
                     },
@@ -1324,13 +1318,21 @@ mod tests {
             [true; 3]
         );
         assert_eq!(
-            with_lock(&|l| l.patches.as_mut().unwrap().commit = "0".repeat(40)),
+            with_lock(&|l| {
+                let patches = l.kernel.as_mut().unwrap().patches.as_mut();
+                patches.unwrap().sha256 = "0".repeat(64);
+            }),
             [true; 3]
         );
-        // The series selects its patches by the reference, whatever the commit.
+        // The patches are the same wherever they are fetched from, and the source is the
+        // same by whatever name the commit was found.
+        assert_eq!(
+            with_lock(&|l| l.patches.as_mut().unwrap().commit = "0".repeat(40)),
+            [false; 3]
+        );
         assert_eq!(
             with_lock(&|l| l.kernel.as_mut().unwrap().reference = "v7.4.1".into()),
-            [true; 3]
+            [false; 3]
         );
         // The revision is in the release, and in no source file.
         assert_eq!(
@@ -1360,19 +1362,31 @@ mod tests {
         assert_eq!(moved(k.unwrap()), [false, true, true]);
     }
 
-    /// A build from a patches checkout shares no tree with one from the pin, whatever the
-    /// checkout contains.
+    /// A build from a patches checkout takes its tree key from the patches on disk, so an
+    /// edit to one makes another tree. A checkout without the series has no key at all.
     #[test]
-    fn a_co_development_build_has_a_tree_of_its_own() {
+    fn a_co_development_build_is_keyed_by_the_patches_on_disk() {
         let build = rk1_build();
         let (fragments, dts) = kernel_files(&build);
         let checkout = tempfile::tempdir().unwrap();
         let (lock, env) = (rk1_lock(), cross_build_env());
         let tree = |dev| {
-            let keys = keys(&build, &lock, &fragments, &dts, dev, &env).unwrap();
-            keys.tree.signature()
+            let keys = keys(&build, &lock, &fragments, &dts, dev, &env)?;
+            Ok::<_, EngineError>(keys.tree.signature())
         };
-        assert_ne!(tree(None), tree(Some(checkout.path())));
+        assert!(tree(Some(checkout.path())).is_err());
+
+        let write = |path: &str, text: &str| {
+            let path = checkout.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("series/rk3588-accel.toml", "kernel = [\"k/0001.patch\"]\n");
+        write("k/0001.patch", "one");
+        let first = tree(Some(checkout.path())).unwrap();
+        assert_ne!(first, tree(None).unwrap());
+        write("k/0001.patch", "two");
+        assert_ne!(first, tree(Some(checkout.path())).unwrap());
     }
 
     /// The digest the lock records covers the names, the order and the contents of the

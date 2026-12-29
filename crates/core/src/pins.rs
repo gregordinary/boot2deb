@@ -13,10 +13,11 @@
 //! Pure.
 
 use crate::lock::{
-    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, NugetPin,
-    PackagePin, PatchesPin, UbootPin,
+    AppPin, AppliedSeries, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin,
+    NugetPin, PackagePin, UbootPin,
 };
 use crate::model::DotnetSdk;
+use crate::series::Scope;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -27,12 +28,10 @@ use std::fmt;
 pub enum PinKind {
     /// The kernel tree.
     Kernel,
-    /// The `patches` checkout the kernel's series come from.
+    /// The repository every patch series is read from.
     Patches,
     /// The u-boot tree.
     Uboot,
-    /// The `patches` checkout u-boot's series comes from.
-    UbootPatches,
     /// The Trusted Firmware-A tree a BL31 is built from.
     Tfa,
     /// The rkbin repository the boot chain's blobs are fetched from.
@@ -51,8 +50,6 @@ pub enum PinKind {
     App(String),
     /// The tree whose `debian/` builds an application's package.
     AppPackaging(String),
-    /// The `patches` checkout an application's series come from.
-    AppPatches(String),
     /// The .NET SDK an application is built with, pinned by version and tarball hashes.
     AppSdk(String),
     /// The NuGet packages an application restores, pinned as a file beside the lock.
@@ -70,7 +67,6 @@ impl PinKind {
             PinKind::Kernel => "kernel".into(),
             PinKind::Patches => "patches".into(),
             PinKind::Uboot => "u-boot".into(),
-            PinKind::UbootPatches => "u-boot-patches".into(),
             PinKind::Tfa => "tf-a".into(),
             PinKind::Rkbin => "rkbin".into(),
             PinKind::GpuFirmware => "gpu-firmware".into(),
@@ -80,7 +76,6 @@ impl PinKind {
             PinKind::Kmod(name) => format!("kmod:{name}"),
             PinKind::App(name) => format!("app:{name}"),
             PinKind::AppPackaging(name) => format!("app:{name}:packaging"),
-            PinKind::AppPatches(name) => format!("app:{name}:patches"),
             PinKind::AppSdk(name) => format!("app:{name}:sdk"),
             PinKind::AppNuget(name) => format!("app:{name}:nuget"),
         }
@@ -95,7 +90,6 @@ impl PinKind {
         if let Some(app) = label.strip_prefix("app:") {
             return match app.rsplit_once(':') {
                 Some((name, "packaging")) => PinKind::AppPackaging(name.into()),
-                Some((name, "patches")) => PinKind::AppPatches(name.into()),
                 Some((name, "sdk")) => PinKind::AppSdk(name.into()),
                 Some((name, "nuget")) => PinKind::AppNuget(name.into()),
                 _ => PinKind::App(app.into()),
@@ -105,7 +99,6 @@ impl PinKind {
             "kernel" => PinKind::Kernel,
             "patches" => PinKind::Patches,
             "u-boot" => PinKind::Uboot,
-            "u-boot-patches" => PinKind::UbootPatches,
             "tf-a" => PinKind::Tfa,
             "rkbin" => PinKind::Rkbin,
             "gpu-firmware" => PinKind::GpuFirmware,
@@ -115,13 +108,30 @@ impl PinKind {
         }
     }
 
-    /// Whether the pin is a `patches` checkout, whose commit `update` takes from the local
-    /// clone's HEAD.
-    pub fn is_patches(&self) -> bool {
-        matches!(
-            self,
-            PinKind::Patches | PinKind::UbootPatches | PinKind::AppPatches(_)
-        )
+    /// The scopes of a patch series that patch this source, in the order they are applied.
+    /// Empty for a source no series is written against.
+    ///
+    /// An application has two, since its packaging tree is patched as well and one package
+    /// is built from both.
+    pub fn patch_scopes(&self) -> &'static [Scope] {
+        match self {
+            PinKind::Kernel => &[Scope::Kernel],
+            PinKind::Uboot => &[Scope::Uboot],
+            PinKind::Userspace(_) => &[Scope::Userspace],
+            PinKind::FfmpegBase => &[Scope::Ffmpeg],
+            PinKind::App(_) => &[Scope::AppPackaging, Scope::App],
+            _ => &[],
+        }
+    }
+
+    /// The source whose version selects this one's patches. It is the kernel for the
+    /// userspace trees and FFmpeg, which take the kernel's series, because their patches
+    /// follow what the kernel exposes. Every other source is patched by its own version.
+    pub fn patched_with(&self) -> &PinKind {
+        match self {
+            PinKind::Userspace(_) | PinKind::FfmpegBase => &PinKind::Kernel,
+            own => own,
+        }
     }
 
     /// Whether a build fetches the pin from a git repository. It does not fetch
@@ -181,9 +191,10 @@ pub struct SourcePin {
     /// file, and for an SDK each tarball as comma-separated `arch:sha512` pairs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    /// The series applied from a `patches` checkout, in order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub series: Vec<String>,
+    /// The patch series applied to the tree, and the digest of the patches they select.
+    /// `None` for a source that is built as its commit has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<AppliedSeries>,
 }
 
 impl SourcePin {
@@ -196,7 +207,7 @@ impl SourcePin {
             commit: Some(commit.to_string()),
             revision: None,
             digest: None,
-            series: Vec::new(),
+            patches: None,
         }
     }
 
@@ -206,6 +217,14 @@ impl SourcePin {
         SourcePin {
             revision: Some(revision),
             digest: Some(digest.to_string()),
+            ..self
+        }
+    }
+
+    /// This pin with the `series` its tree is patched with.
+    fn patched(self, patches: &Option<AppliedSeries>) -> Self {
+        SourcePin {
+            patches: patches.clone(),
             ..self
         }
     }
@@ -220,23 +239,11 @@ impl SourcePin {
             commit,
             revision,
             config_sha256,
+            patches,
         } = pin;
         Self::commit_of(PinKind::Kernel, source, reference, commit)
             .package(*revision, config_sha256)
-    }
-
-    /// The row of a `patches` checkout.
-    pub(crate) fn patches(kind: PinKind, pin: &PatchesPin) -> Self {
-        let PatchesPin {
-            series,
-            source,
-            reference,
-            commit,
-        } = pin;
-        SourcePin {
-            series: series.clone(),
-            ..Self::commit_of(kind, source, reference, commit)
-        }
+            .patched(patches)
     }
 
     /// The row of a u-boot tree.
@@ -247,8 +254,11 @@ impl SourcePin {
             commit,
             revision,
             config_sha256,
+            patches,
         } = pin;
-        Self::commit_of(PinKind::Uboot, source, reference, commit).package(*revision, config_sha256)
+        Self::commit_of(PinKind::Uboot, source, reference, commit)
+            .package(*revision, config_sha256)
+            .patched(patches)
     }
 
     /// The row of a plain git pin.
@@ -291,11 +301,13 @@ impl SourcePin {
         let FfmpegPins {
             revision,
             inputs_sha256,
+            patches,
             base,
             rockchip,
         } = pin;
-        let mut rows =
-            vec![Self::git_pin(PinKind::FfmpegBase, base).package(*revision, inputs_sha256)];
+        let mut rows = vec![Self::git_pin(PinKind::FfmpegBase, base)
+            .package(*revision, inputs_sha256)
+            .patched(patches)];
         rows.extend(
             rockchip
                 .iter()
@@ -314,9 +326,11 @@ impl SourcePin {
             commit,
             revision,
             inputs_sha256,
+            patches,
         } = pin;
         Self::commit_of(kind(name.clone()), source, reference, commit)
             .package(*revision, inputs_sha256)
+            .patched(patches)
     }
 
     /// The rows of an application: its tree, then each other input it pins.
@@ -333,13 +347,9 @@ impl SourcePin {
         } = pin;
         let mut rows = vec![
             Self::commit_of(PinKind::App(name.clone()), source, reference, commit)
-                .package(*revision, inputs_sha256),
+                .package(*revision, inputs_sha256)
+                .patched(patches),
         ];
-        rows.extend(
-            patches
-                .iter()
-                .map(|p| Self::patches(PinKind::AppPatches(name.clone()), p)),
-        );
         if let Some(DotnetPins {
             packaging,
             sdk,
@@ -357,7 +367,7 @@ impl SourcePin {
                 commit: None,
                 revision: None,
                 digest: Some(sdk_digest(sdk)),
-                series: Vec::new(),
+                patches: None,
             });
             let NugetPin {
                 manifest,
@@ -370,7 +380,7 @@ impl SourcePin {
                 commit: None,
                 revision: None,
                 digest: Some(manifest_sha256.clone()),
-                series: Vec::new(),
+                patches: None,
             });
         }
         rows
@@ -468,7 +478,6 @@ mod tests {
             PinKind::Kernel,
             PinKind::Patches,
             PinKind::Uboot,
-            PinKind::UbootPatches,
             PinKind::Tfa,
             PinKind::Rkbin,
             PinKind::GpuFirmware,
@@ -478,7 +487,6 @@ mod tests {
             PinKind::Kmod(n()),
             PinKind::App(n()),
             PinKind::AppPackaging(n()),
-            PinKind::AppPatches(n()),
             PinKind::AppSdk(n()),
             PinKind::AppNuget(n()),
         ];
@@ -487,7 +495,6 @@ mod tests {
                 PinKind::Kernel
                 | PinKind::Patches
                 | PinKind::Uboot
-                | PinKind::UbootPatches
                 | PinKind::Tfa
                 | PinKind::Rkbin
                 | PinKind::GpuFirmware
@@ -497,7 +504,6 @@ mod tests {
                 | PinKind::Kmod(_)
                 | PinKind::App(_)
                 | PinKind::AppPackaging(_)
-                | PinKind::AppPatches(_)
                 | PinKind::AppSdk(_)
                 | PinKind::AppNuget(_) => {}
             }

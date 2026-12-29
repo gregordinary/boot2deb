@@ -388,7 +388,6 @@ the comments, the whole file is:
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1784935734
 ```
 

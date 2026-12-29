@@ -288,15 +288,30 @@ so that you can remove it.
 
 ### What the lock records
 
+The lock pins the `patches` repository once, for the whole build:
+
 ```toml
 [patches]
-series = ["rk3588-accel"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 ```
 
-`update` takes the commit from a local checkout of the `patches` repository.
+`update` takes the commit from a local checkout of the `patches` repository. All the layers of a
+build have to name the same repository and `ref`.
+
+Each patched source then records its own series, and a digest of the patches in them:
+
+```toml
+[kernel.patches]
+series = ["rk3588-accel"]
+sha256 = "5020c618f4cfda0bbecb07dc50bb5bbf3c61e46bba7665b27b3016fc8de60824"
+```
+
+The digest covers the name and contents of each patch that applies to the source at its version,
+in order. It decides what gets rebuilt. If the commit moves but a source's digest does not,
+nothing about that source changes. Its revision stays the same, and its cached build is used
+again. `build` checks that the patches it fetched match the digest before it applies them.
 
 > [!CAUTION]
 > A commit that exists only in your checkout works for you and for nobody else. Push it before
@@ -444,7 +459,7 @@ default_uboot_series   = "rk3576-display"
 ```
 
 A recipe selects one with `uboot_series`. The series comes from the `patches` repository that
-the boot method specifies, and the lock records it in `[uboot_patches]`.
+the boot method specifies, and the lock records it in `[uboot.patches]`.
 
 A device with no `supported_uboot_series`, such as the Radxa ZERO 3E, uses u-boot without
 patches. On a device that has some, `uboot_series = "none"` does the same. A device that lists
@@ -1002,9 +1017,8 @@ A lock has a table for each thing that the build uses, and no others:
 | Table | Present if the build |
 | --- | --- |
 | `[kernel]` | Compiles a kernel |
-| `[patches]` | Applies a patch series to the kernel or media sources |
+| `[patches]` | Applies a patch series to anything. The sources it applies to have a [`patches` table](#what-the-lock-records) each |
 | `[uboot]`, `[blobs]` | Compiles u-boot |
-| `[uboot_patches]` | Applies a series to u-boot |
 | `[tfa]` | Compiles Trusted Firmware-A |
 | `[gpu_firmware]` | Uses Raspberry Pi's firmware |
 | `[[userspace]]`, `[ffmpeg]` | Compiles the media stack |
@@ -1019,7 +1033,6 @@ A board that uses Debian's kernel and its own firmware has only the last one:
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1784935734
 ```
 
@@ -1027,7 +1040,9 @@ source_date_epoch = 1784935734
 [Time and paths](reproducibility.md#time-and-paths).
 
 The lock does not pin Debian's packages. Each build writes a list of the ones it installed beside
-the image, and [Reproducibility](reproducibility.md) explains how to use it again.
+the image, and [Reproducibility](reproducibility.md) explains how to use it again. With
+`build --save-manifest`, the list is also saved beside the lock as `<name>.pkgs.lock`, and the
+lock records its digest in `manifest_sha256`.
 
 ### Moving a pin
 

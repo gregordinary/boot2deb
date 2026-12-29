@@ -1763,9 +1763,8 @@ pub struct App {
     /// order. Each series' `app` scope patches the app's tree and its `app_packaging`
     /// scope patches the packaging tree. Empty builds the trees as pinned.
     ///
-    /// Pinned as the app's own `[apps.patches]`, independent of the kernel's
-    /// `[patches]`. A change to an app's patches then moves only the app's node,
-    /// never the kernel's.
+    /// The lock records them in the app's own `[apps.patches]`, with a digest of what they
+    /// apply. A change to an app's patches moves only the app's node, never the kernel's.
     #[serde(default)]
     pub patch_series: Vec<String>,
     /// Clone URL of the `patches` repo the series come from, where that is not
@@ -3781,7 +3780,7 @@ pub struct ResolvedRkbinBoot {
     /// The selected u-boot patch series, or `None` when u-boot ships pristine (the
     /// authored [`NO_PATCH_SERIES`](crate::series::NO_PATCH_SERIES) sentinel, or a
     /// board that declares no series). `Some` is exactly when the u-boot node
-    /// applies a `uboot`-scope series and the lock records a `[uboot_patches]` table.
+    /// applies a `uboot`-scope series and the lock records a `[uboot.patches]` table.
     pub uboot_series: Option<String>,
     /// Clone URL of the `patches` repo the u-boot series comes from (from the boot
     /// method). Resolution guarantees this is `Some` exactly when

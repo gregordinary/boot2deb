@@ -337,6 +337,8 @@ mod tests {
     use crate::test_support::{
         build_of, cross_build_env, kernel_files, lock_of, rk1_build, rk1_lock,
     };
+    use boot2deb_core::pins::PinKind;
+    use boot2deb_core::series::Scope;
 
     /// A build, its lock and everything else a prediction reads.
     struct Fixture {
@@ -437,6 +439,187 @@ mod tests {
         assert!(!names(&rk1.plan(tmp.path(), None)).contains(&"userspace:libmali"));
         rk1.userspace = rk1.build.image.as_ref().unwrap().userspace.clone();
         assert!(names(&rk1.plan(tmp.path(), None)).contains(&"userspace:libmali"));
+    }
+
+    /// A `patches` repository in which every series the lock applies has a patch of its own
+    /// for each tree. Beside them is one that only a later kernel selects.
+    struct PatchesRepo(tempfile::TempDir);
+
+    impl PatchesRepo {
+        fn of(lock: &Lock) -> Self {
+            let repo = PatchesRepo(tempfile::tempdir().unwrap());
+            std::fs::create_dir(repo.0.path().join("series")).unwrap();
+            for name in lock
+                .source_pins()
+                .iter()
+                .flat_map(|p| lock.applied(&p.kind))
+                .flat_map(|a| &a.series)
+            {
+                let mut manifest = String::new();
+                for scope in Scope::ALL {
+                    let scope = scope.as_str();
+                    repo.write(&format!("{name}/{scope}.patch"), scope);
+                    manifest.push_str(&format!("{scope} = [\"{name}/{scope}.patch\""));
+                    if scope == "kernel" {
+                        repo.write(&format!("{name}/later.patch"), scope);
+                        let later = format!("{name}/later.patch");
+                        manifest
+                            .push_str(&format!(", {{ path = \"{later}\", kernels = \">=99.0\" }}"));
+                    }
+                    manifest.push_str("]\n");
+                }
+                repo.write(&format!("series/{name}.toml"), &manifest);
+            }
+            repo
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.0.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// `prev` as `update` re-pins it at the commit `commit` of this repository.
+        fn repin(&self, prev: &Lock, build: &ResolvedBuild, commit: char) -> Lock {
+            let root = self.0.path();
+            let applied = |kind: PinKind| {
+                let version = prev.series_version(&kind).unwrap();
+                crate::pins::applied_series(build, &kind, version, root).unwrap()
+            };
+            let mut lock = prev.clone();
+            lock.patches.as_mut().unwrap().commit = commit.to_string().repeat(40);
+            lock.rootfs.as_mut().unwrap().source_date_epoch += 60;
+            lock.kernel.as_mut().unwrap().patches = applied(PinKind::Kernel);
+            lock.uboot.as_mut().unwrap().patches = applied(PinKind::Uboot);
+            lock.ffmpeg.as_mut().unwrap().patches = applied(PinKind::FfmpegBase);
+            for pin in &mut lock.userspace {
+                pin.patches = applied(PinKind::Userspace(pin.name.clone()));
+            }
+            for pin in &mut lock.apps {
+                pin.patches = applied(PinKind::App(pin.name.clone()));
+            }
+            crate::package_inputs::record(&mut lock, build, &[]).unwrap();
+            lock.follow(prev);
+            lock
+        }
+    }
+
+    /// The tree key and the output key of each node of `build` under `lock`.
+    fn keys_of(build: &ResolvedBuild, lock: &Lock) -> Vec<(String, String, String)> {
+        let f = Fixture::new(build.clone(), lock.clone());
+        let (build, lock, env) = (&f.build, &f.lock, &f.env);
+        let mut keys = Vec::new();
+        let mut push = |node: String, tree: &SignatureManifest, output: &SignatureManifest| {
+            let hex = |m: &SignatureManifest| m.signature().as_str().to_string();
+            keys.push((node, hex(tree), hex(output)));
+        };
+        let kernel = f.kernel_keys();
+        push("kernel".into(), &kernel.tree, &kernel.output);
+        let uboot = uboot::keys(build, lock, None, env).unwrap();
+        push("uboot".into(), &uboot.tree, &uboot.output);
+        for (tree, pin) in userspace::pinned(lock, &f.userspace) {
+            let keys = userspace::keys(lock, tree, pin, &f.userspace, None, "arm64", env).unwrap();
+            push(tree.name.clone(), &keys.tree, &keys.output);
+        }
+        let image = build.image.as_ref().unwrap();
+        let selection = ffmpeg::Selection::of(image, &f.userspace);
+        let ffmpeg = ffmpeg::keys(lock, &selection, None, "arm64", env).unwrap();
+        push("ffmpeg".into(), &ffmpeg.tree, &ffmpeg.output);
+        for app in &image.apps {
+            let keys = app::keys(lock, app, None, "arm64", "amd64", env).unwrap();
+            push(app.name.clone(), &keys.tree, &keys.output);
+        }
+        keys
+    }
+
+    /// A lock pins one commit of the `patches` repository, and each package is identified
+    /// by the patches it applies. So a commit that changes something else re-pins the
+    /// commit and nothing more: no revision, no key, no epoch and no evidence of a support
+    /// claim. One that changes a patch moves the packages built from it, and those alone.
+    #[test]
+    fn a_patches_commit_moves_only_the_packages_whose_patches_it_changed() {
+        const RECIPE: &str =
+            "turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode";
+        let build = build_of(RECIPE);
+        let repo = PatchesRepo::of(&lock_of(RECIPE));
+        let base = repo.repin(&lock_of(RECIPE), &build, 'a');
+        let revisions = |lock: &Lock| {
+            let pins = lock.source_pins();
+            let revised = pins.into_iter().filter_map(|p| Some((p.kind, p.revision?)));
+            revised.collect::<Vec<_>>()
+        };
+        // The packages whose revision `next` moved on, then the nodes whose tree it moved.
+        let moved = |next: &Lock| {
+            let packages = revisions(next)
+                .into_iter()
+                .zip(revisions(&base))
+                .filter(|(next, base)| next.1 != base.1)
+                .map(|(next, _)| next.0.label())
+                .collect::<Vec<_>>();
+            let (next, base) = (keys_of(&build, next), keys_of(&build, &base));
+            let pairs = next.iter().zip(&base);
+            let trees = pairs.clone().filter(|(a, b)| a.1 != b.1);
+            let trees = trees.map(|(a, _)| a.0.clone()).collect::<Vec<_>>();
+            let outputs = pairs.filter(|(a, b)| a.2 != b.2);
+            let outputs = outputs.map(|(a, _)| a.0.clone()).collect::<Vec<_>>();
+            [packages, trees, outputs]
+        };
+        let none: [Vec<String>; 3] = Default::default();
+
+        // Another collection, a series no part of this build applies, and a patch another
+        // kernel selects.
+        repo.write("other/1.patch", "new");
+        repo.write("series/other.toml", "kernel = [\"other/1.patch\"]\n");
+        let kernel_series = base.applied(&PinKind::Kernel).unwrap().series[0].clone();
+        repo.write(&format!("{kernel_series}/later.patch"), "edited");
+        let unrelated = repo.repin(&base, &build, 'b');
+        assert_eq!(moved(&unrelated), none);
+        assert!(boot2deb_core::support::pin_changes(&base, &unrelated).is_empty());
+        let mut expected = base.clone();
+        expected.patches.as_mut().unwrap().commit = "b".repeat(40);
+        assert_eq!(unrelated, expected);
+
+        // One tree's patch. ffmpeg links MPP, so MPP's packages are an input of its own.
+        let uboot_series = base.applied(&PinKind::Uboot).unwrap().series[0].clone();
+        for (file, packages, trees, outputs) in [
+            (
+                format!("{kernel_series}/kernel.patch"),
+                vec!["kernel"],
+                vec!["kernel"],
+                vec!["kernel"],
+            ),
+            (
+                format!("{kernel_series}/userspace.patch"),
+                vec!["mpp", "ffmpeg-base"],
+                vec!["mpp"],
+                vec!["mpp", "ffmpeg"],
+            ),
+            (
+                format!("{kernel_series}/ffmpeg.patch"),
+                vec!["ffmpeg-base"],
+                vec!["ffmpeg"],
+                vec!["ffmpeg"],
+            ),
+            (
+                format!("{uboot_series}/uboot.patch"),
+                vec!["u-boot"],
+                vec!["uboot"],
+                vec!["uboot"],
+            ),
+            (
+                "jellyfin/app_packaging.patch".to_string(),
+                vec!["app:jellyfin"],
+                vec!["jellyfin"],
+                vec!["jellyfin"],
+            ),
+        ] {
+            let before = std::fs::read_to_string(repo.0.path().join(&file)).unwrap();
+            repo.write(&file, "edited");
+            let next = repo.repin(&base, &build, 'c');
+            assert_eq!(moved(&next), [packages, trees, outputs], "{file}");
+            assert!(!boot2deb_core::support::pin_changes(&base, &next).is_empty());
+            repo.write(&file, &before);
+        }
     }
 
     /// The nodes are the build's: no media stack for a base recipe, and none at all for a

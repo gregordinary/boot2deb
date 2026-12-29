@@ -4,6 +4,7 @@
 //! therefore distinct from the pure config errors in
 //! [`boot2deb_core::ConfigError`], which are re-wrapped via [`EngineError::Config`].
 
+use boot2deb_core::pins::PinKind;
 use std::path::Path;
 
 /// A failure from an engine stage (git invocation, patch verify, pin resolution).
@@ -125,61 +126,81 @@ pub enum EngineError {
         repo: String,
     },
 
-    /// The `patches` checkout's HEAD is not the locked `patches.commit`. The build
-    /// reads the series from this checkout, so a drifted tree would silently apply a
-    /// *different* series than the lock pins. An explicit `--patches-path`
-    /// override downgrades this to a warning for patch co-development.
+    /// The patches of one source in the `patches` checkout are not the ones the lock
+    /// records. Applying them would build something else under the lock's versions. An
+    /// explicit `--patches-path` downgrades this to a warning for patch co-development.
     ///
-    /// Only raised when the commits genuinely differ. A checkout sitting *on* the pin
-    /// with uncommitted work is [`PatchesWorktreeDirty`](EngineError::PatchesWorktreeDirty),
-    /// which is a different problem and must not be reported as a commit mismatch.
+    /// The checkout's commit alone is no reason to refuse. One at another commit is accepted
+    /// while the patches each source applies have the digests in the lock.
     ///
-    /// The remedy depends on *which side* moved. A checkout ahead of the pin (or
-    /// dirty) contains work the lock has to include. The fix is to commit and re-run
-    /// `boot2deb update`, not to discard the work by re-checking-out the pin. Only
-    /// a stale checkout is fixed by checking out the locked commit. The `relation`
-    /// field ([`PinRelation`]) passes that distinction into the message.
+    /// The remedy depends on *which side* moved. A checkout ahead of the pin contains work
+    /// the lock has to include, so the fix is `boot2deb update`. Checking out the pin would
+    /// discard that work, and is the fix only for a stale checkout. The `relation` field ([`PinRelation`]) passes that distinction into the
+    /// message.
     #[error(
-        "patches checkout {root} is at {actual}{}, but the lock pins {expected}\n  {}",
-        if *.dirty { " (with uncommitted changes)" } else { "" },
-        pin_mismatch_remedy(*.relation, *.dirty, .root, .expected)
+        "the patches of {of} in {root}, at {actual}, are not the ones the lock \
+         pins at {expected}\n  {}",
+        patches_mismatch_remedy(*.relation, .root, .expected)
     )]
-    PatchesPinMismatch {
-        /// The patches checkout that drifted.
+    PatchesMismatch {
+        /// The source the patches are for, and the series it applies: `kernel (rk3588-accel)`.
+        of: String,
+        /// The patches checkout.
         root: String,
-        /// Commit the lock pins the series at.
+        /// The commit the lock pins.
         expected: String,
-        /// Commit the checkout is actually at, never equal to `expected`.
+        /// The commit the checkout is at.
         actual: String,
-        /// Whether the checkout also had uncommitted changes.
-        dirty: bool,
-        /// How the checkout's HEAD relates to the pin — selects the remedy text.
-        relation: PinRelation,
+        /// How the checkout's HEAD relates to the pin, which selects the remedy. `None` for
+        /// a checkout at the pin: the lock's own digest is then wrong, edited by hand or
+        /// written by a boot2deb that selects patches differently.
+        relation: Option<PinRelation>,
     },
 
-    /// The `patches` checkout is on the locked commit but its worktree is not clean.
-    /// The lock pins a *commit*, so uncommitted work is not part of the series the
-    /// lock describes — building would apply something unreproducible.
-    ///
-    /// Separate from [`PatchesPinMismatch`](EngineError::PatchesPinMismatch) because
-    /// nothing is mismatched. Naming one commit as both "is at" and "pins" reads as a
-    /// contradiction, and sends the reader looking for drift that is not there.
+    /// The `patches` checkout has uncommitted changes. The lock pins a *commit*, so
+    /// uncommitted work is not part of the series the lock describes — building would apply
+    /// something unreproducible.
     #[error(
-        "patches checkout {root} has uncommitted changes at the pinned commit \
-         {commit}\n  {}",
-        dirty_pin_remedy(.root)
+        "patches checkout {root} has uncommitted changes at commit {commit} — commit them, \
+         then re-pin with `boot2deb update <recipe>` so the lock includes them (or pass \
+         --patches-path <dir> to build from the working checkout)"
     )]
     PatchesWorktreeDirty {
         /// The patches checkout holding uncommitted work.
         root: String,
-        /// The commit both the lock and the checkout's HEAD name.
+        /// The commit the checkout is at.
         commit: String,
+    },
+
+    /// Two parts of one build take their patches from different repositories or refs. A
+    /// lock pins the `patches` repository once.
+    #[error(
+        "{first} takes its patches from {repository}, and {other} from \
+         {other_repository}: one build reads every series from one repository and ref"
+    )]
+    PatchesRepositoryConflict {
+        /// One source that applies a series.
+        first: PinKind,
+        /// Its repository and ref.
+        repository: String,
+        /// The other source.
+        other: PinKind,
+        /// The other's repository and ref.
+        other_repository: String,
+    },
+
+    /// A source applies a patch series, and the build has no `patches` checkout to read it
+    /// from. `build` fetches one for every lock that pins the repository.
+    #[error("{kind} applies a patch series, and this build has no `patches` checkout")]
+    NoPatchesCheckout {
+        /// The source that applies the series.
+        kind: PinKind,
     },
 
     /// The `patches` checkout `update` would pin has uncommitted changes. The pin
     /// is `HEAD`, so those changes would be silently absent from the lock. They are
     /// typically a just-imported patch, and resurface later as a build-time
-    /// [`PatchesPinMismatch`](EngineError::PatchesPinMismatch). Refused before any
+    /// [`PatchesMismatch`](EngineError::PatchesMismatch). Refused before any
     /// upstream ref is consulted: commit first, then re-run.
     #[error(
         "uncommitted changes in patches checkout {root} — commit them so the pin \
@@ -1118,7 +1139,7 @@ pub enum EngineError {
 }
 
 /// How a drifted `patches` checkout's HEAD relates to the locked pin. It selects
-/// the [`PatchesPinMismatch`](EngineError::PatchesPinMismatch) remedy. "Your
+/// the [`PatchesMismatch`](EngineError::PatchesMismatch) remedy. "Your
 /// checkout has newer work" and "your checkout is stale" have opposite fixes.
 /// Pointing an ahead-of-pin user at a re-checkout would tell them to discard their
 /// work.
@@ -1187,35 +1208,22 @@ fn exit_suffix(status: Option<i32>) -> String {
     }
 }
 
-/// The remedy for uncommitted work in a patches checkout: the changes are
-/// unpinnable until committed, so this leads with "commit" whatever HEAD is doing.
-/// Shared by [`EngineError::PatchesWorktreeDirty`] and the dirty case of
-/// [`pin_mismatch_remedy`], which must not drift apart.
-fn dirty_pin_remedy(root: &str) -> String {
-    format!(
-        "the checkout has uncommitted changes — commit them in {root}, then re-pin \
-         with `boot2deb update <recipe>` so the lock includes them (or pass \
-         --patches-path <dir> to build from the working checkout)"
-    )
-}
-
-/// The remedy line of the `PatchesPinMismatch` message, chosen by how the
-/// checkout relates to the pin. A dirty tree always leads with "commit" — its
-/// changes are unpinnable until committed, whatever HEAD's relation is.
-fn pin_mismatch_remedy(relation: PinRelation, dirty: bool, root: &str, expected: &str) -> String {
-    if dirty {
-        return dirty_pin_remedy(root);
-    }
+/// The remedy line of [`EngineError::PatchesMismatch`], chosen by how the checkout relates
+/// to the pin.
+fn patches_mismatch_remedy(relation: Option<PinRelation>, root: &str, expected: &str) -> String {
     match relation {
-        PinRelation::Ahead => "the checkout is ahead of the pin — re-pin with \
+        None => "the lock is wrong about its own commit — re-pin with `boot2deb update \
+             <recipe>`, or restore the committed lock"
+            .to_string(),
+        Some(PinRelation::Ahead) => "the checkout is ahead of the pin — re-pin with \
              `boot2deb update <recipe>` to lock the new commits (or pass \
              --patches-path <dir> to build from the working checkout)"
             .to_string(),
-        PinRelation::Behind => format!(
+        Some(PinRelation::Behind) => format!(
             "the checkout is behind the pin — check out the locked commit \
              (`git -C {root} checkout {expected}`) to build the locked series"
         ),
-        PinRelation::Unknown => format!(
+        Some(PinRelation::Unknown) => format!(
             "if the checkout's series is the one you want, re-pin with \
              `boot2deb update <recipe>`; to build the locked series instead, \
              re-checkout the patches repo at {expected}"

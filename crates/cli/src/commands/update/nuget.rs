@@ -17,7 +17,6 @@ use boot2deb_engine::pins::{AppTreePins, NugetResolver};
 use boot2deb_engine::publish::Staged;
 use boot2deb_engine::sandbox::{MovedBase, RootlessSandbox};
 use std::cell::RefCell;
-use std::path::Path;
 
 /// What `update` needs to resolve a `dotnet-deb` app's NuGet pins: the host-arch cross
 /// root the restore runs in, the SDK and package caches, and the lock's directory the
@@ -30,7 +29,6 @@ pub(super) struct AppNuget<'a> {
     root: &'a ConfigRoot,
     point: &'a BuildPoint,
     build: &'a ResolvedBuild,
-    patches_path: &'a Path,
     cross: RootlessSandbox,
     dotnet: DotnetCache,
     host_deb_arch: &'static str,
@@ -51,7 +49,6 @@ impl<'a> AppNuget<'a> {
         root: &'a ConfigRoot,
         point: &'a BuildPoint,
         build: &'a ResolvedBuild,
-        patches_path: &'a Path,
         verbosity: Verbosity,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let has_dotnet = build.image.as_ref().is_some_and(|i| {
@@ -78,7 +75,6 @@ impl<'a> AppNuget<'a> {
             root,
             point,
             build,
-            patches_path,
             cross: prepared.roots.cross,
             dotnet: DotnetCache::open(&cache_dir(root))?,
             host_deb_arch: prepared.host_deb_arch,
@@ -103,8 +99,7 @@ impl NugetResolver for AppNuget<'_> {
                 app,
                 app_pin: pins.app,
                 packaging: pins.packaging,
-                patches_pin: pins.patches,
-                patches_root: pins.patches.map(|_| self.patches_path),
+                patches: pins.patches,
                 target_arch: self.build.arch,
                 host_arch: self.host_deb_arch,
                 work_dir: &self.work_dir,

@@ -30,6 +30,7 @@ use crate::render::{
     advise, print_event_at, print_event_beside_json, print_json, verdict, warn, Verbosity,
 };
 use boot2deb_core::model::{Overrides, ResolvedBuild, UserspaceTree};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{BuildPoint, ConfigRoot, PatchSeries, RangeMatch, SeriesSet};
 use boot2deb_engine::event::Event;
@@ -37,6 +38,7 @@ use boot2deb_engine::git::PinnedTree;
 use boot2deb_engine::patches::PatchFailure;
 use boot2deb_engine::{patches, pins};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -91,16 +93,10 @@ pub(crate) fn run(
         }
     };
 
-    // Both axes read the same `patches` checkout at the same commit, so resolve it
-    // once from whichever pin this recipe has. Nothing to verify when it has
-    // neither: report it and succeed, rather than failing on a checkout the build
-    // would never read.
-    let Some(checkout_pin) = lock
-        .patches
-        .as_ref()
-        .or(lock.uboot_patches.as_ref())
-        .or(lock.apps.iter().find_map(|a| a.patches.as_ref()))
-    else {
+    // Every axis reads the one `patches` checkout the lock pins. A recipe that applies no
+    // series has nothing to verify: report it and succeed, rather than failing on a
+    // checkout the build would never read.
+    let Some(checkout_pin) = lock.patches.as_ref() else {
         if json_out {
             // A recipe with no series is a pass over an empty axis list, not a
             // different document: the same fields, all empty.
@@ -125,9 +121,10 @@ pub(crate) fn run(
     // This gate reads the series off the checkout as it stands, which is what patch
     // co-development needs — but it makes a green ambiguous, because it is then a
     // verdict on the working tree rather than on the series the lock pins. Say which
-    // one was measured whenever the two can differ. Silent in the ordinary case: an
+    // one was measured wherever the two differ. Silent in the ordinary case: an
     // auto-fetched checkout is a detached tree at the pin, so it never drifts.
-    if let Some(drift) = pins::patches_drift(patches_root, &checkout_pin.commit)? {
+    let kinds: Vec<PinKind> = lock.source_pins().into_iter().map(|p| p.kind).collect();
+    if let Some(drift) = pins::patches_drift(patches_root, lock, &kinds)? {
         warn(format!(
             "{drift} — verifying the working tree's series, not the pinned one"
         ));
@@ -138,15 +135,11 @@ pub(crate) fn run(
     // ledger that only grows becomes unreadable. Retiring one is safe: an old lock
     // pins an old `patches` commit whose tree still has the manifest line and the
     // file.
-    for pin in lock
-        .patches
-        .iter()
-        .chain(lock.uboot_patches.iter())
-        .chain(lock.apps.iter().filter_map(|a| a.patches.as_ref()))
-    {
-        for (name, series) in SeriesSet::load(patches_root, &pin.series)?.iter() {
-            report_unreachable(name, series)?;
-        }
+    let applied = lock.source_pins().into_iter().filter_map(|p| p.patches);
+    let names: BTreeSet<String> = applied.flat_map(|a| a.series).collect();
+    let names: Vec<String> = names.into_iter().collect();
+    for (name, series) in SeriesSet::load(patches_root, &names)?.iter() {
+        report_unreachable(name, series)?;
     }
 
     let mut trees = Vec::new();
@@ -323,7 +316,7 @@ fn kernel_axis(
     patches_root: &Path,
     args: &VerifyArgs,
 ) -> Result<Vec<ResolvedTree>> {
-    let Some(pin) = lock.patches.as_ref() else {
+    let Some(pin) = lock.applied(&PinKind::Kernel) else {
         // A candidate kernel is meaningless without a kernel series to measure, and
         // silently ignoring it would report a green about a different question.
         if let Some(reference) = args.kernel.as_deref() {
@@ -485,7 +478,7 @@ fn uboot_axis(
     patches_root: &Path,
     args: &VerifyArgs,
 ) -> Result<Vec<ResolvedTree>> {
-    let Some(pin) = lock.uboot_patches.as_ref() else {
+    let Some(pin) = lock.applied(&PinKind::Uboot) else {
         return Ok(Vec::new());
     };
     // As on the kernel axis, a series implies a tree: the lock pins both or neither.
@@ -721,7 +714,7 @@ mod tests {
     #[test]
     fn a_uboot_only_recipe_resolves_a_uboot_tree_to_dry_run() {
         // The false green this replaces: `verify-patches rk3576-generic/loader` keyed
-        // on `lock.patches`, found none, printed "nothing to verify" and exited 0 —
+        // on the kernel's series, found none, printed "nothing to verify" and exited 0 —
         // for a recipe whose whole deliverable is a patched u-boot, and which has no
         // other verification path at all.
         let root = repo_root();
@@ -729,7 +722,7 @@ mod tests {
         let lock = root
             .lock(&BuildPoint::parse("rk3576-generic/loader").unwrap())
             .unwrap();
-        assert!(lock.patches.is_none(), "the fixture recipe has no kernel");
+        assert!(lock.kernel.is_none(), "the fixture recipe has no kernel");
         let patches = patches_with(
             "rk3576-loader",
             "uboot = [\"rk3576/loader/0001-a.patch\", \"rk3576/loader/0002-b.patch\"]\n",

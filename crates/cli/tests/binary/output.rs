@@ -26,7 +26,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(recipe: &'static str, source: &str, patches: &str, scope: &str) -> Self {
+    fn new(recipe: &'static str, source: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = config_root(tmp.path());
 
@@ -38,7 +38,7 @@ impl Fixture {
         git(&tree, &["reset", "-q", "--hard", &base]);
 
         let checkout = tmp.path().join("patches");
-        let manifest = format!("{scope} = [\"k/0001-change.patch\"]\n");
+        let manifest = format!("{source} = [\"k/0001-change.patch\"]\n");
         let pinned = repository(&checkout, "series/fixture.toml", &manifest);
         std::fs::create_dir(checkout.join("k")).unwrap();
         std::fs::write(checkout.join("k/0001-change.patch"), patch + "\n").unwrap();
@@ -47,12 +47,9 @@ impl Fixture {
 
         let quoted = |s: &str| format!("\"{s}\"");
         edit_lock(&root, recipe, source, &[("commit", &quoted(&base))]);
-        edit_lock(
-            &root,
-            recipe,
-            patches,
-            &[("commit", &quoted(&pinned)), ("series", "[\"fixture\"]")],
-        );
+        edit_lock(&root, recipe, "patches", &[("commit", &quoted(&pinned))]);
+        let applied = format!("{source}.patches");
+        edit_lock(&root, recipe, &applied, &[("series", "[\"fixture\"]")]);
         Fixture { tmp, recipe }
     }
 
@@ -72,7 +69,7 @@ impl Fixture {
 
 #[test]
 fn verify_patches_json_is_the_whole_of_stdout() {
-    let fixture = Fixture::new("rk3576-generic/loader", "uboot", "uboot_patches", "uboot");
+    let fixture = Fixture::new("rk3576-generic/loader", "uboot");
     // No `--uboot-path`: the tree is fetched into the cache, which streams its steps.
     let out = fixture.run("verify-patches", &["--uboot-src", &fixture.path("tree")]);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -86,7 +83,7 @@ fn verify_patches_json_is_the_whole_of_stdout() {
 
 #[test]
 fn verify_config_json_keeps_its_progress_and_warnings_off_stdout() {
-    let fixture = Fixture::new("turing-rk1/forky", "kernel", "patches", "kernel");
+    let fixture = Fixture::new("turing-rk1/forky", "kernel");
     // The run ends where it creates its work dir, once the kernel is fetched and patched
     // and before it provisions a compiler. A directory cannot be made under a file.
     let blocked = fixture.path("tree/Makefile") + "/work";

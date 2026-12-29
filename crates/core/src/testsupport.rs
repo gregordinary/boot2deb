@@ -78,6 +78,16 @@ pub fn named_pin(name: &str, pin: GitPin) -> PackagePin {
         commit: pin.commit,
         revision: 1,
         inputs_sha256: "0".repeat(64),
+        patches: None,
+    }
+}
+
+/// The patches a tree is built with: `series`, which come to the digest `hex` repeated to
+/// a sha256's length. A short distinct `hex` says which digest an assertion found.
+pub fn applied(series: &[&str], hex: &str) -> AppliedSeries {
+    AppliedSeries {
+        series: series.iter().map(|s| s.to_string()).collect(),
+        sha256: hex.repeat(64 / hex.len()),
     }
 }
 
@@ -98,9 +108,9 @@ pub fn sample_lock() -> Lock {
             commit: "kc".into(),
             revision: 1,
             config_sha256: "d".repeat(64),
+            patches: Some(applied(&["rk3588-accel"], "a1")),
         }),
-        patches: Some(PatchesPin {
-            series: vec!["rk3588-accel".into()],
+        patches: Some(GitPin {
             source: "https://example.invalid/patches.git".into(),
             reference: "main".into(),
             commit: "pc".into(),
@@ -111,22 +121,26 @@ pub fn sample_lock() -> Lock {
             commit: "uc".into(),
             revision: 1,
             config_sha256: "9".repeat(64),
+            patches: None,
         }),
         userspace: vec![
-            named_pin("mpp", git("mainline-cma-fix", "mc")),
+            PackagePin {
+                patches: Some(applied(&["rk3588-accel"], "a2")),
+                ..named_pin("mpp", git("mainline-cma-fix", "mc"))
+            },
             named_pin("librga", git("master", "rc")),
             named_pin("libmali", git("master", "lc")),
         ],
         ffmpeg: Some(FfmpegPins {
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: Some(applied(&["rk3588-accel"], "a3")),
             base: git("v4l2-request-n8.1", "fbc"),
             rockchip: Some(git("8.1", "frc")),
         }),
         rootfs: Some(RootfsPin {
             distro: "debian".into(),
             suite: "forky".into(),
-            manifest: "turing-rk1-media-accel-forky.pkgs.lock".into(),
             manifest_sha256: Some("mh".into()),
             source_date_epoch: 1_790_347_034,
         }),
@@ -336,6 +350,7 @@ pub fn build_facts() -> BuildFacts<'static> {
         cross: true,
         manifest_sha256: "3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a",
         package_count: 2,
+        manifest: "sample.pkgs.lock",
         plan: "sample.plan",
         image_bytes: 2 << 30,
         plan_sha256: "beef",
@@ -403,12 +418,8 @@ pub fn sample_restored_nodes() -> Vec<RestoredNode> {
 pub fn full_lock() -> Lock {
     let mut lock = sample_lock();
     lock.kernel.as_mut().unwrap().id = image_of(&sample_build()).kernel.id().to_string();
-    lock.uboot_patches = Some(PatchesPin {
-        series: vec!["rk3588-uboot-fixes".into(), "turing-rk1-uboot".into()],
-        source: "https://example.invalid/patches.git".into(),
-        reference: "uboot-ref".into(),
-        commit: "upc".into(),
-    });
+    lock.uboot.as_mut().unwrap().patches =
+        Some(applied(&["rk3588-uboot-fixes", "turing-rk1-uboot"], "a4"));
     lock.tfa = Some(GitPin {
         source: "https://example.invalid/tf-a.git".into(),
         reference: "v2.16.0".into(),
@@ -421,6 +432,7 @@ pub fn full_lock() -> Lock {
         commit: "kmc".into(),
         revision: 1,
         inputs_sha256: "0".repeat(64),
+        patches: None,
     }];
     lock.apps = vec![AppPin {
         name: "jellyfin".into(),
@@ -429,12 +441,7 @@ pub fn full_lock() -> Lock {
         commit: "jc".into(),
         revision: 1,
         inputs_sha256: "0".repeat(64),
-        patches: Some(PatchesPin {
-            series: vec!["jellyfin".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: "jpc".into(),
-        }),
+        patches: Some(applied(&["jellyfin"], "a5")),
         dotnet: Some(DotnetPins {
             packaging: GitPin {
                 source: "https://example.invalid/jellyfin-packaging.git".into(),

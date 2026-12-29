@@ -115,6 +115,19 @@ where
     }
 }
 
+/// Deserialize a list of series names, which is not empty: a source with no series has no
+/// [`AppliedSeries`].
+fn de_series<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let series = Vec::<String>::deserialize(d)?;
+    if series.is_empty() {
+        return Err(serde::de::Error::custom("lists no patch series"));
+    }
+    Ok(series)
+}
+
 /// Deserialize a required digest as 64 lowercase hex.
 fn de_sha256<'de, D>(d: D) -> Result<String, D::Error>
 where
@@ -162,31 +175,31 @@ pub struct Lock {
     /// Exact kernel pin. Present iff the build **compiles** a kernel. A
     /// distro-package kernel is installed from the mirror like any other package. Its
     /// exact version and hash live in the solved package manifest
-    /// ([`RootfsPin::manifest`]), and there is no commit to pin here. The committed
+    /// ([`RootfsPin::manifest_sha256`]), and there is no commit to pin here. The committed
     /// lock then omits the `[kernel]` table entirely, rather than recording a source
     /// dependency the build does not have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<KernelPin>,
-    /// Exact patch-series pin. Present iff the resolved kernel lists a patch
-    /// series. A kernel that applies no series never reads the `patches` repo.
-    /// Pinning a commit would then record provenance for a dependency the build does
-    /// not have. The committed lock omits the `[patches]` table entirely.
+    /// The `patches` repository, the one ref and commit every series of the lock is read
+    /// at. Present iff something the build compiles applies a series
+    /// ([`check_shape`](Self::check_shape)). A build that applies none never reads the
+    /// repository.
+    ///
+    /// The commit says where to fetch the patches from, and is no package's identity. What
+    /// each package was patched with is its own [`AppliedSeries`]. A commit that changes
+    /// only patches this build does not apply therefore changes nothing it builds.
+    ///
+    /// `update` takes the commit from a local checkout's HEAD rather than resolving it
+    /// against a remote. It is thus the pin most likely to name a commit that exists
+    /// nowhere else, which the durability checks look for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patches: Option<PatchesPin>,
+    pub patches: Option<GitPin>,
     /// Exact u-boot pin. Present iff the build's boot method **compiles u-boot**
     /// (`rockchip-rkbin`). A depthcharge board's firmware is its own, coreboot in an
     /// SPI chip. Nothing bootloader-shaped is fetched or built, and the committed
     /// lock omits the `[uboot]` table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uboot: Option<UbootPin>,
-    /// Exact u-boot patch-series pin. Present iff the build's boot method compiles
-    /// u-boot **and** the selected u-boot series is a real series (not the
-    /// pristine sentinel). Symmetric with [`patches`](Self::patches), and reuses
-    /// [`PatchesPin`] verbatim. The kernel and u-boot patch axes pin independently. A
-    /// u-boot-only build records this with no `[patches]`, and an image build can
-    /// record both. Omitted from the committed lock when u-boot ships pristine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uboot_patches: Option<PatchesPin>,
     /// Exact Trusted Firmware-A pin. Present iff the build compiles u-boot **and** its
     /// BL31 provider is `tfa`. The rkbin provider's BL31 is a blob, pinned in
     /// [`BlobsPin::atf`] instead, and a lock pins exactly one of the two
@@ -277,12 +290,16 @@ impl Lock {
         Ok(lock)
     }
 
-    /// Check what the per-field deserializers cannot: that the tables agree about the
-    /// boot firmware. A u-boot build pins its tree in `[uboot]` and exactly one BL31, the
+    /// Check what the per-field deserializers cannot: that the tables agree with each other.
+    ///
+    /// `[patches]` is there exactly where a package applies a series. An out-of-tree module
+    /// applies none. Its patches are files of the config tree.
+    ///
+    /// The rest is the boot firmware. A u-boot build pins its tree in `[uboot]` and exactly one BL31, the
     /// `[blobs].atf` blob or the `[tfa]` table. `[blobs]` lists at least one file. Its
     /// `tpl` is absent where u-boot builds its own DDR init, which
     /// is a fact of the configuration that the drift gate compares. A lock with no `[uboot]`
-    /// pins no BL31, no `[blobs]` and no `[uboot_patches]`. A lock with `[gpu_firmware]` boots through the
+    /// pins no BL31 and no `[blobs]`. A lock with `[gpu_firmware]` boots through the
     /// GPU firmware and builds no u-boot.
     ///
     /// Every path that parses a lock runs this. A hand-edited lock that breaks one of
@@ -312,11 +329,17 @@ impl Lock {
             (Some(_), _) if self.uboot.is_none() => {
                 Some("it pins [blobs] but no [uboot] tree to pack them with")
             }
-            _ if self.uboot_patches.is_some() && self.uboot.is_none() => {
-                Some("it pins [uboot_patches] but no [uboot] tree to apply them to")
-            }
             _ => None,
         };
+        let applies = self.source_pins().iter().any(|p| p.patches.is_some());
+        let why = why.or(match (&self.patches, applies) {
+            (Some(_), false) => Some("it pins [patches] but nothing that applies a series"),
+            (None, true) => Some("it applies a patch series but pins no [patches] to read it from"),
+            _ if self.kmods.iter().any(|k| k.patches.is_some()) => {
+                Some("a [[kmods]] entry applies a patch series, which no module build does")
+            }
+            _ => None,
+        });
         match why {
             Some(why) => Err(crate::ConfigError::LockShape {
                 path: path.to_string(),
@@ -351,12 +374,13 @@ impl Lock {
         self.keep_source_date_epoch(prev);
     }
 
-    /// Keep `prev`'s rootfs [`source_date_epoch`](RootfsPin::source_date_epoch) when no
-    /// pin moved between the two locks.
+    /// Keep `prev`'s rootfs [`source_date_epoch`](RootfsPin::source_date_epoch) when nothing
+    /// the image is made of moved between the two locks.
     ///
     /// `update` stamps a new lock with the time it ran, and [`follow`](Self::follow) calls
-    /// this with the lock it replaces. An update that moves no pin, by the axes
-    /// [`pin_changes`](crate::support::pin_changes) compares, therefore keeps the epoch.
+    /// this with the lock it replaces. An update that moves nothing
+    /// [`pin_changes`](crate::support::pin_changes) lists therefore keeps the epoch. So does
+    /// one that moves only the `[patches]` commit, where no applied patch changed.
     /// The rootfs cache stays warm, and a rebuild stamps the same times. Where either
     /// lock contains no `[rootfs]`, there is no epoch to keep and this does nothing.
     fn keep_source_date_epoch(&mut self, prev: &Lock) {
@@ -396,11 +420,10 @@ impl Lock {
     /// `update` writes a fresh lock at revision 1 and then calls this. The revision stays
     /// `prev`'s while the kernel is the same kernel. Under the same definition and ref, it
     /// moves to the one after `prev`'s when any input of the kernel moved. That
-    /// is the commit, the kernel patch series or its pin, or the configuration digest.
+    /// is the commit, the applied patches or the configuration digest.
     /// Another ref or another kernel definition is another version, which starts again
     /// at 1. Where either lock pins no kernel this does nothing.
     pub fn carry_kernel_revision(&mut self, prev: &Lock) {
-        let same_patches = self.patches == prev.patches;
         let (Some(next), Some(before)) = (self.kernel.as_mut(), prev.kernel.as_ref()) else {
             return;
         };
@@ -409,7 +432,7 @@ impl Lock {
         }
         let unchanged = next.commit == before.commit
             && next.config_sha256 == before.config_sha256
-            && same_patches;
+            && applied_sha256(&next.patches) == applied_sha256(&before.patches);
         next.revision = next_revision(before.revision, !unchanged);
     }
 
@@ -462,7 +485,7 @@ impl Lock {
     ///
     /// - The u-boot pin, including the commit a branch ref resolves to and the
     ///   [configuration digest](UbootPin::config_sha256).
-    /// - The u-boot patch series or its pin.
+    /// - The applied patches.
     /// - The DDR TPL, rkbin BL31 or BL32 blob.
     /// - The TF-A pin, including a new commit under the same ref.
     ///
@@ -549,7 +572,6 @@ impl Lock {
             kernel,
             patches,
             uboot,
-            uboot_patches,
             tfa,
             userspace,
             ffmpeg,
@@ -569,14 +591,9 @@ impl Lock {
         rows.extend(
             patches
                 .iter()
-                .map(|p| SourcePin::patches(PinKind::Patches, p)),
+                .map(|p| SourcePin::git_pin(PinKind::Patches, p)),
         );
         rows.extend(uboot.iter().map(SourcePin::uboot));
-        rows.extend(
-            uboot_patches
-                .iter()
-                .map(|p| SourcePin::patches(PinKind::UbootPatches, p)),
-        );
         rows.extend(tfa.iter().map(|p| SourcePin::git_pin(PinKind::Tfa, p)));
         rows.extend(blobs.iter().map(SourcePin::rkbin));
         rows.extend(gpu_firmware.iter().map(SourcePin::gpu_firmware));
@@ -628,6 +645,42 @@ impl Lock {
         rows
     }
 
+    /// The patches the lock records for `kind`, or `None` for a source that applies none.
+    pub fn applied(&self, kind: &PinKind) -> Option<&AppliedSeries> {
+        match kind {
+            PinKind::Kernel => self.kernel.as_ref()?.patches.as_ref(),
+            PinKind::Uboot => self.uboot.as_ref()?.patches.as_ref(),
+            PinKind::FfmpegBase => self.ffmpeg.as_ref()?.patches.as_ref(),
+            PinKind::Userspace(name) => {
+                let pin = self.userspace.iter().find(|p| p.name == *name)?;
+                pin.patches.as_ref()
+            }
+            PinKind::App(name) => {
+                let pin = self.apps.iter().find(|a| a.name == *name)?;
+                pin.patches.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// The version the patches of `kind` are selected by, or `None` where the lock pins no
+    /// such source or it applies no series.
+    ///
+    /// It is the ref of the source the series is written against
+    /// ([`PinKind::patched_with`]).
+    pub fn series_version(&self, kind: &PinKind) -> Option<&str> {
+        match kind.patched_with() {
+            PinKind::Kernel => self.kernel.as_ref().map(|k| k.reference.as_str()),
+            PinKind::Uboot => self.uboot.as_ref().map(|u| u.reference.as_str()),
+            PinKind::App(name) => self
+                .apps
+                .iter()
+                .find(|a| a.name == *name)
+                .map(|a| a.reference.as_str()),
+            _ => None,
+        }
+    }
+
     /// Every upstream commit this lock pins: the commit of each row of
     /// [`source_pins`](Self::source_pins) that has one.
     ///
@@ -662,13 +715,12 @@ fn next_revision(before: u32, moved: bool) -> u32 {
 }
 
 /// The pins a lock builds its u-boot package from, the package's own revision aside:
-/// the u-boot pin with its configuration digest, the u-boot patch pin, the TF-A pin,
+/// the u-boot pin with its configuration digest, the applied patches, the TF-A pin,
 /// and the rkbin blob pins without the commit they are fetched at. Two locks whose
 /// inputs are equal build the same package, which is what
 /// [`Lock::carry_uboot_revision`] compares.
 type UbootPackageInputs<'a> = (
-    Option<(&'a str, &'a str, &'a str, &'a str)>,
-    Option<&'a PatchesPin>,
+    Option<(&'a str, &'a str, &'a str, &'a str, Option<&'a str>)>,
     Option<&'a GitPin>,
     Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
 );
@@ -682,14 +734,20 @@ fn uboot_package_inputs(lock: &Lock) -> UbootPackageInputs<'_> {
                 u.reference.as_str(),
                 u.commit.as_str(),
                 u.config_sha256.as_str(),
+                applied_sha256(&u.patches),
             )
         }),
-        lock.uboot_patches.as_ref(),
         lock.tfa.as_ref(),
         lock.blobs
             .as_ref()
             .map(|b| (b.atf.as_deref(), b.tpl.as_deref(), b.bl32.as_deref())),
     )
+}
+
+/// The identity of the patches a package was built with, which is their content and not the
+/// names of the series that list them.
+fn applied_sha256(applied: &Option<AppliedSeries>) -> Option<&str> {
+    applied.as_ref().map(|a| a.sha256.as_str())
 }
 
 /// The version an rkbin blob pin's file name states, the `1.56` of
@@ -732,50 +790,48 @@ pub struct KernelPin {
     /// the kernel moved under the same ref ([`Lock::carry_kernel_revision`]).
     pub revision: u32,
     /// The digest of the kernel's configuration inputs in the config tree, as 64
-    /// lowercase hex. The inputs are the base defconfig, each config fragment's contents
-    /// in merge order, and the board's device-tree sources.
+    /// lowercase hex. The inputs are:
     ///
-    /// Everything else a kernel is built from is a pin above or in
-    /// [`patches`](Lock::patches). This is the input that lives in the config tree, so
+    /// - The base defconfig, and each config fragment's contents in merge order.
+    /// - The kernel architecture and image target.
+    /// - The board's device-tree sources, and the directory they are installed into.
+    /// - The build dependencies of the root it compiles in.
+    ///
+    /// Everything else a kernel is built from is a pin above or the
+    /// [`patches`](Self::patches) below. This is the input that lives in the config tree, so
     /// `build` recomputes it and refuses a tree that does not match. A different
     /// configuration under the same revision would be a different kernel that apt
     /// cannot tell from this one.
     #[serde(deserialize_with = "de_sha256")]
     pub config_sha256: String,
+    /// The series the kernel tree is patched with (`[kernel.patches]`). Absent for a kernel
+    /// that applies none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<AppliedSeries>,
 }
 
-/// Pinned patch series: the series applied, the repo they came from, the ref that
-/// was resolved, and the exact commit.
+/// The patch series one package's source is patched with, and the digest of the patches
+/// they select. The commit they are read at is the lock's [`patches`](Lock::patches).
 ///
-/// Symmetric with [`KernelPin`] and [`UbootPin`] on purpose. `commit` alone
-/// gives *reproducibility* ("these exact bytes") but nothing else. A bare SHA
-/// cannot tell a reader which patch release worked with which kernel, and cannot be
-/// graded for durability.
-///
-/// `update` takes this pin from a local checkout's HEAD rather than resolving it
-/// against a remote. That makes it the pin *most* likely to name a commit that exists
-/// nowhere else. `source` is what lets it join the durability check every other
-/// fetched axis already gets.
+/// The two fields answer different questions. [`series`](Self::series) is the
+/// configuration's choice, which `build` compares with the recipe's.
+/// [`sha256`](Self::sha256) is what that choice came to, and is the only part any identity
+/// uses: a cache key, a package digest or a [revision](Lock::follow). Two builds whose
+/// digests are equal compile the same patched source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PatchesPin {
-    /// Patch series names, applied in listed order. The kernel axis composes several
-    /// (a SoC-fix series plus an out-of-tree driver series, say). The u-boot axis
-    /// always has exactly one. All come from the one repo, `ref`, and `commit` below.
+pub struct AppliedSeries {
+    /// The series' names, applied in this order.
+    #[serde(deserialize_with = "de_series")]
     pub series: Vec<String>,
-    /// Clone URL the commit was pinned from (the kernel definition's
-    /// `patches_url`). A commit id means nothing outside its repo, so the pin
-    /// records where it came from.
-    pub source: String,
-    /// The tag or branch that was resolved (TOML key `ref`) — a release tag once
-    /// the series has one, else `main`. The human-legible half of the pin: it is
-    /// what lets "this image used patches v1.3.0" be read without decoding a SHA.
-    #[serde(rename = "ref")]
-    pub reference: String,
-    /// `patches` repo commit. Deserialization enforces the full-hex-sha
-    /// shape.
-    #[serde(deserialize_with = "de_commit")]
-    pub commit: String,
+    /// The digest of the patches applied, as 64 lowercase hex.
+    ///
+    /// It covers the path and the contents of each patch the series select for this
+    /// source's scopes at its [version](Lock::series_version), in apply order. A patch the
+    /// series list and the version does not select is not in it. `update` computes it from
+    /// the pinned checkout, and `build` refuses a checkout with another.
+    #[serde(deserialize_with = "de_sha256")]
+    pub sha256: String,
 }
 
 /// Pinned u-boot: source repo, ref, and exact commit, and the revision and configuration
@@ -799,7 +855,7 @@ pub struct UbootPin {
     /// ([`Lock::uboot_deb_version`]).
     ///
     /// The upstream half gives the u-boot ref and the BL31 and nothing else. A package
-    /// rebuilt with another DDR TPL, BL32 or patch pin, or from a moved branch ref,
+    /// rebuilt with another DDR TPL, BL32 or patch, or from a moved branch ref,
     /// differs from the last only here. It is what apt orders the two by. `update`
     /// starts it at 1 for a new upstream version. Under the same one, it moves on when
     /// any input of the package moved ([`Lock::carry_uboot_revision`]).
@@ -807,8 +863,8 @@ pub struct UbootPin {
     /// The digest of the u-boot package's configuration inputs in the config tree, as
     /// 64 lowercase hex. The inputs are the resolved values the u-boot node builds the
     /// package from that no pin records. They are the board defconfig and raw-gap
-    /// offsets, and the device's name, description, SoC, boot method and architecture.
-    /// Under TF-A they include its platform and submodules.
+    /// offsets, the device's name, description, SoC, boot method and architecture, and the
+    /// build dependencies. Under TF-A they include its platform and submodules.
     ///
     /// Everything else the package is built from is a pin. `build` recomputes this
     /// digest from the config tree and refuses a lock it does not match, as it does the
@@ -816,11 +872,15 @@ pub struct UbootPin {
     /// therefore never ships under the version of the package it replaces.
     #[serde(deserialize_with = "de_sha256")]
     pub config_sha256: String,
+    /// The series the u-boot tree is patched with (`[uboot.patches]`). Absent for a u-boot
+    /// built as its tag has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<AppliedSeries>,
 }
 
 /// A resolved git pin: the source repo, the ref that was requested, and the
-/// exact commit it resolved to. It pins Trusted Firmware-A, both FFmpeg trees and an app's
-/// packaging tree. What is built from each, such as the `plat` of a TF-A build, is config
+/// exact commit it resolved to. It pins the `patches` repository, Trusted Firmware-A, both
+/// FFmpeg trees and an app's packaging tree. What is built from each, such as the `plat` of a TF-A build, is config
 /// that every build resolves again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -869,6 +929,10 @@ pub struct PackagePin {
     /// tree. `build` recomputes it and refuses a tree that does not match.
     #[serde(deserialize_with = "de_sha256")]
     pub inputs_sha256: String,
+    /// The series the tree is patched with. Absent for a tree the config does not mark as
+    /// patched, and for every module, whose patches are files of the config tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<AppliedSeries>,
 }
 
 /// Pinned application — one per resolved [`App`](crate::model::App), in the order
@@ -905,12 +969,10 @@ pub struct AppPin {
     /// tree. `build` recomputes it and refuses a tree that does not match.
     #[serde(deserialize_with = "de_sha256")]
     pub inputs_sha256: String,
-    /// The app's own patch-series pin (`[apps.patches]`), present iff the app lists
-    /// a series. Independent of the kernel's [`Lock::patches`], so an app patch
-    /// moves only the app's node. The same shape, and the same `update` rule: the
-    /// commit is the local `patches` checkout's HEAD.
+    /// The series the app's two trees are patched with (`[apps.patches]`), present iff the
+    /// app lists one. One digest covers both trees, since one package is built from them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patches: Option<PatchesPin>,
+    pub patches: Option<AppliedSeries>,
     /// What a `dotnet-deb` build pins beyond the app's tree (`[apps.dotnet]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dotnet: Option<DotnetPins>,
@@ -967,6 +1029,10 @@ pub struct FfmpegPins {
     /// tree. `build` recomputes it and refuses a tree that does not match.
     #[serde(deserialize_with = "de_sha256")]
     pub inputs_sha256: String,
+    /// The series the base tree is patched with (`[ffmpeg.patches]`), which are the
+    /// kernel's. Absent where the kernel applies none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<AppliedSeries>,
     /// Base tree pin (V4L2-request decode).
     pub base: GitPin,
     /// Rockchip rkmpp/rkrga provenance-tree pin the graft series was derived from.
@@ -975,7 +1041,7 @@ pub struct FfmpegPins {
     pub rockchip: Option<GitPin>,
 }
 
-/// Pinned rootfs: the suite plus a pointer to the solved package manifest that
+/// Pinned rootfs: the suite, and the digest of the solved package manifest that
 /// content-pins every package (name → version → sha256) — the reproducibility
 /// guarantee.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -990,15 +1056,14 @@ pub struct RootfsPin {
     pub distro: String,
     /// The suite, as the distribution's archive calls it.
     pub suite: String,
-    /// Filename of the content-pinned solved package manifest, committed beside
-    /// the lock (`recipes/<manifest>`). Deserialization enforces a bare filename.
-    #[serde(deserialize_with = "de_bare_filename")]
-    pub manifest: String,
-    /// sha256 of that committed manifest file, pinning the manifest itself so a
-    /// committed-manifest that drifts from the lock is caught. `None` until
-    /// the manifest is committed beside the lock — the manifest-as-input wiring
-    /// sets it; a bare `update` before any build leaves it unset. Deserialization
-    /// enforces the 64-lowercase-hex shape.
+    /// The sha256 of the solved package manifest committed beside the lock, or `None` where
+    /// there is none. The file's name is the lock's with another suffix
+    /// ([`beside_lock`](crate::manifest::beside_lock)).
+    ///
+    /// `build --save-manifest` commits the file and records this. A committed manifest that
+    /// is not the one recorded is refused. An `update` writes a lock without it, since the
+    /// manifest describes a build of the pins it replaces. Deserialization enforces the
+    /// 64-lowercase-hex shape.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1006,7 +1071,7 @@ pub struct RootfsPin {
     )]
     pub manifest_sha256: Option<String>,
     /// The rootfs build's `SOURCE_DATE_EPOCH`, in Unix seconds: the time of the
-    /// `update` that last moved one of this lock's pins.
+    /// `update` that last moved one of the image's inputs.
     ///
     /// Every time the rootfs stage stamps derives from it. It caps each rootfs
     /// member's mtime, and the target-side customize step runs under it, so
@@ -1019,7 +1084,7 @@ pub struct RootfsPin {
     /// from the artifact cache clones no tree to read. The compile stages keep their own
     /// epochs, read from the tree each one builds.
     ///
-    /// It changes only when a pin moves ([`Lock::follow`]). So it joins
+    /// It is kept while none of the image's inputs moves ([`Lock::follow`]). So it joins
     /// the rootfs cache key without costing a cache hit, and `reproduce` replays it with
     /// the lock.
     pub source_date_epoch: u64,
@@ -1168,6 +1233,7 @@ pub struct SnapshotPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testsupport::applied;
 
     #[test]
     fn a_blob_pin_splits_at_its_last_marker() {
@@ -1192,9 +1258,9 @@ mod tests {
                 commit: "c9acdc466e9aa96352f658b9276aa8a45b8e817d".into(),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: Some(applied(&["rk3588-accel"], &"a".repeat(64))),
             }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
+            patches: Some(GitPin {
                 source: "https://example.invalid/patches.git".into(),
                 reference: "main".into(),
                 commit: "f78b240894a29a4c3976ad22935b1c2e16b3c6ad".into(),
@@ -1205,12 +1271,7 @@ mod tests {
                 commit: "88dc2788777babfd6322fa655df549a019aa1e69".into(),
                 revision: 1,
                 config_sha256: "9".repeat(64),
-            }),
-            uboot_patches: Some(PatchesPin {
-                series: vec!["rk3576-display".into()],
-                source: "https://example.invalid/patches.git".into(),
-                reference: "main".into(),
-                commit: "e86ef2a0000000000000000000000000000000ab".into(),
+                patches: Some(applied(&["rk3576-display"], &"b".repeat(64))),
             }),
             userspace: vec![
                     PackagePin {
@@ -1220,6 +1281,7 @@ mod tests {
                     commit: "750e76ec2d9287babfaf08c8bf395ebc5e8778ea".into(),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                     },
                     PackagePin {
                         name: "librga".into(),
@@ -1228,6 +1290,7 @@ mod tests {
                     commit: "2cffdf6f332c3ddb93eb087841d78e8b487db2a3".into(),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                     },
                     PackagePin {
                         name: "libmali".into(),
@@ -1236,11 +1299,13 @@ mod tests {
                     commit: "bd33ee262f47fd936b831afccaa0759b3ecc2482".into(),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                     },
                 ],
             ffmpeg: Some(FfmpegPins {
                 revision: 1,
                 inputs_sha256: "0".repeat(64),
+                patches: None,
                 base: GitPin {
                     source: "https://github.com/example/ffmpeg.git".into(),
                     reference: "v4l2-request-n8.1".into(),
@@ -1255,7 +1320,6 @@ mod tests {
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "turing-rk1-forky.pkgs.lock".into(),
                 manifest_sha256: Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into()),
                 source_date_epoch: 1_790_347_034,
             }),
@@ -1332,9 +1396,9 @@ mod tests {
                 commit: "a".repeat(40),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: Some(applied(&["rk3588-accel"], &"a".repeat(64))),
             }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
+            patches: Some(GitPin {
                 source: "https://example.invalid/patches.git".into(),
                 reference: "main".into(),
                 commit: "b".repeat(40),
@@ -1345,6 +1409,7 @@ mod tests {
                 commit: "c".repeat(40),
                 revision: 1,
                 config_sha256: "9".repeat(64),
+                patches: None,
             }),
             userspace: vec![
                 PackagePin {
@@ -1354,6 +1419,7 @@ mod tests {
                     commit: "1".repeat(40),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                 },
                 PackagePin {
                     name: "librga".into(),
@@ -1362,6 +1428,7 @@ mod tests {
                     commit: "2".repeat(40),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                 },
                 PackagePin {
                     name: "libmali".into(),
@@ -1370,11 +1437,13 @@ mod tests {
                     commit: "3".repeat(40),
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
+                    patches: None,
                 },
             ],
             ffmpeg: Some(FfmpegPins {
                 revision: 1,
                 inputs_sha256: "0".repeat(64),
+                patches: None,
                 base: GitPin {
                     source: "b://s".into(),
                     reference: "b".into(),
@@ -1389,7 +1458,6 @@ mod tests {
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "rec.pkgs.lock".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
@@ -1494,10 +1562,44 @@ mod tests {
         let mut no_tree = base_lock();
         no_tree.uboot = None;
         assert!(!shape(&no_tree), "[blobs] with no [uboot]");
-        // A u-boot patch pin has a u-boot tree to apply to.
-        let mut patches = none.clone();
-        patches.uboot_patches = patches.patches.clone();
-        assert!(!shape(&patches), "[uboot_patches] with no [uboot]");
+    }
+
+    /// The patches repository is pinned where a package applies a series, and only there.
+    #[test]
+    fn a_lock_pins_the_patches_repository_where_something_is_patched() {
+        let refused = |edit: &dyn Fn(&mut Lock)| {
+            let mut lock = base_lock();
+            edit(&mut lock);
+            match Lock::from_toml_str(&lock.to_toml_string().unwrap(), "t.lock") {
+                Err(crate::ConfigError::LockShape { why, .. }) => Some(why),
+                Err(other) => panic!("expected LockShape, got {other:?}"),
+                Ok(_) => None,
+            }
+        };
+        assert_eq!(refused(&|_| {}), None);
+        let orphan = refused(&|l| l.kernel.as_mut().unwrap().patches = None).unwrap();
+        assert!(orphan.contains("[patches]"), "{orphan}");
+        let unread = refused(&|l| l.patches = None).unwrap();
+        assert!(unread.contains("[patches]"), "{unread}");
+        // One patched package is enough, whichever it is.
+        assert_eq!(
+            refused(&|l| {
+                let patches = l.kernel.as_mut().unwrap().patches.take();
+                l.uboot.as_mut().unwrap().patches = patches;
+            }),
+            None
+        );
+        let module = refused(&|l| {
+            let mut kmod = l.userspace.remove(0);
+            kmod.patches = Some(applied(&["s"], &"a".repeat(64)));
+            l.kmods = vec![kmod];
+        });
+        assert!(module.unwrap().contains("[[kmods]]"));
+        // A series list that is empty is no list.
+        let text = base_lock().to_toml_string().unwrap();
+        let empty = text.replace("series = [\"rk3588-accel\"]", "series = []");
+        assert_ne!(text, empty);
+        assert!(Lock::from_toml_str(&empty, "t").is_err());
     }
 
     /// The kernel revision: kept while nothing reaching the kernel moved, moved on by one
@@ -1524,12 +1626,23 @@ mod tests {
             4
         );
         assert_eq!(
-            carried(&|l| l.patches.as_mut().unwrap().commit = "c".repeat(40)),
+            carried(
+                &|l| l.kernel.as_mut().unwrap().patches.as_mut().unwrap().sha256 = "c".repeat(64)
+            ),
             4
         );
+        // Neither the commit the patches are read at nor the name of a series is in the
+        // package, whose patches are the same.
         assert_eq!(
-            carried(&|l| l.patches.as_mut().unwrap().series.push("more".into())),
-            4
+            carried(&|l| l.patches.as_mut().unwrap().commit = "c".repeat(40)),
+            3
+        );
+        assert_eq!(
+            carried(&|l| {
+                let patches = l.kernel.as_mut().unwrap().patches.as_mut().unwrap();
+                patches.series = vec!["renamed".into()];
+            }),
+            3
         );
         // Moving a pin that does not reach the kernel keeps the revision.
         assert_eq!(
@@ -1617,28 +1730,31 @@ mod tests {
                 Some(blob("rk3588_bl31_v1.56.elf", '4'))),
             4
         );
-        // The u-boot tree: its commit, and its patch series and pin.
+        // The u-boot tree: its commit, and the patches it applies.
         assert_eq!(
             carried(&rkbin, &|l| l.uboot.as_mut().unwrap().commit =
                 "d".repeat(40)),
             4
         );
-        let patches = PatchesPin {
-            series: vec!["rk3588-uboot".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: "6".repeat(40),
-        };
+        let patches =
+            |sha256: char| Some(applied(&["rk3588-uboot"], &sha256.to_string().repeat(64)));
         assert_eq!(
-            carried(&rkbin, &|l| l.uboot_patches = Some(patches.clone())),
+            carried(&rkbin, &|l| l.uboot.as_mut().unwrap().patches =
+                patches('6')),
             4
         );
         let mut patched = rkbin.clone();
-        patched.uboot_patches = Some(patches.clone());
+        patched.uboot.as_mut().unwrap().patches = patches('6');
         assert_eq!(
-            carried(&patched, &|l| l.uboot_patches.as_mut().unwrap().commit =
-                "7".repeat(40)),
+            carried(&patched, &|l| l.uboot.as_mut().unwrap().patches =
+                patches('7')),
             4
+        );
+        // A `patches` commit that changes nothing u-boot applies.
+        assert_eq!(
+            carried(&patched, &|l| l.patches.as_mut().unwrap().commit =
+                "7".repeat(40)),
+            3
         );
         // The configuration digest stands for the config-tree inputs.
         assert_eq!(
@@ -1773,6 +1889,7 @@ mod tests {
             commit: "7".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }];
         lock.apps = vec![dotnet_app_pin()];
         lock
@@ -2038,6 +2155,16 @@ mod tests {
             1_790_347_034
         );
 
+        // The `patches` repository moved, and nothing the build applies did.
+        let mut unrelated = base_lock();
+        unrelated.patches.as_mut().unwrap().commit = "e".repeat(40);
+        unrelated.rootfs.as_mut().unwrap().source_date_epoch = 1_800_000_000;
+        unrelated.keep_source_date_epoch(&prev);
+        assert_eq!(
+            unrelated.rootfs.as_ref().unwrap().source_date_epoch,
+            1_790_347_034
+        );
+
         let mut moved = base_lock();
         moved.kernel.as_mut().unwrap().commit = "e".repeat(40);
         moved.rootfs.as_mut().unwrap().source_date_epoch = 1_800_000_000;
@@ -2082,7 +2209,7 @@ mod tests {
         assert!(err.contains("source_date_epoch"), "{err}");
     }
 
-    /// A `dotnet-deb` app pin with every table filled: the app's own patches pin and
+    /// A `dotnet-deb` app pin with every table filled: the patches it applies and
     /// the packaging, SDK and NuGet pins.
     fn dotnet_app_pin() -> AppPin {
         AppPin {
@@ -2092,12 +2219,7 @@ mod tests {
             commit: "8".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
-            patches: Some(PatchesPin {
-                series: vec!["jellyfin".into()],
-                source: "https://example.invalid/patches.git".into(),
-                reference: "main".into(),
-                commit: "9".repeat(40),
-            }),
+            patches: Some(applied(&["jellyfin"], &"9".repeat(64))),
             dotnet: Some(DotnetPins {
                 packaging: GitPin {
                     source: "https://example.invalid/jellyfin-packaging.git".into(),
@@ -2152,12 +2274,6 @@ mod tests {
         // rather than a hand-listed subset: every axis that contains a commit must
         // appear, whichever gate happens to fetch it today.
         let mut lock = base_lock();
-        lock.uboot_patches = Some(PatchesPin {
-            series: vec!["rk3576-display".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: "6".repeat(40),
-        });
         lock.kmods = vec![PackagePin {
             name: "aic8800".into(),
             source: "https://example.invalid/aic8800.git".into(),
@@ -2165,6 +2281,7 @@ mod tests {
             commit: "7".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }];
         lock.apps = vec![dotnet_app_pin()];
         // A TF-A BL31 in place of the rkbin one, so the TF-A tree is a commit too.
@@ -2176,7 +2293,6 @@ mod tests {
             "a", // kernel
             "b", // patches
             "c", // u-boot
-            "6", // u-boot patches
             "e", // TF-A
             "f", // rkbin
             "1", "2", "3", // userspace
@@ -2184,7 +2300,6 @@ mod tests {
             "5", // ffmpeg rockchip provenance
             "7", // kmod
             "8", // app
-            "9", // app patches
             "d", // app packaging
         ]
         .iter()
@@ -2323,7 +2438,6 @@ mod tests {
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "asus-c201-forky.pkgs.lock".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
@@ -2343,7 +2457,6 @@ mod tests {
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "asus-c201-forky.pkgs.lock".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
@@ -2371,14 +2484,16 @@ mod tests {
 
     #[test]
     fn a_no_patch_kernels_lock_omits_the_patches_table() {
-        // A kernel that applies no series pins no `patches` commit: the committed
+        // A build that applies no series pins no `patches` commit: the committed
         // lock has no `[patches]` table at all, and round-trips back to `None` rather
         // than to a placeholder pin.
         let mut lock = base_lock();
         lock.patches = None;
+        lock.kernel.as_mut().unwrap().patches = None;
+        lock.uboot.as_mut().unwrap().patches = None;
         let text = lock.to_toml_string().unwrap();
         assert!(
-            !text.contains("[patches]"),
+            !text.contains("patches"),
             "no-patch lock must omit the table entirely:\n{text}"
         );
         assert_eq!(toml::from_str::<Lock>(&text).unwrap(), lock);
@@ -2409,6 +2524,7 @@ mod tests {
             commit: "6".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }];
         let text = lock.to_toml_string().unwrap();
         assert!(text.contains("[[kmods]]"));
@@ -2429,6 +2545,7 @@ mod tests {
             commit: "6".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }];
         let text = lock.to_toml_string().unwrap();
         let bad = text.replacen(
@@ -2502,11 +2619,11 @@ mod tests {
                 format!("..@sha256:{}", "0".repeat(64)),
                 "names a file that",
             ),
-            // Manifest must be a bare filename.
+            // What a series comes to is a digest too.
             (
-                "manifest = \"rec.pkgs.lock\"".to_string(),
-                "manifest = \"../rec.pkgs.lock\"".to_string(),
-                "bare filename",
+                format!("sha256 = \"{}\"", "a".repeat(64)),
+                format!("sha256 = \"{}\"", "a".repeat(63)),
+                "64 lowercase hex",
             ),
         ] {
             let bad = good.replacen(&from, &to, 1);
@@ -2516,8 +2633,8 @@ mod tests {
         }
         // manifest_sha256, when present, must be 64 lowercase hex too.
         let with_digest = good.replacen(
-            "manifest = \"rec.pkgs.lock\"",
-            "manifest = \"rec.pkgs.lock\"\nmanifest_sha256 = \"DEADBEEF\"",
+            "suite = \"forky\"",
+            "suite = \"forky\"\nmanifest_sha256 = \"DEADBEEF\"",
             1,
         );
         let err = toml::from_str::<Lock>(&with_digest)

@@ -140,6 +140,7 @@ impl Run<'_> {
             restored_nodes: &timeline.restored_nodes(),
             host_arch: self.prepared.preflight.host.arch,
             cross: self.prepared.preflight.cross_toolchain,
+            manifest: &boot2deb_core::manifest::manifest_name(&self.pinned.stem),
             manifest_sha256: &manifest.sha256,
             package_count: manifest.packages,
             image_bytes: image.bytes,

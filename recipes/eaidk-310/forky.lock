@@ -7,10 +7,13 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "1581020d641350a6c6de31913c5cffc2ab4ea91c03cd010a59ba80ab6e6f780d"
+config_sha256 = "199869865fd46b92bf24c991e44c9bda575c18fc3f8168be42b448adfa3ef8ef"
+
+[kernel.patches]
+series = ["rk3328-fixes"]
+sha256 = "463b252e68c612f2b29e8ca0cb06a11d1d4f4ede32233ca7b9ac2214d57b113a"
 
 [patches]
-series = ["rk3328-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "d916be88f42f7c2e1fd1ce577c9257101a95072b"
@@ -20,18 +23,15 @@ source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
 revision = 2
-config_sha256 = "7a1ae3a849b30a5c741ff516a5eb6283bb4f6d1646321321494386fe5479f1ef"
+config_sha256 = "a6f983a25d7768eb6215ab2c90173118aa2b43844ac0dd17b29230c30d81f0f5"
 
-[uboot_patches]
+[uboot.patches]
 series = ["eaidk-310-loader"]
-source = "https://github.com/gregordinary/patches.git"
-ref = "main"
-commit = "d916be88f42f7c2e1fd1ce577c9257101a95072b"
+sha256 = "aacdca941600811248c0e3684a25e2c10cf3f5850957a0ab7ae80f36aa0e54ae"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1798507006
 
 [blobs]

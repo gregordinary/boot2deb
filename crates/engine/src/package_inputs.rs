@@ -24,13 +24,13 @@
 //! Pure, apart from reading the config tree's own files: the kernel's fragments and
 //! device-tree sources, and the modules' local patches.
 
-use crate::build::{app, ffmpeg, kmod, userspace, NodeKind};
+use crate::build::{app, ffmpeg, kmod, userspace};
 use crate::error::EngineError;
 use crate::signature::SignatureBuilder;
 use boot2deb_core::hex::short;
 #[cfg(doc)]
 use boot2deb_core::lock::{AppPin, FfmpegPins, KernelPin, PackagePin, UbootPin};
-use boot2deb_core::lock::{Lock, PatchesPin};
+use boot2deb_core::lock::{AppliedSeries, Lock};
 use boot2deb_core::pins::{PinKind, SourcePin};
 use boot2deb_core::ResolvedBuild;
 use std::path::PathBuf;
@@ -39,9 +39,8 @@ use std::path::PathBuf;
 ///
 /// A record is one value, a list whose order the build depends on, or a set. A set's
 /// order never reaches its readers: both see it sorted and without repeats.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Inputs {
-    node: NodeKind,
     records: Vec<Input>,
 }
 
@@ -74,41 +73,10 @@ impl Input {
     }
 }
 
-/// How a lock's digest covers a record, where that is not the way the cache key does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recorded {
-    /// The digest leaves the record out.
-    Omitted,
-    /// The digest covers the values in the order the config gives them.
-    AsAuthored,
-}
-
-/// Every record a lock's digest covers differently from the cache key, by node and label.
-///
-/// This table and [`UNFRAMED`] are the only two differences between the readers of an
-/// [`Inputs`]. Removing an entry changes the digests of the locks its node has, so it
-/// goes with an `update` of each of them.
-const RECORDED_APART: &[(NodeKind, &str, Recorded)] = &[
-    (NodeKind::Kernel, "kernel_arch", Recorded::Omitted),
-    (NodeKind::Kernel, "kbuild_image", Recorded::Omitted),
-    (NodeKind::Kernel, "dt_dir", Recorded::Omitted),
-    (NodeKind::Kernel, "build_dep", Recorded::Omitted),
-    (NodeKind::Uboot, "build_dep", Recorded::Omitted),
-    (NodeKind::Userspace, "deb", Recorded::AsAuthored),
-    (NodeKind::Ffmpeg, "build_dep", Recorded::AsAuthored),
-    (NodeKind::Ffmpeg, "lib_deb", Recorded::AsAuthored),
-];
-
-/// The node whose digest text has each value without its length ([`Inputs::digest`]).
-const UNFRAMED: Option<NodeKind> = Some(NodeKind::Kernel);
-
 impl Inputs {
-    /// No records yet, for the package of `node`.
-    pub(crate) fn new(node: NodeKind) -> Self {
-        Inputs {
-            node,
-            records: Vec::new(),
-        }
+    /// No records yet.
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     /// Add one value.
@@ -134,13 +102,13 @@ impl Inputs {
         self.push(label, Shape::Set, values)
     }
 
-    /// Add a patch series pin, and the `version` that selects the entries that apply. A
-    /// tree with no series adds nothing.
-    pub(crate) fn patches(&mut self, pin: Option<&PatchesPin>, version: &str) -> &mut Self {
-        if let Some(pin) = pin {
-            self.ordered("patches.series", &pin.series)
-                .one("patches.commit", &pin.commit)
-                .one("patches.version", version);
+    /// Add what the package's source is patched with. A tree with no series adds nothing.
+    ///
+    /// The digest is all of it. The series' names and the `patches` commit are not what the
+    /// package is built from.
+    pub(crate) fn patches(&mut self, applied: Option<&AppliedSeries>) -> &mut Self {
+        if let Some(applied) = applied {
+            self.one("patches", &applied.sha256);
         }
         self
     }
@@ -166,22 +134,8 @@ impl Inputs {
     pub(crate) fn digest(&self) -> String {
         let mut text = String::new();
         for record in &self.records {
-            let recorded = RECORDED_APART
-                .iter()
-                .find(|(node, label, _)| *node == self.node && *label == record.label)
-                .map(|(_, _, recorded)| recorded);
-            let values = match recorded {
-                Some(Recorded::Omitted) => continue,
-                Some(Recorded::AsAuthored) => record.values.iter().map(String::as_str).collect(),
-                None => record.canonical(),
-            };
-            for value in values {
-                let label = record.label;
-                text.push_str(&if UNFRAMED == Some(self.node) {
-                    format!("{label} {value}\n")
-                } else {
-                    format!("{label} {} {value}\n", value.len())
-                });
+            for value in record.canonical() {
+                text.push_str(&format!("{} {} {value}\n", record.label, value.len()));
             }
         }
         crate::blobs::sha256_hex(text.as_bytes())
@@ -297,7 +251,7 @@ fn digests(lock: &Lock) -> Vec<SourcePin> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{build_of, kernel_files, lock_of};
+    use crate::test_support::{build_of, lock_of};
     use boot2deb_core::model::{AppBuild, UserspaceTree};
     use boot2deb_core::ResolvedImage;
 
@@ -341,7 +295,7 @@ mod tests {
     #[test]
     fn a_digest_separates_values_that_join_alike() {
         let digest = |records: &[(&'static str, &str)]| {
-            let mut inputs = Inputs::new(NodeKind::App);
+            let mut inputs = Inputs::new();
             for (label, value) in records {
                 inputs.one(label, *value);
             }
@@ -358,7 +312,7 @@ mod tests {
     #[test]
     fn a_set_has_no_order_for_either_reader() {
         let read = |add: &dyn Fn(&mut Inputs)| {
-            let mut inputs = Inputs::new(NodeKind::App);
+            let mut inputs = Inputs::new();
             add(&mut inputs);
             let mut b = SignatureBuilder::new("n", 1);
             inputs.fold_into(&mut b);
@@ -380,31 +334,6 @@ mod tests {
         });
         assert_ne!(forward.0, back.0);
         assert_ne!(forward.1, back.1);
-    }
-
-    /// Every entry of the table is a record some stage has. An entry for a label that is
-    /// gone would be a difference nobody could remove.
-    #[test]
-    fn each_record_a_lock_covers_apart_is_one_its_stage_has() {
-        let (lock, build) = point(KMOD);
-        let image = build.image.as_ref().unwrap();
-        let kernel = image.kernel.compiled().unwrap();
-        let (fragments, dts) = kernel_files(&build);
-        let trees = &image.userspace;
-        let all = [
-            crate::build::kernel::inputs(&build, kernel, &fragments, &dts).unwrap(),
-            crate::build::uboot::inputs(&build, build.rkbin_boot().unwrap()),
-            userspace::inputs(&lock, &trees[0], &lock.userspace[0], trees).unwrap(),
-            ffmpeg::recorded_inputs(&lock, image).unwrap().unwrap(),
-        ];
-        for (node, label, _) in RECORDED_APART {
-            let inputs = all.iter().find(|i| i.node == *node).unwrap();
-            assert!(
-                inputs.records.iter().any(|r| r.label == *label),
-                "{} has no record {label}",
-                node.as_str()
-            );
-        }
     }
 
     #[test]
@@ -480,14 +409,20 @@ mod tests {
     #[test]
     fn a_pin_that_moved_moves_the_packages_it_reaches() {
         let other = || "1".repeat(40);
-        // The kernel's patch series contains the MPP and FFmpeg patches too.
+        // What each tree is patched with. ffmpeg links MPP, so its digest covers MPP's.
+        let patched = |applied: &mut Option<AppliedSeries>| {
+            applied.as_mut().unwrap().sha256 = "1".repeat(64);
+        };
         assert_eq!(
-            moved(APP, |l, _| l.patches.as_mut().unwrap().commit = other()),
+            moved(APP, |l, _| patched(&mut l.userspace[0].patches)),
             [MPP, FFMPEG]
         );
         assert_eq!(
-            moved(APP, |l, _| l.apps[0].patches.as_mut().unwrap().commit =
-                other()),
+            moved(APP, |l, _| patched(&mut l.ffmpeg.as_mut().unwrap().patches)),
+            [FFMPEG]
+        );
+        assert_eq!(
+            moved(APP, |l, _| patched(&mut l.apps[0].patches)),
             [JELLYFIN]
         );
         assert_eq!(
@@ -516,6 +451,14 @@ mod tests {
         };
         // The commit identifies a tree, wherever it is fetched from.
         quiet(|l, _| l.userspace[0].source.push('x'));
+        // A `patches` commit that changes no patch a package applies, and the name of a
+        // series that comes to the same patches.
+        quiet(|l, _| l.patches.as_mut().unwrap().commit = "1".repeat(40));
+        quiet(|l, _| {
+            let patches = l.apps[0].patches.as_mut().unwrap();
+            patches.series = vec!["renamed".into()];
+        });
+        quiet(|l, _| l.kernel.as_mut().unwrap().patches = None);
         // The graft's provenance is not fetched.
         quiet(|l, _| {
             let rockchip = l.ffmpeg.as_mut().unwrap().rockchip.as_mut().unwrap();

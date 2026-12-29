@@ -22,12 +22,11 @@ use crate::render::{advise, print_columns, print_json};
 use boot2deb_core::assets::fragment_paths;
 use boot2deb_core::diff::{
     compare, ArchiveChange, BlobChange, BuilderChanges, Change, ExtraDebChange, KernelChanges,
-    PackageChanges, PinChange, Report, RootfsChanges, Section, Side, Unstated,
+    PackageChanges, PatchesChanges, PinChange, Report, RootfsChanges, Section, Side, Unstated,
 };
 use boot2deb_core::hex::short;
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
-use boot2deb_core::pins::PinKind;
 use boot2deb_core::published::PROVENANCE_SUFFIX;
 use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::patchdelta::{series_delta, SeriesDelta};
@@ -200,7 +199,7 @@ impl Verdict {
 /// with the patch files beside the `patches` section.
 fn json_report(
     report: &Report,
-    deltas: &[(PinKind, SeriesDelta)],
+    deltas: &[SeriesDelta],
     wanted: impl Fn(SectionArg) -> bool,
 ) -> Result<serde_json::Value> {
     let mut doc = serde_json::to_value(report)?;
@@ -262,10 +261,10 @@ fn read_document(path: &Path) -> Result<Side> {
     }
     let lock = boot2deb_core::read_lock(path)?;
     let mut side = Side::from_lock(&label, &lock);
-    side.packages = lock
-        .rootfs
-        .as_ref()
-        .and_then(|r| read_manifest(&dir.join(&r.manifest), r.manifest_sha256.as_deref()));
+    side.packages = lock.rootfs.as_ref().and_then(|r| {
+        let committed = boot2deb_core::manifest::beside_lock(path);
+        read_manifest(&committed, r.manifest_sha256.as_deref())
+    });
     Ok(side)
 }
 
@@ -286,7 +285,7 @@ fn read_recipe(root: &ConfigRoot, recipe: &str) -> Result<Side> {
     let mut side = Side::from_lock(recipe, &lock).merge(Side::from_resolved(recipe, &build));
     if let Some(rootfs) = &lock.rootfs {
         side.packages = read_manifest(
-            &root.lock_sibling(&point, &rootfs.manifest)?,
+            &root.manifest_path(&point)?,
             rootfs.manifest_sha256.as_deref(),
         );
     }
@@ -364,53 +363,43 @@ fn read_manifest(
         .ok()
 }
 
-/// The per-patch file delta for every axis whose patches-repo commit moved, keyed by
-/// axis.
+/// The per-patch file delta of every series either side applies, once the `patches` commit
+/// moved.
 ///
-/// Skipped entirely where no axis's commit moved, so a comparison of two build points
-/// on the same patches commit never touches the repository.
+/// Skipped where it did not, so a comparison of two build points on the same patches
+/// commit never touches the repository.
 ///
-/// The series to describe come from the two sides rather than from the report: a
-/// commit can move under an *unchanged* series list, which is the ordinary case — a
-/// re-pin onto a newer `patches` HEAD — and it is exactly the case where naming the
-/// files that moved is worth the most.
+/// The series to describe come from the two sides rather than from the report. The
+/// report has the packages whose own patches moved. A commit can also change a patch that
+/// no version here selects, and the list of files is where that shows.
 fn patch_file_deltas(
     root: &ConfigRoot,
     patches_path: Option<&Path>,
     report: &Report,
     left: &Side,
     right: &Side,
-) -> Vec<(PinKind, SeriesDelta)> {
+) -> Vec<SeriesDelta> {
     let Section::Compared { changes, .. } = &report.patches else {
+        return Vec::new();
+    };
+    let commit = changes.repository.as_ref().and_then(|r| r.commit.as_ref());
+    let Some((from, to)) = commit.and_then(|c| c.from.as_deref().zip(c.to.as_deref())) else {
         return Vec::new();
     };
     let repo = patches_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_patches_checkout(root));
-    changes
+    // One that appeared has a file list worth showing, one that vanished had one, and one
+    // that stayed is where a moved commit hides.
+    let series: std::collections::BTreeSet<&String> = [left, right]
         .iter()
-        .filter_map(|axis| {
-            let commit = axis.commit.as_ref()?;
-            let (from, to) = (commit.from.as_deref()?, commit.to.as_deref()?);
-            // Every series either side applies on this axis: one that appeared has a
-            // file list worth showing, one that vanished had one, and one that stayed
-            // is where a moved commit hides.
-            let mut series: Vec<&String> = [left, right]
-                .iter()
-                .flat_map(|side| side.pins.iter().flatten())
-                .filter(|p| p.kind == axis.axis)
-                .flat_map(|p| &p.series)
-                .collect();
-            series.sort();
-            series.dedup();
-            Some(
-                series
-                    .into_iter()
-                    .map(|s| (axis.axis.clone(), series_delta(&repo, from, to, s)))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
+        .flat_map(|side| side.pins.iter().flatten())
+        .filter_map(|p| p.patches.as_ref())
+        .flat_map(|applied| &applied.series)
+        .collect();
+    series
+        .into_iter()
+        .map(|s| series_delta(&repo, from, to, s))
         .collect()
 }
 
@@ -611,9 +600,26 @@ fn print_kernel(c: &KernelChanges) {
     }
 }
 
-fn print_patches(changes: &[PinChange], deltas: &[(PinKind, SeriesDelta)]) {
-    for axis in changes {
-        println!("  {}:", axis.axis);
+fn print_patches(changes: &PatchesChanges, deltas: &[SeriesDelta]) {
+    if let Some(pin) = &changes.repository {
+        println!("  {}:", pin.axis);
+        let mut rows = Vec::new();
+        if let Some(s) = &pin.source {
+            rows.push(vec!["    source".into(), arrow(s)]);
+        }
+        if let Some(r) = &pin.reference {
+            rows.push(vec!["    ref".into(), arrow(r)]);
+        }
+        if let Some(c) = &pin.commit {
+            rows.push(vec!["    commit".into(), hex_arrow(c)]);
+        }
+        print_columns(&rows);
+        for delta in deltas {
+            print_series_delta(delta);
+        }
+    }
+    for axis in &changes.applied {
+        println!("  applied to {}:", axis.axis);
         let mut rows = Vec::new();
         if !axis.series_added.is_empty() {
             rows.push(vec!["    series +".into(), axis.series_added.join(", ")]);
@@ -624,19 +630,10 @@ fn print_patches(changes: &[PinChange], deltas: &[(PinKind, SeriesDelta)]) {
         if let Some(o) = &axis.series_order {
             rows.push(vec!["    series order".into(), arrow(o)]);
         }
-        if let Some(s) = &axis.source {
-            rows.push(vec!["    source".into(), arrow(s)]);
-        }
-        if let Some(r) = &axis.reference {
-            rows.push(vec!["    ref".into(), arrow(r)]);
-        }
-        if let Some(c) = &axis.commit {
-            rows.push(vec!["    commit".into(), hex_arrow(c)]);
+        if let Some(d) = &axis.sha256 {
+            rows.push(vec!["    patches digest".into(), hex_arrow(d)]);
         }
         print_columns(&rows);
-        for (_, delta) in deltas.iter().filter(|(a, _)| *a == axis.axis) {
-            print_series_delta(delta);
-        }
     }
 }
 
@@ -769,7 +766,7 @@ fn print_builder(c: &BuilderChanges) {
 }
 
 /// One series' file delta as a JSON object, for `--json`.
-fn delta_json((axis, delta): &(PinKind, SeriesDelta)) -> serde_json::Value {
+fn delta_json(delta: &SeriesDelta) -> serde_json::Value {
     match delta {
         SeriesDelta::Compared {
             series,
@@ -778,12 +775,12 @@ fn delta_json((axis, delta): &(PinKind, SeriesDelta)) -> serde_json::Value {
             modified,
             reordered,
         } => serde_json::json!({
-            "axis": axis, "series": series, "status": "compared",
+            "series": series, "status": "compared",
             "added": added, "removed": removed, "modified": modified,
             "reordered": reordered,
         }),
         SeriesDelta::Unavailable { series, why } => serde_json::json!({
-            "axis": axis, "series": series, "status": "unavailable", "why": why,
+            "series": series, "status": "unavailable", "why": why,
         }),
     }
 }

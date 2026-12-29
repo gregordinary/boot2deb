@@ -26,8 +26,8 @@
 use crate::build::elf;
 use crate::build::userspace;
 use crate::build::{
-    self, pick_deb, stage_artifact, ApplyScope, Archiver, BuildEnv, ControlStanza, Keys, NodeKind,
-    PatchSource,
+    self, pick_deb, stage_artifact, ApplyScope, Archiver, BuildEnv, ControlStanza, Keys,
+    PatchCheckout, PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
@@ -41,6 +41,7 @@ use crate::srcfetch::place_tree;
 use boot2deb_core::debdep::groups;
 use boot2deb_core::lock::{FfmpegPins, Lock, PackagePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::ResolvedImage;
 use std::path::{Path, PathBuf};
@@ -547,9 +548,9 @@ pub struct FfmpegOptions<'a> {
     /// Kwiboo base clone source (git URL or local path). A local checkout of the
     /// FFmpeg tree makes the fetch near-instant.
     pub base_src: &'a str,
-    /// The `ffmpeg` patch scope's checkout + pin — the materialized graft series plus
-    /// the NV15 fix. `None` when the resolved kernel lists no patch series.
-    pub patches: Option<PatchSource<'a>>,
+    /// The checkout the `ffmpeg` patches are read from: the materialized graft series plus
+    /// the NV15 fix. `None` in a build that applies none.
+    pub patches: Option<PatchCheckout<'a>>,
     /// The packages the [`userspace`] stage published for this
     /// build's lock, each already checked against its recorded digest. ffmpeg
     /// build-depends on some of them and takes those from this list, not from the
@@ -657,7 +658,7 @@ pub fn build_ffmpeg(
             build::apply_series_scope(
                 &ApplyScope {
                     tree: &tree,
-                    patches: opts.patches,
+                    patches: PatchSource::of(lock, &PinKind::FfmpegBase, opts.patches)?,
                     scope: Scope::Ffmpeg,
                     target: &format!("ffmpeg-rk @ {}", pins.base.reference),
                 },
@@ -811,6 +812,7 @@ pub(crate) fn inputs(lock: &Lock, selection: &Selection) -> Result<Inputs, Engin
     // its part in the digest and the cache key is decided.
     let FfmpegPins {
         base,
+        patches,
         // Provenance of the graft patches. The build does not fetch it.
         rockchip: _,
         // In the package's version, so in the key, and moved on by the digest.
@@ -818,12 +820,12 @@ pub(crate) fn inputs(lock: &Lock, selection: &Selection) -> Result<Inputs, Engin
         inputs_sha256: _,
     } = pins(lock)?;
     let suite = build::image_suite(lock, NODE)?;
-    let mut inputs = Inputs::new(NodeKind::Ffmpeg);
+    let mut inputs = Inputs::new();
     inputs
         .one("ref", &base.reference)
         .one("commit", &base.commit)
         .one("suite", suite)
-        .patches(lock.patches.as_ref(), build::kernel_series_version(lock))
+        .patches(patches.as_ref())
         .ordered("configure_flag", configure_flags(selection, suite))
         .set("build_dep", layer_packages(selection, suite))
         .set("lib_deb", lib_debs(lock))
@@ -855,8 +857,8 @@ pub(crate) fn recorded_inputs(
 
 /// The cache keys of the `ffmpeg-rk` package.
 ///
-/// The tree key folds the base commit, which content-addresses the source, and the patch
-/// series with the kernel version that selects from it.
+/// The tree key folds the base commit, which content-addresses the source, and the digest
+/// of the patches applied to it.
 ///
 /// The output key folds the tree key and the package's inputs. The build host then adds
 /// `arch` and [`BuildEnv::sandbox_id`], which identifies the root it compiles in.
@@ -875,13 +877,7 @@ pub fn keys(
     let pins = pins(lock)?;
     let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
     b.fold_scalar("ffmpeg.base.commit", &pins.base.commit);
-    build::fold_patch_series(
-        &mut b,
-        lock.patches.as_ref(),
-        build::kernel_series_version(lock),
-        &[Scope::Ffmpeg],
-        dev,
-    );
+    build::fold_patches(&mut b, lock, &PinKind::FfmpegBase, dev)?;
     let tree = b.manifest();
     let mut b = SignatureBuilder::new("ffmpeg:out", OUTPUT_STAGE_VERSION);
     b.fold_dep(&tree.signature());
@@ -1797,8 +1793,15 @@ mod tests {
             [true; 2]
         );
         assert_eq!(
-            edited(&|l| l.patches.as_mut().unwrap().commit = "0".repeat(40)),
+            edited(&|l| {
+                let patches = l.ffmpeg.as_mut().unwrap().patches.as_mut();
+                patches.unwrap().sha256 = "0".repeat(64);
+            }),
             [true; 2]
+        );
+        assert_eq!(
+            edited(&|l| l.patches.as_mut().unwrap().commit = "0".repeat(40)),
+            [false; 2]
         );
         // The suite decides the root's libraries, and the revision the version.
         assert_eq!(
@@ -1823,11 +1826,17 @@ mod tests {
         let env = cross_build_env();
         let foreign = keys(&lock, &selection, None, "armhf", &env).unwrap();
         assert_eq!(moved(foreign), [false, true]);
-        // A co-development build shares nothing with a pinned one, whatever is in its
-        // checkout.
+        // A co-development build is keyed on the patches in its checkout, which has to
+        // have the series.
         let checkout = tempfile::tempdir().unwrap();
-        let dev = keys(&lock, &selection, Some(checkout.path()), "arm64", &env).unwrap();
-        assert_eq!(moved(dev), [true; 2]);
+        let dev = || keys(&lock, &selection, Some(checkout.path()), "arm64", &env);
+        assert!(dev().is_err());
+        let series = checkout.path().join("series");
+        std::fs::create_dir(&series).unwrap();
+        for name in &lock.applied(&PinKind::FfmpegBase).unwrap().series {
+            std::fs::write(series.join(format!("{name}.toml")), "ffmpeg = []\n").unwrap();
+        }
+        assert_eq!(moved(dev().unwrap()), [true; 2]);
         // Another sandbox of the same suite compiles it with another gcc.
         let env = BuildEnv {
             sandbox_id: "target-b".into(),

@@ -702,21 +702,32 @@ impl ConfigRoot {
     }
 
     /// Filesystem path of `filename` beside the lock of `point`, whether or
-    /// not it exists. The files a lock pins by name live there: the committed solved
-    /// package manifest (`<leaf>.pkgs.lock`) and an app's NuGet sidecar. Both take
-    /// their name from the point's leaf, so a variant's sit beside the variant's own
-    /// lock.
+    /// not it exists. A file a lock pins by name lives there: an app's NuGet sidecar. Its
+    /// name comes from the point's leaf, so a variant's sits beside the variant's own lock.
     ///
     /// Anchored to the root that *contains* the recipe, as [`lock_path`](Self::lock_path)
     /// is. An overlay recipe's files therefore go into that overlay, not in the primary
-    /// root. `filename` must be a [bare file name](names::bare_file_name). This is a *write* target: an unchecked `../` or absolute component would
-    /// let `build --save-manifest` write outside `recipes/`.
+    /// root. `filename` must be a [bare file name](names::bare_file_name). This is a
+    /// *write* target: an unchecked `../` or absolute component would let `update` write
+    /// outside `recipes/`.
     pub fn lock_sibling(&self, point: &BuildPoint, filename: &str) -> Result<PathBuf, ConfigError> {
         names::bare_file_name(filename).map_err(|_| ConfigError::InvalidName {
             kind: "lock sibling",
             name: filename.to_string(),
         })?;
         let path = self.lock_path(point)?.with_file_name(filename);
+        self.probe(&path);
+        Ok(path)
+    }
+
+    /// Filesystem path of the solved package manifest committed beside the lock of `point`
+    /// ([`beside_lock`](crate::manifest::beside_lock)), whether or not it exists.
+    ///
+    /// The lock says whether there is one: it pins the file's digest
+    /// ([`RootfsPin::manifest_sha256`](crate::lock::RootfsPin::manifest_sha256)).
+    /// `build --save-manifest` writes both.
+    pub fn manifest_path(&self, point: &BuildPoint) -> Result<PathBuf, ConfigError> {
+        let path = crate::manifest::beside_lock(&self.lock_path(point)?);
         self.probe(&path);
         Ok(path)
     }
@@ -1468,8 +1479,7 @@ mod tests {
             o.path().join("recipes/turing-rk1/media-accel-forky.lock")
         );
         assert_eq!(
-            root.lock_sibling(&point(rref), "media-accel-forky.pkgs.lock")
-                .unwrap(),
+            root.manifest_path(&point(rref)).unwrap(),
             o.path()
                 .join("recipes/turing-rk1/media-accel-forky.pkgs.lock")
         );
@@ -1500,7 +1510,7 @@ mod tests {
         // The manifest sibling anchors to the same owning root as the lock, so an
         // overlay recipe's manifest is placed beside its lock rather than in the primary
         // root (Finding 5). A recipe not on the path defaults to the primary root.
-        let ms = root.lock_sibling(&point("ov"), "ov.pkgs.lock").unwrap();
+        let ms = root.manifest_path(&point("ov")).unwrap();
         assert!(
             ms.starts_with(o.path()),
             "manifest should write into the overlay: {ms:?}"
@@ -1860,7 +1870,7 @@ mod tests {
              revision = 1\nconfig_sha256 = \"{h}\"\n\
              [uboot]\nsource = \"s\"\nref = \"v\"\ncommit = \"{c}\"\n\
              revision = 1\nconfig_sha256 = \"{h}\"\n\
-             [rootfs]\ndistro = \"debian\"\nsuite = \"forky\"\nmanifest = \"m.pkgs.lock\"\nsource_date_epoch = 1790347034\n\
+             [rootfs]\ndistro = \"debian\"\nsuite = \"forky\"\nsource_date_epoch = 1790347034\n\
              [blobs]\nsource = \"s\"\nref = \"master\"\ncommit = \"{c}\"\n\
              atf = \"a.elf@sha256:{h}\"\ntpl = \"t.bin@sha256:{h}\"\n"
         )

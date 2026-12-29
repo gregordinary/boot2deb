@@ -13,7 +13,7 @@
 //! `debian/targets` is filtered to the board's Mali variant to avoid compiling the
 //! full variant matrix.
 
-use crate::build::{self, deb_names, stage_artifact, BuildEnv, Keys, NodeKind, PatchSource};
+use crate::build::{self, deb_names, stage_artifact, BuildEnv, Keys, PatchCheckout, PatchSource};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::git::PinnedTree;
@@ -23,6 +23,7 @@ use crate::signature::SignatureBuilder;
 use crate::srcfetch::place_tree;
 use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::UserspaceTree;
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use std::path::{Path, PathBuf};
 
@@ -150,10 +151,10 @@ pub struct UserspaceOptions<'a> {
     /// tree absent here is cloned from its declared `git`. A local checkout is far
     /// faster than a fresh clone.
     pub sources: &'a [(String, String)],
-    /// The `userspace` patch scope's checkout + pin — the MPP CMA fix. The tree that
-    /// declares [`patched`](UserspaceTree::patched) receives it. The rest build
-    /// unpatched upstream. `None` when the resolved kernel lists no patch series.
-    pub patches: Option<PatchSource<'a>>,
+    /// The checkout the `userspace` patches are read from. The lock records them for each
+    /// tree that declares [`patched`](UserspaceTree::patched). The rest build unpatched
+    /// upstream. `None` in a build that applies none.
+    pub patches: Option<PatchCheckout<'a>>,
     /// Scratch dir. Sources are cloned under `<work>/userspace/<name>`, and the
     /// `.deb`s `dpkg-buildpackage` drops land in `<work>/userspace/`.
     pub work_dir: &'a Path,
@@ -252,7 +253,7 @@ pub fn build_userspace(
         // Coarse progress across 25..90.
         let span = 65usize;
         for (i, pkg) in to_build.iter().enumerate() {
-            build_one(pkg, &stage_root, env, &root, opts.patches, &step)?;
+            build_one(pkg, lock, &stage_root, env, &root, opts.patches, &step)?;
             store_package(opts.store, pkg, &stage_root, &step)?;
             step.progress((25 + span * (i + 1) / to_build.len()) as u8);
         }
@@ -300,10 +301,11 @@ fn restore_package(
 /// removed before the build and a run without the store packages everything again.
 fn build_one(
     pkg: &Package,
+    lock: &Lock,
     stage_root: &Path,
     env: &BuildEnv,
     root: &CompileRoot,
-    patches: Option<PatchSource>,
+    patches: Option<PatchCheckout>,
     step: &Step,
 ) -> Result<(), EngineError> {
     let tree = stage_root.join(pkg.name());
@@ -323,13 +325,11 @@ fn build_one(
             place_tree(&pin, env.source_cache.as_deref(), &tree, step)
         },
         || {
-            if !pkg.tree.patched {
-                return Ok(());
-            }
+            let kind = PinKind::Userspace(pkg.name().to_string());
             build::apply_series_scope(
                 &build::ApplyScope {
                     tree: &tree,
-                    patches,
+                    patches: PatchSource::of(lock, &kind, patches)?,
                     scope: Scope::Userspace,
                     target: &format!("{} @ {}", pkg.name(), pkg.pin.reference),
                 },
@@ -489,7 +489,6 @@ pub(crate) fn inputs(
     let UserspaceTree {
         debs,
         targets_filter,
-        patched,
         // The stage's layer, below.
         build_deps: _,
         // How ffmpeg uses the package, which is ffmpeg's own input.
@@ -498,7 +497,8 @@ pub(crate) fn inputs(
         ffmpeg_requires: _,
         // Whether a run compiles the tree, which changes nothing in its packages.
         optional: _,
-        // The pin's.
+        // The pin's, whose patches are there where the tree takes any.
+        patched: _,
         name: _,
         git: _,
         git_ref: _,
@@ -507,13 +507,14 @@ pub(crate) fn inputs(
         name,
         reference,
         commit,
+        patches,
         // The commit identifies the tree, wherever it was fetched from.
         source: _,
         // In the packages' version, so in the key, and moved on by the digest.
         revision: _,
         inputs_sha256: _,
     } = pin;
-    let mut inputs = Inputs::new(NodeKind::Userspace);
+    let mut inputs = Inputs::new();
     inputs
         .one("name", name)
         .one("ref", reference)
@@ -522,17 +523,15 @@ pub(crate) fn inputs(
         .one("relax_cflags", RELAX_CFLAGS)
         .set("deb", debs)
         .ordered("targets_filter", targets_filter)
-        .set("build_dep", layer_packages(trees));
-    if *patched {
-        inputs.patches(lock.patches.as_ref(), build::kernel_series_version(lock));
-    }
+        .set("build_dep", layer_packages(trees))
+        .patches(patches.as_ref());
     Ok(inputs)
 }
 
 /// The cache keys of one userspace tree's packages.
 ///
 /// The tree key folds the commit, which content-addresses the fetched source, and the
-/// patch series where the tree declares [`patched`](UserspaceTree::patched).
+/// digest of the patches applied to it.
 ///
 /// The output key folds the tree key and the package's inputs. The build host then adds
 /// `arch` and [`BuildEnv::sandbox_id`], which identifies the root the packages compile in.
@@ -555,15 +554,7 @@ pub fn keys(
     let node = node_name(&tree.name);
     let mut b = SignatureBuilder::new(&node, FETCH_STAGE_VERSION);
     b.fold_scalar("commit", &pin.commit);
-    if tree.patched {
-        build::fold_patch_series(
-            &mut b,
-            lock.patches.as_ref(),
-            build::kernel_series_version(lock),
-            &[Scope::Userspace],
-            dev,
-        );
-    }
+    build::fold_patches(&mut b, lock, &PinKind::Userspace(tree.name.clone()), dev)?;
     let source = b.manifest();
     let mut b = SignatureBuilder::new(&format!("{node}:out"), OUTPUT_STAGE_VERSION);
     b.fold_dep(&source.signature());
@@ -679,6 +670,7 @@ mod tests {
     use crate::sandbox::BuildRoot;
     use crate::signature::Signature;
     use crate::test_support::{cross_build_env, null_step, rk1_lock, UnusedSandbox};
+    use boot2deb_core::testsupport::applied;
 
     /// A tree fixture: the declaration the SoC would author, minus the options a
     /// signature test does not exercise.
@@ -707,6 +699,7 @@ mod tests {
             commit: commit.into(),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }
     }
 
@@ -893,37 +886,35 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         assert_ne!(base, source(&lock_at("libmali", "c1"), &[tree("libmali")]));
     }
 
-    /// The tree says itself whether it receives the series, so an unpatched one is keyed
-    /// on none of it.
+    /// A tree is keyed on the patches the lock records for it, and on nothing else of the
+    /// `patches` repository or the kernel that selected them.
     #[test]
-    fn the_patch_series_is_an_input_of_the_patched_tree_only() {
-        let moved = |name: &str, edit: &dyn Fn(&mut Lock)| {
-            let lock = lock_at(name, "c1");
+    fn a_tree_is_keyed_on_its_own_patches() {
+        let moved = |edit: &dyn Fn(&mut Lock)| {
+            let mut lock = lock_at("mpp", "c1");
+            lock.userspace[0].patches = Some(applied(&["s"], "a1"));
             let mut edited = lock.clone();
             edit(&mut edited);
-            source(&lock, &[tree(name)]) != source(&edited, &[tree(name)])
+            source(&lock, &[tree("mpp")]) != source(&edited, &[tree("mpp")])
         };
-        let commit = |l: &mut Lock| l.patches.as_mut().unwrap().commit = "1".repeat(40);
-        let version = |l: &mut Lock| l.kernel.as_mut().unwrap().reference = "v7.5".into();
-        for edit in [&commit as &dyn Fn(&mut Lock), &version, &|l| {
-            l.patches = None
-        }] {
-            assert!(moved("mpp", edit));
-            assert!(!moved("librga", edit));
-        }
+        assert!(moved(
+            &|l| l.userspace[0].patches = Some(applied(&["s"], "a2"))
+        ));
+        assert!(moved(&|l| l.userspace[0].patches = None));
+        assert!(!moved(
+            &|l| l.patches.as_mut().unwrap().commit = "1".repeat(40)
+        ));
+        assert!(!moved(
+            &|l| l.kernel.as_mut().unwrap().reference = "v7.5".into()
+        ));
 
         // A co-development checkout is identified by the files in it.
         let patches = tempfile::tempdir().unwrap();
         let series = patches.path().join("series");
         std::fs::create_dir_all(&series).unwrap();
-        let lock = lock_at("mpp", "c1");
-        for name in &lock.patches.as_ref().unwrap().series {
-            std::fs::write(
-                series.join(format!("{name}.toml")),
-                "userspace = [\"001.patch\"]\n",
-            )
-            .unwrap();
-        }
+        let mut lock = lock_at("mpp", "c1");
+        lock.userspace[0].patches = Some(applied(&["s"], "a1"));
+        std::fs::write(series.join("s.toml"), "userspace = [\"001.patch\"]\n").unwrap();
         let trees = [tree("mpp")];
         let dev = || {
             let dev = Some(patches.path());
@@ -1055,7 +1046,7 @@ arm-linux-gnueabihf/libmali-utgard-450 x11
         assert_ne!(base, with("arm64", &snapshot));
         // A patch series changes the output through the tree.
         let mut patched = lock.clone();
-        patched.patches.as_mut().unwrap().commit = "1".repeat(40);
+        patched.userspace[0].patches = Some(applied(&["s"], "a2"));
         assert_ne!(base, output(&patched, &trees));
     }
 

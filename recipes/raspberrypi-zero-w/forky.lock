@@ -7,12 +7,11 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 1
-config_sha256 = "0899303bca1f68af6b004af11fc15df98c1cabf6db9cc4224d9dd4eadec40689"
+config_sha256 = "49b29f1d25fa211b5c3137c82fc7598203dffc4ccffca4a49efc249515f5ac6b"
 
 [rootfs]
 distro = "raspbian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1797878907
 
 [gpu_firmware]

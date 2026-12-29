@@ -16,7 +16,7 @@
 use crate::blobs;
 use crate::build::{
     self, stage_artifact, tfa, ApplyScope, Archiver, BuildEnv, ControlStanza, Keys, NodeKind,
-    PatchSource,
+    PatchCheckout, PatchSource,
 };
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
@@ -28,6 +28,7 @@ use crate::srcfetch::place_tree;
 use boot2deb_core::kconfig::{KernelConfig, Value};
 use boot2deb_core::lock::{blob_pin_file, GitPin, Lock};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
@@ -109,9 +110,9 @@ pub struct UbootOptions<'a> {
     /// Git URL or local path to clone u-boot from, at the locked ref. Defaults to
     /// the boot method's `uboot_source`. A local clone speeds the shallow clone.
     pub source: &'a str,
-    /// The patch series to apply, or `None` when the resolved kernel lists no patch
-    /// series. u-boot is then compiled exactly as cloned.
-    pub patches: Option<PatchSource<'a>>,
+    /// The checkout u-boot's series is read from, or `None` in a build that applies none.
+    /// u-boot is then compiled exactly as cloned.
+    pub patches: Option<PatchCheckout<'a>>,
     /// Where the rkbin blobs the lock pins come from. Read only after the Tier-2
     /// probe misses, so a build that restores u-boot from the artifact cache fetches
     /// nothing.
@@ -290,7 +291,7 @@ pub fn build_uboot(
             build::apply_series_scope(
                 &ApplyScope {
                     tree: &tree,
-                    patches: opts.patches,
+                    patches: PatchSource::of(lock, &PinKind::Uboot, opts.patches)?,
                     scope: Scope::Uboot,
                     target: &format!("u-boot @ {}", uboot.reference),
                 },
@@ -454,7 +455,7 @@ pub fn build_uboot(
 /// the u-boot commit, its series and the rkbin blobs as values of their own, and moves the
 /// package's revision on for those as it does for this list.
 pub(crate) fn inputs(build: &ResolvedBuild, boot: &ResolvedRkbinBoot) -> Inputs {
-    let mut inputs = Inputs::new(NodeKind::Uboot);
+    let mut inputs = Inputs::new();
     inputs
         .one("device", &build.device)
         .one("description", &build.description)
@@ -489,10 +490,8 @@ pub fn config_digest(build: &ResolvedBuild) -> Option<String> {
 /// The cache keys of the u-boot payloads and their package.
 ///
 /// The tree key folds the u-boot commit, which content-addresses the source, and the
-/// u-boot patch series with the ref that selects from it. That series is `[uboot_patches]`,
-/// an independent axis from the kernel's `[patches]`. Folding the kernel's pin would make
-/// every u-boot series on one u-boot commit share a key. Blobs and the defconfig are not
-/// in it, since they are read by the compile, which runs on every invocation.
+/// digest of the patches applied to it. Blobs and the defconfig are not in it, since they
+/// are read by the compile, which runs on every invocation.
 ///
 /// The output key folds the tree key and the package's inputs, then:
 ///
@@ -518,13 +517,7 @@ pub fn keys(
     let pin = build::uboot_pin(lock)?;
     let mut b = SignatureBuilder::new(NODE, CLONE_STAGE_VERSION);
     b.fold_scalar("uboot.commit", &pin.commit);
-    build::fold_patch_series(
-        &mut b,
-        lock.uboot_patches.as_ref(),
-        &pin.reference,
-        &[Scope::Uboot],
-        dev,
-    );
+    build::fold_patches(&mut b, lock, &PinKind::Uboot, dev)?;
     let tree = b.manifest();
     let mut b = SignatureBuilder::new("uboot:out", OUTPUT_STAGE_VERSION);
     b.fold_dep(&tree.signature());
@@ -1236,6 +1229,7 @@ mod tests {
         build_of, cross_build_env, null_step, resolve_with, rk1_build, rk1_lock, UnusedSandbox,
         RK1_MEDIA_ACCEL,
     };
+    use boot2deb_core::lock::AppliedSeries;
     use boot2deb_core::model::{Bl31, Bl31Provider, Overrides, ResolvedBoot, TfaSource};
     use std::cell::RefCell;
 
@@ -1332,19 +1326,24 @@ mod tests {
         };
         assert!(!moved(&|_| {}));
         assert!(moved(&|l| l.uboot.as_mut().unwrap().commit = "uc2".into()));
-        // The ref selects patches from the series.
-        assert!(moved(
+        let uboot = |l: &mut Lock| l.uboot.as_mut().unwrap().patches.take().unwrap();
+        assert!(moved(&|l| {
+            let sha256 = "1".repeat(64);
+            l.uboot.as_mut().unwrap().patches = Some(AppliedSeries { sha256, ..uboot(l) });
+        }));
+        assert!(moved(&|l| drop(uboot(l))));
+        // The digest is of the patches the ref selected, whatever the ref is.
+        assert!(!moved(
             &|l| l.uboot.as_mut().unwrap().reference = "v2026.07".into()
         ));
-        assert!(moved(
-            &|l| l.uboot_patches.as_mut().unwrap().commit = "1".repeat(40)
-        ));
-        assert!(moved(
-            &|l| l.uboot_patches.as_mut().unwrap().series = vec!["rk3576-util".into()]
-        ));
+        assert!(!moved(&|l| {
+            let series = vec!["renamed".into()];
+            l.uboot.as_mut().unwrap().patches = Some(AppliedSeries { series, ..uboot(l) });
+        }));
         assert!(!moved(
             &|l| l.patches.as_mut().unwrap().commit = "1".repeat(40)
         ));
+        assert!(!moved(&|l| l.kernel.as_mut().unwrap().patches = None));
     }
 
     #[test]

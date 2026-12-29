@@ -8,20 +8,21 @@
 use crate::config::{git_pins, PinnedBuild, Staleness};
 use crate::render::{print_json, verdict};
 use boot2deb_core::hex::short;
-use boot2deb_core::lock::Lock;
 use boot2deb_core::model::Overrides;
 use boot2deb_core::pins::SourcePin;
 use boot2deb_core::{BuildPoint, ConfigRoot};
 use boot2deb_engine::sources::{Durability, RemoteRefs};
 use serde_json::json;
+use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// One recipe's pins, before they are probed.
 struct Survey<'a> {
     recipe: &'a str,
-    lock: Lock,
     pins: Vec<SourcePin>,
+    /// The list that the packages are pinned in, for a build that makes an image.
+    manifest: Option<PathBuf>,
 }
 
 /// Run `verify-sources <recipe>...`.
@@ -32,7 +33,7 @@ struct Survey<'a> {
 pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Result<()> {
     let mut surveys = Vec::with_capacity(recipes.len());
     for recipe in recipes {
-        let PinnedBuild { lock, .. } = PinnedBuild::load(
+        let PinnedBuild { point, lock, .. } = PinnedBuild::load(
             root,
             BuildPoint::parse(recipe)?,
             &Overrides::default(),
@@ -41,7 +42,11 @@ pub(crate) fn run(root: &ConfigRoot, recipes: &[String], json_out: bool) -> Resu
         surveys.push(Survey {
             recipe,
             pins: git_pins(&lock),
-            lock,
+            manifest: lock
+                .rootfs
+                .is_some()
+                .then(|| root.manifest_path(&point))
+                .transpose()?,
         });
     }
     let pins: Vec<(&str, &str, &str)> = surveys
@@ -138,12 +143,12 @@ fn print_survey(survey: &Survey, verdicts: &[Durability]) {
     // with its own firmware builds no bootloader. That is a stronger guarantee than "all
     // pins are durable", so it is said and not reported as an empty set.
     if survey.pins.is_empty() {
-        match &survey.lock.rootfs {
-            Some(r) => println!(
+        match &survey.manifest {
+            Some(manifest) => println!(
                 "{recipe} fetches nothing from git (its kernel is a distro package and its boot \
                  method builds no bootloader), so no source pin can rot upstream. Its package \
                  versions are pinned by sha256 in {}.",
-                r.manifest
+                manifest.display()
             ),
             None => println!(
                 "{recipe} builds only a bootloader and fetches nothing from git, so it has no \

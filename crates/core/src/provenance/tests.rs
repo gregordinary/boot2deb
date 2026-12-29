@@ -25,8 +25,8 @@ fn every_pin_of_the_lock_is_recorded() {
     let text = prov.to_toml_string().unwrap();
     for row in [
         "axis = \"kmod:rga3\"",
-        "axis = \"u-boot-patches\"",
-        "ref = \"uboot-ref\"",
+        "axis = \"patches\"",
+        "series = [\"rk3588-uboot-fixes\", \"turing-rk1-uboot\"]",
     ] {
         assert!(text.contains(row), "missing {row}: {text}");
     }
@@ -38,7 +38,7 @@ fn every_pin_of_the_lock_is_recorded() {
     // A board with no module and a pristine u-boot records neither.
     let text = manifest_of(&sample_lock()).to_toml_string().unwrap();
     assert!(!text.contains("kmod:"), "{text}");
-    assert!(!text.contains("u-boot-patches"), "{text}");
+    assert!(!text.contains("turing-rk1-uboot"), "{text}");
 }
 
 /// An archive a feature adds is recorded under its `[[apt_sources]]` name, matched on
@@ -289,7 +289,6 @@ fn bare_lock() -> Lock {
         rootfs: Some(RootfsPin {
             distro: "debian".into(),
             suite: "forky".into(),
-            manifest: "asus-c201-forky.pkgs.lock".into(),
             manifest_sha256: None,
             source_date_epoch: 1_790_347_034,
         }),
@@ -595,27 +594,23 @@ fn assembles_and_serializes_to_toml() {
     assert!(!text.contains("extra_debs"));
 }
 
-/// Each pin fetched from git is graded on its own, a `patches` checkout included. Such a
-/// checkout is the pin likeliest to be a bare commit, because its commit is a local HEAD.
+/// Each pin fetched from git is graded on its own, the `patches` checkout included. That
+/// one is the pin likeliest to be a bare commit, because its commit is a local HEAD.
 #[test]
 fn every_fetched_pin_is_graded_by_the_form_of_its_ref() {
     let mut lock = full_lock();
     let commit = "0123456789abcdef0123456789abcdef01234567";
-    let bare = |pin: &mut PatchesPin| {
-        pin.reference = commit.into();
-        pin.commit = commit.into();
-    };
-    bare(lock.uboot_patches.as_mut().unwrap());
-    bare(lock.apps[0].patches.as_mut().unwrap());
+    let patches = lock.patches.as_mut().unwrap();
+    patches.reference = commit.into();
+    patches.commit = commit.into();
     let prov = manifest_of(&lock);
     for (label, form) in [
-        ("patches", Some(PinForm::NamedRef)),
-        ("u-boot-patches", Some(PinForm::BareCommit)),
+        ("kernel", Some(PinForm::NamedRef)),
+        ("patches", Some(PinForm::BareCommit)),
         ("tf-a", Some(PinForm::NamedRef)),
         ("gpu-firmware", Some(PinForm::NamedRef)),
         ("app:jellyfin", Some(PinForm::NamedRef)),
         ("app:jellyfin:packaging", Some(PinForm::NamedRef)),
-        ("app:jellyfin:patches", Some(PinForm::BareCommit)),
         ("app:jellyfin:sdk", None),
         ("app:jellyfin:nuget", None),
     ] {

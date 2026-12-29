@@ -7,10 +7,13 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "d367b46b4e186095a961d6c05a358a6096c634bd26dbeb29697342a236f0507e"
+config_sha256 = "3dba97a8cfcd692ec5b324bc5f70cafe3e363896258a2f6ae1b9a2da4acb3bf9"
+
+[kernel.patches]
+series = ["rk3288-fixes"]
+sha256 = "002f3346fdfe54e287e2cb008c3eaa189d2f504e9179e81ede94b372792c4ea8"
 
 [patches]
-series = ["rk3288-fixes"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
@@ -18,5 +21,4 @@ commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "mainline-forky.pkgs.lock"
 source_date_epoch = 1797878911

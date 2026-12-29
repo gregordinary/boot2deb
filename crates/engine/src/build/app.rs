@@ -24,7 +24,7 @@
 
 use crate::build::{
     self, deb_names, pick_deb, purge_stage_debs, stage_artifact, ApplyScope, BuildEnv, Keys,
-    NodeKind, PatchSource,
+    PatchCheckout, PatchSource,
 };
 use crate::dotnet::{dotnet_env, read_packages_folder, DotnetCache};
 use crate::error::EngineError;
@@ -34,9 +34,11 @@ use crate::package_inputs::Inputs;
 use crate::sandbox::{BuildRootSpec, BuildSandbox, SandboxRun};
 use crate::signature::SignatureBuilder;
 use crate::srcfetch::place_tree;
-use boot2deb_core::lock::{AppPin, DotnetPins, GitPin, Lock, NugetPin, PatchesPin};
+use boot2deb_core::hex::short;
+use boot2deb_core::lock::{AppPin, DotnetPins, GitPin, Lock, NugetPin};
 use boot2deb_core::model::{dotnet_rid, App, AppBuild, Arch};
 use boot2deb_core::nuget::NugetManifest;
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use std::path::{Path, PathBuf};
 
@@ -161,14 +163,14 @@ pub(crate) fn inputs(lock: &Lock, app: &App, pin: &AppPin) -> Result<Inputs, Eng
         inputs_sha256: _,
     } = pin;
     let AppBuild::DotnetDeb(build) = build;
-    let mut inputs = Inputs::new(NodeKind::App);
+    let mut inputs = Inputs::new();
     inputs
         .one("name", name)
         .one("ref", reference)
         .one("commit", commit)
         .one("suite", build::image_suite(lock, "app")?)
         .one("deb", deb)
-        .patches(patches.as_ref(), reference)
+        .patches(patches.as_ref())
         .one("source_dir", &build.source_dir)
         .one("project", &build.project)
         .set("build_dep", layer_packages().iter().copied())
@@ -201,8 +203,8 @@ pub(crate) fn inputs(lock: &Lock, app: &App, pin: &AppPin) -> Result<Inputs, Eng
 
 /// The cache keys of an app.
 ///
-/// The tree key folds the two commits, where the app tree sits, and the applied series.
-/// The app's ref selects patches from the series, so it is folded with it.
+/// The tree key folds the two commits, where the app tree sits, and the digest of the
+/// patches applied to both trees.
 ///
 /// The output key folds the tree key and the app's inputs, then the version the changelog
 /// stamps. The target `arch`, the cross root the build runs in, and `host_arch`, which
@@ -222,13 +224,7 @@ pub fn keys(
     b.fold_scalar("commit", &pin.commit)
         .fold_scalar("packaging.commit", &dotnet.packaging.commit)
         .fold_scalar("source_dir", &build.source_dir);
-    build::fold_patch_series(
-        &mut b,
-        pin.patches.as_ref(),
-        &pin.reference,
-        &[Scope::App, Scope::AppPackaging],
-        dev,
-    );
+    build::fold_patches(&mut b, lock, &PinKind::App(app.name.clone()), dev)?;
     let tree = b.manifest();
     let mut b = SignatureBuilder::new(&format!("{node}:out"), OUTPUT_STAGE_VERSION);
     b.fold_dep(&tree.signature());
@@ -338,9 +334,9 @@ fn changelog(source: &str, pin: &AppPin, epoch: u64) -> String {
     let mut what = format!("{} {} ({})", pin.name, pin.reference, pin.commit);
     if let Some(p) = &pin.patches {
         what.push_str(&format!(
-            ", with patch series {} at {}",
+            ", with patch series {} ({})",
             p.series.join(", "),
-            p.commit
+            short(&p.sha256)
         ));
     }
     build::changelog_entry(source, &deb_version(pin), &what, epoch)
@@ -363,9 +359,8 @@ fn control_source(tree: &Path) -> Result<String, EngineError> {
 pub struct AppOptions<'a> {
     /// The app as resolved.
     pub app: &'a App,
-    /// The `patches` checkout the app's series is read from, or `None` when it applies
-    /// none. Its `version` is the app's pinned ref.
-    pub patches: Option<PatchSource<'a>>,
+    /// The checkout the app's series is read from, or `None` in a build that applies none.
+    pub patches: Option<PatchCheckout<'a>>,
     /// The NuGet sidecar the lock pins, already verified against its digest.
     pub nuget: &'a NugetManifest,
     /// The SDK and NuGet caches.
@@ -435,12 +430,13 @@ pub fn build_app(
         reference: pin.reference.clone(),
         commit: pin.commit.clone(),
     };
+    let kind = PinKind::App(name.to_string());
     let src = TreeSource {
         name,
         app: &app_pin,
         packaging: &dotnet.packaging,
         source_dir: &app_build.source_dir,
-        patches: opts.patches,
+        patches: PatchSource::of(lock, &kind, opts.patches)?,
     };
     // The two trees and their patches interleave, so all of it is the fetch.
     let reused = build::reuse_or_refresh_tree(
@@ -555,11 +551,8 @@ pub struct ResolveNuget<'a> {
     pub app_pin: &'a GitPin,
     /// The packaging tree, as `update` has just pinned it.
     pub packaging: &'a GitPin,
-    /// The app's patch-series pin, when it applies one.
-    pub patches_pin: Option<&'a PatchesPin>,
-    /// The `patches` checkout the series is read from. Required when `patches_pin` is
-    /// set.
-    pub patches_root: Option<&'a Path>,
+    /// The patches of the app's two trees, or `None` for an app that applies none.
+    pub patches: Option<PatchSource<'a>>,
     /// The target architecture the restore resolves runtime packs for.
     pub target_arch: Arch,
     /// The build host's Debian architecture, which selects the SDK tarball.
@@ -604,15 +597,6 @@ pub fn resolve_nuget(
     let dir = stage_dir(spec.work_dir, name).join("resolve");
     build::remove_tree(&dir)?;
     std::fs::create_dir_all(dir.join("dotnet/home")).map_err(|s| EngineError::io(&dir, s))?;
-    let patches = match (spec.patches_pin, spec.patches_root) {
-        (Some(pin), Some(root)) => Some(PatchSource {
-            root,
-            pin,
-            dev: false,
-            version: &spec.app_pin.reference,
-        }),
-        _ => None,
-    };
     let tree = dir.join("build");
     prepare_tree(
         &TreeSource {
@@ -620,7 +604,7 @@ pub fn resolve_nuget(
             app: spec.app_pin,
             packaging: spec.packaging,
             source_dir: &build.source_dir,
-            patches,
+            patches: spec.patches,
         },
         spec.source_cache,
         &tree,
@@ -679,6 +663,7 @@ mod tests {
     use super::*;
     use crate::test_support::{cross_build_env, rk1_lock};
     use boot2deb_core::model::{DotnetDebBuild, DotnetSdk, GitSource};
+    use boot2deb_core::testsupport::applied;
 
     fn app() -> App {
         App {
@@ -718,12 +703,7 @@ mod tests {
             commit: "ee91c75e7".to_string() + &"0".repeat(31),
             revision: 1,
             inputs_sha256: "0".repeat(64),
-            patches: Some(PatchesPin {
-                series: vec!["jellyfin".into()],
-                source: "https://x/patches.git".into(),
-                reference: "main".into(),
-                commit: "4350b1a5e405".to_string() + &"0".repeat(28),
-            }),
+            patches: Some(applied(&["jellyfin"], "a5")),
             dotnet: Some(DotnetPins {
                 packaging: GitPin {
                     source: "https://x/jellyfin-packaging.git".into(),
@@ -777,7 +757,7 @@ mod tests {
         );
 
         let mut patched = pin();
-        patched.patches.as_mut().unwrap().commit = "5".repeat(40);
+        patched.patches = Some(applied(&["jellyfin"], "b5"));
         let mut nuget = pin();
         nuget.dotnet.as_mut().unwrap().nuget.manifest_sha256 = "6".repeat(64);
         let mut sdk = pin();
@@ -812,7 +792,7 @@ mod tests {
             lines.next().unwrap(),
             "jellyfin (1:12.1-1) unstable; urgency=medium"
         );
-        assert!(text.contains("with patch series jellyfin at 4350b1a5e405"));
+        assert!(text.contains("with patch series jellyfin (a5a5a5a5a5a5)"));
         assert!(
             text.ends_with(" -- boot2deb <boot2deb@localhost>  Thu, 01 Jan 2026 00:00:00 +0000\n")
         );

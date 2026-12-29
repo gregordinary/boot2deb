@@ -664,6 +664,17 @@ pub enum ConfigError {
         why: String,
     },
 
+    /// The first `update` of a recipe that compiles a kernel, with no kernel ref given. The
+    /// config has a kernel's `track` and not a tag, so nothing else says which to pin.
+    #[error(
+        "no --kernel-ref given and no existing lock for '{recipe}' to inherit it from — pass \
+         --kernel-ref <tag> (e.g. v7.2) for the first update"
+    )]
+    NoKernelRef {
+        /// The recipe being updated.
+        recipe: String,
+    },
+
     /// A feature declares an app for a target architecture its toolchain cannot
     /// build for. A `dotnet-deb` app publishes a self-contained runtime, and .NET
     /// publishes one only for the architectures [`dotnet_rid`](crate::model::dotnet_rid)

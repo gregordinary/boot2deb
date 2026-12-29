@@ -7,19 +7,18 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "22ab6f07198c9d2776a8d30d507aecbcc1e10999be0ecff0b6f0857d94c2ff67"
+config_sha256 = "8a6e9fc742a6286976c2a5ccb43541fc9927ec3c0537ed0a99384e1d099114bb"
 
 [uboot]
 source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
 revision = 1
-config_sha256 = "c90a35869a2efd3b5b1637169a9d6e4559e51ca49348f336488d81f01212e645"
+config_sha256 = "3a7fb77fe0b6216247da27d013e538a8ed7d2e31bbcb2569f466c61b4e449c13"
 
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1797878904
 
 [blobs]

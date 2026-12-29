@@ -40,7 +40,8 @@ use crate::sandbox::{
 };
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
 use crate::{git, patches};
-use boot2deb_core::lock::{Lock, PatchesPin};
+use boot2deb_core::lock::{AppliedSeries, Lock};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::{Scope, SeriesSet};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -526,65 +527,154 @@ pub(crate) fn reject_unsafe_make_target(
     }
 }
 
-/// A resolved `patches` checkout together with the pin and series it supplies.
+/// The `patches` checkout a build reads its series from.
 ///
-/// Bundled rather than kept as four loose fields, so that "this build applies no
-/// patches" is one `Option::None` the compiler enforces. There is no way to name a
-/// series without a checkout to read it from. Nor is there a way to resolve a checkout
-/// for a build that has no series.
-#[derive(Clone, Copy)]
-pub struct PatchSource<'a> {
-    /// The `patches` checkout the series is read from.
+/// One checkout serves every tree of the build, because the lock pins the repository once.
+/// Which series a tree gets is the lock's to say ([`PatchSource::of`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PatchCheckout<'a> {
+    /// The checkout's root.
     pub root: &'a Path,
-    /// The lock's pin: which series, at which `patches`-repo commit. Borrowed from
-    /// the lock rather than copied field-by-field, so the same value feeds both the
-    /// apply step and the signature fold.
-    pub pin: &'a PatchesPin,
-    /// The checkout was chosen explicitly via `--patches-path` for co-development:
-    /// a pin mismatch is a loud warning rather than an error.
+    /// The checkout was chosen with `--patches-path` for co-development. Its working tree
+    /// is then applied as it is, with a warning where that is not what the lock pins.
     pub dev: bool,
-    /// The version the series' per-entry ranges are filtered against for this scope.
-    ///
-    /// For the kernel/ffmpeg/userspace scopes it is the resolved **kernel** version. For
-    /// the u-boot scope it is the resolved **u-boot** version. u-boot is its own axis,
-    /// and a u-boot-only build has no kernel version to narrow by. For the two app
-    /// scopes it is the app's pinned ref. The caller supplies the one that matches the
-    /// scope it is applying.
+}
+
+/// The patches of one tree: the series the lock records for it, and where to read them.
+#[derive(Debug, Clone, Copy)]
+pub struct PatchSource<'a> {
+    /// The checkout the series are read from.
+    pub checkout: PatchCheckout<'a>,
+    /// The commit of the `patches` repository the lock pins.
+    pub commit: &'a str,
+    /// The source whose tree or trees they patch.
+    pub kind: &'a PinKind,
+    /// The series, and the digest of the patches they come to.
+    pub applied: &'a AppliedSeries,
+    /// The version the series select their patches by ([`Lock::series_version`]).
     pub version: &'a str,
+}
+
+impl<'a> PatchSource<'a> {
+    /// The patches `lock` records for `kind`, read from `checkout`. `None` for a source
+    /// that applies none.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NoPatchesCheckout`] for a source that applies a series in a build
+    /// that has no checkout.
+    pub fn of(
+        lock: &'a Lock,
+        kind: &'a PinKind,
+        checkout: Option<PatchCheckout<'a>>,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some(applied) = lock.applied(kind) else {
+            return Ok(None);
+        };
+        let (Some(checkout), Some(pin)) = (checkout, &lock.patches) else {
+            return Err(EngineError::NoPatchesCheckout { kind: kind.clone() });
+        };
+        Ok(Some(PatchSource {
+            checkout,
+            commit: &pin.commit,
+            kind,
+            applied,
+            version: lock.series_version(kind).unwrap_or_default(),
+        }))
+    }
+
+    /// Whether the checkout's patches are the ones the lock records, by their digest.
+    ///
+    /// Its commit is not compared. A checkout at another commit that has the same patches
+    /// for this source makes the same tree.
+    ///
+    /// # Errors
+    ///
+    /// [`series_digest`](patches::series_digest)'s, for a series that is not in the
+    /// checkout among others.
+    pub(crate) fn matches_lock(&self) -> Result<bool, EngineError> {
+        let (root, scopes) = (self.checkout.root, self.kind.patch_scopes());
+        let found = patches::series_digest(root, &self.applied.series, scopes, self.version)?;
+        Ok(found == self.applied.sha256)
+    }
+
+    /// Refuse a checkout that has uncommitted changes, or whose patches are not the ones
+    /// the lock records.
+    ///
+    /// A co-development checkout passes whatever it contains. It is reported where its
+    /// patches differ from the lock's.
+    fn verify(&self, step: &Step) -> Result<(), EngineError> {
+        let PatchCheckout { root, dev } = self.checkout;
+        if dev {
+            if !self.matches_lock()? {
+                step.emit(
+                    Stream::Stderr,
+                    crate::event::LogOrigin::Stage,
+                    format!(
+                        "warning: the patches of {} in {} are not the ones the lock records. \
+                         The working tree's are applied (--patches-path)",
+                        self.kind,
+                        root.display(),
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        let head = git::rev_parse_head(root)?;
+        if !git::is_clean(root)? {
+            return Err(EngineError::PatchesWorktreeDirty {
+                root: root.display().to_string(),
+                commit: head,
+            });
+        }
+        // At another commit a series can be missing or not load, which is one way for the
+        // patches to differ. At the pinned one it is an error of its own.
+        let at_pin = head == self.commit;
+        match self.matches_lock() {
+            Ok(true) => Ok(()),
+            Err(e) if at_pin => Err(e),
+            _ => Err(EngineError::PatchesMismatch {
+                of: format!("{} ({})", self.kind, self.applied.series.join(", ")),
+                root: root.display().to_string(),
+                expected: self.commit.to_string(),
+                relation: (!at_pin).then(|| git::pin_relation(root, self.commit, &head)),
+                actual: head,
+            }),
+        }
+    }
 }
 
 /// The checkout a co-development build reads its patches from, or `None` for one that
 /// applies the pinned series or none. It is what a stage's `keys` take, since only then
-/// do the files on disk rather than the pinned commit identify the patches.
-pub(crate) fn dev_patches<'a>(patches: Option<PatchSource<'a>>) -> Option<&'a Path> {
+/// do the files on disk rather than the lock's digest identify the patches.
+pub(crate) fn dev_patches<'a>(patches: Option<PatchCheckout<'a>>) -> Option<&'a Path> {
     patches.filter(|p| p.dev).map(|p| p.root)
 }
 
-/// The inputs for [`apply_series_scope`]: an already-checked-out `tree` plus the
-/// patches checkout, pin, and which series scope to apply.
+/// The inputs for [`apply_series_scope`]: an already-checked-out `tree`, and which
+/// patches to apply to it.
 pub(crate) struct ApplyScope<'a> {
     /// The source tree to apply the series onto, in place. The caller has already
     /// checked it out at the locked commit and must have it clean.
     pub tree: &'a Path,
-    /// The series to apply, or `None` when the build's kernel lists no patch series.
+    /// The series to apply, or `None` for a tree the lock records no patches for.
     pub patches: Option<PatchSource<'a>>,
-    /// Which per-tree series to apply.
+    /// Which of the series' lists is this tree's.
     pub scope: Scope,
     /// Message label for the patched tree (e.g. `"kernel @ v7.1.1"`).
     pub target: &'a str,
 }
 
-/// Enforce the patches-checkout pin, compose the pinned series for `scope`, and apply
-/// it onto an already-checked-out `tree` in place, leaving the fully-patched source the
-/// build compiles.
+/// Apply the locked series' patches for `scope` to an already-checked-out `tree`, in
+/// place, leaving the fully-patched source the build compiles.
 ///
-/// Every stage patches its tree here. The composition is
+/// Every stage patches its tree here, once [`PatchSource::verify`] has passed the
+/// checkout. The composition is
 /// [`SeriesSet::compose`], so a series whose declared range does not cover the scope's
 /// version refuses the build before the tree is touched.
 ///
-/// A build whose kernel lists no patch series (`spec.patches` is `None`) applies
-/// nothing and reads no `patches` checkout, so a fully-upstream board builds with the
-/// `patches` repo absent entirely.
+/// A tree that applies no series (`spec.patches` is `None`) reads no `patches` checkout,
+/// so a fully-upstream board builds with the `patches` repo absent entirely.
 ///
 /// A failure leaves the tree half patched. [`reuse_or_refresh_tree`] removes it.
 pub(crate) fn apply_series_scope(spec: &ApplyScope, step: &Step) -> Result<(), EngineError> {
@@ -592,70 +682,18 @@ pub(crate) fn apply_series_scope(spec: &ApplyScope, step: &Step) -> Result<(), E
         step.log(format!("{}: no patch series to apply", spec.target));
         return Ok(());
     };
-    verify_patches_pin(patches.root, &patches.pin.commit, patches.dev, step)?;
-    let set = SeriesSet::load(patches.root, &patches.pin.series)?;
+    patches.verify(step)?;
+    let root = patches.checkout.root;
+    let set = SeriesSet::load(root, &patches.applied.series)?;
     let labels = set.compose(spec.scope, patches.version)?;
-    let n = patches::apply_tree(
-        patches.root,
-        &labels,
-        spec.tree,
-        spec.scope.as_str(),
-        spec.target,
-    )?;
+    let n = patches::apply_tree(root, &labels, spec.tree, spec.scope.as_str(), spec.target)?;
     step.log(format!(
         "{}: applied {n} {} patch(es) ({})",
         spec.target,
         spec.scope.as_str(),
-        patches.pin.series.join(", ")
+        patches.applied.series.join(", ")
     ));
     Ok(())
-}
-
-/// Enforce the patches-checkout pin: its HEAD must equal the lock's
-/// `patches.commit` and its worktree must be clean, so the series read from it is
-/// exactly the one the lock pins. `dev` (an explicit `--patches-path` override for
-/// co-developing the patch series) downgrades a mismatch to a loud warning instead
-/// of an error, so a patch author can build against a working checkout.
-fn verify_patches_pin(
-    patches_root: &Path,
-    expected: &str,
-    dev: bool,
-    step: &Step,
-) -> Result<(), EngineError> {
-    let head = git::rev_parse_head(patches_root)?;
-    let clean = git::is_clean(patches_root)?;
-    if head == expected && clean {
-        return Ok(());
-    }
-    if dev {
-        step.emit(
-            Stream::Stderr,
-            crate::event::LogOrigin::Stage,
-            format!(
-                "warning: {} — applying the working tree's series (--patches-path override)",
-                crate::pins::describe_patches_drift(patches_root, &head, expected, clean),
-            ),
-        );
-        return Ok(());
-    }
-    // A checkout on the pin with uncommitted work is not a drifted pin, and saying
-    // "is at X, but the lock pins X" would read as a contradiction.
-    if head == expected {
-        return Err(EngineError::PatchesWorktreeDirty {
-            root: patches_root.display().to_string(),
-            commit: head,
-        });
-    }
-    Err(EngineError::PatchesPinMismatch {
-        root: patches_root.display().to_string(),
-        expected: expected.to_string(),
-        // Ahead/behind selects the remedy: an ahead-of-pin or dirty checkout
-        // needs `update` (its work is not in the lock yet), a stale one needs a
-        // re-checkout at the pin.
-        relation: git::pin_relation(patches_root, expected, &head),
-        actual: head,
-        dirty: !clean,
-    })
 }
 
 /// The restored path for `role` in an [`artstore`](crate::artstore) restore result,
@@ -855,94 +893,35 @@ pub(crate) fn file_fingerprint(path: &Path) -> Result<String, EngineError> {
     crate::blobs::sha256_file(path).map(|(_, sha256)| sha256)
 }
 
-/// The ordered content fingerprint of the patch series `scopes` apply from a live
-/// `patches_root` checkout — for each patches-repo-relative label across every named
-/// series' scope list, in series-then-list order, `"<label>=<sha256 of its bytes>"`.
+/// Fold what `kind`'s tree is patched with into its Tier-1 signature, as one scalar.
 ///
-/// Best-effort by design: a series that cannot be loaded contributes nothing and an
-/// unreadable patch file folds a stable `<unreadable>` sentinel, so computing a
-/// signature never fails here — a genuinely broken series fails loudly at apply time
-/// ([`apply_series_scope`]) instead, and no successful build could have stamped a
-/// tree for it to falsely reuse.
-fn patch_series_fingerprint(
-    patches_root: &Path,
-    series: &[String],
-    scopes: &[Scope],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for scope in scopes {
-        for name in series {
-            let Ok(series) = boot2deb_core::load_series(patches_root, name) else {
-                continue;
-            };
-            // Unfiltered on purpose: this keys a cache, and folding every entry —
-            // including ones the current kernel does not select — only ever
-            // over-invalidates. The range is folded beside the digest because editing a
-            // range changes which patches apply without changing any file's content.
-            // Labels are repo-relative paths, unique per series, so concatenating series
-            // never collides.
-            out.extend(series.scope(*scope).iter().map(|entry| {
-                let label = entry.path();
-                let digest = file_fingerprint(&patches_root.join(label))
-                    .unwrap_or_else(|_| "<unreadable>".to_string());
-                match entry.kernels() {
-                    Some(range) => format!("{label}@{range}={digest}"),
-                    None => format!("{label}={digest}"),
-                }
-            }));
-        }
-    }
-    out
-}
-
-/// Fold the applied patch series' identity into a Tier-1 tree signature: the ordered
-/// series names, the pinned commit and `version`, then what the patches are read from.
-/// Shared by every compile stage, so the pinned-vs-co-dev discipline is one
-/// implementation.
+/// It is the digest the lock records for the tree ([`AppliedSeries::sha256`]), or `none`
+/// for a tree that applies no series. The digest covers what the patches are, so neither
+/// the `patches` commit nor the version that selected them is folded beside it. A commit
+/// that changes no patch of this tree leaves its key alone.
 ///
-/// `dev` is the checkout of a co-development build ([`dev_patches`]). Without one,
-/// `patches.commit` content-addresses the whole `patches` repo and identifies the
-/// series by itself. With one the pin is advisory and the files on disk are what get
-/// applied, so the fingerprint of the patches `scopes` list is folded as well. An edited
-/// patch then restamps the tree, and a co-dev tree never shares a stamp with a pinned
-/// one.
+/// `dev` is the checkout of a co-development build ([`dev_patches`]). The files on disk
+/// are then what gets applied, so the digest is computed from them, by the same function.
 ///
-/// `version` is the one the series' per-entry ranges select against, the value
-/// [`PatchSource::version`] contains for the scope. One series at one commit applies
-/// different patches to two versions, so the two trees must not share a stamp.
+/// # Errors
 ///
-/// A build with no patch series (`pin` is `None`) folds a single `patches = "none"`
-/// scalar: it has no series, commit, or series to identify, and the distinct label
-/// keeps its signature from ever colliding with a patched tree's. Folding the series
-/// list in order means adding or reordering a composed series restamps the tree.
-pub(crate) fn fold_patch_series(
+/// Those of [`series_digest`](patches::series_digest), for a co-development build.
+pub(crate) fn fold_patches(
     b: &mut SignatureBuilder,
-    pin: Option<&PatchesPin>,
-    version: &str,
-    scopes: &[Scope],
+    lock: &Lock,
+    kind: &PinKind,
     dev: Option<&Path>,
-) {
-    let Some(pin) = pin else {
-        b.fold_scalar("patches", "none");
-        return;
+) -> Result<(), EngineError> {
+    let digest = match (lock.applied(kind), dev) {
+        (None, _) => "none".to_string(),
+        (Some(applied), None) => applied.sha256.clone(),
+        (Some(applied), Some(root)) => {
+            let version = lock.series_version(kind).unwrap_or_default();
+            patches::series_digest(root, &applied.series, kind.patch_scopes(), version)?
+        }
     };
-    b.fold_ordered("patches.series", &pin.series);
-    b.fold_scalar("patches.commit", &pin.commit);
-    b.fold_scalar("patches.version", version);
-    b.fold_scalar("patches_dev", if dev.is_some() { "1" } else { "0" });
-    if let Some(root) = dev {
-        b.fold_ordered(
-            "patch_series",
-            &patch_series_fingerprint(root, &pin.series, scopes),
-        );
-    }
-}
-
-/// The version the kernel-side series (`[patches]`) selects its patches against: the
-/// lock's kernel ref, or empty for a lock that compiles no kernel and so has no such
-/// series.
-pub(crate) fn kernel_series_version(lock: &Lock) -> &str {
-    lock.kernel.as_ref().map_or("", |k| k.reference.as_str())
+    b.fold_scalar("patches", &digest);
+    Ok(())
 }
 
 /// The `Maintainer` of every `.deb` this build writes the control text of, and of the
@@ -1659,103 +1638,6 @@ mod tests {
         purge_stage_debs(&dir.join("missing"), &["linux-image-"]).unwrap();
     }
 
-    #[test]
-    fn verify_patches_pin_enforces_head_and_cleanliness() {
-        // A real local git repo, no network: commit once, then check the pin.
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path();
-        let fixture = TestRepo::init(repo);
-        let git = |args: &[&str]| fixture.git(args);
-        fixture.write("f", "hi");
-        let head = fixture.commit("c");
-
-        let step = null_step();
-
-        // Matching pin on a clean tree: OK.
-        verify_patches_pin(repo, &head, false, &step).unwrap();
-
-        // A pin the checkout does not contain hard-errors, giving the expectation;
-        // the relationship is undeterminable, so the remedy describes both paths.
-        let other = "0000000000000000000000000000000000000000";
-        let err = verify_patches_pin(repo, other, false, &step).unwrap_err();
-        match &err {
-            EngineError::PatchesPinMismatch {
-                expected, dirty, ..
-            } => {
-                assert_eq!(expected, other);
-                assert!(!dirty);
-            }
-            e => panic!("expected PatchesPinMismatch, got {e:?}"),
-        }
-        let msg = err.to_string();
-        assert!(
-            msg.contains("boot2deb update"),
-            "unknown-relation remedy offers update: {msg}"
-        );
-        assert!(
-            msg.contains(other),
-            "unknown-relation remedy offers the pin: {msg}"
-        );
-        // The --patches-path co-dev override downgrades the mismatch to a warning.
-        verify_patches_pin(repo, other, true, &step).unwrap();
-
-        // A checkout ahead of the pin (a commit past it) is told to re-pin with
-        // `update`, not to re-checkout — that would discard the new commit.
-        fixture.write("f", "newer");
-        let newer_head = fixture.commit("newer");
-        let msg = verify_patches_pin(repo, &head, false, &step)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            msg.contains("ahead of the pin"),
-            "ahead remedy names the state: {msg}"
-        );
-        assert!(
-            msg.contains("boot2deb update"),
-            "ahead remedy points at update: {msg}"
-        );
-        // A stale checkout (HEAD behind the pin) is told to check out the pin.
-        git(&["checkout", "-q", head.as_str()]);
-        let msg = verify_patches_pin(repo, &newer_head, false, &step)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            msg.contains("behind the pin"),
-            "behind remedy names the state: {msg}"
-        );
-        assert!(
-            msg.contains(&format!("checkout {newer_head}")),
-            "behind remedy gives the command: {msg}"
-        );
-        git(&["checkout", "-q", "-"]);
-
-        // An uncommitted change fails the clean check even at the right commit — but
-        // nothing is *mismatched* there, so it is its own error and must not claim the
-        // checkout is at some commit other than the one it pins.
-        std::fs::write(repo.join("f"), "changed").unwrap();
-        let err = verify_patches_pin(repo, &newer_head, false, &step).unwrap_err();
-        assert!(
-            matches!(err, EngineError::PatchesWorktreeDirty { .. }),
-            "expected PatchesWorktreeDirty, got {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("commit them"),
-            "dirty remedy leads with commit: {msg}"
-        );
-        assert!(
-            !msg.contains("but the lock pins"),
-            "an on-pin dirty tree is not a pin mismatch: {msg}"
-        );
-        assert_eq!(
-            msg.matches(newer_head.as_str()).count(),
-            1,
-            "the commit is named once, not as both actual and expected: {msg}"
-        );
-        // ...but the override tolerates a dirty co-dev checkout too.
-        verify_patches_pin(repo, &newer_head, true, &step).unwrap();
-    }
-
     /// Commit whatever `dir` contains, making it a repository, and return the commit.
     fn commit_all(dir: &Path) -> String {
         TestRepo::init(dir).commit("base")
@@ -1788,11 +1670,15 @@ mod tests {
              applies_to_uboot  = \">=2026.01, <2027.01\"\n\
              uboot = []\n",
         );
-        let pin = boot2deb_core::lock::PatchesPin {
+        let applied = AppliedSeries {
             series: vec!["rk3576-loader".to_string()],
-            source: "https://example.invalid/patches.git".to_string(),
-            reference: "main".to_string(),
-            commit: head,
+            sha256: patches::series_digest(
+                patches.path(),
+                &["rk3576-loader".to_string()],
+                &[Scope::Uboot],
+                "v2026.04",
+            )
+            .unwrap(),
         };
         // A real repo: the apply pass runs `git` against the tree it patches, so an
         // in-envelope run has to reach a tree it can actually inspect.
@@ -1802,9 +1688,13 @@ mod tests {
         let scope = |version: &'static str| ApplyScope {
             tree: tree.path(),
             patches: Some(PatchSource {
-                root: patches.path(),
-                pin: &pin,
-                dev: false,
+                checkout: PatchCheckout {
+                    root: patches.path(),
+                    dev: false,
+                },
+                commit: &head,
+                kind: &PinKind::Uboot,
+                applied: &applied,
                 version,
             }),
             scope: Scope::Uboot,
@@ -2019,24 +1909,114 @@ mod tests {
         assert!(!tree.join("stray").exists());
     }
 
-    /// One series at one commit applies different patches to two kernel versions, so the
-    /// version that selects them is part of every patched tree's signature.
+    /// A build applies the patches the lock records, or none. What the checkout has is
+    /// compared by digest: one at another commit with the same patches is accepted, and one
+    /// whose patches differ is refused with the source they are for and what to do.
     #[test]
-    fn the_version_a_series_selects_against_is_part_of_the_signature() {
-        let pin = boot2deb_core::lock::PatchesPin {
-            series: vec!["s".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "main".into(),
-            commit: "p1".into(),
+    fn a_checkout_is_accepted_by_its_patches_and_not_by_its_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TestRepo::init(tmp.path());
+        repo.write(
+            "series/s.toml",
+            "kernel = [\"1.patch\", { path = \"2.patch\", kernels = \">=7.5\" }]\n",
+        );
+        repo.write("1.patch", "one");
+        repo.write("2.patch", "two");
+        let pinned = repo.commit("base");
+        let series = ["s".to_string()];
+        let digest = |version: &str| {
+            patches::series_digest(tmp.path(), &series, &[Scope::Kernel], version).unwrap()
         };
-        let sig = |pin: Option<&boot2deb_core::lock::PatchesPin>, version: &str| {
-            let mut b = SignatureBuilder::new("t", 1);
-            fold_patch_series(&mut b, pin, version, &[Scope::Kernel], None);
-            b.manifest().signature()
+        let applied = AppliedSeries {
+            series: series.to_vec(),
+            sha256: digest("v7.4"),
         };
-        assert_ne!(sig(Some(&pin), "v7.3"), sig(Some(&pin), "v7.4"));
-        // With no series, no version selects anything.
-        assert_eq!(sig(None, "v7.3"), sig(None, "v7.4"));
+        let step = null_step();
+        let verify = |commit: &str, version: &str, dev: bool| {
+            let root = tmp.path();
+            PatchSource {
+                checkout: PatchCheckout { root, dev },
+                commit,
+                kind: &PinKind::Kernel,
+                applied: &applied,
+                version,
+            }
+            .verify(&step)
+        };
+        let refusal = |commit: &str, version: &str| {
+            let refused = verify(commit, version, false).unwrap_err();
+            assert!(
+                matches!(refused, EngineError::PatchesMismatch { .. }),
+                "{refused:?}"
+            );
+            let said = refused.to_string();
+            assert!(said.contains("patches of kernel (s)"), "{said}");
+            said
+        };
+        verify(&pinned, "v7.4", false).unwrap();
+        // The version selects another set of patches from the same files, so a lock with
+        // the digest of one is wrong at its own commit.
+        assert_ne!(applied.sha256, digest("v7.5"));
+        assert_eq!(applied.sha256, digest("v7.4.1"));
+        let said = refusal(&pinned, "v7.5");
+        assert!(said.contains("boot2deb update"), "{said}");
+        verify(&pinned, "v7.5", true).unwrap();
+
+        // Another collection, and the patch another kernel selects. The commit is not the
+        // pinned one, nor is a pin this repository has never had.
+        repo.write("other/1.patch", "new");
+        repo.write("2.patch", "edited");
+        repo.commit("unrelated");
+        verify(&pinned, "v7.4", false).unwrap();
+        verify(&"0".repeat(40), "v7.4", false).unwrap();
+
+        // A patch this source applies.
+        repo.write("1.patch", "edited");
+        let ahead = repo.commit("applied");
+        let said = refusal(&pinned, "v7.4");
+        assert!(said.contains("ahead of the pin"), "{said}");
+        assert!(said.contains("boot2deb update"), "{said}");
+        assert!(refusal(&"0".repeat(40), "v7.4").contains("re-pin with"));
+
+        // Behind the pin, in a commit that has no such series yet either.
+        repo.git(&["rm", "-q", "series/s.toml"]);
+        let without = repo.commit("no series");
+        assert!(refusal(&ahead, "v7.4").contains("ahead of the pin"));
+        repo.write("series/s.toml", "kernel = [\"1.patch\"]\n");
+        let restored = repo.commit("series");
+        repo.git(&["checkout", "-q", &without]);
+        let said = refusal(&restored, "v7.4");
+        assert!(said.contains(&format!("checkout {restored}")), "{said}");
+
+        // An edited patch that no commit has yet. Only a co-development build takes it.
+        repo.git(&["checkout", "-q", &pinned]);
+        repo.write("1.patch", "uncommitted");
+        let dirty = verify(&pinned, "v7.4", false).unwrap_err();
+        assert!(
+            matches!(dirty, EngineError::PatchesWorktreeDirty { .. }),
+            "{dirty:?}"
+        );
+        assert!(dirty.to_string().contains("commit them"), "{dirty}");
+        verify(&pinned, "v7.4", true).unwrap();
+    }
+
+    /// A tree the lock records patches for is not built without them.
+    #[test]
+    fn a_patched_source_needs_a_checkout() {
+        let lock = boot2deb_core::testsupport::full_lock();
+        for kind in [
+            PinKind::Kernel,
+            PinKind::Uboot,
+            PinKind::App("jellyfin".into()),
+        ] {
+            let missing = PatchSource::of(&lock, &kind, None).unwrap_err();
+            assert!(
+                matches!(missing, EngineError::NoPatchesCheckout { .. }),
+                "{missing:?}"
+            );
+        }
+        let librga = PinKind::Userspace("librga".into());
+        assert!(PatchSource::of(&lock, &librga, None).unwrap().is_none());
     }
 
     /// Every field is under its own name, a package without dependencies has no `Depends`,

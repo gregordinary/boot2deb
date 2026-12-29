@@ -177,6 +177,10 @@ kernel, u-boot, [Trusted Firmware-A](config-model.md#the-bl31), the
 [patches](config-model.md#patch-series), the
 [kernel modules](config-model.md#out-of-tree-modules) and the media stack.
 
+The patches have a digest as well as a commit, for
+[each source they apply to](config-model.md#what-the-lock-records). The commit says where to fetch
+them, and the digest decides what is accepted.
+
 Rockchip's boot blobs come from its `rkbin` repository, and a Raspberry Pi's GPU firmware from
 its own. Each has a commit, which says where to fetch the files, and a sha256 for each file,
 which decides what is accepted.
@@ -219,7 +223,7 @@ config_sha256 = "7351350728ab06ffc3ac36673f41cbf833c599902ead0e69b4c031c0882b698
 | What changed | Revision |
 | --- | --- |
 | Nothing that affects the kernel | Unchanged |
-| The commit, the patches or the configuration, under the same `ref` | Goes up by one |
+| The commit, the kernel's patches or the configuration, under the same `ref` | Goes up by one |
 | The `ref` or the kernel definition | Starts again at 1 |
 
 A changed kernel therefore always has a new release name. It installs beside the old kernel
@@ -497,7 +501,7 @@ There is one `[[sources]]` entry for each source in the lock. `axis` is the name
 values as the lock:
 
 - `source`, `ref` and `commit` say what was fetched.
-- `series` lists the patch series, for a `patches` source.
+- `patches` lists the patch series applied to it, with the digest of those patches.
 - `revision` and `digest` identify the packages built from it.
 - `form` is `named-ref`, or `bare-commit` if the ref is only a commit.
 

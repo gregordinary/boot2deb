@@ -228,8 +228,9 @@ pub fn system_identity(ib: ImageBuild, lock: &Lock) -> SystemIdentity {
             reference: lock.kernel.as_ref().map(|k| k.reference.clone()),
             commit: lock.kernel.as_ref().map(|k| k.commit.clone()),
             patch_series: lock
-                .patches
+                .kernel
                 .as_ref()
+                .and_then(|k| k.patches.as_ref())
                 .map(|p| p.series.clone())
                 .unwrap_or_default(),
         },

@@ -1326,14 +1326,10 @@ pub(crate) struct UpdateArgs {
     pub(crate) ffmpeg_rockchip_ref: Option<String>,
     /// `patches` repo checkout whose HEAD pins the series (default: the config
     /// root's sibling `../patches`). `update` requires this local clone when the
-    /// kernel has a patch series, because the pin *is* its HEAD. `build` differs: it
+    /// build applies a patch series, because the pin *is* its HEAD. `build` differs: it
     /// auto-fetches the already-pinned commit and needs no checkout.
     #[arg(long)]
     pub(crate) patches_path: Option<PathBuf>,
-    /// Name recorded for the solved package manifest the rootfs stage writes
-    /// (default: RECIPE.pkgs.lock).
-    #[arg(long)]
-    pub(crate) rootfs_manifest: Option<String>,
 }
 
 /// `verify-patches`' flags: an explicit checkout per source tree, or the clone

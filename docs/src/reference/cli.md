@@ -234,9 +234,10 @@ environment to do this.
 
 `update` writes the lock even if it prints a note or a warning. It tells you about these:
 
-- A kernel or u-boot version that a patch series does not cover. A build refuses it.
+- A kernel, u-boot or application version that a patch series does not cover. A build refuses it.
 - A `validated` support claim whose pins moved. The kernel config and the list of patch series
-  count as pins too.
+  count as pins too. A new `patches` commit counts only if it changes a patch that the build
+  applies.
 - A support matrix page that needs generating again.
 - A captured snapshot or package list in the old lock. The new lock does not keep it.
 
@@ -787,7 +788,12 @@ patches:
       +  media-accel/kernel/087-rkvdec-hevc-cache-every-short-term-rps-set.patch
       -  rocket/084-rocket-drv-fix-bo-mm-uaf.patch
       ~  media-accel/kernel/044-rkvdec-split-core-and-master.patch
+  applied to kernel:
+    patches digest  4e7b005ad353 -> 5020c618f4cf
 ```
+
+The first part compares the `patches` repository. The second lists each source whose own patches
+changed. A source that is not in it gets the same patches as before.
 
 The `files` section uses the same signs:
 

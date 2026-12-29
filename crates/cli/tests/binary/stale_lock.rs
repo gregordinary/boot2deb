@@ -52,7 +52,7 @@ fn each_recorded_input_makes_a_lock_stale() {
     for (table, value, axis) in [
         ("kernel", ("config_sha256", OTHER), "kernel configuration"),
         ("uboot", ("config_sha256", OTHER), "u-boot configuration"),
-        ("patches", ("series", "[]"), "patch"),
+        ("kernel.patches", ("series", "[\"other\"]"), "kernel series"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let root = config_root(tmp.path());

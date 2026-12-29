@@ -29,7 +29,7 @@ use std::str::FromStr;
 
 /// The `uboot_series` value that selects u-boot without patches on a board whose
 /// `supported_uboot_series` lists some. Such a build's lock records no
-/// `[uboot_patches]` table. A kernel definition needs no such value: its `patch_series`
+/// `[uboot.patches]` table. A kernel definition needs no such value: its `patch_series`
 /// is a list, and an empty one applies nothing.
 ///
 /// The spelling is config-facing. [`patch_series`] maps it to the `None` the rest of

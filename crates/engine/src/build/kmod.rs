@@ -911,11 +911,13 @@ pub(crate) fn inputs(
         reference,
         commit,
         source: _,
+        // None. A module's patches are `repo_patches` and the local ones.
+        patches: _,
         // In both packages' version, so in both keys, and moved on by the digest.
         revision: _,
         inputs_sha256: _,
     } = pin;
-    let mut inputs = Inputs::new(NodeKind::Kmod);
+    let mut inputs = Inputs::new();
     inputs
         .one("name", name)
         .one("ref", reference)
@@ -1060,6 +1062,7 @@ mod tests {
             commit: "a".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
+            patches: None,
         }
     }
 

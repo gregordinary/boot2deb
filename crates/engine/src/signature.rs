@@ -16,7 +16,7 @@
 //! signature *plus* the labeled input records that produced it. The rolled hash is
 //! the reuse key ([`is_fresh`]). The retained records are what let `why-rebuild`
 //! ([`crate::plan`]) explain a rebuild *in input terms*, reading "kernel.commit
-//! changed, patches.commit +1" rather than "the hash differs".
+//! changed, build_dep +1" rather than "the hash differs".
 //! [`SignatureManifest::diff`] computes that per-label delta.
 //!
 //! Pure: the folding and canonicalization are deterministic and unit-tested. The

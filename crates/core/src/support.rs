@@ -14,7 +14,7 @@
 
 use crate::diff::{self, Change, Section, Side};
 use crate::hex::short;
-use crate::lock::{blob_pin_file, Bl31, Lock, PatchesPin};
+use crate::lock::{blob_pin_file, AppliedSeries, Bl31, GitPin, Lock};
 use crate::model::{Caveat, CaveatScope, Support, SupportStatus};
 use crate::pins::{PinKind, SourcePin};
 use crate::{BuildPoint, ConfigError, ConfigRoot};
@@ -200,8 +200,14 @@ impl MatrixRow {
             Cell::plain(&self.device),
             Cell::plain(self.suite.as_deref().unwrap_or("—")),
             kernel,
-            Cell::patches(lock.patches.as_ref()),
-            Cell::patches(lock.uboot_patches.as_ref()),
+            Cell::patches(
+                lock.kernel.as_ref().and_then(|k| k.patches.as_ref()),
+                lock.patches.as_ref(),
+            ),
+            Cell::patches(
+                lock.uboot.as_ref().and_then(|u| u.patches.as_ref()),
+                lock.patches.as_ref(),
+            ),
             bl31,
             kmods,
             Cell::code(self.status.as_str()),
@@ -268,14 +274,16 @@ impl Cell {
         cell
     }
 
-    /// A patches pin: the series, then the release and commit they come from. `none` where
-    /// no series applies.
-    fn patches(pin: Option<&PatchesPin>) -> Self {
-        match pin {
-            Some(p) => Cell::list(&p.series, |cell, series| cell.push_code(series))
-                .text(" ")
-                .pin(&p.reference, &p.commit),
-            None => Cell::plain("none"),
+    /// The series applied to a tree, then the release and commit of the `patches` repository
+    /// they come from. `none` where no series applies.
+    fn patches(applied: Option<&AppliedSeries>, from: Option<&GitPin>) -> Self {
+        match (applied, from) {
+            (Some(applied), Some(from)) => {
+                Cell::list(&applied.series, |cell, series| cell.push_code(series))
+                    .text(" ")
+                    .pin(&from.reference, &from.commit)
+            }
+            _ => Cell::plain("none"),
         }
     }
 
@@ -307,13 +315,20 @@ impl Cell {
 /// is introduced rather than audited for later.
 ///
 /// An axis absent from one lock and present in the other is a change. Gaining or
-/// losing a patch series or a bootloader is exactly the kind of move that invalidates
+/// losing a patched tree or a bootloader is exactly the kind of move that invalidates
 /// a boot claim.
 ///
-/// It is [`diff::compare`] of the two locks without the rows a claim does not rest on. A
-/// clone URL is one, since a commit id identifies the tree whichever repository serves it.
-/// So are the package manifest, the snapshot and the epoch, which a build or an `update`
-/// writes and no build reads as a choice.
+/// It is [`diff::compare`] of the two locks without the rows a claim does not rest on:
+///
+/// - A clone URL, since a commit id identifies the tree whichever repository serves it.
+/// - The commit of the `patches` repository, of rkbin, and of the GPU firmware's. Each is
+///   where files are fetched from, and what was built is their contents. The digest of each
+///   tree's applied patches and the hash of each blob are compared instead. A `patches`
+///   commit that changes nothing a recipe applies therefore keeps its claim, its revisions
+///   and its epoch.
+/// - The names of a tree's series, where another list comes to the same patches.
+/// - The package manifest, the snapshot and the epoch, which a build or an `update`
+///   writes and no build reads as a choice.
 ///
 /// Both locks have their final revisions when this compares them, so a caller that
 /// replaces a lock takes the old one's revisions over first
@@ -347,26 +362,37 @@ pub fn pin_changes(prev: &Lock, next: &Lock) -> Vec<String> {
                 from: pin(&before),
                 to: pin(&after),
             };
-            // The rkbin commit is where the blobs are fetched from, not what ships. A
-            // commit that moved with every hash unchanged ships the same bytes. The GPU
-            // firmware's is the same.
-            if !matches!(row.axis, PinKind::Rkbin | PinKind::GpuFirmware) {
+            // These commits are where files are fetched from, not what ships. One that
+            // moved with every digest unchanged ships the same bytes.
+            if !matches!(
+                row.axis,
+                PinKind::Patches | PinKind::Rkbin | PinKind::GpuFirmware
+            ) {
                 moved(&label, &Some(change), str::to_string);
             }
         }
-        // A series list can change under an unchanged commit, which already contains every
-        // series. Where the axis itself was gained or lost, the line above is the report.
-        let kept = |pins: &[SourcePin]| pins.iter().find(|p| p.kind == row.axis).cloned();
-        if let (Some(was), Some(now)) = (kept(&before), kept(&after)) {
-            let list = |pin: SourcePin| (!pin.series.is_empty()).then(|| pin.series.join(", "));
-            let series = (was.series != now.series).then(|| Change {
-                from: list(was),
-                to: list(now),
-            });
-            moved(&format!("{label} series"), &series, str::to_string);
-        }
         moved(&format!("{label} revision"), &row.revision, str::to_string);
         moved(&format!("{label} digest"), &row.digest, short_digest);
+    }
+    for row in diff::compare_applied(&before, &after) {
+        let pin = |pins: &[SourcePin]| pins.iter().find(|p| p.kind == row.axis).cloned();
+        // Where the tree itself was gained or lost, its own line above is the report.
+        let (Some(was), Some(now), Some(_)) = (pin(&before), pin(&after), &row.sha256) else {
+            continue;
+        };
+        let shown = |pin: SourcePin| {
+            pin.patches
+                .map(|p| format!("{} ({})", p.series.join(", "), short(&p.sha256)))
+        };
+        let change = Change {
+            from: shown(was),
+            to: shown(now),
+        };
+        moved(
+            &format!("{} patches", row.axis),
+            &Some(change),
+            str::to_string,
+        );
     }
     if let Section::Compared { changes, .. } = &report.rootfs {
         moved("distro", &changes.distro, str::to_string);
@@ -526,6 +552,7 @@ fn render_caveats(matrix: &Matrix) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testsupport::applied;
 
     /// A row of `recipe` over `lock`, claimed on a date and with no caveat.
     fn row_of(recipe: &str, kernel: Option<&str>, lock: Lock) -> MatrixRow {
@@ -558,7 +585,7 @@ mod tests {
         assert_eq!(cell(&compiled, "Patches"), "rk3588-accel main (pc)");
         assert_eq!(
             cell(&compiled, "U-boot"),
-            "rk3588-uboot-fixes, turing-rk1-uboot uboot-ref (upc)"
+            "rk3588-uboot-fixes, turing-rk1-uboot main (pc)"
         );
         // Each BL31 provider states its own identity: a release and commit, or a file.
         assert_eq!(cell(&compiled, "BL31"), "TF-A v2.16.0 (tc)");
@@ -644,8 +671,11 @@ commit = \"c9acdc466e9aa96352f658b9276aa8a45b8e817d\"
 revision = 1
 config_sha256 = \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"
 
-[patches]
+[kernel.patches]
 series = [\"rk3588-accel\"]
+sha256 = \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"
+
+[patches]
 source = \"https://example.invalid/patches.git\"
 ref = \"main\"
 commit = \"527d03d54ea68a375b814ccb3314901530cb8b32\"
@@ -653,7 +683,6 @@ commit = \"527d03d54ea68a375b814ccb3314901530cb8b32\"
 [rootfs]
 distro = \"debian\"
 suite = \"forky\"
-manifest = \"r.pkgs.lock\"
 source_date_epoch = 1790347034
 ";
 
@@ -677,14 +706,22 @@ source_date_epoch = 1790347034
         // Losing a whole axis is a change, not an absence to skip over: a build that
         // stops applying a patch series is not the build that was validated.
         let (head, tail) = (
-            BASE.find("[patches]").unwrap(),
+            BASE.find("[kernel.patches]").unwrap(),
             BASE.find("[rootfs]").unwrap(),
         );
         let no_patches = lock(&format!("{}{}", &BASE[..head], &BASE[tail..]));
         assert_eq!(
             pin_changes(&lock(BASE), &no_patches),
-            ["patches main (527d03d54ea6) -> none"]
+            ["kernel patches rk3588-accel (eeeeeeeeeeee) -> none"]
         );
+
+        // The `patches` repository is where a series is fetched from. Its commit moving
+        // moves no evidence while every package is patched with the same patches.
+        let fetched_elsewhere = BASE.replace(
+            "527d03d54ea68a375b814ccb3314901530cb8b32",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        );
+        assert!(pin_changes(&lock(BASE), &lock(&fetched_elsewhere)).is_empty());
 
         // Independent moves are reported together rather than one per run.
         let suite_and_kernel = bumped.replace("suite = \"forky\"", "suite = \"trixie\"");
@@ -706,13 +743,19 @@ source_date_epoch = 1790347034
         type Edit = fn(&mut Lock);
         let edits: [(Edit, &str); 14] = [
             (
-                |l| l.patches.as_mut().unwrap().series.push("rocket".into()),
-                "patches series rk3588-accel -> rk3588-accel, rocket",
+                |l| {
+                    let kernel = l.kernel.as_mut().unwrap();
+                    kernel.patches = Some(applied(&["rk3588-accel", "rocket"], "b1"));
+                },
+                "kernel patches rk3588-accel (a1a1a1a1a1a1) -> rk3588-accel, rocket (b1b1b1b1b1b1)",
             ),
             (
-                |l| l.uboot_patches.as_mut().unwrap().series.reverse(),
-                "u-boot-patches series rk3588-uboot-fixes, turing-rk1-uboot -> \
-                 turing-rk1-uboot, rk3588-uboot-fixes",
+                |l| {
+                    let uboot = l.uboot.as_mut().unwrap();
+                    uboot.patches.as_mut().unwrap().sha256 = "b1".repeat(32);
+                },
+                "u-boot patches rk3588-uboot-fixes, turing-rk1-uboot (a4a4a4a4a4a4) -> \
+                 rk3588-uboot-fixes, turing-rk1-uboot (b1b1b1b1b1b1)",
             ),
             (
                 |l| l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64),
@@ -743,8 +786,8 @@ source_date_epoch = 1790347034
                 "extra deb https://vendor.example/foo_1.2_arm64.deb targets image -> ffmpeg",
             ),
             (
-                |l| l.apps[0].patches.as_mut().unwrap().series.clear(),
-                "app:jellyfin:patches series jellyfin -> none",
+                |l| l.apps[0].patches = None,
+                "app:jellyfin patches jellyfin (a5a5a5a5a5a5) -> none",
             ),
             (
                 |l| {
@@ -782,6 +825,7 @@ source_date_epoch = 1790347034
         let mut next = base.clone();
         next.kernel.as_mut().unwrap().source = "https://mirror.invalid/linux.git".into();
         next.blobs.as_mut().unwrap().commit = "0".repeat(40);
+        next.patches.as_mut().unwrap().commit = "0".repeat(40);
         next.rootfs.as_mut().unwrap().manifest_sha256 = None;
         next.snapshot = None;
         assert!(pin_changes(&base, &next).is_empty());

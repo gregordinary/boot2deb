@@ -7,10 +7,13 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 3
-config_sha256 = "850c1ee745b802bffa8a2b433208d281ddc9392f0b70ea107ae3a6ed42e2b9e8"
+config_sha256 = "84394505804d0b64d62f4d4baa5431ab905e52066b5cc9a25e49090d0e0acdaa"
+
+[kernel.patches]
+series = ["rk3576-fixes", "rk3576-npu"]
+sha256 = "8e8c825605162803b6be1ff7eeeda9feec27f9f478a6c01a42f692b513f59d34"
 
 [patches]
-series = ["rk3576-fixes", "rk3576-npu"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
@@ -20,13 +23,11 @@ source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
 revision = 2
-config_sha256 = "081a417f35ebb60792b83ef7240509b9ae3462d4397e8c20ede1e56cefe492e0"
+config_sha256 = "f4d0f2dae73cb21ac0c38c41f946d539b61bf919be4605637b712a76081b9309"
 
-[uboot_patches]
+[uboot.patches]
 series = ["rk3576-display"]
-source = "https://github.com/gregordinary/patches.git"
-ref = "main"
-commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
+sha256 = "fa08e4d50b95610319abb11c8c134a31b93227290ef041aa6d62c72ec3b44f1a"
 
 [tfa]
 source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
@@ -44,7 +45,6 @@ inputs_sha256 = "0f8795dd6c6c0e602c7cfbaf7df919675459db88e69346350528b436a1b9abb
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1797878915
 
 [blobs]

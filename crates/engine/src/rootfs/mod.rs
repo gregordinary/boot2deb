@@ -157,8 +157,8 @@ pub struct RootfsOptions<'a> {
     /// upgrades, so the two agree. A host that registers its handler by hand has a
     /// window where they do not.
     pub interpreter_id: Option<&'a str>,
-    /// Where the solved package manifest is written (the lock's `[rootfs].manifest`
-    /// points at it).
+    /// Where the solved package manifest is written. `build --save-manifest` commits a copy
+    /// beside the lock.
     pub manifest_out: &'a Path,
     /// A plan document from an earlier build, replayed instead of resolving one
     /// (`reproduce`). `None` — every ordinary build — resolves against the mirrors.
@@ -1820,7 +1820,6 @@ mod tests {
             rootfs: Some(boot2deb_core::lock::RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "m.pkgs.lock".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
@@ -3029,6 +3028,7 @@ mod tests {
             commit: "0".repeat(40),
             revision: 1,
             config_sha256: "d".repeat(64),
+            patches: None,
         });
         let identity = boot2deb_core::provenance::system_identity(pair_of(&build), &lock);
         let checks = config::selftest_identity(pair_of(&build), &identity);

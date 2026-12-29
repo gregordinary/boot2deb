@@ -20,6 +20,7 @@ use crate::workdir::WorkDir;
 use boot2deb_core::assets;
 use boot2deb_core::lock::KernelPin;
 use boot2deb_core::model::{Overrides, ResolvedCompiledKernel};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{BuildPoint, ConfigRoot, SeriesSet};
 use boot2deb_engine::event::{Event, Step};
@@ -185,8 +186,13 @@ fn patched_kernel(
 ) -> Result<CachedTree> {
     // A kernel with no patch series reads no `patches` checkout: the config
     // gate then runs against the pristine locked tree.
-    let series = match pinned.lock.patches.as_ref() {
-        Some(pin) => {
+    let series = match pinned
+        .lock
+        .patches
+        .as_ref()
+        .zip(kernel_pin.patches.as_ref())
+    {
+        Some((pin, applied)) => {
             let (patches_root, _dev) = resolve_patches_source(
                 patches.patches_path.as_deref(),
                 patches.patches_url.as_deref(),
@@ -198,7 +204,8 @@ fn patched_kernel(
             // checkout has it, so a drifted checkout means the verdict is about
             // a kernel other than the locked one. Warn rather than refuse: the
             // point of reading the working tree is co-development.
-            if let Some(drift) = pins::patches_drift(patches_root.path(), &pin.commit)? {
+            let drift = pins::patches_drift(patches_root.path(), &pinned.lock, &[PinKind::Kernel])?;
+            if let Some(drift) = drift {
                 warn(format!(
                     "{drift} — configuring against the working tree's series, not the pinned one"
                 ));
@@ -206,7 +213,7 @@ fn patched_kernel(
             // Composed before the fetch, so a series that does not cover the locked
             // kernel fails fast. The gate then configures against exactly the patches a
             // build of this kernel applies.
-            let set = SeriesSet::load(patches_root.path(), &pin.series)?;
+            let set = SeriesSet::load(patches_root.path(), &applied.series)?;
             let series: Vec<String> = set
                 .compose(Scope::Kernel, &kernel_pin.reference)?
                 .into_iter()

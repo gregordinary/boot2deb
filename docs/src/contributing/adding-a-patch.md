@@ -126,16 +126,20 @@ the lock. Commit the updated `recipes/turing-rk1/forky.lock` with your other cha
 ### Uncommitted changes in patches
 
 `update` won't run while the `patches` checkout has uncommitted changes, because the lock could
-only pin the commit without them. `build` won't either, if the checkout is at the pinned commit
-and has changes. Commit them, then run `update` again.
+only pin the commit without them. `build` won't apply patches from it either. Commit them, then
+run `update` again.
 
-### A different commit from the lock
+### Different patches from the lock
 
-`build` stops if your `patches` checkout isn't at the commit in the lock. The message says which
-case it is:
+Your `patches` checkout doesn't have to be at the commit in the lock. `build` only compares the
+patches that it applies. It stops if they aren't the ones in the lock, and the message says which
+source they are for:
 
-- **Your checkout is ahead.** You committed something and didn't update the lock. Run `update`.
+- **Your checkout is ahead.** You committed a change to one of those patches and didn't update the
+  lock. Run `update`.
 - **Your checkout is behind.** The lock has a newer commit. Check that commit out in `patches`.
+- **Your checkout is at the same commit.** The lock was edited by hand or damaged. Run `update`,
+  or restore the lock from git.
 
 ### A commit that can't be fetched
 
@@ -150,7 +154,7 @@ While you're still changing a patch, you can build straight from your checkout:
 boot2deb build turing-rk1/forky --patches-path ../patches
 ```
 
-With `--patches-path`, uncommitted changes and a different commit only produce a warning.
+With `--patches-path`, patches that differ from the lock's only produce a warning.
 
 > [!CAUTION]
 > The lock doesn't describe a build made this way, so nobody can reproduce it from the lock.

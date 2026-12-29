@@ -14,6 +14,8 @@
 
 use crate::error::EngineError;
 use crate::git;
+use crate::package_inputs::Inputs;
+use boot2deb_core::series::{RangeMatch, Scope, SeriesSet};
 use std::path::{Path, PathBuf};
 
 /// One tree's patch list resolved to on-disk paths, paired with the
@@ -33,6 +35,43 @@ fn resolve_paths(patches_root: &Path, labels: &[&str]) -> Vec<ResolvedPatch> {
             label: (*label).to_string(),
         })
         .collect()
+}
+
+/// The digest of the patches `series` select for `version` in `scopes`, as 64 lowercase
+/// hex: [`AppliedSeries::sha256`](boot2deb_core::lock::AppliedSeries::sha256).
+///
+/// It covers the path and the contents of each selected patch, in apply order, under the
+/// scope that applies it. A patch another version selects is not in it. A range is not
+/// either, because what it decides is which patches are.
+///
+/// `update` records it, `build` compares the checkout it fetched against it, and a
+/// co-development build keys its caches on it. The series' declared envelopes are not
+/// gated here. [`SeriesSet::compose`] does that where the patches are applied.
+///
+/// # Errors
+///
+/// A series that does not load, a `version` its ranges cannot be matched with, and
+/// [`EngineError::Io`] for a patch file that cannot be read.
+pub fn series_digest(
+    patches_root: &Path,
+    series: &[String],
+    scopes: &[Scope],
+    version: &str,
+) -> Result<String, EngineError> {
+    let set = SeriesSet::load(patches_root, series)?;
+    let mut patches = Inputs::new();
+    for scope in scopes {
+        let selected = set
+            .select(*scope, version, RangeMatch::Release)?
+            .into_iter()
+            .map(|label| {
+                let sha256 = crate::build::file_fingerprint(&patches_root.join(label))?;
+                Ok(format!("{label} {sha256}"))
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        patches.ordered(scope.as_str(), selected);
+    }
+    Ok(patches.digest())
 }
 
 /// Verify that `labels` (one tree's ordered series from a

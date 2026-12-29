@@ -55,8 +55,11 @@ pub struct BuildFacts<'a> {
     pub host_arch: &'a str,
     /// Whether the build was cross-arch (host arch ≠ target arch).
     pub cross: bool,
-    /// Lowercase-hex sha256 of the committed solved package manifest, the same
-    /// content the lock's `[rootfs].manifest_sha256` pins.
+    /// Filename of the published solved package manifest, beside the manifest being
+    /// assembled in the artifact directory.
+    pub manifest: &'a str,
+    /// Lowercase-hex sha256 of that manifest, the same content the lock's
+    /// `[rootfs].manifest_sha256` pins.
     pub manifest_sha256: &'a str,
     /// Number of installed packages the solved manifest pins.
     pub package_count: usize,
@@ -412,7 +415,7 @@ pub struct ImageProvenance {
 pub struct RootfsProvenance {
     /// The suite, as the distribution's archive writes it.
     pub suite: String,
-    /// Solved-manifest filename (committed beside the lock).
+    /// The published solved manifest's filename, beside this document.
     pub manifest: String,
     /// sha256 of that manifest file, which the lock pins too.
     pub manifest_sha256: String,
@@ -821,7 +824,7 @@ pub fn assemble(ib: ImageBuild, lock: &Lock, facts: &BuildFacts) -> ProvenanceMa
         },
         rootfs: RootfsProvenance {
             suite: rootfs.suite.clone(),
-            manifest: rootfs.manifest.clone(),
+            manifest: facts.manifest.to_string(),
             manifest_sha256: facts.manifest_sha256.to_string(),
             package_count: facts.package_count,
             plan: facts.plan.to_string(),

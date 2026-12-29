@@ -305,7 +305,7 @@ pub(crate) mod test_support {
     }
 
     /// The lock [`rk1_build`] builds from, for tests that need every pin table a
-    /// media-accel build has: the kernel and patches pins, the userspace sources,
+    /// media-accel build has: the kernel and `patches` pins, the userspace sources,
     /// ffmpeg's base, and the rootfs suite.
     pub(crate) fn rk1_lock() -> boot2deb_core::lock::Lock {
         lock_of(RK1_MEDIA_ACCEL)

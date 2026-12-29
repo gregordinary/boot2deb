@@ -149,7 +149,7 @@ fn save_back(
             .rootfs
             .as_mut()
             .ok_or("the lock pins no rootfs to save a package manifest for")?;
-        let committed = root.lock_sibling(point, &pin.manifest)?;
+        let committed = root.manifest_path(point)?;
         parts.push(publish::Staged::new(&committed, &bytes)?);
         pin.manifest_sha256 = Some(digest.to_string());
         saved.push(format!(
@@ -209,7 +209,7 @@ mod tests {
         let rootfs = saved.rootfs.as_ref().unwrap();
         assert_eq!(rootfs.manifest_sha256.as_deref(), Some(digest.as_str()));
         assert_eq!(saved.snapshot, now.snapshot);
-        let committed = root.lock_sibling(&point, &rootfs.manifest).unwrap();
+        let committed = root.manifest_path(&point).unwrap();
         assert_eq!(std::fs::read(&committed).unwrap(), b"a 1\n");
 
         // An update moved a pin: nothing is written.

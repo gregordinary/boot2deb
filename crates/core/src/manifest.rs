@@ -15,6 +15,7 @@
 use crate::error::ConfigError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// The filename suffix every solved manifest has: `<stem>.pkgs.lock`, written beside
 /// the `<recipe>.lock` that refers to it.
@@ -25,10 +26,27 @@ use std::fmt::Write as _;
 /// consumer that walks `recipes/` by extension alone therefore reads one as the other.
 pub const MANIFEST_SUFFIX: &str = ".pkgs.lock";
 
-/// The manifest filename for a recipe `stem` — the name `update` and `build` write, and
-/// the value of a lock's [`RootfsPin::manifest`](crate::lock::RootfsPin::manifest).
+/// The manifest filename for a `stem`. A build publishes one under its artifact stem. The
+/// one committed beside a lock has the lock's own ([`beside_lock`]).
 pub fn manifest_name(stem: &str) -> String {
     format!("{stem}{MANIFEST_SUFFIX}")
+}
+
+/// The path of the solved manifest committed beside the lock at `lock`, whether or not there
+/// is one. A lock says there is by recording its digest
+/// ([`RootfsPin::manifest_sha256`](crate::lock::RootfsPin::manifest_sha256)).
+///
+/// ```
+/// use boot2deb_core::manifest::beside_lock;
+/// use std::path::Path;
+/// assert_eq!(
+///     beside_lock(Path::new("recipes/turing-rk1/forky+vulkan.lock")),
+///     Path::new("recipes/turing-rk1/forky+vulkan.pkgs.lock")
+/// );
+/// ```
+pub fn beside_lock(lock: &Path) -> PathBuf {
+    let name = lock.file_name().unwrap_or_default().to_string_lossy();
+    lock.with_file_name(manifest_name(name.strip_suffix(".lock").unwrap_or(&name)))
 }
 
 /// True when `name` is a solved manifest rather than a recipe lock — for a consumer

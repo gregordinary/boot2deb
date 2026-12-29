@@ -19,7 +19,7 @@
 //! `linux-image-arm64 7.1.5 -> 7.1.6` and not as two opaque lines.
 
 use crate::kconfig::{self, FragmentSet};
-use crate::lock::{Lock, RootfsPin, SnapshotPin};
+use crate::lock::{AppliedSeries, Lock, RootfsPin, SnapshotPin};
 use crate::manifest::{self, Moved, Package};
 use crate::model::{ExtraDeb, ExtraDebTarget};
 use crate::pins::{BlobPin, BlobRole, PinKind, SourcePin};
@@ -186,8 +186,6 @@ impl Side {
                 let RootfsPin {
                     distro,
                     suite,
-                    // Where the package list is. What is in it is the digest below.
-                    manifest: _,
                     manifest_sha256,
                     source_date_epoch,
                 } = r;
@@ -508,8 +506,8 @@ pub struct Report {
     pub packages: Section<PackageChanges>,
     /// Kernel pin and requested kernel configuration.
     pub kernel: Section<KernelChanges>,
-    /// Patch series membership and pins.
-    pub patches: Section<Vec<PinChange>>,
+    /// The `patches` repository, and what each package was patched with.
+    pub patches: Section<PatchesChanges>,
     /// Every other pinned source tree.
     pub sources: Section<Vec<PinChange>>,
     /// rkbin blob pins, matched by their part in the boot chain.
@@ -653,14 +651,72 @@ pub struct PinChange {
     pub source: Option<Change>,
     /// The pinned ref.
     pub reference: Option<Change>,
-    /// The exact commit. On a patches axis, a move here is what the per-patch file delta
-    /// resolves into a list of files.
+    /// The exact commit.
     pub commit: Option<Change>,
     /// The revision of the packages built from it. Compared only on an axis both sides
     /// have, like the digest below: an axis gained or dropped is stated by its ref.
     pub revision: Option<Change>,
     /// The digest the pin has beside its commit ([`SourcePin::digest`]).
     pub digest: Option<Change>,
+}
+
+impl PinChange {
+    /// What moved between two pins of one source, or `None` when nothing did. A side that
+    /// lacks the source is `None`.
+    fn between(left: Option<&SourcePin>, right: Option<&SourcePin>) -> Option<PinChange> {
+        let axis = left.or(right)?.kind.clone();
+        let of = |get: fn(&SourcePin) -> Option<String>| Change::of(left, right, get);
+        let quiet = PinChange {
+            axis,
+            source: None,
+            reference: None,
+            commit: None,
+            revision: None,
+            digest: None,
+        };
+        let mut change = PinChange {
+            source: of(|p| p.source.clone()),
+            reference: of(|p| Some(p.reference.clone())),
+            commit: of(|p| p.commit.clone()),
+            ..quiet.clone()
+        };
+        if left.is_some() && right.is_some() {
+            change.revision = of(|p| p.revision.map(|r| r.to_string()));
+            change.digest = of(|p| p.digest.clone());
+        }
+        (change != quiet).then_some(change)
+    }
+}
+
+/// How the patches of two builds differ: where they are read from, and what each package
+/// was built with.
+///
+/// The two are separate because the first can move without the second. A commit that
+/// changes only patches neither build applies has a [`repository`](Self::repository) row
+/// and no [`applied`](Self::applied) one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PatchesChanges {
+    /// The `patches` repository's pin. A commit that moved here is what the per-patch file
+    /// delta resolves into a list of files.
+    pub repository: Option<PinChange>,
+    /// Each package whose series or applied patches differ.
+    pub applied: Vec<AppliedChange>,
+}
+
+impl IsEmpty for PatchesChanges {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How the patches applied to one source differ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppliedChange {
+    /// Which source, as [`PinKind::label`] has it.
+    pub axis: PinKind,
+    /// The digest of the applied patches ([`AppliedSeries::sha256`]). `None` while the
+    /// other fields are set means that another list came to the same patches.
+    pub sha256: Option<Change>,
     /// Series the right side applies and the left does not.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub series_added: Vec<String>,
@@ -673,46 +729,33 @@ pub struct PinChange {
     pub series_order: Option<Change>,
 }
 
-impl PinChange {
-    /// What moved between two pins of one source, or `None` when nothing did. A side that
-    /// lacks the source is `None`.
-    fn between(left: Option<&SourcePin>, right: Option<&SourcePin>) -> Option<PinChange> {
+impl AppliedChange {
+    /// What moved between the patches of one source, or `None` when nothing did. A side
+    /// that lacks the source, or applies nothing to it, has the empty list.
+    fn between(left: Option<&SourcePin>, right: Option<&SourcePin>) -> Option<AppliedChange> {
         let axis = left.or(right)?.kind.clone();
-        let of = |get: fn(&SourcePin) -> Option<String>| Change::of(left, right, get);
-        // The series of a side without the source is the empty list, so a build that
-        // gained or dropped one reports the whole list.
-        let series = |pin: Option<&'_ SourcePin>| pin.map(|p| p.series.clone()).unwrap_or_default();
+        let applied = |pin: Option<&SourcePin>| pin.and_then(|p| p.patches.clone());
+        let (left, right) = (applied(left), applied(right));
+        if left == right {
+            return None;
+        }
+        let sha256 = Change::of(left.as_ref(), right.as_ref(), |a| Some(a.sha256.clone()));
+        let series = |side: Option<AppliedSeries>| side.map(|a| a.series).unwrap_or_default();
         let (ls, rs) = (series(left), series(right));
         let only = |a: &[String], b: &[String]| -> Vec<String> {
             a.iter().filter(|s| !b.contains(s)).cloned().collect()
         };
-        let quiet = PinChange {
+        let (series_added, series_removed) = (only(&rs, &ls), only(&ls, &rs));
+        let same_names = series_added.is_empty() && series_removed.is_empty();
+        Some(AppliedChange {
             axis,
-            source: None,
-            reference: None,
-            commit: None,
-            revision: None,
-            digest: None,
-            series_added: Vec::new(),
-            series_removed: Vec::new(),
-            series_order: None,
-        };
-        let mut change = PinChange {
-            source: of(|p| p.source.clone()),
-            reference: of(|p| Some(p.reference.clone())),
-            commit: of(|p| p.commit.clone()),
-            series_added: only(&rs, &ls),
-            series_removed: only(&ls, &rs),
-            ..quiet.clone()
-        };
-        if left.is_some() && right.is_some() {
-            change.revision = of(|p| p.revision.map(|r| r.to_string()));
-            change.digest = of(|p| p.digest.clone());
-        }
-        if change.series_added.is_empty() && change.series_removed.is_empty() {
-            change.series_order = Change::between(Some(&ls.join(", ")), Some(&rs.join(", ")));
-        }
-        (change != quiet).then_some(change)
+            sha256,
+            series_added,
+            series_removed,
+            series_order: same_names
+                .then(|| Change::between(Some(&ls.join(", ")), Some(&rs.join(", "))))
+                .flatten(),
+        })
     }
 }
 
@@ -822,14 +865,8 @@ pub fn compare(left: &Side, right: &Side) -> Report {
         right: right.label.clone(),
         packages: compare_packages(left, right).into(),
         kernel: compare_kernel(left, right).into(),
-        patches: compare_sources(left, right, "applies a patch series", |kind| {
-            kind.is_patches()
-        })
-        .into(),
-        sources: compare_sources(left, right, "pins a source outside the kernel", |kind| {
-            !kind.is_patches() && *kind != PinKind::Kernel
-        })
-        .into(),
+        patches: compare_patches(left, right).into(),
+        sources: compare_sources(left, right).into(),
         blobs: compare_blobs(left, right, "an rkbin blob", |role| {
             role != BlobRole::GpuFirmware
         })
@@ -952,9 +989,9 @@ fn compare_packages(left: &Side, right: &Side) -> Compared<PackageChanges> {
 fn compare_kernel(left: &Side, right: &Side) -> Compared<KernelChanges> {
     let (l, r) = both(left, right, "a kernel pin", |s| s.kernel.as_ref())?;
     let kernel = |side: &'_ Side| -> Vec<SourcePin> {
-        let mut pins = side.pins.clone().unwrap_or_default();
-        pins.retain(|p| p.kind == PinKind::Kernel);
-        pins
+        pins_where(side.pins.as_deref().unwrap_or_default(), |p| {
+            p.kind == PinKind::Kernel
+        })
     };
     let mut gaps = Gaps::new(left, right);
     let changes = KernelChanges {
@@ -993,22 +1030,42 @@ fn compare_kconfig(left: &Side, right: &Side) -> Compared<Vec<SymbolChange>> {
     ))
 }
 
-/// The pins whose kind is `wanted`. `none` is what neither side does where neither has one.
-fn compare_sources(
-    left: &Side,
-    right: &Side,
-    none: &str,
-    wanted: impl Fn(&PinKind) -> bool,
-) -> Compared<Vec<PinChange>> {
+/// The `patches` repository, and the patches applied to each source.
+fn compare_patches(left: &Side, right: &Side) -> Compared<PatchesChanges> {
     let (l, r) = both(left, right, "its source pins", |s| s.pins.as_ref())?;
-    let select = |pins: &[SourcePin]| -> Vec<SourcePin> {
-        pins.iter().filter(|p| wanted(&p.kind)).cloned().collect()
-    };
-    let (l, r) = (select(l), select(r));
+    let (lr, rr) = (
+        pins_where(l, |p| p.kind == PinKind::Patches),
+        pins_where(r, |p| p.kind == PinKind::Patches),
+    );
+    if lr.is_empty() && rr.is_empty() {
+        return Err("neither side applies a patch series".to_string());
+    }
+    Ok(Section::compared(PatchesChanges {
+        repository: compare_pins(&lr, &rr).pop(),
+        applied: compare_applied(l, r),
+    }))
+}
+
+/// Every source that is patched differently, one row per source.
+pub(crate) fn compare_applied(left: &[SourcePin], right: &[SourcePin]) -> Vec<AppliedChange> {
+    keyed(left, right, |p| p.kind.clone(), AppliedChange::between)
+}
+
+/// The sources that no other section has: the kernel's tree and the `patches` repository
+/// each have their own.
+fn compare_sources(left: &Side, right: &Side) -> Compared<Vec<PinChange>> {
+    let (l, r) = both(left, right, "its source pins", |s| s.pins.as_ref())?;
+    let other = |p: &SourcePin| !matches!(p.kind, PinKind::Kernel | PinKind::Patches);
+    let (l, r) = (pins_where(l, other), pins_where(r, other));
     if l.is_empty() && r.is_empty() {
-        return Err(format!("neither side {none}"));
+        return Err("neither side pins a source outside the kernel".to_string());
     }
     Ok(Section::compared(compare_pins(&l, &r)))
+}
+
+/// The pins that `wanted` accepts.
+fn pins_where(pins: &[SourcePin], wanted: impl Fn(&SourcePin) -> bool) -> Vec<SourcePin> {
+    pins.iter().filter(|p| wanted(p)).cloned().collect()
 }
 
 /// The firmware files whose role is `wanted`. `what` is what neither side uses where
@@ -1091,7 +1148,7 @@ fn bool_str(b: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::lock::*;
-    use crate::testsupport::named_pin;
+    use crate::testsupport::{applied, named_pin};
 
     fn git(reference: &str, commit: &str) -> GitPin {
         GitPin {
@@ -1110,9 +1167,9 @@ mod tests {
                 commit: "a".repeat(40),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: Some(applied(&["rk3588-fixes", "media-accel"], "a1")),
             }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-fixes".into(), "media-accel".into()],
+            patches: Some(GitPin {
                 source: "https://example.invalid/patches.git".into(),
                 reference: "v1.2.0".into(),
                 commit: "b".repeat(40),
@@ -1123,6 +1180,7 @@ mod tests {
                 commit: "c".repeat(40),
                 revision: 1,
                 config_sha256: "9".repeat(64),
+                patches: None,
             }),
             userspace: vec![
                 named_pin("mpp", git("mainline-cma-fix", "d")),
@@ -1131,13 +1189,13 @@ mod tests {
             ffmpeg: Some(FfmpegPins {
                 revision: 1,
                 inputs_sha256: "0".repeat(64),
+                patches: None,
                 base: git("v4l2-request-n8.1", "f"),
                 rockchip: None,
             }),
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
-                manifest: "m.pkgs.lock".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
@@ -1327,52 +1385,43 @@ mod tests {
     }
 
     #[test]
-    fn patch_series_membership_and_the_pin_move_together() {
+    fn a_moved_series_and_a_moved_repository_are_reported_apart() {
         let left = Side::from_lock("old", &base_lock());
         let mut newer = base_lock();
         let p = newer.patches.as_mut().unwrap();
-        p.series = vec!["rk3588-fixes".into(), "rocket".into()];
         p.reference = "v1.3.0".into();
         p.commit = "7".repeat(40);
-        // A u-boot series where there was none: an axis that appeared.
-        newer.uboot_patches = Some(PatchesPin {
-            series: vec!["rk3588-uboot".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "v1.3.0".into(),
-            commit: "7".repeat(40),
-        });
+        newer.kernel.as_mut().unwrap().patches = Some(applied(&["rk3588-fixes", "rocket"], "b1"));
+        // A u-boot series where there was none: a package that began to apply one.
+        newer.uboot.as_mut().unwrap().patches = Some(applied(&["rk3588-uboot"], "b2"));
         let right = Side::from_lock("new", &newer);
 
         let Section::Compared { changes, .. } = compare(&left, &right).patches else {
             panic!("both sides apply series");
         };
-        assert_eq!(changes.len(), 2);
-        let kernel = changes.iter().find(|c| c.axis == PinKind::Patches).unwrap();
-        assert_eq!(kernel.series_added, vec!["rocket"]);
-        assert_eq!(kernel.series_removed, vec!["media-accel"]);
+        let repository = changes.repository.unwrap();
         assert_eq!(
-            kernel.reference,
+            repository.reference,
             Some(Change {
                 from: Some("v1.2.0".into()),
                 to: Some("v1.3.0".into())
             })
         );
+        let axes: Vec<_> = changes.applied.iter().map(|c| c.axis.clone()).collect();
+        assert_eq!(axes, [PinKind::Kernel, PinKind::Uboot]);
+        let kernel = &changes.applied[0];
+        assert_eq!(kernel.series_added, vec!["rocket"]);
+        assert_eq!(kernel.series_removed, vec!["media-accel"]);
+        assert_eq!(
+            kernel.sha256.as_ref().unwrap().to.as_deref(),
+            Some("b1".repeat(32).as_str())
+        );
 
-        // The axis that appeared reports its whole series list as added, and its ref
-        // as arriving from nothing.
-        let uboot = changes
-            .iter()
-            .find(|c| c.axis == PinKind::UbootPatches)
-            .unwrap();
+        // The package that began to apply a series reports its whole list as added.
+        let uboot = &changes.applied[1];
         assert_eq!(uboot.series_added, vec!["rk3588-uboot"]);
         assert!(uboot.series_removed.is_empty());
-        assert_eq!(
-            uboot.reference,
-            Some(Change {
-                from: None,
-                to: Some("v1.3.0".into())
-            })
-        );
+        assert_eq!(uboot.sha256.as_ref().unwrap().from, None);
     }
 
     #[test]
@@ -1454,7 +1503,7 @@ mod tests {
 
     /// An app's build pins more than its tree, and each input is its own axis: a new
     /// SDK and the NuGet set it re-resolved read as two changes while the app's commit
-    /// stays put. Its patches are a patch axis of their own, apart from the kernel's.
+    /// stays put.
     #[test]
     fn each_input_of_an_app_build_is_its_own_axis() {
         let app = |sdk: &str, nuget: char| crate::lock::AppPin {
@@ -1464,12 +1513,7 @@ mod tests {
             commit: "1".repeat(40),
             revision: 1,
             inputs_sha256: "0".repeat(64),
-            patches: Some(crate::lock::PatchesPin {
-                series: vec!["jellyfin".into()],
-                source: "https://example.invalid/patches.git".into(),
-                reference: "main".into(),
-                commit: "2".repeat(40),
-            }),
+            patches: Some(applied(&["jellyfin"], "a5")),
             dotnet: Some(crate::lock::DotnetPins {
                 packaging: crate::lock::GitPin {
                     source: "https://example.invalid/jellyfin-packaging.git".into(),
@@ -1493,12 +1537,6 @@ mod tests {
         let mut new = base_lock();
         new.apps = vec![app("10.0.402", 'c')];
         let (left, right) = (Side::from_lock("old", &old), Side::from_lock("new", &new));
-        assert!(left
-            .pins
-            .iter()
-            .flatten()
-            .any(|p| p.kind == PinKind::AppPatches("jellyfin".into())));
-
         let Section::Compared { changes, .. } = compare(&left, &right).sources else {
             panic!("both sides pin sources");
         };
@@ -1786,7 +1824,7 @@ mod tests {
     fn a_lock_that_differs_in_any_one_pin_is_a_change() {
         let base = crate::testsupport::full_lock();
         type Edit = fn(&mut Lock);
-        let edits: [(&str, Edit); 14] = [
+        let edits: [(&str, Edit); 15] = [
             ("kernel config digest", |l| {
                 l.kernel.as_mut().unwrap().config_sha256 = "0".repeat(64)
             }),
@@ -1800,7 +1838,11 @@ mod tests {
                 l.patches.as_mut().unwrap().source = "https://fork.invalid/p.git".into()
             }),
             ("series order", |l| {
-                l.uboot_patches.as_mut().unwrap().series.reverse()
+                let uboot = l.uboot.as_mut().unwrap();
+                uboot.patches.as_mut().unwrap().series.reverse()
+            }),
+            ("applied patches", |l| {
+                l.apps[0].patches.as_mut().unwrap().sha256 = "0".repeat(64)
             }),
             ("module inputs digest", |l| {
                 l.kmods[0].inputs_sha256 = "f".repeat(64)
@@ -1837,35 +1879,26 @@ mod tests {
         }
     }
 
-    /// A patch axis one side alone pins was gained, and reports its ref as arriving from
-    /// nothing.
+    /// A `patches` repository one side alone pins was gained, and reports its ref as
+    /// arriving from nothing.
     #[test]
-    fn a_gained_patch_axis_reports_its_ref() {
-        let lock = base_lock();
-        let mut gained = lock.clone();
-        gained.uboot_patches = Some(PatchesPin {
-            series: vec!["uboot-fixes".into()],
-            source: "https://example.invalid/patches.git".into(),
-            reference: "v1.2.0".into(),
-            commit: "b".repeat(40),
-        });
+    fn a_gained_patches_repository_reports_its_ref() {
+        let gained = base_lock();
+        let mut lock = gained.clone();
+        lock.patches = None;
+        lock.kernel.as_mut().unwrap().patches = None;
         let Section::Compared { changes, unstated } = compare(
             &Side::from_lock("forky.lock", &lock),
             &Side::from_lock("new.lock", &gained),
         )
         .patches
         else {
-            panic!("both sides pin patch axes");
+            panic!("both sides say what they apply");
         };
-        let uboot = changes
-            .iter()
-            .find(|c| c.axis == PinKind::UbootPatches)
-            .unwrap();
-        assert_eq!(
-            uboot.reference.as_ref().unwrap().to.as_deref(),
-            Some("v1.2.0")
-        );
-        assert_eq!(uboot.reference.as_ref().unwrap().from, None);
+        let reference = changes.repository.unwrap().reference.unwrap();
+        assert_eq!(reference.to.as_deref(), Some("v1.2.0"));
+        assert_eq!(reference.from, None);
+        assert_eq!(changes.applied[0].axis, PinKind::Kernel);
         assert_eq!(unstated, []);
     }
 

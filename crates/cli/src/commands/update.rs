@@ -9,7 +9,6 @@
 //! ephemeral/unadvertised pin is flagged (advisory — it never blocks the write).
 
 mod nuget;
-mod refs;
 
 use crate::args::UpdateArgs;
 use crate::config::{
@@ -20,6 +19,7 @@ use boot2deb_core::hex::short;
 use boot2deb_core::lock::Lock;
 use boot2deb_core::model::{Overrides, ResolvedBuild, SupportStatus};
 use boot2deb_core::pins::PinKind;
+use boot2deb_core::repin::Refs;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::event::{Event, Step};
 use boot2deb_engine::extradebs::DebStore;
@@ -27,7 +27,6 @@ use boot2deb_engine::lockcheck::kernel_config_sha256;
 use boot2deb_engine::publish::{self, Staged};
 use boot2deb_engine::{extradebs, pins, sources};
 use nuget::{AppNuget, NoDotnetApps};
-use refs::Refs;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -80,6 +79,23 @@ fn refuse_absent_refs(recipe: &str, args: &UpdateArgs, build: &ResolvedBuild) ->
     )
 }
 
+/// The refs `args` gives, each for the source it is for.
+fn ref_flags(args: &UpdateArgs) -> Vec<(PinKind, String)> {
+    let one = [
+        (PinKind::Kernel, &args.kernel_ref),
+        (PinKind::Uboot, &args.uboot_ref),
+        (PinKind::Tfa, &args.tfa_ref),
+        (PinKind::FfmpegBase, &args.ffmpeg_base_ref),
+        (PinKind::FfmpegRockchip, &args.ffmpeg_rockchip_ref),
+    ];
+    let one = one
+        .into_iter()
+        .filter_map(|(kind, given)| Some((kind, given.clone()?)));
+    let trees = args.userspace_refs.iter();
+    let trees = trees.map(|(name, given)| (PinKind::Userspace(name.clone()), given.clone()));
+    one.chain(trees).collect()
+}
+
 /// What `update` pinned, one row each: the axis, the ref or the file, the short commit or
 /// digest, and what else the pin states.
 ///
@@ -104,10 +120,13 @@ fn summary_rows(lock: &Lock, build: &ResolvedBuild) -> Vec<Vec<String>> {
     }
     for pin in lock.source_pins() {
         let id = pin.commit.as_ref().or(pin.digest.as_ref());
-        let note = match pin.revision {
-            Some(revision) => format!("revision {revision}"),
-            None => pin.series.join(", "),
-        };
+        let revision = pin.revision.map(|r| format!("revision {r}"));
+        let patches = pin.patches.as_ref().map(|applied| {
+            let (series, digest) = (applied.series.join(", "), short(&applied.sha256));
+            format!("patches {series} ({digest})")
+        });
+        let note = revision.into_iter().chain(patches).collect::<Vec<_>>();
+        let note = note.join(", ");
         // An SDK's digest is one per host architecture, which no short form shows.
         let id = match pin.kind {
             PinKind::AppSdk(_) => "",
@@ -129,8 +148,7 @@ fn summary_rows(lock: &Lock, build: &ResolvedBuild) -> Vec<Vec<String>> {
     }
     if let Some(r) = &lock.rootfs {
         let release = format!("{} {}", r.distro, r.suite);
-        let manifest = format!("manifest {}", r.manifest);
-        rows.push(row("rootfs".into(), &release, "", manifest));
+        rows.push(row("rootfs".into(), &release, "", String::new()));
     }
     rows
 }
@@ -175,17 +193,14 @@ pub(crate) fn run(
         None if point.is_variant() => crate::recipelock::read(root, &point.authored())?,
         own => own.clone(),
     };
-    let refs = Refs::choose(recipe, &args, &build, prev.as_ref())?;
+    let refs = Refs::choose(recipe, &build, &ref_flags(&args), prev.as_ref())?;
     // The `patches` checkout whose HEAD pins the series: the explicit flag, else the
     // config root's sibling — anchored to `--root` so the same tree is read whichever
     // directory `update` runs from.
     let patches_path = args
         .patches_path
         .unwrap_or_else(|| default_patches_checkout(root));
-    let manifest = args
-        .rootfs_manifest
-        .unwrap_or_else(|| boot2deb_core::manifest::manifest_name(&leaf(point)));
-    let app_nuget = AppNuget::for_build(root, point, &build, &patches_path, verbosity)?;
+    let app_nuget = AppNuget::for_build(root, point, &build, verbosity)?;
     let nuget: &dyn pins::NugetResolver = match &app_nuget {
         Some(resolver) => resolver,
         None => &NoDotnetApps,
@@ -198,33 +213,16 @@ pub(crate) fn run(
         expected.filter_map(|pin| pin.git().map(|(url, _)| url.to_string())),
     );
     let opts = pins::UpdateOptions {
+        refs: &refs,
+        previous: prev.as_ref(),
         remotes: &remotes,
-        kernel_ref: &refs.kernel,
-        uboot_ref: &refs.uboot,
-        tfa_ref: &refs.tfa,
-        userspace_refs: &refs.userspace,
-        ffmpeg_base_ref: &refs.ffmpeg_base,
-        ffmpeg_rockchip_ref: &refs.ffmpeg_rockchip,
-        kmod_refs: &refs.kmods,
-        previous_blobs: prev.as_ref().and_then(|l| l.blobs.as_ref()),
-        previous_gpu_firmware: prev.as_ref().and_then(|l| l.gpu_firmware.as_ref()),
         patches_path: &patches_path,
-        rootfs_manifest: &manifest,
         source_date_epoch: crate::clock::now_secs()?,
         kernel_config_sha256: kernel_config.as_deref(),
         kmod_local_patches: &assets.kmod_local_patches,
         nuget,
     };
-    let mut lock = pins::resolve_lock(&build, &opts)?;
-    // The rootfs epoch is this update's time only when a pin moved. An update that
-    // re-resolves to the same pins keeps the epoch it had, so it neither changes the
-    // times a rebuild stamps nor invalidates the rootfs cache.
-    // The package revisions follow the lock this replaces: kept while each package is
-    // built from the same inputs, moved on when any of its inputs moved under the same
-    // upstream version.
-    if let Some(prev) = &prev {
-        lock.follow(prev);
-    }
+    let lock = pins::resolve_lock(&build, &opts)?;
     // Fetch + verify + store each pre-built extra_deb before committing the lock, so
     // a dead URL, a missing file, or a wrong hash fails now rather than at the next
     // build. Fills the durable content store `build` later reads.
@@ -255,14 +253,16 @@ pub(crate) fn run(
     print_columns(&summary);
 
     advise_durability(recipe, &lock, &remotes);
-    // Pinning a new kernel or u-boot is the first step of adopting it, and the claim is
-    // widened once the patches are known to apply. So this is said and not refused. It
+    // Pinning a new version of a patched source is the first step of adopting it, and the
+    // claim is widened once the patches are known to apply. So this is said and not refused. It
     // reads only the manifests on disk, and a build would otherwise say it much later.
-    for series in unclaimed_series(&patches_path, &lock)? {
-        advise(format!(
-            "{series} — a build will refuse it. {}",
-            series.remedy(recipe)
-        ));
+    if lock.patches.is_some() {
+        for series in unclaimed_series(&patches_path, &lock)? {
+            advise(format!(
+                "{series} — a build will refuse it. {}",
+                series.remedy(recipe)
+            ));
+        }
     }
     advise_claim(root, point, prev.as_ref(), &lock)
 }
@@ -358,11 +358,12 @@ fn advise_claim(
         return Ok(());
     };
     let moved = boot2deb_core::support::pin_changes(prev, lock);
-    // An update that moved nothing changes neither the claim nor the matrix.
-    if moved.is_empty() {
+    // An update that moved nothing changes neither the claim nor the matrix. A `patches`
+    // commit that changes no patch applied here keeps the claim, and the matrix shows it.
+    if moved.is_empty() && prev.patches == lock.patches {
         return Ok(());
     }
-    if claim.status == SupportStatus::Validated {
+    if claim.status == SupportStatus::Validated && !moved.is_empty() {
         warn(format!(
             "recipe '{recipe}' claims support = \"validated\" as of {}, but this update moved \
              its pins:\n    {}\n  that claim now describes a combination nothing has booted — \
@@ -445,14 +446,14 @@ mod tests {
             assert!(has(&blob.label()), "{blob:?}");
         }
         assert!(rows.contains(&vec![
-            "u-boot-patches".into(),
-            "uboot-ref".into(),
-            "upc".into(),
-            "rk3588-uboot-fixes, turing-rk1-uboot".into(),
+            "app:jellyfin".into(),
+            "v12.4".into(),
+            "jc".into(),
+            "revision 1, patches jellyfin (a5a5a5a5a5a5)".into(),
         ]));
         assert!(rows
             .iter()
-            .any(|r| r[0] == "kernel" && r[3] == "revision 1"));
+            .any(|r| r[0] == "kernel" && r[3].starts_with("revision 1, patches ")));
 
         let recipe = "asus-c201/forky";
         let rows = summary_rows(

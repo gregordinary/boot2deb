@@ -7,10 +7,13 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "bfe0e34911663a208328e9dd2457106368beaa108b608645b74e08c44ec619a9"
+config_sha256 = "2e1be9c27182623814b11f2bd276214b8bcf367b59ce635ab617b2e926e60f47"
+
+[kernel.patches]
+series = ["rk3588-accel"]
+sha256 = "5020c618f4cfda0bbecb07dc50bb5bbf3c61e46bba7665b27b3016fc8de60824"
 
 [patches]
-series = ["rk3588-accel"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
@@ -20,18 +23,15 @@ source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
 revision = 4
-config_sha256 = "358c95844ad7276b9797d17ece25432e84bb9e9b286d99d0ff03f4b22457adf2"
+config_sha256 = "83ca6ff63c849bb4a99623bcba1ea16795cff88f2e178ebbed37c4d6dd4503e1"
 
-[uboot_patches]
+[uboot.patches]
 series = ["turing-rk1-recovery"]
-source = "https://github.com/gregordinary/patches.git"
-ref = "main"
-commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
+sha256 = "805890aba5e78d0c0a1695804b2605962f41eb6c885b15e5a5f5b3d31fdad28b"
 
 [rootfs]
 distro = "debian"
 suite = "trixie"
-manifest = "trixie.pkgs.lock"
 source_date_epoch = 1797878746
 
 [blobs]

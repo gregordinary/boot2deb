@@ -246,8 +246,8 @@ impl Sbom {
         for (i, pin) in source_components(manifest).enumerate() {
             let version = pin.commit.as_ref().unwrap_or(&pin.reference);
             let mut about = format!("pinned at {version}");
-            if !pin.series.is_empty() {
-                about.push_str(&format!(", series {}", pin.series.join(", ")));
+            if let Some(patches) = &pin.patches {
+                about.push_str(&format!(", patched with {}", patches.series.join(", ")));
             }
             components.push(Component {
                 id: format!("Source-{i}"),
@@ -742,7 +742,6 @@ pub(crate) mod tests {
                 "ffmpeg-base",
                 "ffmpeg-rockchip",
                 "app:jellyfin",
-                "app:jellyfin:patches",
                 "app:jellyfin:packaging",
                 "app:jellyfin:sdk",
             ]
@@ -965,10 +964,10 @@ pub(crate) mod tests {
         assert!(kernel.starts_with("pkg:deb/boot2deb/"), "{kernel}");
     }
 
-    /// Every pinned tree is a component: the modules, and each patches pin, with the
-    /// repository they were fetched from.
+    /// Every pinned tree is a component: the modules, and the `patches` repository.
+    /// A patched tree's component says which series were applied to it.
     #[test]
-    fn the_modules_and_the_uboot_patches_are_source_components() {
+    fn the_modules_and_the_patches_are_source_components() {
         let lock = crate::testsupport::full_lock();
         let m = crate::testsupport::manifest_of(&lock);
         let sbom = Sbom::from_provenance(&m, &[], &[], &[], "x", "2026-08-05T00:00:00Z");
@@ -982,15 +981,12 @@ pub(crate) mod tests {
             module.download.as_deref(),
             Some("git+https://example.invalid/rga3.git@kmc")
         );
-        let patches = of("u-boot-patches");
-        assert_eq!(patches.version.as_deref(), Some("uboot-ref"));
-        assert_eq!(
-            patches.description.as_deref(),
-            Some("pinned at upc, series rk3588-uboot-fixes, turing-rk1-uboot")
-        );
+        let patches = of("patches");
+        assert_eq!(patches.version.as_deref(), Some("main"));
+        assert_eq!(patches.description.as_deref(), Some("pinned at pc"));
         assert_eq!(
             patches.download.as_deref(),
-            Some("git+https://example.invalid/patches.git@upc")
+            Some("git+https://example.invalid/patches.git@pc")
         );
         // Every git tree and every blob has a download location. An SDK is a tarball,
         // which no record gives a URL.

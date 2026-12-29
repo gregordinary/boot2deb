@@ -605,7 +605,7 @@ fn check_committed_manifest(root: &ConfigRoot, pinned: &PinnedBuild) -> Result<(
     let Some(pin) = &rootfs.manifest_sha256 else {
         return Ok(());
     };
-    let committed = root.lock_sibling(&pinned.point, &rootfs.manifest)?;
+    let committed = root.manifest_path(&pinned.point)?;
     // Finish a write that a killed `--save-manifest` left between its two files.
     boot2deb_engine::publish::settle(&committed, pin)?;
     if !committed.exists() {

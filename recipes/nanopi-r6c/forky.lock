@@ -7,10 +7,13 @@ source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.gi
 ref = "v7.4"
 commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 revision = 2
-config_sha256 = "dbb482caccbb3f6563e5e1a3259fbc2ff2d8db2b0330d889cc0c1080bf6a4e7b"
+config_sha256 = "00d2afcb473dd29a4fc1859b73509f3fed089f63806c0eed263460b9e217e42f"
+
+[kernel.patches]
+series = ["rk3588-accel"]
+sha256 = "5020c618f4cfda0bbecb07dc50bb5bbf3c61e46bba7665b27b3016fc8de60824"
 
 [patches]
-series = ["rk3588-accel"]
 source = "https://github.com/gregordinary/patches.git"
 ref = "main"
 commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
@@ -20,13 +23,11 @@ source = "https://git.u-boot-project.org/u-boot/u-boot.git"
 ref = "v2026.10"
 commit = "5508406582f6f7120dce0c4b3059819a41788db2"
 revision = 1
-config_sha256 = "d70efee127f4474a443294d994d6b05d22fe73c39f99776beaeaebc56f6a8d1c"
+config_sha256 = "3dba45ed504a3b62ec400a8183346bd623e906fbd14dd0fb24b0e06cc9665722"
 
-[uboot_patches]
+[uboot.patches]
 series = ["rk3588-uboot-fixes"]
-source = "https://github.com/gregordinary/patches.git"
-ref = "main"
-commit = "22821f8eeb92c23798fa80bddc872f8601fa0846"
+sha256 = "cdd340552d65cf50ad4545093757a51dea803bc35756e178e5cd34d0c2d024b9"
 
 [tfa]
 source = "https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
@@ -36,7 +37,6 @@ commit = "87cc230066271910096e025cf07376dba6c361d8"
 [rootfs]
 distro = "debian"
 suite = "forky"
-manifest = "forky.pkgs.lock"
 source_date_epoch = 1798451115
 
 [blobs]

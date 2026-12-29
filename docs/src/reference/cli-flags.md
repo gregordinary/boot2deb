@@ -187,8 +187,7 @@ Resolve upstream refs, pin the firmware blobs (rkbin's, or a Raspberry Pi's GPU 
 | `--userspace-ref` | `<NAME=REF>`, repeatable | Media-accel userspace ref to pin, as `NAME=REF`, repeatable. Defaults to that tree's own `[[userspace]]` ref, re-read on every update. A lock pinned to a bare commit sha is kept instead. The SoC declares which trees it has, so each override is for one (`--userspace-ref mpp=v1.5.0`) |
 | `--ffmpeg-base-ref` | `<FFMPEG_BASE_REF>` | ffmpeg base (V4L2) ref to pin. Defaults to the SoC layer's `ffmpeg.base`, re-read on every update. A lock pinned to a bare commit sha is kept instead |
 | `--ffmpeg-rockchip-ref` | `<FFMPEG_ROCKCHIP_REF>` | ffmpeg Rockchip provenance-tree ref to pin. Defaults to the SoC layer's `ffmpeg.rockchip`, re-read on every update. A lock pinned to a bare commit sha is kept instead. Recorded as the graft's provenance, and not fetched |
-| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout whose HEAD pins the series (default: the config root's sibling `../patches`). `update` requires this local clone when the kernel has a patch series, because the pin *is* its HEAD. `build` differs: it auto-fetches the already-pinned commit and needs no checkout |
-| `--rootfs-manifest` | `<ROOTFS_MANIFEST>` | Name recorded for the solved package manifest the rootfs stage writes (default: RECIPE.pkgs.lock) |
+| `--patches-path` | `<PATCHES_PATH>` | `patches` repo checkout whose HEAD pins the series (default: the config root's sibling `../patches`). `update` requires this local clone when the build applies a patch series, because the pin *is* its HEAD. `build` differs: it auto-fetches the already-pinned commit and needs no checkout |
 
 
 ## verify-patches

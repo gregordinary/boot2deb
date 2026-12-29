@@ -392,7 +392,7 @@ impl<'a> Run<'a> {
     fn kernel_options(&self) -> kernel::KernelOptions<'_> {
         kernel::KernelOptions {
             source: &self.sources.kernel,
-            patches: self.patches.kernel(self.lock()),
+            patches: self.patches.checkout(),
             fragments: &self.assets.fragments,
             device_dts: &self.assets.device_dts,
             work_dir: self.work_dir,
@@ -449,7 +449,7 @@ impl<'a> Run<'a> {
         let blob_cache = crate::config::blob_cache(self.root);
         let opts = uboot::UbootOptions {
             source: &self.sources.uboot,
-            patches: self.patches.uboot(self.lock()),
+            patches: self.patches.checkout(),
             tfa_source: &self.sources.tfa,
             blobs: match &self.args.blobs_dir {
                 Some(dir) => uboot::BlobSource::Dir(dir),
@@ -514,7 +514,7 @@ impl<'a> Run<'a> {
             sources: &self.args.sources.userspace_srcs,
             work_dir: self.work_dir,
             out_dir: self.out_dir,
-            patches: self.patches.kernel(self.lock()),
+            patches: self.patches.checkout(),
             store: self.store,
         };
         let artifacts = userspace::build_userspace(
@@ -557,7 +557,7 @@ impl<'a> Run<'a> {
                 .ffmpeg_base_src
                 .as_deref()
                 .unwrap_or(&sources.base.git),
-            patches: self.patches.kernel(self.lock()),
+            patches: self.patches.checkout(),
             userspace_debs: &userspace_debs,
             // The features of the build point decide the license, so the recipe or its
             // variant reference records it. There is no flag for it.
@@ -589,7 +589,7 @@ impl<'a> Run<'a> {
         // fails part way leaves none of them current.
         let mut debs = Vec::new();
         for app in &self.image_build().image.apps {
-            let (pin, pins) = app::dotnet_pins(self.lock(), &app.name)?;
+            let (_, pins) = app::dotnet_pins(self.lock(), &app.name)?;
             // The sidecar beside the lock is checked against the digest the lock pins before
             // anything is fetched from it. A copy goes beside the image, where an SBOM of
             // the image reads it.
@@ -612,7 +612,7 @@ impl<'a> Run<'a> {
                 self.lock(),
                 &app::AppOptions {
                     app,
-                    patches: self.patches.app(pin),
+                    patches: self.patches.checkout(),
                     nuget: &nuget,
                     dotnet: &dotnet,
                     host_arch: self.prepared.host_deb_arch,

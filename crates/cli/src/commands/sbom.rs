@@ -47,9 +47,8 @@ pub(crate) fn run(
     let Located { path, _reading } = locate(root, target, &PROVENANCE, features, dirs)?;
     let provenance = read_provenance(&path)?;
 
-    // The solved manifest published beside it, named for the same artifact stem. The
-    // *committed* manifest the provenance names lives beside the lock under a
-    // different name, and it is the wrong file to read: it describes the recipe's
+    // The solved manifest published beside it, named for the same artifact stem. One
+    // committed beside the lock is the wrong file to read: it describes the recipe's
     // pinned package set, not necessarily the one this image shipped.
     let stem = artifact_stem(&path)?;
     let dir = path.parent().unwrap_or(Path::new("."));

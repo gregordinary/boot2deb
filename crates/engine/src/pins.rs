@@ -9,65 +9,44 @@
 
 use crate::blobrepo;
 use crate::blobs;
+use crate::build::{PatchCheckout, PatchSource};
 use crate::error::EngineError;
 use crate::git;
 use crate::package_inputs;
+use crate::patches::series_digest;
 use crate::sources::RemoteRefs;
 use boot2deb_core::hex::short;
 use boot2deb_core::lock::{
-    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, Lock, NugetPin,
-    PackagePin, PatchesPin, RootfsPin, UbootPin,
+    AppPin, AppliedSeries, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin,
+    Lock, NugetPin, PackagePin, RootfsPin, UbootPin,
 };
-use boot2deb_core::model::{App, AppBuild, DotnetSdk, KernelSource};
+use boot2deb_core::model::{
+    App, AppBuild, DotnetSdk, FfmpegSources, KernelSource, ResolvedCompiledKernel,
+    ResolvedRkbinBoot,
+};
 use boot2deb_core::pins::{sdk_digest, BlobPin, BlobRole, PinKind, SourcePin};
+use boot2deb_core::repin::Refs;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
 
 /// Inputs for `boot2deb update` beyond the resolved build itself.
-///
-/// The refs are the exact tags to pin. Auto-resolving a kernel `track` to its
-/// latest tag is a later refinement. Today the lock is seeded by pinning `v7.2.3`
-/// explicitly, which is also how any specific historical build is pinned.
 pub struct UpdateOptions<'a> {
-    /// Kernel ref to pin and resolve to a commit (e.g. `v7.2.3`).
-    pub kernel_ref: &'a str,
-    /// u-boot ref to pin (defaults to the boot-method's `uboot_ref`).
-    pub uboot_ref: &'a str,
-    /// Trusted Firmware-A ref to pin (defaults to the layers' `[tfa].ref`). Read only
-    /// when the resolved BL31 provider is `tfa`.
-    pub tfa_ref: &'a str,
-    /// Per-tree refs to pin the media-accel userspace sources at (`(name, ref)`), in
-    /// any order. A tree absent here falls back to its own `[[userspace]]` declared
-    /// `ref`. The caller seeds it from the previous lock (inheritance) or a
-    /// `--userspace-ref` flag, the same rule the out-of-tree modules follow.
-    pub userspace_refs: &'a [(String, String)],
+    /// The ref to pin for each source of the build, chosen from the caller's flags, the
+    /// previous lock and the config ([`boot2deb_core::repin`]).
+    pub refs: &'a Refs,
+    /// The lock this one replaces, when there is one. The new lock
+    /// [follows](Lock::follow) its revisions and its epoch. Its firmware commits are kept
+    /// while they are from the same repository and ref and contain every file the build
+    /// needs ([`blobrepo::resolve`]). An update that moves another axis then leaves them
+    /// where they were.
+    pub previous: Option<&'a Lock>,
     /// The refs of the upstreams the build is pinned from. The caller makes it, so that
     /// what it reports about the new pins comes from the listings that resolved them.
     pub remotes: &'a RemoteRefs,
-    /// ffmpeg base (V4L2) ref to pin (defaults to the SoC layer's `ffmpeg.base`).
-    pub ffmpeg_base_ref: &'a str,
-    /// ffmpeg Rockchip provenance-tree ref to pin (defaults to the SoC layer's
-    /// `ffmpeg.rockchip`). Recorded as provenance for the graft series. Not
-    /// fetched at build time.
-    pub ffmpeg_rockchip_ref: &'a str,
-    /// Per-name refs to pin the device's out-of-tree modules at (`(name, ref)`), in
-    /// any order. A name absent here falls back to that `device_kmods` entry's declared
-    /// `ref`. The caller seeds it from the previous lock (inheritance) or a flag.
-    pub kmod_refs: &'a [(String, String)],
-    /// The previous lock's rkbin pin, when there is one. Its commit is kept while it
-    /// is from the same repository and ref and contains every file the build needs
-    /// ([`blobrepo::resolve`]). An update that moves another axis then leaves the rkbin
-    /// pin where it was.
-    pub previous_blobs: Option<&'a BlobsPin>,
-    /// The previous lock's GPU firmware pin, when there is one, kept by the same rule.
-    pub previous_gpu_firmware: Option<&'a GpuFirmwarePin>,
-    /// Checkout of the `patches` repo whose HEAD pins the series. Consulted only when
-    /// the resolved kernel lists a patch series. A build that applies no patches
-    /// leaves this unread and locks no `[patches]` table, so it needs no checkout.
+    /// Checkout of the `patches` repo whose HEAD is pinned, and whose series are digested.
+    /// A build that applies no patches leaves this unread and locks no `[patches]` table,
+    /// so it needs no checkout.
     pub patches_path: &'a Path,
-    /// Path recorded for the solved package manifest the rootfs stage writes
-    /// (the content pin itself is produced then).
-    pub rootfs_manifest: &'a str,
     /// The digest of the compiled kernel's configuration inputs
     /// ([`kernel::config_digest`](crate::build::kernel::config_digest)), which the lock records as
     /// [`KernelPin::config_sha256`]. The caller computes it, because the inputs are
@@ -79,8 +58,7 @@ pub struct UpdateOptions<'a> {
     /// finds them, because they are files along the config search path.
     pub kmod_local_patches: &'a [(String, Vec<PathBuf>)],
     /// The rootfs `SOURCE_DATE_EPOCH` this lock records, in Unix seconds: the time of
-    /// this update. The caller keeps the previous lock's value instead when no pin moved
-    /// ([`Lock::follow`]).
+    /// this update. The previous lock's value is kept instead when no pin moved.
     pub source_date_epoch: u64,
     /// Produces each `dotnet-deb` app's NuGet pin from its pinned trees. Consulted once
     /// per such app, after its trees are pinned.
@@ -94,8 +72,8 @@ pub struct AppTreePins<'a> {
     pub app: &'a GitPin,
     /// The tree whose `debian/` builds the deb.
     pub packaging: &'a GitPin,
-    /// The app's patch-series pin, when it applies one.
-    pub patches: Option<&'a PatchesPin>,
+    /// The patches of both trees, or `None` for an app that applies none.
+    pub patches: Option<PatchSource<'a>>,
     /// The SDK the restore runs.
     pub sdk: &'a DotnetSdk,
 }
@@ -114,6 +92,107 @@ pub trait NugetResolver {
     fn resolve(&self, app: &App, pins: &AppTreePins) -> Result<NugetPin, EngineError>;
 }
 
+/// The repository and the ref `build`'s series come from, or `None` for a build that
+/// applies none.
+///
+/// A kernel definition, a boot method and a feature each state them. A lock pins one
+/// commit for all of a build's series, so one that states another repository or ref is
+/// refused.
+fn patches_repository(build: &ResolvedBuild) -> Result<Option<(String, String)>, EngineError> {
+    let image = build.image.as_ref();
+    let kernel = image
+        .and_then(|i| i.kernel.compiled())
+        .filter(|k| !k.patch_series.is_empty())
+        .map(|k| (PinKind::Kernel, &k.patches_url, &k.patches_ref));
+    let uboot = build
+        .rkbin_boot()
+        .filter(|b| b.uboot_series.is_some())
+        .map(|b| (PinKind::Uboot, &b.uboot_patches_url, &b.uboot_patches_ref));
+    let apps = image
+        .into_iter()
+        .flat_map(|i| &i.apps)
+        .filter(|a| !a.patch_series.is_empty())
+        .map(|a| (PinKind::App(a.name.clone()), &a.patches_url, &a.patches_ref));
+    let mut stated = kernel
+        .into_iter()
+        .chain(uboot)
+        .chain(apps)
+        .map(|(kind, url, reference)| {
+            let url = url
+                .clone()
+                .expect("resolution rejects a series without a patches_url");
+            let reference = reference
+                .clone()
+                .expect("resolution pairs patches_ref with the series");
+            (kind, (url, reference))
+        });
+    let Some((first, repository)) = stated.next() else {
+        return Ok(None);
+    };
+    match stated.find(|(_, other)| *other != repository) {
+        Some((other, (url, reference))) => Err(EngineError::PatchesRepositoryConflict {
+            first,
+            repository: format!("{} at {}", repository.0, repository.1),
+            other,
+            other_repository: format!("{url} at {reference}"),
+        }),
+        None => Ok(Some(repository)),
+    }
+}
+
+/// The series `build` applies to the source `kind`, in order. Empty for one that applies
+/// none.
+///
+/// FFmpeg and the userspace trees that take patches take the kernel's series. The patches
+/// of all three are written against one kernel's drivers.
+fn series_of<'a>(build: &'a ResolvedBuild, kind: &PinKind) -> &'a [String] {
+    let image = build.image.as_ref();
+    let kernel = || image.map_or(&[][..], |i| i.kernel.patch_series());
+    match kind {
+        PinKind::Kernel | PinKind::FfmpegBase => kernel(),
+        PinKind::Userspace(name) => {
+            let mut trees = image.into_iter().flat_map(|i| &i.userspace);
+            match trees.find(|t| t.name == *name) {
+                Some(tree) if tree.patched => kernel(),
+                _ => &[],
+            }
+        }
+        PinKind::Uboot => build
+            .rkbin_boot()
+            .map_or(&[], |b| b.uboot_series.as_slice()),
+        PinKind::App(name) => {
+            let mut apps = image.into_iter().flat_map(|i| &i.apps);
+            apps.find(|a| a.name == *name)
+                .map_or(&[], |a| a.patch_series.as_slice())
+        }
+        _ => &[],
+    }
+}
+
+/// What a lock records of the patches `build` applies to the source `kind` at `version`,
+/// read from the `patches` checkout at `patches_root`. `None` for a source that applies
+/// none, which reads no checkout.
+///
+/// # Errors
+///
+/// [`series_digest`]'s, for a series that does not load among others. A digest is never
+/// taken of part of a series.
+pub fn applied_series(
+    build: &ResolvedBuild,
+    kind: &PinKind,
+    version: &str,
+    patches_root: &Path,
+) -> Result<Option<AppliedSeries>, EngineError> {
+    let series = series_of(build, kind);
+    if series.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AppliedSeries {
+        series: series.to_vec(),
+        sha256: series_digest(patches_root, series, kind.patch_scopes(), version)?,
+    }))
+}
+
 /// Refuse a build whose kernel configuration moved since the lock was written.
 ///
 /// `digest` is [`kernel::config_digest`](crate::build::kernel::config_digest) over the config tree as it is now, or `None`
@@ -128,7 +207,7 @@ pub fn check_kernel_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engi
             Err(EngineError::LockConfigDrift {
                 axes: vec![format!(
                     "kernel configuration (base defconfig, config fragments, board \
-                     device-tree sources): lock '{}' vs config tree '{}'",
+                     device-tree sources, build settings): lock '{}' vs config tree '{}'",
                     short(&pin.config_sha256),
                     short(digest)
                 )],
@@ -152,7 +231,7 @@ pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engin
             Err(EngineError::LockConfigDrift {
                 axes: vec![format!(
                     "u-boot configuration (defconfig, offsets, board identity, TF-A \
-                     platform): lock '{}' vs config tree '{}'",
+                     platform, build dependencies): lock '{}' vs config tree '{}'",
                     short(&pin.config_sha256),
                     short(digest)
                 )],
@@ -165,231 +244,92 @@ pub fn check_uboot_config(lock: &Lock, digest: Option<&str>) -> Result<(), Engin
 /// Resolve a build to an exact [`Lock`] by consulting upstream and the vendored
 /// blobs. This is the only function that uses the network.
 ///
-/// The patches checkout is pinned first. A missing one
-/// ([`EngineError::PatchesCheckoutMissing`]) or a dirty one
-/// ([`EngineError::PatchesDirty`]) is refused before any upstream ref is
-/// consulted. The pin is `HEAD`, so `update` needs a local clone. Uncommitted
-/// changes, typically a just-imported patch, would be silently absent from the
-/// lock and resurface at the next build as a pin mismatch.
+/// The patches checkout is pinned first, once for everything that applies a series. A
+/// missing one ([`EngineError::PatchesCheckoutMissing`]), a dirty one
+/// ([`EngineError::PatchesDirty`]) or a series that does not load is refused before any
+/// upstream ref is consulted. The pin is `HEAD`, so `update` needs a local clone.
+/// Uncommitted changes, typically a just-imported patch, would be silently absent from
+/// the lock and resurface at the next build as a pin mismatch.
 /// Failing on the local problem first also keeps the refusal instant.
 ///
-/// A kernel with no patch series skips that step entirely. There is no series to pin,
-/// so the `patches` checkout is never read and the resulting lock omits `[patches]`.
+/// A build that applies no patch series skips that step entirely. There is no series to
+/// pin, so the `patches` checkout is never read and the resulting lock omits `[patches]`.
 /// Pinning a commit nothing consumes would both record a phantom dependency and make
 /// `update` fail on a machine with no `patches` clone.
 pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock, EngineError> {
-    // Every patch axis — the kernel's, u-boot's and each app's — is pinned at the same
-    // local `patches` checkout's HEAD. Establish it once when any has a series (a
-    // missing checkout gets the tailored setup error, not a raw git failure: this is
-    // the one command that *requires* a local clone, where `build` would auto-fetch),
-    // then pin each axis against it. A build with neither series never reads it.
     let image = build.image.as_ref();
-    let kernel_series = image.map(|i| i.kernel.patch_series()).unwrap_or(&[]);
-    let uboot_series = build.rkbin_boot().and_then(|b| b.uboot_series.as_deref());
-    let app_series = image.is_some_and(|i| i.apps.iter().any(|a| !a.patch_series.is_empty()));
-    let patches_commit = if !kernel_series.is_empty() || uboot_series.is_some() || app_series {
-        if !opts.patches_path.join(".git").exists() {
-            return Err(EngineError::PatchesCheckoutMissing {
-                path: opts.patches_path.display().to_string(),
-            });
+    let patches = pin_patches(build, opts.patches_path)?;
+    // What each tree is patched with, read from that checkout. A series that does not load
+    // is refused here, before any upstream ref is resolved.
+    let mut applied = Vec::new();
+    for kind in opts.refs.kinds() {
+        let version = opts.refs.get(kind.patched_with()).unwrap_or_default();
+        let version = boot2deb_core::sources::normalize_ref(version);
+        if let Some(series) = applied_series(build, kind, &version, opts.patches_path)? {
+            applied.push((kind.clone(), series));
         }
-        if !git::is_clean(opts.patches_path)? {
-            return Err(EngineError::PatchesDirty {
-                root: opts.patches_path.display().to_string(),
-            });
-        }
-        Some(git::rev_parse_head(opts.patches_path)?)
-    } else {
-        None
-    };
-    // Resolution guarantees named series contain their source + ref, so a series is
-    // never pinned without naming the repo and ref it came from.
-    let patches = (!kernel_series.is_empty()).then(|| {
-        let compiled = image
-            .and_then(|i| i.kernel.compiled())
-            .expect("kernel patch series imply a compiled kernel");
-        PatchesPin {
-            series: kernel_series.to_vec(),
-            source: compiled
-                .patches_url
-                .clone()
-                .expect("resolution rejects series without a patches_url"),
-            reference: compiled
-                .patches_ref
-                .clone()
-                .expect("resolution pairs patches_ref with the series"),
-            commit: patches_commit
-                .clone()
-                .expect("kernel series mean the checkout was read"),
-        }
-    });
-    let uboot_patches = uboot_series.map(|series| {
-        let boot = build
-            .rkbin_boot()
-            .expect("a u-boot patch series implies a rockchip-rkbin boot");
-        PatchesPin {
-            series: vec![series.to_string()],
-            source: boot
-                .uboot_patches_url
-                .clone()
-                .expect("resolution rejects a u-boot series without a patches_url"),
-            reference: boot
-                .uboot_patches_ref
-                .clone()
-                .expect("resolution pairs the u-boot patches_ref with the series"),
-            commit: patches_commit
-                .clone()
-                .expect("a u-boot series means the checkout was read"),
-        }
-    });
+    }
+    let sources = Sources { opts, applied };
     // Pin the kernel only when it is compiled from source. A distro-package kernel is
     // installed from the mirror, so its version and hash are pinned in the solved
     // package manifest like any other package's — there is no ref to peel and no
     // commit to record, and the lock omits `[kernel]` entirely.
     let kernel = image
         .and_then(|i| i.kernel.compiled())
-        .map(|k| -> Result<KernelPin, EngineError> {
-            let source = kernel_source_url(&k.source)?;
-            let commit = opts.remotes.resolve(&source, opts.kernel_ref)?;
-            Ok(KernelPin {
-                id: k.id.clone(),
-                source,
-                reference: boot2deb_core::sources::normalize_ref(opts.kernel_ref),
-                commit,
-                // The first revision of this ref. The caller moves it on from the previous
-                // lock's with `Lock::follow`.
-                revision: 1,
-                config_sha256: opts
-                    .kernel_config_sha256
-                    .expect("the caller digests a compiled kernel's configuration")
-                    .to_string(),
-            })
-        })
+        .map(|kernel| sources.kernel(kernel))
         .transpose()?;
     // Likewise u-boot and the rkbin blobs: only the boot method that compiles a
     // bootloader has them. A depthcharge board's firmware is its own. The BL31 is
     // pinned as exactly one of the rkbin blob or the TF-A tree, whichever provider
     // resolution selected.
-    let (uboot, blobs, tfa) = match build.rkbin_boot() {
+    let (uboot, tfa, blobs) = match build.rkbin_boot() {
         Some(boot) => {
-            let uboot = UbootPin {
-                source: boot.uboot_source.clone(),
-                reference: boot2deb_core::sources::normalize_ref(opts.uboot_ref),
-                commit: opts.remotes.resolve(&boot.uboot_source, opts.uboot_ref)?,
-                // The first revision of this upstream version. The caller moves it on
-                // from the previous lock's with `Lock::follow`.
-                revision: 1,
-                config_sha256: crate::build::uboot::config_digest(build)
-                    .expect("a rockchip-rkbin boot compiles u-boot"),
-            };
-            let tfa = boot
-                .bl31
-                .tfa()
-                .map(|src| -> Result<GitPin, EngineError> {
-                    Ok(GitPin {
-                        source: src.git.clone(),
-                        reference: boot2deb_core::sources::normalize_ref(opts.tfa_ref),
-                        commit: opts.remotes.resolve(&src.git, opts.tfa_ref)?,
-                    })
-                })
-                .transpose()?;
-            let blobs = pin_blobs(boot, opts.previous_blobs)?;
-            (Some(uboot), blobs, tfa)
+            let previous = opts.previous.and_then(|l| l.blobs.as_ref());
+            let tfa = boot.bl31.tfa();
+            (
+                Some(sources.uboot(build, boot)?),
+                tfa.map(|t| sources.git(&PinKind::Tfa, &t.git))
+                    .transpose()?,
+                pin_blobs(boot, previous)?,
+            )
         }
         None => (None, None, None),
     };
     // The GPU firmware, for the boot method whose boot volume contains it.
+    let previous = opts.previous.and_then(|l| l.gpu_firmware.as_ref());
     let gpu_firmware = build
         .boot
         .rpi_firmware()
-        .map(|boot| pin_gpu_firmware(&boot.gpu_firmware, opts.previous_gpu_firmware))
+        .map(|boot| pin_gpu_firmware(&boot.gpu_firmware, previous))
         .transpose()?;
-    // Pin the media-accel sources only when the build includes them (a
-    // `requires_media_accel` feature is selected); a base build peels no such refs
-    // and its lock omits both tables entirely.
-    // One pin per tree the build compiles, in the SoC's declared order — so the lock's
-    // `[[userspace]]` array mirrors that SoC's own statement about what hardware it has.
-    // The ref to pin comes from `opts.userspace_refs` (previous-lock inheritance or a
-    // `--userspace-ref <name>=<ref>` flag) and falls back to the tree's declared `ref`.
-    let userspace = image
-        .map(|i| i.userspace.as_slice())
-        .unwrap_or(&[])
-        .iter()
-        .map(|t| -> Result<PackagePin, EngineError> {
-            let reference = opts
-                .userspace_refs
-                .iter()
-                .find(|(name, _)| name == &t.name)
-                .map(|(_, r)| r.as_str())
-                .unwrap_or(&t.git_ref);
-            let pin = git_pin(opts.remotes, &t.git, reference)?;
-            Ok(PackagePin {
-                name: t.name.clone(),
-                source: pin.source,
-                reference: pin.reference,
-                commit: pin.commit,
-                revision: 1,
-                inputs_sha256: String::new(),
-            })
-        })
-        .collect::<Result<Vec<_>, EngineError>>()?;
+    // The media-accel sources are there only when a selected feature needs them. The lock
+    // of a base build omits both tables. One pin per tree, in the SoC's declared order, so
+    // the `[[userspace]]` array mirrors that SoC's own statement about its hardware.
+    let trees = image.into_iter().flat_map(|i| &i.userspace);
+    let userspace = trees
+        .map(|t| sources.package(PinKind::Userspace(t.name.clone()), &t.name, &t.git))
+        .collect::<Result<_, _>>()?;
     let ffmpeg = image
         .and_then(|i| i.ffmpeg.as_ref())
-        .map(|f| -> Result<FfmpegPins, EngineError> {
-            Ok(FfmpegPins {
-                revision: 1,
-                inputs_sha256: String::new(),
-                base: git_pin(opts.remotes, &f.base.git, opts.ffmpeg_base_ref)?,
-                rockchip: f
-                    .rockchip
-                    .as_ref()
-                    .map(|s| git_pin(opts.remotes, &s.git, opts.ffmpeg_rockchip_ref))
-                    .transpose()?,
-            })
-        })
+        .map(|ffmpeg| sources.ffmpeg(ffmpeg))
         .transpose()?;
-    // Pin each out-of-tree module the board declares, in declared order. The ref to
-    // pin comes from `opts.kmod_refs` (previous-lock inheritance / flag) and falls back
-    // to the device's own declared ref; the commit is peeled like any other git source.
-    let kmods = image
-        .map(|i| i.device_kmods.as_slice())
-        .unwrap_or(&[])
-        .iter()
-        .map(|k| -> Result<PackagePin, EngineError> {
-            let reference = opts
-                .kmod_refs
-                .iter()
-                .find(|(name, _)| name == &k.name)
-                .map(|(_, r)| r.as_str())
-                .unwrap_or(&k.git_ref);
-            let pin = git_pin(opts.remotes, &k.git, reference)?;
-            Ok(PackagePin {
-                name: k.name.clone(),
-                source: pin.source,
-                reference: pin.reference,
-                commit: pin.commit,
-                revision: 1,
-                inputs_sha256: String::new(),
-            })
-        })
-        .collect::<Result<Vec<_>, EngineError>>()?;
-    // Pin each application a selected feature compiles from source, in resolution
-    // order. There is no `--app-ref` flag: unlike a userspace tree or an out-of-tree
-    // module, an app is upstream software pinned at a release tag, and moving it is
-    // an edit to the feature rather than a per-build choice.
-    let apps = image
-        .map(|i| i.apps.as_slice())
-        .unwrap_or(&[])
-        .iter()
-        .map(|a| pin_app(a, opts, patches_commit.as_deref()))
-        .collect::<Result<Vec<_>, EngineError>>()?;
+    // Each out-of-tree module the board declares, in declared order.
+    let modules = image.into_iter().flat_map(|i| &i.device_kmods);
+    let kmods = modules
+        .map(|k| sources.package(PinKind::Kmod(k.name.clone()), &k.name, &k.git))
+        .collect::<Result<_, _>>()?;
+    // Each application a selected feature compiles from source, in resolution order.
+    let commit = patches.as_ref().map(|p| p.commit.as_str());
+    let apps = image.into_iter().flat_map(|i| &i.apps);
+    let apps = apps
+        .map(|app| sources.app(app, commit))
+        .collect::<Result<_, _>>()?;
     let mut lock = assemble_lock(
         build,
-        opts,
+        opts.source_date_epoch,
         kernel,
         uboot,
         patches,
-        uboot_patches,
         tfa,
         userspace,
         ffmpeg,
@@ -400,61 +340,174 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
     );
     // The digests cover pins of several axes, so they are taken from the whole lock.
     package_inputs::record(&mut lock, build, opts.kmod_local_patches)?;
+    // The rootfs epoch is this update's time only when a pin moved. An update that
+    // re-resolves to the same pins keeps the epoch it had, so it neither changes the
+    // times a rebuild stamps nor invalidates the rootfs cache.
+    // The package revisions follow the lock this replaces: kept while each package is
+    // built from the same inputs, moved on when any of its inputs moved under the same
+    // upstream version.
+    if let Some(previous) = opts.previous {
+        lock.follow(previous);
+    }
     Ok(lock)
 }
 
-/// Pin one application's trees, then the NuGet set a `dotnet-deb` build restores, which is
-/// resolved from them. `patches_commit` is the `patches` checkout's, read when any axis has
-/// a series.
-fn pin_app(
-    a: &App,
-    opts: &UpdateOptions,
-    patches_commit: Option<&str>,
-) -> Result<AppPin, EngineError> {
-    let pin = git_pin(opts.remotes, &a.git, &a.git_ref)?;
-    let patches = (!a.patch_series.is_empty()).then(|| PatchesPin {
-        series: a.patch_series.clone(),
-        source: a
-            .patches_url
-            .clone()
-            .expect("resolution rejects an app series without a patches_url"),
-        reference: a
-            .patches_ref
-            .clone()
-            .expect("resolution pairs an app's patches_ref with its series"),
-        commit: patches_commit
-            .map(str::to_string)
-            .expect("an app series means the checkout was read"),
-    });
-    let dotnet = match &a.build {
-        AppBuild::DotnetDeb(d) => {
-            let packaging = git_pin(opts.remotes, &d.packaging.git, &d.packaging.git_ref)?;
-            let nuget = opts.nuget.resolve(
-                a,
-                &AppTreePins {
-                    app: &pin,
-                    packaging: &packaging,
-                    patches: patches.as_ref(),
-                    sdk: &d.sdk,
-                },
-            )?;
-            Some(DotnetPins {
-                packaging,
-                sdk: d.sdk.clone(),
-                nuget,
-            })
-        }
+/// The `patches` pin of `build`: the repository its config sets, at the `HEAD` of the local
+/// checkout. `None` for a build that applies no series, which reads no checkout.
+///
+/// The checkout's state is established once, whatever applies a series. A missing one gets
+/// the tailored setup error, not a raw git failure: `update` is the one command that
+/// *requires* a local clone, where `build` fetches the commit.
+fn pin_patches(build: &ResolvedBuild, root: &Path) -> Result<Option<GitPin>, EngineError> {
+    let Some((source, reference)) = patches_repository(build)? else {
+        return Ok(None);
     };
-    Ok(AppPin {
-        name: a.name.clone(),
-        source: pin.source,
-        reference: pin.reference,
-        commit: pin.commit,
-        revision: 1,
-        inputs_sha256: String::new(),
-        patches,
-        dotnet,
-    })
+    if !root.join(".git").exists() {
+        return Err(EngineError::PatchesCheckoutMissing {
+            path: root.display().to_string(),
+        });
+    }
+    if !git::is_clean(root)? {
+        return Err(EngineError::PatchesDirty {
+            root: root.display().to_string(),
+        });
+    }
+    Ok(Some(GitPin {
+        source,
+        reference,
+        commit: git::rev_parse_head(root)?,
+    }))
+}
+
+/// The sources of one build as [`resolve_lock`] pins them, one method for each shape of
+/// pin. Every revision starts at 1, and the previous lock moves it on.
+struct Sources<'a> {
+    opts: &'a UpdateOptions<'a>,
+    /// What each patched source applies.
+    applied: Vec<(PinKind, AppliedSeries)>,
+}
+
+impl Sources<'_> {
+    /// The pin of `kind`, whose repository is `url`, at the ref chosen for it.
+    fn git(&self, kind: &PinKind, url: &str) -> Result<GitPin, EngineError> {
+        let reference = self.opts.refs.get(kind);
+        let reference = reference.expect("a ref is chosen for every source of the build");
+        git_pin(self.opts.remotes, url, reference)
+    }
+
+    fn applied(&self, kind: &PinKind) -> Option<AppliedSeries> {
+        let found = self.applied.iter().find(|(k, _)| k == kind);
+        found.map(|(_, applied)| applied.clone())
+    }
+
+    fn kernel(&self, kernel: &ResolvedCompiledKernel) -> Result<KernelPin, EngineError> {
+        let pin = self.git(&PinKind::Kernel, &kernel_source_url(&kernel.source)?)?;
+        let digest = self.opts.kernel_config_sha256;
+        Ok(KernelPin {
+            id: kernel.id.clone(),
+            source: pin.source,
+            reference: pin.reference,
+            commit: pin.commit,
+            revision: 1,
+            config_sha256: digest
+                .expect("the caller digests a compiled kernel's configuration")
+                .to_string(),
+            patches: self.applied(&PinKind::Kernel),
+        })
+    }
+
+    fn uboot(
+        &self,
+        build: &ResolvedBuild,
+        boot: &ResolvedRkbinBoot,
+    ) -> Result<UbootPin, EngineError> {
+        let pin = self.git(&PinKind::Uboot, &boot.uboot_source)?;
+        Ok(UbootPin {
+            source: pin.source,
+            reference: pin.reference,
+            commit: pin.commit,
+            revision: 1,
+            config_sha256: crate::build::uboot::config_digest(build)
+                .expect("a rockchip-rkbin boot compiles u-boot"),
+            patches: self.applied(&PinKind::Uboot),
+        })
+    }
+
+    /// A userspace tree or an out-of-tree module, whose digest is recorded last.
+    fn package(&self, kind: PinKind, name: &str, url: &str) -> Result<PackagePin, EngineError> {
+        let pin = self.git(&kind, url)?;
+        Ok(PackagePin {
+            name: name.to_string(),
+            source: pin.source,
+            reference: pin.reference,
+            commit: pin.commit,
+            revision: 1,
+            inputs_sha256: String::new(),
+            patches: self.applied(&kind),
+        })
+    }
+
+    fn ffmpeg(&self, ffmpeg: &FfmpegSources) -> Result<FfmpegPins, EngineError> {
+        let rockchip = ffmpeg.rockchip.as_ref();
+        Ok(FfmpegPins {
+            revision: 1,
+            inputs_sha256: String::new(),
+            patches: self.applied(&PinKind::FfmpegBase),
+            base: self.git(&PinKind::FfmpegBase, &ffmpeg.base.git)?,
+            rockchip: rockchip
+                .map(|s| self.git(&PinKind::FfmpegRockchip, &s.git))
+                .transpose()?,
+        })
+    }
+
+    /// An application. Its trees are pinned first, and the NuGet set a `dotnet-deb` build
+    /// restores is resolved from them, patched from the `patches` checkout at
+    /// `patches_commit`.
+    fn app(&self, app: &App, patches_commit: Option<&str>) -> Result<AppPin, EngineError> {
+        let kind = PinKind::App(app.name.clone());
+        let pin = self.git(&kind, &app.git)?;
+        let applied = self.applied(&kind);
+        let dotnet = match &app.build {
+            AppBuild::DotnetDeb(d) => {
+                let packaging = PinKind::AppPackaging(app.name.clone());
+                let packaging = self.git(&packaging, &d.packaging.git)?;
+                let patches = patches_commit.zip(applied.as_ref());
+                let nuget = self.opts.nuget.resolve(
+                    app,
+                    &AppTreePins {
+                        app: &pin,
+                        packaging: &packaging,
+                        patches: patches.map(|(commit, applied)| PatchSource {
+                            checkout: PatchCheckout {
+                                root: self.opts.patches_path,
+                                dev: false,
+                            },
+                            commit,
+                            kind: &kind,
+                            applied,
+                            version: &pin.reference,
+                        }),
+                        sdk: &d.sdk,
+                    },
+                )?;
+                Some(DotnetPins {
+                    packaging,
+                    sdk: d.sdk.clone(),
+                    nuget,
+                })
+            }
+        };
+        Ok(AppPin {
+            name: app.name.clone(),
+            source: pin.source,
+            reference: pin.reference,
+            commit: pin.commit,
+            revision: 1,
+            inputs_sha256: String::new(),
+            patches: applied,
+            dotnet,
+        })
+    }
 }
 
 /// Resolve one git source's ref to an exact commit and record all three into a
@@ -492,11 +545,10 @@ pub fn write_lock(path: &Path, lock: &Lock) -> Result<(), EngineError> {
 #[allow(clippy::too_many_arguments)]
 fn assemble_lock(
     build: &ResolvedBuild,
-    opts: &UpdateOptions,
+    source_date_epoch: u64,
     kernel: Option<KernelPin>,
     uboot: Option<UbootPin>,
-    patches: Option<PatchesPin>,
-    uboot_patches: Option<PatchesPin>,
+    patches: Option<GitPin>,
     tfa: Option<GitPin>,
     userspace: Vec<PackagePin>,
     ffmpeg: Option<FfmpegPins>,
@@ -509,7 +561,6 @@ fn assemble_lock(
         kernel,
         patches,
         uboot,
-        uboot_patches,
         tfa,
         userspace,
         ffmpeg,
@@ -523,11 +574,9 @@ fn assemble_lock(
         rootfs: build.image.as_ref().map(|image| RootfsPin {
             distro: build.distro.name.clone(),
             suite: image.suite.clone(),
-            manifest: opts.rootfs_manifest.to_string(),
-            // Set once the solved manifest is committed beside the lock; a bare
-            // `update` records the manifest's name but has not produced it yet.
+            // Set by the build that writes the solved manifest beside the lock.
             manifest_sha256: None,
-            source_date_epoch: opts.source_date_epoch,
+            source_date_epoch,
         }),
         blobs,
         gpu_firmware,
@@ -566,12 +615,12 @@ fn assemble_lock(
 /// identifies an unrelated object.
 ///
 /// Deliberately *not* checked: the commits, the hashes and the refs `update` takes from a
-/// flag, the manifest name, and layout/image-size. The first four come from `update`, so
-/// they have no fresh-resolve counterpart. The last is not recorded in the lock, because
-/// `build` accepts it as a per-invocation override.
+/// flag, the digests of the applied patches, and layout/image-size. The first four come
+/// from `update`, so they have no fresh-resolve counterpart. The last is not recorded in
+/// the lock, because `build` accepts it as a per-invocation override.
 ///
-/// Nor is the URL of the kernel's or u-boot's `patches` pin compared, though a kernel
-/// definition or a boot method sets it. The build fetches a series from the URL the pin
+/// Nor is the URL of the `patches` pin compared, though a kernel definition, a boot method
+/// or a feature sets it. The build fetches a series from the URL the pin
 /// records, next to the commit it records. A changed setting therefore cannot send an old
 /// commit to a new repository. The new URL takes effect at the next `update`.
 pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), EngineError> {
@@ -647,7 +696,7 @@ struct ResolvedPin {
     source: Option<String>,
     /// The ref, as the lock writes it.
     reference: Option<String>,
-    /// The series applied from a `patches` checkout, in order. Empty for any other source.
+    /// The patch series applied to it, in order. Empty for a source that applies none.
     series: Vec<String>,
     /// An SDK's tarballs, as [`sdk_digest`] writes them.
     digest: Option<String>,
@@ -680,14 +729,6 @@ impl ResolvedPin {
             ..self
         }
     }
-
-    /// A `patches` checkout, which a build has only where it applies a series.
-    fn patches(kind: PinKind, series: &[String]) -> Option<Self> {
-        (!series.is_empty()).then(|| ResolvedPin {
-            series: series.to_vec(),
-            ..Self::of(kind)
-        })
-    }
 }
 
 /// Every source `update` pins for `build`, with what the configuration decides of each.
@@ -706,10 +747,6 @@ fn resolved_pins(build: &ResolvedBuild) -> Vec<ResolvedPin> {
                 ..ResolvedPin::of(PinKind::Kernel)
             });
         }
-        pins.extend(ResolvedPin::patches(
-            PinKind::Patches,
-            image.kernel.patch_series(),
-        ));
         pins.extend(
             image
                 .userspace
@@ -738,14 +775,6 @@ fn resolved_pins(build: &ResolvedBuild) -> Vec<ResolvedPin> {
             pins.push(
                 ResolvedPin::tree(PinKind::App(name()), &app.git).at(normalize_ref(&app.git_ref)),
             );
-            pins.extend(
-                ResolvedPin::patches(PinKind::AppPatches(name()), &app.patch_series).map(|p| {
-                    ResolvedPin {
-                        source: app.patches_url.clone(),
-                        ..p
-                    }
-                }),
-            );
             let AppBuild::DotnetDeb(dotnet) = &app.build;
             let packaging = &dotnet.packaging;
             pins.push(
@@ -761,10 +790,6 @@ fn resolved_pins(build: &ResolvedBuild) -> Vec<ResolvedPin> {
     }
     if let Some(boot) = build.rkbin_boot() {
         pins.push(ResolvedPin::tree(PinKind::Uboot, &boot.uboot_source));
-        pins.extend(ResolvedPin::patches(
-            PinKind::UbootPatches,
-            boot.uboot_series.as_slice(),
-        ));
         // A recipe that moved between BL31 providers must re-pin, not pack the other BL31.
         pins.extend(
             boot.bl31
@@ -779,6 +804,12 @@ fn resolved_pins(build: &ResolvedBuild) -> Vec<ResolvedPin> {
     if let Some(boot) = build.boot.rpi_firmware() {
         let up = &boot.gpu_firmware.upstream;
         pins.push(ResolvedPin::tree(PinKind::GpuFirmware, &up.git).at(&up.git_ref));
+    }
+    for pin in &mut pins {
+        pin.series = series_of(build, &pin.kind).to_vec();
+    }
+    if pins.iter().any(|p| !p.series.is_empty()) {
+        pins.push(ResolvedPin::of(PinKind::Patches));
     }
     pins
 }
@@ -801,7 +832,7 @@ fn source_drift(axes: &mut Vec<String>, locked: &[SourcePin], resolved: &[Resolv
         diff(
             axes,
             &format!("{label} series"),
-            &listed(&pin.series),
+            &listed(pin.patches.as_ref().map_or(&[][..], |p| &p.series)),
             &listed(&want.series),
         );
         if want.digest.is_some() && want.digest != pin.digest {
@@ -855,50 +886,40 @@ fn blob_drift(axes: &mut Vec<String>, locked: &[BlobPin], build: &ResolvedBuild)
     }
 }
 
-/// How a `patches` checkout departs from a lock's pin, or `None` when it sits on the
-/// pin with a clean worktree. That is the one state in which a series read from that
-/// checkout is exactly the series the lock pins.
+/// Which of `kinds` get other patches from a `patches` checkout than `lock` records, as
+/// one clause, or `None` when all of them get the same.
 ///
-/// Read-only and non-enforcing, for the survey commands. They verify the *working
-/// tree* on purpose, because that is what patch co-development needs. They therefore
-/// owe the reader a note that their green says nothing about the pinned series. The
-/// build path is where the pin is enforced instead — see `build::verify_patches_pin`.
-pub fn patches_drift(patches_root: &Path, expected: &str) -> Result<Option<String>, EngineError> {
-    let head = git::rev_parse_head(patches_root)?;
-    let clean = git::is_clean(patches_root)?;
-    if head == expected && clean {
+/// Read-only and non-enforcing, for the survey commands. They verify the *working tree* on
+/// purpose, because that is what patch co-development needs. They therefore owe the reader
+/// a note where their green says nothing about the pinned patches. A checkout at another
+/// commit, or with uncommitted changes, that has the same patches needs no note. A series
+/// that does not load counts as different, and the survey then fails on it itself.
+pub fn patches_drift(
+    patches_root: &Path,
+    lock: &Lock,
+    kinds: &[PinKind],
+) -> Result<Option<String>, EngineError> {
+    let checkout = PatchCheckout {
+        root: patches_root,
+        dev: true,
+    };
+    let mut differ = Vec::new();
+    for kind in kinds {
+        if let Some(source) = PatchSource::of(lock, kind, Some(checkout))? {
+            if !source.matches_lock().unwrap_or(false) {
+                differ.push(kind.label());
+            }
+        }
+    }
+    if differ.is_empty() {
         return Ok(None);
     }
-    Ok(Some(describe_patches_drift(
-        patches_root,
-        &head,
-        expected,
-        clean,
+    Ok(Some(format!(
+        "the patches of {} in {}, at {}, are not the ones the lock records",
+        differ.join(", "),
+        patches_root.display(),
+        short(&git::rev_parse_head(patches_root)?)
     )))
-}
-
-/// Render one departure as a single clause. Distinguishes the two independent ways a
-/// checkout can depart — HEAD naming another commit, and uncommitted work — so a tree
-/// sitting *on* the pin is never described as being at a different commit than the one
-/// it is at.
-pub(crate) fn describe_patches_drift(
-    root: &Path,
-    head: &str,
-    expected: &str,
-    clean: bool,
-) -> String {
-    let root = root.display();
-    if head == expected {
-        return format!(
-            "patches checkout {root} has uncommitted changes at the pinned commit {expected}"
-        );
-    }
-    let dirt = if clean {
-        ""
-    } else {
-        " with uncommitted changes"
-    };
-    format!("patches checkout {root} is at {head}{dirt}, but the lock pins {expected}")
 }
 
 /// Upstream URL for a kernel source. A known tree name resolves to a git.kernel.org
@@ -1039,10 +1060,10 @@ mod tests {
         }
     }
     use super::*;
-    use crate::test_support::rk1_build;
+    use crate::test_support::{rk1_build, rk1_lock};
     use crate::testrepo::TestRepo;
     use boot2deb_core::model::ResolvedBoot;
-    use boot2deb_core::testsupport::{image_of, named_pin};
+    use boot2deb_core::testsupport::{applied, image_of, named_pin};
 
     #[test]
     fn named_tree_maps_to_kernel_org() {
@@ -1052,62 +1073,39 @@ mod tests {
         assert!(named_tree_url("bogus-tree").is_none());
     }
 
-    /// The clause distinguishes the three departures, and in particular never renders
-    /// an on-pin dirty tree as a commit mismatch — naming one commit as both "is at"
-    /// and "pins" sends the reader looking for drift that is not there.
+    /// A survey says which sources it read other patches for, and says nothing for a checkout
+    /// that has the lock's, at whatever commit. One that warned on every run would train the
+    /// reader to ignore it.
     #[test]
-    fn describe_drift_separates_a_moved_head_from_uncommitted_work() {
-        let root = Path::new("/p");
-        let (a, b) = ("aaaa", "bbbb");
-
-        let on_pin_dirty = describe_patches_drift(root, a, a, false);
-        assert!(
-            on_pin_dirty.contains("uncommitted changes at the pinned commit"),
-            "{on_pin_dirty}"
-        );
-        assert!(
-            !on_pin_dirty.contains("but the lock pins"),
-            "{on_pin_dirty}"
-        );
-
-        assert_eq!(
-            describe_patches_drift(root, b, a, true),
-            format!("patches checkout /p is at {b}, but the lock pins {a}")
-        );
-        assert_eq!(
-            describe_patches_drift(root, b, a, false),
-            format!(
-                "patches checkout /p is at {b} with uncommitted changes, but the lock pins {a}"
-            )
-        );
-    }
-
-    /// `patches_drift` reads a real checkout: silent when it is on the pin and clean,
-    /// and speaking up for each way it can depart. The `None` case is the essential
-    /// one — a survey that warned on every run would train the reader to ignore it.
-    #[test]
-    fn patches_drift_is_silent_only_on_a_clean_checkout_at_the_pin() {
+    fn patches_drift_names_the_sources_whose_patches_differ() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path();
-        let head = commit_one(repo);
-
-        assert_eq!(patches_drift(repo, &head).unwrap(), None);
-
-        std::fs::write(repo.join("extra"), "uncommitted").unwrap();
-        let dirty = patches_drift(repo, &head).unwrap().unwrap();
-        assert!(
-            dirty.contains("uncommitted changes at the pinned commit"),
-            "{dirty}"
-        );
-
-        std::fs::remove_file(repo.join("extra")).unwrap();
-        let other = "0".repeat(40);
-        let moved = patches_drift(repo, &other).unwrap().unwrap();
-        assert!(moved.contains("but the lock pins"), "{moved}");
-        assert!(
-            moved.contains(&head),
-            "the clause names the actual head: {moved}"
-        );
+        let repo = TestRepo::init(tmp.path());
+        repo.write("series/a.toml", "kernel = [\"k.patch\"]\nuserspace = []\n");
+        repo.write("series/b.toml", "uboot = [\"u.patch\"]\n");
+        repo.write("k.patch", "kernel");
+        repo.write("u.patch", "u-boot");
+        repo.commit("one");
+        let mut lock = rk1_lock();
+        let kinds = [PinKind::Kernel, PinKind::Uboot, PinKind::Tfa];
+        let record = |kind: &PinKind, series: &str| {
+            let version = lock.series_version(kind).unwrap();
+            let series = vec![series.to_string()];
+            Some(AppliedSeries {
+                sha256: series_digest(tmp.path(), &series, kind.patch_scopes(), version).unwrap(),
+                series,
+            })
+        };
+        let (kernel, uboot) = (record(&kinds[0], "a"), record(&kinds[1], "b"));
+        lock.kernel.as_mut().unwrap().patches = kernel;
+        lock.uboot.as_mut().unwrap().patches = uboot;
+        let drift = || patches_drift(tmp.path(), &lock, &kinds).unwrap();
+        repo.write("unrelated", "x");
+        assert_eq!(drift(), None);
+        repo.write("u.patch", "edited");
+        let said = drift().unwrap();
+        assert!(said.starts_with("the patches of u-boot in "), "{said}");
+        std::fs::remove_file(tmp.path().join("series/a.toml")).unwrap();
+        assert!(drift().unwrap().contains("of kernel, u-boot in"));
     }
 
     /// Make `dir` a repository with one commit and return the commit.
@@ -1115,6 +1113,49 @@ mod tests {
         let repo = TestRepo::init(dir);
         repo.write("series", "x");
         repo.commit("one")
+    }
+
+    /// The error of an `update` of `build` against the checkout at `patches_path`, for one
+    /// that must stop before it resolves an upstream ref.
+    fn refused(build: &ResolvedBuild, patches_path: &Path) -> EngineError {
+        let kernel = [(PinKind::Kernel, "v7.1.1".to_string())];
+        let refs = Refs::choose("a recipe", build, &kernel, None).unwrap();
+        let opts = UpdateOptions {
+            refs: &refs,
+            previous: None,
+            remotes: &RemoteRefs::default(),
+            patches_path,
+            source_date_epoch: 1_790_347_034,
+            kernel_config_sha256: Some(CONFIG_SHA256),
+            kmod_local_patches: &[],
+            nuget: &NoApps,
+        };
+        resolve_lock(build, &opts).unwrap_err()
+    }
+
+    /// A digest of part of a series would record a build that no build makes.
+    #[test]
+    fn resolve_lock_refuses_a_series_that_does_not_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        commit_one(tmp.path());
+        let build = rk1_build();
+        let err = refused(&build, tmp.path());
+        assert!(err.to_string().contains("rk3588-accel"), "{err}");
+    }
+
+    /// The lock pins the repository once, so a build with two has no lock.
+    #[test]
+    fn resolve_lock_refuses_two_patches_repositories() {
+        let mut build = rk1_build();
+        let ResolvedBoot::RockchipRkbin(boot) = &mut build.boot else {
+            panic!("the RK1 boots its own u-boot");
+        };
+        boot.uboot_patches_ref = Some("other".into());
+        let err = refused(&build, Path::new("/nonexistent"));
+        let EngineError::PatchesRepositoryConflict { first, other, .. } = &err else {
+            panic!("expected a conflict, got {err:?}");
+        };
+        assert_eq!((first, other), (&PinKind::Kernel, &PinKind::Uboot));
     }
 
     #[test]
@@ -1128,25 +1169,7 @@ mod tests {
         std::fs::write(repo.join("imported.patch"), "not committed").unwrap();
 
         let build = rk1_build();
-        let opts = UpdateOptions {
-            kernel_ref: "v7.1.1",
-            uboot_ref: "unused",
-            tfa_ref: "",
-            userspace_refs: &[],
-            remotes: &RemoteRefs::default(),
-            ffmpeg_base_ref: "unused",
-            ffmpeg_rockchip_ref: "unused",
-            kmod_refs: &[],
-            previous_blobs: None,
-            previous_gpu_firmware: None,
-            patches_path: repo,
-            rootfs_manifest: "unused.pkgs.lock",
-            source_date_epoch: 1_790_347_034,
-            kernel_config_sha256: Some(CONFIG_SHA256),
-            kmod_local_patches: &[],
-            nuget: &NoApps,
-        };
-        let err = resolve_lock(&build, &opts).unwrap_err();
+        let err = refused(&build, repo);
         match &err {
             EngineError::PatchesDirty { root } => {
                 assert_eq!(*root, repo.display().to_string());
@@ -1161,9 +1184,7 @@ mod tests {
 
     #[test]
     fn a_no_patch_kernel_never_reads_the_patches_checkout() {
-        // The dirty-checkout refusal above is the observable proof that `resolve_lock`
-        // consults `patches_path`. Point a no-patch build at something that is not a
-        // git repo at all: whatever else fails, it must not fail on the patches step.
+        // The path is not a git repository at all, which any build with a series refuses.
         // A fully-upstream board: no patch series on either axis, and no media-accel
         // sources either (the transcode stack is what a patch series exists for).
         let mut build = rk1_build();
@@ -1179,30 +1200,8 @@ mod tests {
         if let boot2deb_core::model::ResolvedBoot::RockchipRkbin(b) = &mut build.boot {
             b.uboot_series = None;
         }
-        let opts = UpdateOptions {
-            kernel_ref: "v7.1.1",
-            uboot_ref: "unused",
-            tfa_ref: "",
-            userspace_refs: &[],
-            remotes: &RemoteRefs::default(),
-            ffmpeg_base_ref: "unused",
-            ffmpeg_rockchip_ref: "unused",
-            kmod_refs: &[],
-            previous_blobs: None,
-            previous_gpu_firmware: None,
-            patches_path: Path::new("/definitely/not/a/git/repo"),
-            rootfs_manifest: "unused.pkgs.lock",
-            source_date_epoch: 1_790_347_034,
-            kernel_config_sha256: Some(CONFIG_SHA256),
-            kmod_local_patches: &[],
-            nuget: &NoApps,
-        };
-        if let Err(e) = resolve_lock(&build, &opts) {
-            assert!(
-                !matches!(e, EngineError::PatchesDirty { .. }),
-                "a no-patch build must not consult the patches checkout, got {e:?}"
-            );
-        }
+        let absent = Path::new("/definitely/not/a/git/repo");
+        assert_eq!(pin_patches(&build, absent).unwrap(), None);
         // The pure assembly enforces the real contract: no series -> no `[patches]`.
         // Sources and blob files mirror the resolved build so the drift gate below
         // sees a lock that genuinely describes it.
@@ -1210,7 +1209,7 @@ mod tests {
         let kernel = image_of(&build).kernel.compiled().unwrap();
         let lock = assemble_lock(
             &build,
-            &opts,
+            1_790_347_034,
             Some(KernelPin {
                 id: kernel.id.clone(),
                 source: kernel_source_url(&kernel.source).unwrap(),
@@ -1218,6 +1217,7 @@ mod tests {
                 commit: "a".repeat(40),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: None,
             }),
             Some(UbootPin {
                 source: boot.uboot_source.clone(),
@@ -1225,9 +1225,9 @@ mod tests {
                 commit: "b".repeat(40),
                 revision: 1,
                 config_sha256: "9".repeat(64),
+                patches: None,
             }),
             None,       // patches
-            None,       // uboot_patches
             None,       // tfa
             Vec::new(), // userspace
             None,       // ffmpeg
@@ -1326,7 +1326,7 @@ mod tests {
         moved.image.as_mut().unwrap().apps.clear();
         let gone = drift(&lock, &moved);
         assert!(gone.contains(&"app:jellyfin: in lock but no longer resolved".to_string()));
-        assert_eq!((axes.len(), gone.len()), (5, 5));
+        assert_eq!((axes.len(), gone.len()), (4, 4));
     }
 
     /// The refs that are configuration are compared, so a layer that sets another one
@@ -1370,24 +1370,6 @@ mod tests {
     #[test]
     fn assembles_lock_from_resolved_build() {
         let build = rk1_build();
-        let opts = UpdateOptions {
-            kernel_ref: "v7.1.1",
-            uboot_ref: "v2026.04",
-            tfa_ref: "",
-            userspace_refs: &[],
-            remotes: &RemoteRefs::default(),
-            ffmpeg_base_ref: "v4l2-request-n8.1",
-            ffmpeg_rockchip_ref: "8.1",
-            kmod_refs: &[],
-            previous_blobs: None,
-            previous_gpu_firmware: None,
-            patches_path: Path::new("/unused"),
-            rootfs_manifest: "turing-rk1-forky.pkgs.lock",
-            source_date_epoch: 1_790_347_034,
-            kernel_config_sha256: Some(CONFIG_SHA256),
-            kmod_local_patches: &[],
-            nuget: &NoApps,
-        };
         let git_pin = |r: &str, c: &str| boot2deb_core::lock::GitPin {
             source: "https://src.example/repo.git".into(),
             reference: r.into(),
@@ -1395,7 +1377,7 @@ mod tests {
         };
         let lock = assemble_lock(
             &build,
-            &opts,
+            1_790_347_034,
             Some(KernelPin {
                 id: "rk3588-mainline-7.1".into(),
                 source: "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git".into(),
@@ -1403,6 +1385,7 @@ mod tests {
                 commit: "c9acdc466e9aa96352f658b9276aa8a45b8e817d".into(),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: None,
             }),
             Some(UbootPin {
                 source: build.rkbin_boot().unwrap().uboot_source.clone(),
@@ -1410,14 +1393,13 @@ mod tests {
                 commit: "88dc2788777babfd6322fa655df549a019aa1e69".into(),
                 revision: 1,
                 config_sha256: "9".repeat(64),
+                patches: None,
             }),
-            Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
+            Some(GitPin {
                 source: "https://example.invalid/patches.git".into(),
                 reference: "main".into(),
                 commit: "67750099d1f73e36ca3551de380744a72e4d5ef7".into(),
             }),
-            None, // uboot_patches
             None, // tfa
             vec![
                     named_pin("mpp", git_pin("mainline-cma-fix", "95a6c48816d39b190be4b7333ad6fc249c08590c")),
@@ -1427,6 +1409,7 @@ mod tests {
             Some(FfmpegPins {
                 revision: 1,
                 inputs_sha256: "0".repeat(64),
+                patches: Some(applied(&["rk3588-accel"], "a3")),
                 base: git_pin("v4l2-request-n8.1", "b57fbbe50c9b2656fad86a1a7eeabfd2b2a50935"),
                 rockchip: Some(git_pin("8.1", "f66f2f804627e4464c2d1b10181772b5437bb991")),
             }),
@@ -1449,10 +1432,6 @@ mod tests {
             "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
         );
         assert_eq!(kernel_pin.reference, "v7.1.1");
-        assert_eq!(
-            lock.patches.as_ref().unwrap().series,
-            vec!["rk3588-accel".to_string()]
-        );
         // The u-boot source is recorded from the resolved boot method.
         let uboot_pin = lock.uboot.as_ref().unwrap();
         assert_eq!(uboot_pin.source, build.rkbin_boot().unwrap().uboot_source);
@@ -1471,10 +1450,6 @@ mod tests {
         assert_eq!(lock.rootfs.as_ref().unwrap().suite, "forky");
         // The distro the suite resolved to comes with it, from the resolved build.
         assert_eq!(lock.rootfs.as_ref().unwrap().distro, "debian");
-        assert_eq!(
-            lock.rootfs.as_ref().unwrap().manifest,
-            "turing-rk1-forky.pkgs.lock"
-        );
         assert!(lock.snapshot.is_none());
         // The shipped RK1 config pulls no pre-built debs; the recorded set is empty
         // (and omitted from the committed lock).
@@ -1509,8 +1484,21 @@ mod tests {
         // Multiple drifted axes are all reported.
         let mut drifted = base_lock();
         drifted.kernel.as_mut().unwrap().id = "other-kernel".into();
-        drifted.patches.as_mut().unwrap().series = vec!["other-series".into()];
+        let kernel = drifted.kernel.as_mut().unwrap();
+        kernel.patches.as_mut().unwrap().series = vec!["other-series".into()];
         assert_eq!(drift(&drifted, &build).len(), 2);
+        // What the series come to is `update`'s, and has no counterpart in the config.
+        let mut repinned = base_lock();
+        repinned.kernel.as_mut().unwrap().patches = Some(applied(
+            &image_of(&build)
+                .kernel
+                .patch_series()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            "b1",
+        ));
+        assert_eq!(drift(&repinned, &build), Vec::<String>::new());
     }
 
     /// Every committed lock, variants included, describes the build point its recipe
@@ -1625,25 +1613,7 @@ mod tests {
         // HEAD); a missing one is the tailored setup error, not a raw git failure
         // — and it fails before any upstream ref is consulted.
         let build = rk1_build();
-        let opts = UpdateOptions {
-            kernel_ref: "v7.1.1",
-            uboot_ref: "unused",
-            tfa_ref: "",
-            userspace_refs: &[],
-            remotes: &RemoteRefs::default(),
-            ffmpeg_base_ref: "unused",
-            ffmpeg_rockchip_ref: "unused",
-            kmod_refs: &[],
-            previous_blobs: None,
-            previous_gpu_firmware: None,
-            patches_path: Path::new("/definitely/not/a/checkout"),
-            rootfs_manifest: "unused.pkgs.lock",
-            source_date_epoch: 1_790_347_034,
-            kernel_config_sha256: Some(CONFIG_SHA256),
-            kmod_local_patches: &[],
-            nuget: &NoApps,
-        };
-        match resolve_lock(&build, &opts).unwrap_err() {
+        match refused(&build, Path::new("/definitely/not/a/checkout")) {
             EngineError::PatchesCheckoutMissing { path } => {
                 assert!(path.contains("definitely"), "{path}");
             }
@@ -1726,6 +1696,10 @@ mod tests {
         };
         let kernel = image_of(build).kernel.compiled().unwrap();
         let boot = build.rkbin_boot().unwrap();
+        let patched = |kind: &PinKind| {
+            let series: Vec<&str> = series_of(build, kind).iter().map(String::as_str).collect();
+            (!series.is_empty()).then(|| applied(&series, "a1"))
+        };
         Lock {
             kernel: Some(KernelPin {
                 id: kernel.id.clone(),
@@ -1734,46 +1708,41 @@ mod tests {
                 commit: "kc".into(),
                 revision: 1,
                 config_sha256: "d".repeat(64),
+                patches: patched(&PinKind::Kernel),
             }),
-            patches: {
-                let series = image_of(build).kernel.patch_series();
-                (!series.is_empty()).then(|| PatchesPin {
-                    series: series.to_vec(),
-                    source: "https://example.invalid/patches.git".into(),
-                    reference: "main".into(),
-                    commit: "p".into(),
-                })
-            },
+            patches: Some(GitPin {
+                source: "https://example.invalid/patches.git".into(),
+                reference: "main".into(),
+                commit: "p".into(),
+            }),
             uboot: Some(UbootPin {
                 source: boot.uboot_source.clone(),
                 reference: "v".into(),
                 commit: "u".into(),
                 revision: 1,
                 config_sha256: crate::build::uboot::config_digest(build).unwrap(),
-            }),
-            uboot_patches: boot.uboot_series.as_ref().map(|series| PatchesPin {
-                series: vec![series.clone()],
-                source: "https://example.invalid/patches.git".into(),
-                reference: "main".into(),
-                commit: "up".into(),
+                patches: patched(&PinKind::Uboot),
             }),
             // Mirror whichever trees the fixture's SoC declares, so the lock built
             // here matches the config it is later drift-checked against.
             userspace: image_of(build)
                 .userspace
                 .iter()
-                .map(|t| named_pin(&t.name, git(&t.git, "c")))
+                .map(|t| PackagePin {
+                    patches: patched(&PinKind::Userspace(t.name.clone())),
+                    ..named_pin(&t.name, git(&t.git, "c"))
+                })
                 .collect(),
             ffmpeg: Some(FfmpegPins {
                 revision: 1,
                 inputs_sha256: "0".repeat(64),
+                patches: patched(&PinKind::FfmpegBase),
                 base: git(&ff.base.git, "b"),
                 rockchip: ff.rockchip.as_ref().map(|s| git(&s.git, "rk")),
             }),
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: image_of(build).suite.clone(),
-                manifest: "m".into(),
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
