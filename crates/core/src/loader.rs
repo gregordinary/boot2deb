@@ -268,10 +268,7 @@ impl ConfigRoot {
         match std::fs::read_to_string(path) {
             Ok(text) => Ok(Some(text)),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(ConfigError::Io {
-                path: path.display().to_string(),
-                source,
-            }),
+            Err(source) => Err(ConfigError::io(path.display(), source)),
         }
     }
 
@@ -326,11 +323,7 @@ impl ConfigRoot {
             let Some(text) = Self::read_file(&path)? else {
                 continue;
             };
-            let value: toml::Value =
-                toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                    path: path.display().to_string(),
-                    source,
-                })?;
+            let value: toml::Value = crate::error::parse_toml(&text, path.display())?;
             top_path = Some(path);
             merged = Some(match merged {
                 Some(mut base) => {
@@ -498,10 +491,7 @@ impl ConfigRoot {
                 path: path.display().to_string(),
             })?
             .try_into()
-            .map_err(|source| ConfigError::Parse {
-                path: path.display().to_string(),
-                source,
-            })?;
+            .map_err(|source| ConfigError::parse(path.display(), source))?;
         Ok(match flavor {
             KernelFlavor::Mainline | KernelFlavor::Vendor => {
                 KernelDef::Compiled(deserialize_at(value, &path)?)
@@ -749,12 +739,7 @@ impl ConfigRoot {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(ConfigError::Io {
-                        path: dir.display().to_string(),
-                        source,
-                    })
-                }
+                Err(source) => return Err(ConfigError::io(dir.display(), source)),
             };
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -788,12 +773,7 @@ impl ConfigRoot {
             let entries = match std::fs::read_dir(&base) {
                 Ok(entries) => entries,
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(ConfigError::Io {
-                        path: base.display().to_string(),
-                        source,
-                    })
-                }
+                Err(source) => return Err(ConfigError::io(base.display(), source)),
             };
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -804,12 +784,7 @@ impl ConfigRoot {
                     };
                     let leaves = match std::fs::read_dir(&path) {
                         Ok(leaves) => leaves,
-                        Err(source) => {
-                            return Err(ConfigError::Io {
-                                path: path.display().to_string(),
-                                source,
-                            })
-                        }
+                        Err(source) => return Err(ConfigError::io(path.display(), source)),
                     };
                     for leaf in leaves.flatten() {
                         let lp = leaf.path();
@@ -834,10 +809,9 @@ impl ConfigRoot {
 /// failure to the file it came from. Shared by the plain loaders and the
 /// variant-dispatching ones, so an unknown field is reported identically either way.
 fn deserialize_at<T: DeserializeOwned>(value: toml::Value, path: &Path) -> Result<T, ConfigError> {
-    value.try_into().map_err(|source| ConfigError::Parse {
-        path: path.display().to_string(),
-        source,
-    })
+    value
+        .try_into()
+        .map_err(|source| ConfigError::parse(path.display(), source))
 }
 
 /// The device-layer arrays that **accumulate** base-most → child across

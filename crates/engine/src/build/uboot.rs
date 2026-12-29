@@ -21,7 +21,7 @@ use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot, PackagingSandbox};
 use boot2deb_core::kconfig::{KernelConfig, Value};
-use boot2deb_core::lock::{Lock, TfaPin};
+use boot2deb_core::lock::{blob_pin_file, GitPin, Lock};
 use boot2deb_core::model::{Bl31, DdrInit, ResolvedRkbinBoot};
 use boot2deb_core::size::parse_size;
 use boot2deb_core::ResolvedBuild;
@@ -321,7 +321,7 @@ pub fn build_uboot(
             (
                 verified(pin)?,
                 DebBl31::Rkbin {
-                    file: pin_file(pin),
+                    file: blob_pin_file(pin),
                 },
             )
         }
@@ -984,15 +984,10 @@ enum DebBl31<'a> {
     /// Trusted Firmware-A built from source.
     Tfa {
         /// The lock's `[tfa]` pin.
-        pin: &'a TfaPin,
+        pin: &'a GitPin,
         /// TF-A's license text, from the built tree's `docs/license.rst`.
         license: String,
     },
-}
-
-/// The file name of a `"<file>@sha256:<hex>"` blob pin.
-fn pin_file(pin: &str) -> &str {
-    pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file)
 }
 
 /// Package the staged raw payloads into the `u-boot-<device>` `.deb`.
@@ -1199,7 +1194,7 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
             \x20 File:    {}\n\
             \x20 Source:  Rockchip rkbin, https://github.com/rockchip-linux/rkbin\n\
             \x20 License: rkbin (below)\n\n",
-            pin_file(tpl)
+            blob_pin_file(tpl)
         ));
     }
     if let Some(bl32) = bl32_pin(lock) {
@@ -1208,7 +1203,7 @@ fn copyright_text(pkg: &str, lock: &Lock, bl31: &DebBl31) -> Result<String, Engi
             \x20 File:    {}\n\
             \x20 Source:  Rockchip rkbin, https://github.com/rockchip-linux/rkbin\n\
             \x20 License: rkbin (below)\n\n",
-            pin_file(bl32)
+            blob_pin_file(bl32)
         ));
     }
     match bl31 {
@@ -1341,24 +1336,9 @@ fn dd_command(payload: &str, offset: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-
-    /// A [`UserspacePin`] from a name and a [`GitPin`]-shaped fixture.
-    fn named_pin(name: &str, p: GitPin) -> boot2deb_core::lock::UserspacePin {
-        boot2deb_core::lock::UserspacePin {
-            name: name.into(),
-            source: p.source,
-            reference: p.reference,
-            commit: p.commit,
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-        }
-    }
     use super::*;
     use crate::sandbox::{SandboxRun, SandboxSpec};
     use crate::test_support::{rk1_build, UnusedSandbox};
-    use boot2deb_core::lock::{
-        BlobsPin, FfmpegPins, GitPin, KernelPin, PatchesPin, RootfsPin, UbootPin,
-    };
     use std::cell::RefCell;
 
     /// An [`EventSink`] retaining every log line, so a command run inside the packaging
@@ -1404,72 +1384,18 @@ mod tests {
     // tree signature tracks. The kernel `[patches]` pin is held fixed so the tests can
     // also assert the u-boot signature is independent of it.
     fn lock_with(uboot_commit: &str, patches_commit: &str) -> Lock {
-        let git = |c: &str| GitPin {
-            source: "s".into(),
-            reference: "r".into(),
-            commit: c.into(),
-        };
-        Lock {
-            kernel: Some(KernelPin {
-                id: "k".into(),
-                source: "ks".into(),
-                reference: "v".into(),
-                commit: "kc".into(),
-                revision: 1,
-                config_sha256: "d".repeat(64),
-            }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
-                source: "ps".into(),
-                reference: "main".into(),
-                commit: "kernel-pc".into(),
-            }),
-            uboot: Some(UbootPin {
-                source: "us".into(),
-                reference: "v2026.04".into(),
-                commit: uboot_commit.into(),
-                revision: 1,
-                config_sha256: "9".repeat(64),
-            }),
-            uboot_patches: Some(PatchesPin {
-                series: vec!["rk3576-util".into()],
-                source: "ps".into(),
-                reference: "main".into(),
-                commit: patches_commit.into(),
-            }),
-            tfa: None,
-            userspace: vec![
-                named_pin("mpp", git("m")),
-                named_pin("librga", git("r")),
-                named_pin("libmali", git("l")),
-            ],
-            ffmpeg: Some(FfmpegPins {
-                revision: 1,
-                inputs_sha256: "0".repeat(64),
-                base: git("b"),
-                rockchip: Some(git("rk")),
-            }),
-            rootfs: Some(RootfsPin {
-                distro: "debian".into(),
-                suite: "forky".into(),
-                manifest: "m".into(),
-                manifest_sha256: None,
-                source_date_epoch: 1_790_347_034,
-            }),
-            blobs: Some(BlobsPin {
-                source: "https://example.invalid/rkbin.git".into(),
-                reference: "master".into(),
-                commit: "c".repeat(40),
-                atf: Some(format!("rk3588_bl31_v1.56.elf@sha256:{}", "0".repeat(64))),
-                tpl: Some("t".into()),
-                bl32: None,
-            }),
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
-        }
+        let mut lock = crate::test_support::rk1_lock();
+        // The refs the version and copyright assertions below state.
+        let uboot = lock.uboot.as_mut().unwrap();
+        uboot.reference = "v2026.04".into();
+        uboot.revision = 1;
+        uboot.commit = uboot_commit.into();
+        lock.blobs.as_mut().unwrap().atf =
+            Some(format!("rk3588_bl31_v1.56.elf@sha256:{}", "0".repeat(64)));
+        let patches = lock.uboot_patches.as_mut().unwrap();
+        patches.series = vec!["rk3576-util".into()];
+        patches.commit = patches_commit.into();
+        lock
     }
 
     #[test]
@@ -1632,7 +1558,7 @@ mod tests {
         .unwrap();
         let mut lock = lock_with("uc1", "pc1");
         lock.blobs.as_mut().unwrap().atf = None;
-        lock.tfa = Some(TfaPin {
+        lock.tfa = Some(GitPin {
             source: "https://example.invalid/trusted-firmware-a.git".into(),
             reference: "v2.16.0".into(),
             commit: tfa_commit.repeat(40),
@@ -1686,8 +1612,8 @@ mod tests {
         .is_err());
     }
 
-    fn tfa_pin() -> TfaPin {
-        TfaPin {
+    fn tfa_pin() -> GitPin {
+        GitPin {
             source: "https://example.invalid/trusted-firmware-a.git".into(),
             reference: "v2.16-rc0".into(),
             commit: "9347b8bbd8d56da5cfbf7d9f1af3ca4f6d6e3920".into(),

@@ -10,6 +10,8 @@
 use boot2deb_core::support::{self, Matrix, Mismatch};
 use boot2deb_core::ConfigRoot;
 
+use crate::render::print_columns;
+
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// Run `support-matrix`.
@@ -64,52 +66,16 @@ fn mismatch_error(mismatched: &[Mismatch]) -> String {
     out
 }
 
-/// Render the matrix as an aligned terminal table, sized to its widest cell so a
-/// long recipe or kernel name does not wrap the columns out of alignment.
+/// Print the matrix as an aligned terminal table: the published page's cells, undecorated.
 fn print_table(matrix: &Matrix) {
-    let cells: Vec<[String; 9]> = matrix
-        .rows
-        .iter()
-        .map(|r| {
-            [
-                r.recipe.clone(),
-                r.device.clone(),
-                r.suite_cell().to_string(),
-                r.kernel_cell(),
-                r.patches_cell(),
-                r.uboot_cell(),
-                r.kmods_cell(),
-                r.status.to_string(),
-                r.date.clone(),
-            ]
-        })
-        .collect();
-    let headers = [
-        "RECIPE", "DEVICE", "SUITE", "KERNEL", "PATCHES", "U-BOOT", "MODULES", "STATUS", "AS OF",
-    ];
-    let mut widths = headers.map(str::len);
-    for row in &cells {
-        for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(c.chars().count());
-        }
-    }
-    let line = |row: &[String; 9]| {
-        let mut s = String::new();
-        for (i, (c, w)) in row.iter().zip(widths).enumerate() {
-            // The last column is not padded: trailing whitespace on every line is
-            // noise a reader's terminal and their copy-paste both contain.
-            if i + 1 == row.len() {
-                s.push_str(c);
-            } else {
-                s.push_str(&format!("{c:<w$}  "));
-            }
-        }
-        s
-    };
-    println!("{}", line(&headers.map(String::from)));
-    for row in &cells {
-        println!("{}", line(row));
-    }
+    let mut rows = vec![support::COLUMNS.map(str::to_uppercase).to_vec()];
+    rows.extend(
+        matrix
+            .rows
+            .iter()
+            .map(|r| r.cells().map(|cell| cell.terminal()).to_vec()),
+    );
+    print_columns(&rows);
     // Wrapped under the table, not inside it: a caveat is a sentence, and a sentence
     // in a column makes the table unreadable. Printed only for the recipes that have
     // any, so a matrix with none looks exactly as it did.

@@ -18,7 +18,7 @@ use crate::build::{self, BuildEnv};
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, CompileRoot};
-use boot2deb_core::lock::{Lock, TfaPin};
+use boot2deb_core::lock::{GitPin, Lock};
 use boot2deb_core::model::TfaSource;
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
@@ -196,7 +196,7 @@ fn tfa_source(build: &ResolvedBuild) -> Result<&TfaSource, EngineError> {
 }
 
 /// The lock's `[tfa]` pin, or a typed error for a lock that has none.
-pub(crate) fn tfa_pin(lock: &Lock) -> Result<&TfaPin, EngineError> {
+pub(crate) fn tfa_pin(lock: &Lock) -> Result<&GitPin, EngineError> {
     lock.tfa.as_ref().ok_or(EngineError::MissingPin {
         what: "tfa",
         stage: NODE,
@@ -207,7 +207,7 @@ pub(crate) fn tfa_pin(lock: &Lock) -> Result<&TfaPin, EngineError> {
 /// `<ref>-g<commit prefix>`, the same shape `git describe` gives for a tag with no
 /// commits on top. Characters outside `[A-Za-z0-9._+-]` become `_`, since TF-A's
 /// Makefile places the value inside a single-quoted shell word.
-pub fn build_string(pin: &TfaPin) -> String {
+pub fn build_string(pin: &GitPin) -> String {
     let reference: String = pin
         .reference
         .chars()
@@ -230,7 +230,7 @@ pub fn build_string(pin: &TfaPin) -> String {
 /// `__TIME__`/`__DATE__`. Passing both makes the binary a function of the lock. The
 /// timestamp is the commit's date in RFC 3339 UTC, and is a C string literal because
 /// TF-A splices it into one (`"Built : " BUILD_MESSAGE_TIMESTAMP`).
-fn make_argv(tree: &Path, src: &TfaSource, pin: &TfaPin, epoch: u64, jobs: usize) -> Vec<String> {
+fn make_argv(tree: &Path, src: &TfaSource, pin: &GitPin, epoch: u64, jobs: usize) -> Vec<String> {
     vec![
         "make".to_string(),
         "-C".to_string(),
@@ -277,7 +277,7 @@ fn collect(tree: &Path, plat: &str, outputs: &Path) -> Result<TfaArtifacts, Engi
 /// for them. Fetched from the URL TF-A's `.gitmodules` gives, whatever `source` is.
 fn clone_verified(
     source: &str,
-    pin: &TfaPin,
+    pin: &GitPin,
     submodules: &[String],
     tree: &Path,
     step: &Step,
@@ -382,8 +382,8 @@ fn cross(env: &BuildEnv) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
-    fn pin() -> TfaPin {
-        TfaPin {
+    fn pin() -> GitPin {
+        GitPin {
             source: "https://example.invalid/trusted-firmware-a.git".into(),
             reference: "v2.16.0".into(),
             commit: "9347b8bbd8d56da5cfbf7d9f1af3ca4f6d6e3920".into(),
@@ -399,29 +399,17 @@ mod tests {
         }
     }
 
-    fn lock_with(pin: TfaPin) -> Lock {
+    fn lock_with(pin: GitPin) -> Lock {
         Lock {
-            kernel: None,
-            patches: None,
-            uboot: None,
-            uboot_patches: None,
             tfa: Some(pin),
-            userspace: vec![],
-            ffmpeg: None,
-            kmods: vec![],
-            apps: vec![],
-            rootfs: None,
-            blobs: None,
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
+            ..Default::default()
         }
     }
 
     #[test]
     fn the_version_string_names_the_ref_and_commit_and_nothing_shell_active() {
         assert_eq!(build_string(&pin()), "v2.16.0-g9347b8bbd8d5");
-        let odd = TfaPin {
+        let odd = GitPin {
             reference: "it's/a ref".into(),
             ..pin()
         };
@@ -459,13 +447,13 @@ mod tests {
             toolchain_id: "cross-a".into(),
             ..Default::default()
         };
-        let sig = |s: &TfaSource, p: TfaPin, e: &BuildEnv| {
+        let sig = |s: &TfaSource, p: GitPin, e: &BuildEnv| {
             output_manifest(s, &lock_with(p), e).unwrap().signature()
         };
         let base = sig(&src("rk3588"), pin(), &env);
         assert_eq!(base, sig(&src("rk3588"), pin(), &env), "deterministic");
         assert_ne!(base, sig(&src("rk3576"), pin(), &env), "platform");
-        let moved = TfaPin {
+        let moved = GitPin {
             commit: "1".repeat(40),
             ..pin()
         };
@@ -481,7 +469,7 @@ mod tests {
         };
         assert_ne!(base, sig(&src("rk3588"), pin(), &other_root), "toolchain");
         // The source URL is not an input: the commit content-addresses the tree.
-        let mirror = TfaPin {
+        let mirror = GitPin {
             source: "https://github.com/ARM-software/arm-trusted-firmware.git".into(),
             ..pin()
         };

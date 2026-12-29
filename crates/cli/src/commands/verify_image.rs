@@ -971,12 +971,9 @@ fn found_outputs(
         }
         let (size, sha256) = boot2deb_engine::blobs::sha256_file(&path)?;
         found.push(boot2deb_core::outputs::Output {
-            step: c.step.clone(),
-            role: c.role.clone(),
-            file: c.file.clone(),
             size,
             sha256,
-            per_image: false,
+            ..c.clone()
         });
     }
     Ok(found)

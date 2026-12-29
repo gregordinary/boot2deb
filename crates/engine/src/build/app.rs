@@ -76,7 +76,7 @@ pub fn layer_packages() -> &'static [&'static str] {
 /// The artifact-store node for an app, `app:<name>`: the key the store files the
 /// built `.deb` under, and the node `why-rebuild` reports.
 pub fn node_name(name: &str) -> String {
-    format!("app:{name}")
+    boot2deb_core::pins::PinKind::App(name.to_string()).label()
 }
 
 /// The name of the app's build root, `app-<name>`: the directory its overlay upper is

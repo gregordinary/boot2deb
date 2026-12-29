@@ -135,8 +135,15 @@ pub(crate) fn run(
     // enough to replay, so its absence is said now, before the build, and decides only
     // the judgment at the end.
     let provenance = published.join(format!("{stem}.provenance.toml"));
-    let line = match builder_stamp(&provenance)? {
-        Some(stamp) => advice(&stamp, crate::builder::config_stamp(root)),
+    //
+    // Read whole: a record that will not parse is worth knowing about before the hours a
+    // rebuild takes.
+    let original = provenance
+        .exists()
+        .then(|| read_provenance(&provenance))
+        .transpose()?;
+    let line = match &original {
+        Some(record) => advice(&record.built_with, crate::builder::config_stamp(root)),
         None => format!(
             "no provenance manifest at {} — the plan is replayed, but there is no record to \
              judge the rebuild against, so this run ends in an error",
@@ -144,13 +151,6 @@ pub(crate) fn run(
         ),
     };
     note(json, verbosity, &sink, "reproduce", line);
-
-    // Read whole before the build: a record that will not parse is worth knowing about
-    // before the hours a rebuild takes.
-    let original = provenance
-        .exists()
-        .then(|| read_provenance(&provenance))
-        .transpose()?;
 
     let stage = args.stage;
     let replay = super::build::Replay {
@@ -476,24 +476,6 @@ fn builder_advice(stamp: &BuiltWithProvenance) -> String {
     }
 }
 
-/// Read the builder stamp from a provenance manifest, or `None` when there is no
-/// manifest to read.
-///
-/// A manifest that exists and cannot be parsed *is* an error: it is the file the
-/// operator pointed at, and silently treating a corrupt record as an absent one would
-/// report "no builder comparison" for a document that has one.
-fn builder_stamp(path: &Path) -> Result<Option<BuiltWithProvenance>, Box<dyn std::error::Error>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(Some(boot2deb_core::provenance::builder_stamp(
-        &text,
-        &path.display().to_string(),
-    )?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,45 +704,14 @@ mod tests {
         }
     }
 
-    /// A manifest that is present but unreadable is an error rather than a missing
-    /// advisory — the difference between "there is nothing to compare" and "the record
-    /// is broken" is exactly what an operator reproducing an image needs told.
+    /// A manifest that is there and does not parse is an error naming the file. Only an
+    /// absent one means there is nothing to compare.
     #[test]
-    fn a_corrupt_manifest_is_an_error_not_an_absent_stamp() {
+    fn a_corrupt_record_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.provenance.toml");
         std::fs::write(&path, "this is not toml\x00").unwrap();
-        assert!(builder_stamp(&path).is_err());
-        assert!(builder_stamp(&dir.path().join("absent.toml"))
-            .unwrap()
-            .is_none());
-    }
-
-    /// The stamp is read out of a whole provenance manifest, past the banner of TOML
-    /// comments and past the sections this struct does not name. One of those has a shape
-    /// this version does not parse, and the builder is still read.
-    #[test]
-    fn the_stamp_is_read_from_a_full_manifest_without_its_other_sections() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.provenance.toml");
-        std::fs::write(
-            &path,
-            "# boot2deb provenance manifest\n\
-             [image]\n\
-             device = \"turing-rk1\"\n\
-             \n\
-             [credentials]\n\
-             user = 7\n\
-             \n\
-             [built_with]\n\
-             version = \"0.1.0\"\n\
-             commit = \"abc1234\"\n\
-             dirty = false\n\
-             ferroday_cage = \"0.4.4\"\n",
-        )
-        .unwrap();
-        let stamp = builder_stamp(&path).unwrap().expect("the stamp is present");
-        assert_eq!(stamp.version, "0.1.0");
-        assert_eq!(stamp.commit.as_deref(), Some("abc1234"));
+        let err = read_provenance(&path).unwrap_err().to_string();
+        assert!(err.contains("x.provenance.toml"), "{err}");
     }
 }

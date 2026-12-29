@@ -582,7 +582,7 @@ fn ffmpeg_pool(
 /// The caller schedules the media-accel stages only for a build whose lock contains
 /// them, so reaching this without pins is a scheduling bug rather than a
 /// misconfiguration — the same contract the ffmpeg stage itself states.
-fn userspace_pins(lock: &Lock) -> Result<&[boot2deb_core::lock::UserspacePin], EngineError> {
+fn userspace_pins(lock: &Lock) -> Result<&[boot2deb_core::lock::PackagePin], EngineError> {
     if lock.userspace.is_empty() {
         return Err(EngineError::MissingMediaAccelPins { stage: "ffmpeg" });
     }

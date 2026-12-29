@@ -116,7 +116,7 @@ fn pinned_commits(
     let mut pinned = BTreeSet::new();
     for (_, path) in &locks {
         let lock = read_lock(path)?;
-        pinned.extend(lock.pinned_commits().into_iter().map(str::to_owned));
+        pinned.extend(lock.pinned_commits());
     }
     Ok((pinned, locks.len()))
 }

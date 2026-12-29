@@ -3,6 +3,7 @@
 //! "latest".
 
 use crate::model::ExtraDeb;
+use crate::pins::{BlobPin, BlobRole, PinKind, SourcePin};
 use serde::{Deserialize, Serialize};
 
 /// Deserialize a lock commit id, enforcing the full-40-hex-sha shape at the parse
@@ -31,8 +32,8 @@ where
 /// config, and a 64-char lowercase-hex digest — the exact form `update`'s pin generator emits.
 /// Returns the failure reason for a deserializer to wrap.
 fn check_blob_pin(pin: &str) -> Result<(), String> {
-    let Some((file, hex)) = pin.rsplit_once("@sha256:") else {
-        return Err("has no '@sha256:' separator".into());
+    let Some((file, hex)) = split_blob_pin(pin) else {
+        return Err("is not '<file>@sha256:<hex>'".into());
     };
     crate::names::bare_token(file).map_err(|why| format!("names a file that {why}"))?;
     if !crate::sources::is_sha256_hex(hex) {
@@ -64,10 +65,20 @@ where
     Ok(pins)
 }
 
-/// The file name of a `"<filename>@sha256:<hex64>"` blob pin, or the whole string where
-/// it has no digest.
+/// The file name and the digest of a `"<filename>@sha256:<hex64>"` blob pin, or `None` for
+/// a string that is missing either.
+///
+/// The one place a pin is taken apart. A file name can contain an `@` of its own, so the
+/// split is at the last `@sha256:`.
+pub fn split_blob_pin(pin: &str) -> Option<(&str, &str)> {
+    pin.rsplit_once("@sha256:")
+        .filter(|(file, hex)| !file.is_empty() && !hex.is_empty())
+}
+
+/// The file name of a blob pin ([`split_blob_pin`]), or the whole string where it is not
+/// one.
 pub fn blob_pin_file(pin: &str) -> &str {
-    pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file)
+    split_blob_pin(pin).map_or(pin, |(file, _)| file)
 }
 
 /// Deserialize an optional blob pin (the rkbin BL31, the DDR TPL, the BL32), enforcing the
@@ -143,7 +154,9 @@ const LOCK_BANNER: &str = "\
 /// The resolved exact pins for a recipe. `boot2deb build` reads only this.
 /// `boot2deb update` is the sole writer, re-resolving upstream within the
 /// recipe's constraints. Keeping old locks is what keeps old builds reproducible.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The default is a lock that pins nothing, which a caller fills with the tables it has.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lock {
     /// Exact kernel pin. Present iff the build **compiles** a kernel. A
@@ -179,14 +192,14 @@ pub struct Lock {
     /// [`BlobsPin::atf`] instead, and a lock pins exactly one of the two
     /// ([`check_shape`](Self::check_shape)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tfa: Option<TfaPin>,
+    pub tfa: Option<GitPin>,
     /// Exact media-accel userspace source pins, one `[[userspace]]` entry per tree the
     /// build compiles, in the SoC's declared order. Non-empty iff the recipe builds the
     /// HW transcode stack (a `requires_media_accel` feature is selected). The committed
     /// lock omits the array entirely for a base build, which resolves and builds no
     /// userspace or ffmpeg node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub userspace: Vec<UserspacePin>,
+    pub userspace: Vec<PackagePin>,
     /// Exact ffmpeg source pins (V4L2 base + Rockchip rkmpp/rkrga). Present in
     /// lockstep with [`userspace`](Self::userspace) — the media-accel stack pins
     /// as a unit.
@@ -198,7 +211,7 @@ pub struct Lock {
     /// [`extra_debs`](Self::extra_debs). Each is a git pin the `kmod` build node fetches,
     /// patches, and builds against the kernel tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kmods: Vec<KmodPin>,
+    pub kmods: Vec<PackagePin>,
     /// Exact application source pins — one per resolved
     /// [`App`](crate::model::App), in the order the selected features declare them.
     /// Present iff a selected feature declares one. The committed lock omits the
@@ -242,11 +255,7 @@ impl Lock {
     /// followed by the TOML body. This is the exact text `boot2deb update`
     /// writes to `recipes/<name>.lock`.
     pub fn to_toml_string(&self) -> Result<String, crate::ConfigError> {
-        let body = toml::to_string(self).map_err(|source| crate::ConfigError::Serialize {
-            what: "lock",
-            source,
-        })?;
-        Ok(format!("{LOCK_BANNER}{body}"))
+        crate::error::render_toml("lock", self, LOCK_BANNER)
     }
 
     /// Parse a lock from text — the form for a lock given by *path* rather than by
@@ -263,10 +272,7 @@ impl Lock {
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a lock.
     /// `path` identifies the file in that error and is not read from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
-        let lock: Self = toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
-            path: path.to_string(),
-            source,
-        })?;
+        let lock: Self = crate::error::parse_toml(text, path)?;
         lock.check_shape(path)?;
         Ok(lock)
     }
@@ -320,13 +326,12 @@ impl Lock {
         }
     }
 
-    /// The BL31 provider this lock pins, or `None` for a lock that builds no u-boot.
-    /// Meaningful on a lock that passed [`check_shape`](Self::check_shape).
-    pub fn bl31_provider(&self) -> Option<crate::model::Bl31Provider> {
-        use crate::model::Bl31Provider;
+    /// The BL31 this lock's u-boot is packed with, or `None` for a lock that builds no
+    /// u-boot. Meaningful on a lock that passed [`check_shape`](Self::check_shape).
+    pub fn bl31(&self) -> Option<Bl31<'_>> {
         match (&self.tfa, &self.blobs) {
-            (Some(_), _) => Some(Bl31Provider::Tfa),
-            (None, Some(_)) => Some(Bl31Provider::Rkbin),
+            (Some(tfa), _) => Some(Bl31::Tfa(tfa)),
+            (None, Some(blobs)) => blobs.atf.as_deref().map(Bl31::Rkbin),
             (None, None) => None,
         }
     }
@@ -405,11 +410,7 @@ impl Lock {
         let unchanged = next.commit == before.commit
             && next.config_sha256 == before.config_sha256
             && same_patches;
-        next.revision = if unchanged {
-            before.revision
-        } else {
-            before.revision + 1
-        };
+        next.revision = next_revision(before.revision, !unchanged);
     }
 
     /// The upstream half of the `u-boot-<device>` package's Debian version, or `None`
@@ -428,13 +429,9 @@ impl Lock {
     /// u-boot ref alone would give them the same name.
     pub fn uboot_deb_upstream(&self) -> Option<String> {
         let uboot = self.uboot.as_ref()?;
-        let bl31 = match (
-            &self.tfa,
-            self.blobs.as_ref().and_then(|b| b.atf.as_deref()),
-        ) {
-            (Some(tfa), _) => format!("tfa{}", crate::version::ref_version(&tfa.reference)),
-            (None, Some(atf)) => format!("rkbin{}", rkbin_blob_version(atf)),
-            (None, None) => return None,
+        let bl31 = match self.bl31()? {
+            Bl31::Tfa(tfa) => format!("tfa{}", crate::version::ref_version(&tfa.reference)),
+            Bl31::Rkbin(atf) => format!("rkbin{}", rkbin_blob_version(atf)),
         };
         Some(crate::version::sanitize_deb_version(&format!(
             "{}+{bl31}",
@@ -486,11 +483,7 @@ impl Lock {
         let (Some(next), Some(before)) = (self.uboot.as_mut(), prev.uboot.as_ref()) else {
             return;
         };
-        next.revision = if unchanged {
-            before.revision
-        } else {
-            before.revision + 1
-        };
+        next.revision = next_revision(before.revision, !unchanged);
     }
 
     /// Set the revision of this lock's userspace, FFmpeg, out-of-tree module and app
@@ -508,18 +501,19 @@ impl Lock {
     /// the tree's own changelog, which the lock does not record. Their revision therefore
     /// never starts again. A pin `prev` does not have keeps its 1.
     pub fn carry_package_revisions(&mut self, prev: &Lock) {
-        let next = |before: u32, moved: bool| if moved { before + 1 } else { before };
         let same_version = |a: &str, b: &str| {
             crate::version::release_version(a) == crate::version::release_version(b)
         };
         for pin in &mut self.userspace {
             if let Some(before) = prev.userspace.iter().find(|p| p.name == pin.name) {
-                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+                let moved = pin.inputs_sha256 != before.inputs_sha256;
+                pin.revision = next_revision(before.revision, moved);
             }
         }
         if let (Some(pin), Some(before)) = (self.ffmpeg.as_mut(), prev.ffmpeg.as_ref()) {
             if same_version(&pin.base.reference, &before.base.reference) {
-                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+                let moved = pin.inputs_sha256 != before.inputs_sha256;
+                pin.revision = next_revision(before.revision, moved);
             }
         }
         for pin in &mut self.kmods {
@@ -528,7 +522,8 @@ impl Lock {
                 .iter()
                 .find(|p| p.name == pin.name && same_version(&p.reference, &pin.reference))
             {
-                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+                let moved = pin.inputs_sha256 != before.inputs_sha256;
+                pin.revision = next_revision(before.revision, moved);
             }
         }
         for pin in &mut self.apps {
@@ -537,49 +532,132 @@ impl Lock {
                 .iter()
                 .find(|p| p.name == pin.name && same_version(&p.reference, &pin.reference))
             {
-                pin.revision = next(before.revision, pin.inputs_sha256 != before.inputs_sha256);
+                let moved = pin.inputs_sha256 != before.inputs_sha256;
+                pin.revision = next_revision(before.revision, moved);
             }
         }
     }
 
-    /// Every upstream commit this lock pins, across all source axes:
+    /// Every source this lock pins, one row each. The kernel and the firmware come first,
+    /// then the userspace trees, FFmpeg, the modules and the applications.
     ///
-    /// - The kernel, u-boot and TF-A trees
-    /// - The rkbin commit the blobs are fetched at
-    /// - Both patch-series checkouts
-    /// - Each userspace and ffmpeg tree
-    /// - Each out-of-tree kmod
-    /// - Each app's tree, its packaging tree, and its patch-series checkout
-    ///
-    /// The per-file blob hashes, extra-deb and rootfs pins are content hashes, not
-    /// commits, so they are not here.
+    /// This is the one enumeration of a lock's sources, and every other one is a filter
+    /// over it. The body takes the lock apart field by field. A new table therefore does
+    /// not compile until it has a row here, or a reason to have none.
+    pub fn source_pins(&self) -> Vec<SourcePin> {
+        let Lock {
+            kernel,
+            patches,
+            uboot,
+            uboot_patches,
+            tfa,
+            userspace,
+            ffmpeg,
+            kmods,
+            apps,
+            // The solved package set, which has a manifest of its own.
+            rootfs: _,
+            blobs,
+            gpu_firmware,
+            // Files rather than trees, pinned by sha256 and compared as themselves.
+            extra_debs: _,
+            // A way to fetch the packages, not an input of its own.
+            snapshot: _,
+        } = self;
+        let mut rows = Vec::new();
+        rows.extend(kernel.iter().map(SourcePin::kernel));
+        rows.extend(
+            patches
+                .iter()
+                .map(|p| SourcePin::patches(PinKind::Patches, p)),
+        );
+        rows.extend(uboot.iter().map(SourcePin::uboot));
+        rows.extend(
+            uboot_patches
+                .iter()
+                .map(|p| SourcePin::patches(PinKind::UbootPatches, p)),
+        );
+        rows.extend(tfa.iter().map(|p| SourcePin::git_pin(PinKind::Tfa, p)));
+        rows.extend(blobs.iter().map(SourcePin::rkbin));
+        rows.extend(gpu_firmware.iter().map(SourcePin::gpu_firmware));
+        rows.extend(
+            userspace
+                .iter()
+                .map(|p| SourcePin::package_pin(PinKind::Userspace, p)),
+        );
+        rows.extend(ffmpeg.iter().flat_map(SourcePin::ffmpeg));
+        rows.extend(
+            kmods
+                .iter()
+                .map(|p| SourcePin::package_pin(PinKind::Kmod, p)),
+        );
+        rows.extend(apps.iter().flat_map(SourcePin::app));
+        rows
+    }
+
+    /// Every prebuilt firmware file this lock pins, one row each: the rkbin BL31, DDR init
+    /// and BL32, then the GPU firmware in the lock's order. The commit each is fetched at
+    /// is a row of [`source_pins`](Self::source_pins).
+    pub fn blob_pins(&self) -> Vec<BlobPin> {
+        let mut rows = Vec::new();
+        if let Some(BlobsPin {
+            // The commit is a source, not a file.
+            source: _,
+            reference: _,
+            commit: _,
+            atf,
+            tpl,
+            bl32,
+        }) = &self.blobs
+        {
+            for (role, pin) in [
+                (BlobRole::Atf, atf),
+                (BlobRole::Tpl, tpl),
+                (BlobRole::Bl32, bl32),
+            ] {
+                rows.extend(pin.iter().map(|pin| BlobPin::new(role, pin)));
+            }
+        }
+        if let Some(gpu) = &self.gpu_firmware {
+            rows.extend(
+                gpu.files
+                    .iter()
+                    .map(|pin| BlobPin::new(BlobRole::GpuFirmware, pin)),
+            );
+        }
+        rows
+    }
+
+    /// Every upstream commit this lock pins: the commit of each row of
+    /// [`source_pins`](Self::source_pins) that has one.
     ///
     /// This is the *liveness* set a commit-addressed cache is swept against. A checkout
-    /// keyed on a commit that is in no lock can be re-fetched, so it is dead.
-    /// Deliberately the union of every axis rather than only the two a verify gate
-    /// fetches today. Over-reporting keeps a live tree, and under-reporting deletes
-    /// one.
-    pub fn pinned_commits(&self) -> std::collections::BTreeSet<&str> {
-        let mut out = std::collections::BTreeSet::new();
-        out.extend(self.kernel.iter().map(|p| p.commit.as_str()));
-        out.extend(self.patches.iter().map(|p| p.commit.as_str()));
-        out.extend(self.uboot.iter().map(|p| p.commit.as_str()));
-        out.extend(self.uboot_patches.iter().map(|p| p.commit.as_str()));
-        out.extend(self.tfa.iter().map(|p| p.commit.as_str()));
-        out.extend(self.blobs.iter().map(|p| p.commit.as_str()));
-        out.extend(self.gpu_firmware.iter().map(|p| p.commit.as_str()));
-        out.extend(self.userspace.iter().map(|p| p.commit.as_str()));
-        out.extend(self.kmods.iter().map(|p| p.commit.as_str()));
-        for app in &self.apps {
-            out.insert(app.commit.as_str());
-            out.extend(app.patches.iter().map(|p| p.commit.as_str()));
-            out.extend(app.dotnet.iter().map(|d| d.packaging.commit.as_str()));
-        }
-        if let Some(ffmpeg) = &self.ffmpeg {
-            out.insert(ffmpeg.base.commit.as_str());
-            out.extend(ffmpeg.rockchip.iter().map(|p| p.commit.as_str()));
-        }
-        out
+    /// keyed on a commit that is in no lock can be re-fetched, so it is dead. Every axis
+    /// is in it, whether or not a gate fetches that axis today. Over-reporting keeps a live
+    /// tree, and under-reporting deletes one.
+    pub fn pinned_commits(&self) -> std::collections::BTreeSet<String> {
+        self.source_pins()
+            .into_iter()
+            .filter_map(|pin| pin.commit)
+            .collect()
+    }
+}
+
+/// The BL31 a lock's u-boot is packed with ([`Lock::bl31`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bl31<'a> {
+    /// Built from Trusted Firmware-A at this pin.
+    Tfa(&'a GitPin),
+    /// The rkbin blob of this pin, `<file>@sha256:<hex>`.
+    Rkbin(&'a str),
+}
+
+/// The revision of a package whose last was `before`: the next one where any input moved.
+fn next_revision(before: u32, moved: bool) -> u32 {
+    if moved {
+        before + 1
+    } else {
+        before
     }
 }
 
@@ -591,7 +669,7 @@ impl Lock {
 type UbootPackageInputs<'a> = (
     Option<(&'a str, &'a str, &'a str, &'a str)>,
     Option<&'a PatchesPin>,
-    Option<&'a TfaPin>,
+    Option<&'a GitPin>,
     Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
 );
 
@@ -617,7 +695,7 @@ fn uboot_package_inputs(lock: &Lock) -> UbootPackageInputs<'_> {
 /// The version an rkbin blob pin's file name states, the `1.56` of
 /// `rk3588_bl31_v1.56.elf@sha256:<hex>`, or the name's stem where it states none.
 fn rkbin_blob_version(pin: &str) -> &str {
-    let file = pin.rsplit_once("@sha256:").map_or(pin, |(file, _)| file);
+    let file = blob_pin_file(pin);
     match crate::version::file_version(file) {
         Some(version) => version.text,
         None => file.rsplit_once('.').map_or(file, |(stem, _)| stem),
@@ -740,26 +818,10 @@ pub struct UbootPin {
     pub config_sha256: String,
 }
 
-/// Pinned Trusted Firmware-A: source repo, ref, and exact commit. The `plat` the
-/// tree is built for is config, re-resolved each build and folded into the `tfa`
-/// node's signature, as a u-boot defconfig is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TfaPin {
-    /// Clone URL the commit was pinned from (the SoC's `[tfa].git`). The drift gate
-    /// compares it against a fresh resolve.
-    pub source: String,
-    /// The tag that was resolved (TOML key `ref`).
-    #[serde(rename = "ref")]
-    pub reference: String,
-    /// The exact commit the ref pointed at. Deserialization enforces the full-hex-sha
-    /// shape.
-    #[serde(deserialize_with = "de_commit")]
-    pub commit: String,
-}
-
 /// A resolved git pin: the source repo, the ref that was requested, and the
-/// exact commit it resolved to. Shared by the userspace and ffmpeg source pins.
+/// exact commit it resolved to. It pins Trusted Firmware-A, both FFmpeg trees and an app's
+/// packaging tree. What is built from each, such as the `plat` of a TF-A build, is config
+/// that every build resolves again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitPin {
@@ -775,26 +837,27 @@ pub struct GitPin {
     pub commit: String,
 }
 
-/// One pinned media-accel userspace source — the exact commit the userspace build node
-/// compiles into `.deb`s.
+/// A pinned source tree that is built into packages: a media userspace tree
+/// ([`Lock::userspace`]) or an out-of-tree kernel module ([`Lock::kmods`]).
 ///
-/// One `[[userspace]]` entry per tree the SoC declares *and* this build enables, keyed
-/// by [`name`](Self::name). A list rather than one table per tree, mirroring
-/// [`UserspaceTree`](crate::model::UserspaceTree). The set is the SoC's to state, so a
-/// part with a different stack pins a different set without a schema change.
+/// Each list has one entry per tree the configuration declares and this build uses, keyed
+/// by [`name`](Self::name). The settings that shape the build are config, which the lock
+/// records as a digest ([`inputs_sha256`](Self::inputs_sha256)). All the packages one tree
+/// builds share its revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct UserspacePin {
-    /// Matches the SoC's `[[userspace]]` entry name. The drift gate compares the two.
+pub struct PackagePin {
+    /// The entry's name in the config tree. The drift gate compares the two.
     pub name: String,
     /// Clone URL the commit was pinned from. Compared against a fresh resolve by the
     /// drift gate. A re-pointed fork then re-pins rather than fetching an old commit
     /// from a repository that need not contain it.
     pub source: String,
-    /// The human-readable ref this pin came from (TOML key `ref`).
+    /// The branch, tag or commit that was requested (TOML key `ref`).
     #[serde(rename = "ref")]
     pub reference: String,
-    /// The exact commit the ref pointed at.
+    /// The exact commit the ref pointed at. Deserialization enforces the full-hex-sha
+    /// shape.
     #[serde(deserialize_with = "de_commit")]
     pub commit: String,
     /// The revision of the packages this source is built into, from 1. `update` moves it
@@ -811,7 +874,7 @@ pub struct UserspacePin {
 /// Pinned application — one per resolved [`App`](crate::model::App), in the order
 /// the selected features declare them.
 ///
-/// At its core it is a git pin with a name, the same shape as [`UserspacePin`]. It
+/// At its core it is a git pin with a name, the same shape as [`PackagePin`]. It
 /// records the same fact: which commit of which tree did this build compile. Around it
 /// sit the other inputs the app's build depends on, each pinned as exactly.
 ///
@@ -886,37 +949,6 @@ pub struct NugetPin {
     /// sha256 of the sidecar, as 64 lowercase hex characters.
     #[serde(deserialize_with = "de_sha256")]
     pub manifest_sha256: String,
-}
-
-/// Pinned out-of-tree kernel-module source — one per device `device_kmods` entry. A
-/// git pin with a name. The `subdir`/patch-subset/`make_args` that shape the build are
-/// config, which the lock records as a digest
-/// ([`inputs_sha256`](Self::inputs_sha256)). The commit already content-addresses the
-/// repo's own quilt. The module packages and the firmware package share the revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KmodPin {
-    /// Matches the `device_kmods` entry name (drift-checked against a fresh resolve).
-    pub name: String,
-    /// Clone URL the commit was pinned from. Compared against a fresh resolve by the
-    /// drift gate.
-    pub source: String,
-    /// The branch/tag/commit that was requested (TOML key `ref`).
-    #[serde(rename = "ref")]
-    pub reference: String,
-    /// The exact commit the ref pointed at. Deserialization enforces the full-hex-sha
-    /// shape.
-    #[serde(deserialize_with = "de_commit")]
-    pub commit: String,
-    /// The revision of the packages this source is built into, from 1. `update` moves it
-    /// on when [`inputs_sha256`](Self::inputs_sha256) moved
-    /// ([`Lock::carry_package_revisions`]).
-    pub revision: u32,
-    /// The digest of everything those packages are built from, as 64 lowercase hex. That
-    /// is this pin, the lock's other pins that reach it, and its settings in the config
-    /// tree. `build` recomputes it and refuses a tree that does not match.
-    #[serde(deserialize_with = "de_sha256")]
-    pub inputs_sha256: String,
 }
 
 /// Pinned ffmpeg sources — the V4L2 base plus the Rockchip provenance tree the
@@ -1126,6 +1158,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blob_pin_splits_at_its_last_marker() {
+        assert_eq!(split_blob_pin("a.elf@sha256:dead"), Some(("a.elf", "dead")));
+        assert_eq!(
+            split_blob_pin("weird@sha256:name@sha256:beef"),
+            Some(("weird@sha256:name", "beef"))
+        );
+        for bad in ["no-marker", "@sha256:beef", "file@sha256:"] {
+            assert_eq!(split_blob_pin(bad), None, "{bad}");
+            assert_eq!(blob_pin_file(bad), bad);
+        }
+    }
+
+    #[test]
     fn lock_roundtrips_through_toml() {
         let lock = Lock {
             kernel: Some(KernelPin {
@@ -1155,9 +1200,8 @@ mod tests {
                 reference: "main".into(),
                 commit: "e86ef2a0000000000000000000000000000000ab".into(),
             }),
-            tfa: None,
             userspace: vec![
-                    UserspacePin {
+                    PackagePin {
                         name: "mpp".into(),
                     source: "https://github.com/example/mpp.git".into(),
                     reference: "mainline-cma-fix".into(),
@@ -1165,7 +1209,7 @@ mod tests {
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
                     },
-                    UserspacePin {
+                    PackagePin {
                         name: "librga".into(),
                     source: "https://github.com/example/librga.git".into(),
                     reference: "master".into(),
@@ -1173,7 +1217,7 @@ mod tests {
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
                     },
-                    UserspacePin {
+                    PackagePin {
                         name: "libmali".into(),
                     source: "https://github.com/example/libmali.git".into(),
                     reference: "master".into(),
@@ -1211,8 +1255,6 @@ mod tests {
                 tpl: Some("rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.19.bin@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()),
                 bl32: None,
             }),
-            kmods: vec![],
-            apps: vec![],
             extra_debs: vec![
                 ExtraDeb {
                     url: Some("https://vendor.example/foo_1.2_arm64.deb".into()),
@@ -1227,11 +1269,11 @@ mod tests {
                     targets: vec![crate::model::ExtraDebTarget::Image],
                 },
             ],
-            gpu_firmware: None,
             snapshot: Some(SnapshotPin {
                 timestamp: "20260628T083000Z".into(),
                 mode: SnapshotMode::Off,
             }),
+            ..Default::default()
         };
         let text = lock.to_toml_string().unwrap();
         assert!(text.starts_with("# Generated by `boot2deb update`"));
@@ -1283,10 +1325,8 @@ mod tests {
                 revision: 1,
                 config_sha256: "9".repeat(64),
             }),
-            uboot_patches: None,
-            tfa: None,
             userspace: vec![
-                UserspacePin {
+                PackagePin {
                     name: "mpp".into(),
                     source: "m://s".into(),
                     reference: "m".into(),
@@ -1294,7 +1334,7 @@ mod tests {
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
                 },
-                UserspacePin {
+                PackagePin {
                     name: "librga".into(),
                     source: "r://s".into(),
                     reference: "r".into(),
@@ -1302,7 +1342,7 @@ mod tests {
                     revision: 1,
                     inputs_sha256: "0".repeat(64),
                 },
-                UserspacePin {
+                PackagePin {
                     name: "libmali".into(),
                     source: "l://s".into(),
                     reference: "l".into(),
@@ -1346,16 +1386,12 @@ mod tests {
                 ),
                 bl32: None,
             }),
-            kmods: vec![],
-            apps: vec![],
-            extra_debs: vec![],
-            gpu_firmware: None,
-            snapshot: None,
+            ..Default::default()
         }
     }
 
-    fn tfa_pin() -> TfaPin {
-        TfaPin {
+    fn tfa_pin() -> GitPin {
+        GitPin {
             source: "https://example.invalid/trusted-firmware-a.git".into(),
             reference: "v2.16.0".into(),
             commit: "e".repeat(40),
@@ -1374,10 +1410,14 @@ mod tests {
             "the rkbin BL31 is not pinned: {text}"
         );
         assert_eq!(Lock::from_toml_str(&text, "t").unwrap(), lock);
-        assert_eq!(lock.bl31_provider(), Some(crate::model::Bl31Provider::Tfa));
+        assert_eq!(lock.bl31(), lock.tfa.as_ref().map(Bl31::Tfa));
         assert_eq!(
-            base_lock().bl31_provider(),
-            Some(crate::model::Bl31Provider::Rkbin)
+            base_lock().bl31(),
+            base_lock()
+                .blobs
+                .as_ref()
+                .and_then(|b| b.atf.as_deref())
+                .map(Bl31::Rkbin)
         );
         // The TF-A commit is checked for the full-sha shape like every other.
         let short = text.replace(&"e".repeat(40), "eeee");
@@ -1425,7 +1465,7 @@ mod tests {
         none.blobs = None;
         none.uboot = None;
         assert!(shape(&none));
-        assert_eq!(none.bl31_provider(), None);
+        assert_eq!(none.bl31(), None);
         // A u-boot tree is pinned with its BL31, and blobs with their tree.
         let mut no_bl31 = base_lock();
         no_bl31.blobs = None;
@@ -1705,7 +1745,7 @@ mod tests {
     fn package_lock() -> Lock {
         let mut lock = base_lock();
         lock.ffmpeg.as_mut().unwrap().base.reference = "n9.1".into();
-        lock.kmods = vec![KmodPin {
+        lock.kmods = vec![PackagePin {
             name: "aic8800".into(),
             source: "https://example.invalid/aic8800.git".into(),
             reference: "main".into(),
@@ -1993,10 +2033,10 @@ mod tests {
     /// and keeps its epoch. A fragment edit moves the revision and the epoch with it.
     #[test]
     fn a_lock_resolved_again_to_the_same_pins_is_the_same_lock() {
-        let mut prev = crate::provenance::tests::full_lock();
+        let mut prev = crate::testsupport::full_lock();
         prev.kernel.as_mut().unwrap().revision = 2;
         prev.uboot.as_mut().unwrap().revision = 3;
-        let mut next = crate::provenance::tests::full_lock();
+        let mut next = crate::testsupport::full_lock();
         next.rootfs.as_mut().unwrap().source_date_epoch += 60;
         let resolved = next.clone();
         next.follow(&prev);
@@ -2097,7 +2137,7 @@ mod tests {
             reference: "main".into(),
             commit: "6".repeat(40),
         });
-        lock.kmods = vec![KmodPin {
+        lock.kmods = vec![PackagePin {
             name: "aic8800".into(),
             source: "https://example.invalid/aic8800.git".into(),
             reference: "main".into(),
@@ -2132,6 +2172,57 @@ mod tests {
         let got: std::collections::BTreeSet<String> =
             pinned.iter().map(|c| (*c).to_string()).collect();
         assert_eq!(got, expected);
+    }
+
+    /// Over every shipped lock, the liveness set is every `commit` its text states. The
+    /// text is read as plain TOML, so an axis the enumeration misses is a difference here.
+    /// Each row of a git tree also has the clone URL its commit means something in.
+    #[test]
+    fn every_commit_a_shipped_lock_states_is_pinned() {
+        fn commits(value: &toml::Value, out: &mut std::collections::BTreeSet<String>) {
+            match value {
+                toml::Value::Table(table) => {
+                    for (key, value) in table {
+                        match value.as_str().filter(|_| key == "commit") {
+                            Some(commit) => drop(out.insert(commit.to_string())),
+                            None => commits(value, out),
+                        }
+                    }
+                }
+                toml::Value::Array(items) => items.iter().for_each(|v| commits(v, out)),
+                _ => {}
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+        let mut checked = 0;
+        for device in std::fs::read_dir(root).unwrap() {
+            let device = device.unwrap().path();
+            for entry in std::fs::read_dir(device).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.ends_with(".lock")
+                    || name.ends_with(".pkgs.lock")
+                    || crate::nuget::is_sidecar_name(&name)
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lock = Lock::from_toml_str(&text, &name).unwrap();
+                let mut stated = std::collections::BTreeSet::new();
+                commits(&toml::from_str(&text).unwrap(), &mut stated);
+                assert_eq!(lock.pinned_commits(), stated, "{}", path.display());
+                for pin in lock.source_pins() {
+                    assert_eq!(
+                        pin.git().is_some(),
+                        !matches!(pin.kind, PinKind::AppSdk(_) | PinKind::AppNuget(_)),
+                        "{name}: {}",
+                        pin.kind
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "only {checked} locks were found to check");
     }
 
     /// The GPU firmware's commit addresses the same blob cache the rkbin one does.
@@ -2208,13 +2299,6 @@ mod tests {
         // content hash, not a commit, so the sweep must not read it as liveness for a
         // checkout directory that happens to share its hex shape.
         let lock = Lock {
-            kernel: None,
-            patches: None,
-            uboot: None,
-            uboot_patches: None,
-            tfa: None,
-            userspace: Vec::new(),
-            ffmpeg: None,
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
@@ -2222,12 +2306,7 @@ mod tests {
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
-            blobs: None,
-            kmods: vec![],
-            apps: vec![],
-            extra_debs: vec![],
-            gpu_firmware: None,
-            snapshot: None,
+            ..Default::default()
         };
         assert!(lock.pinned_commits().is_empty());
     }
@@ -2240,13 +2319,6 @@ mod tests {
         // committed lock says exactly that, rather than containing three tables of
         // provenance for dependencies the build does not have.
         let lock = Lock {
-            kernel: None,
-            patches: None,
-            uboot: None,
-            uboot_patches: None,
-            tfa: None,
-            userspace: Vec::new(),
-            ffmpeg: None,
             rootfs: Some(RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
@@ -2254,12 +2326,7 @@ mod tests {
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
-            blobs: None,
-            kmods: vec![],
-            apps: vec![],
-            extra_debs: vec![],
-            gpu_firmware: None,
-            snapshot: None,
+            ..Default::default()
         };
         let text = lock.to_toml_string().unwrap();
         for absent in [
@@ -2314,7 +2381,7 @@ mod tests {
         // A pinned module writes a `[[kmods]]` entry that round-trips exactly, including
         // the TOML `ref` key mapping onto `reference`.
         let mut lock = base_lock();
-        lock.kmods = vec![KmodPin {
+        lock.kmods = vec![PackagePin {
             name: "aic8800".into(),
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: "main".into(),
@@ -2334,7 +2401,7 @@ mod tests {
         // A `[[kmods]]` commit is shape-checked at parse like every other pin, so a
         // hand-edited value never gets into the git argv.
         let mut lock = base_lock();
-        lock.kmods = vec![KmodPin {
+        lock.kmods = vec![PackagePin {
             name: "aic8800".into(),
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: "main".into(),

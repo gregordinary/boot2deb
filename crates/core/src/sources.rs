@@ -14,9 +14,13 @@
 //! `verify-sources` probe. This form is what the provenance manifest
 //! ([`crate::provenance`]) records, so durability is visible without a round-trip.
 
+use serde::{Deserialize, Serialize};
+
 /// The offline durability *form* of a git source pin, derived from whether
-/// its lock `reference` is a named ref or the bare commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// its lock `reference` is a named ref or the bare commit. A provenance manifest records
+/// it as `named-ref` or `bare-commit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PinForm {
     /// Pinned by a named ref. `reference` differs from `commit`, so a tag or
     /// branch was resolved. Durable *iff* that ref is a tag (immutable,
@@ -43,15 +47,6 @@ impl PinForm {
             PinForm::BareCommit
         } else {
             PinForm::NamedRef
-        }
-    }
-
-    /// A short stable token for the form, used in the provenance manifest:
-    /// `"named-ref"` or `"bare-commit"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PinForm::NamedRef => "named-ref",
-            PinForm::BareCommit => "bare-commit",
         }
     }
 }
@@ -110,7 +105,6 @@ mod tests {
     fn bare_commit_when_reference_equals_full_sha() {
         let sha = "2cffdf6f332c3ddb93eb087841d78e8b487db2a3";
         assert_eq!(PinForm::classify(sha, sha), PinForm::BareCommit);
-        assert_eq!(PinForm::classify(sha, sha).as_str(), "bare-commit");
     }
 
     #[test]
@@ -118,7 +112,6 @@ mod tests {
         // A tag pin: ref differs from the commit it peels to.
         let form = PinForm::classify("v7.1.1", "c9acdc466e9aa96352f658b9276aa8a45b8e817d");
         assert_eq!(form, PinForm::NamedRef);
-        assert_eq!(form.as_str(), "named-ref");
         // A branch pin: same shape (a name, not the commit).
         assert_eq!(
             PinForm::classify(

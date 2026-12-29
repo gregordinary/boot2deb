@@ -19,7 +19,7 @@ use crate::build::{
 use crate::error::EngineError;
 use crate::event::{EventSink, Step};
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
-use boot2deb_core::lock::{Lock, UserspacePin};
+use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::UserspaceTree;
 use std::path::{Path, PathBuf};
 
@@ -101,7 +101,7 @@ struct Package<'a> {
     /// Clone source (git URL or local checkout path; a local checkout is far faster).
     source: &'a str,
     /// The lock's pin for it.
-    pin: &'a UserspacePin,
+    pin: &'a PackagePin,
 }
 
 impl Package<'_> {
@@ -417,10 +417,10 @@ fn build_one(
 ///
 /// The tree's packaging states one version for as long as its authors leave the file
 /// alone, whatever commit is built and whatever patches are applied. The entry extends
-/// that version with the lock's [`revision`](UserspacePin::revision), so `apt` reads a
+/// that version with the lock's [`revision`](PackagePin::revision), so `apt` reads a
 /// rebuild from another lock as an upgrade. The caller has restored a reused tree, so the
 /// file is the tree's own.
-fn revise_changelog(tree: &Path, pin: &UserspacePin, epoch: u64) -> Result<(), EngineError> {
+fn revise_changelog(tree: &Path, pin: &PackagePin, epoch: u64) -> Result<(), EngineError> {
     let path = tree.join("debian/changelog");
     let text = std::fs::read_to_string(&path).map_err(|s| EngineError::io(&path, s))?;
     let revised =
@@ -434,7 +434,7 @@ fn revise_changelog(tree: &Path, pin: &UserspacePin, epoch: u64) -> Result<(), E
 /// `text`, a `debian/changelog`, under one more entry whose version is the top one's with
 /// `+b2d<revision>` after it (`1.5.0-1+b2d2`), dated at `epoch`. `None` when the first
 /// line that is not blank states no version.
-fn revised_changelog(text: &str, pin: &UserspacePin, epoch: u64) -> Option<String> {
+fn revised_changelog(text: &str, pin: &PackagePin, epoch: u64) -> Option<String> {
     let (source, rest) = text
         .lines()
         .find(|l| !l.trim().is_empty())?
@@ -661,7 +661,7 @@ pub fn node_name_for(name: &str) -> String {
 /// key. An ffmpeg build links against those `.deb`s, so a change to them must
 /// invalidate the cached ffmpeg deb.
 pub fn output_manifest_for(
-    pin: &UserspacePin,
+    pin: &PackagePin,
     suite: &str,
     arch: &str,
     sandbox_id: &str,
@@ -857,8 +857,8 @@ mod tests {
     }
 
     /// A pin fixture for a tree.
-    fn pin_at(name: &str, commit: &str) -> UserspacePin {
-        UserspacePin {
+    fn pin_at(name: &str, commit: &str) -> PackagePin {
+        PackagePin {
             name: name.into(),
             source: "s".into(),
             reference: "master".into(),

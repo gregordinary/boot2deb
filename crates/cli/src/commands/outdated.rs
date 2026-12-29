@@ -30,7 +30,7 @@
 //! [`boot2deb_core::outdated`], which is pure — all the deciding is there, and this
 //! module fetches and prints.
 
-use crate::config::{source_axes, GPU_FIRMWARE_AXIS};
+use crate::config::git_pins;
 use crate::render::print_columns;
 use boot2deb_core::hex::short;
 use boot2deb_core::model::Overrides;
@@ -38,6 +38,7 @@ use boot2deb_core::outdated::{
     compare, compare_deb, compare_dotnet_sdk, compare_file, dotnet_channel, dotnet_sdk_versions,
     index_names, Upgrade,
 };
+use boot2deb_core::pins::{BlobRole, PinKind};
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::sources::{advertised_refs, tree_listing, LsRef};
 use serde_json::json;
@@ -59,7 +60,7 @@ const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 enum Source {
     /// A git ref, compared against the refs the remote advertises.
     Git {
-        /// The configured upstream URL.
+        /// The repository the lock records.
         url: String,
         /// The pinned ref.
         reference: String,
@@ -352,39 +353,35 @@ fn collect(root: &ConfigRoot, recipe: &str) -> Result<Vec<Pin>> {
         axis,
         source,
     };
-    let mut out: Vec<Pin> = source_axes(&build, &lock)?
+    let mut out: Vec<Pin> = git_pins(&lock)
         .into_iter()
-        .map(|axis| {
-            pin(
-                axis.name.into_owned(),
-                Source::Git {
-                    url: axis.url,
-                    reference: axis.reference.to_string(),
-                    commit: axis.commit.to_string(),
-                },
-            )
+        .filter(|p| p.kind != PinKind::Rkbin)
+        .filter_map(|p| {
+            let (url, commit) = p.git()?;
+            let source = Source::Git {
+                url: url.to_string(),
+                reference: p.reference.clone(),
+                commit: commit.to_string(),
+            };
+            Some(pin(p.kind.label(), source))
         })
         .collect();
     // The rkbin firmware the bootloader is built with, surveyed against the upstream
     // directory the SoC layer fetches it from.
-    if let (Some(boot), Some(blobs)) = (build.rkbin_boot(), &lock.blobs) {
-        let named = [
-            ("atf", blobs.atf.as_ref()),
-            ("tpl", blobs.tpl.as_ref()),
-            ("bl32", blobs.bl32.as_ref()),
-        ];
-        for (role, blob) in named {
-            let Some((file, _)) = blob.and_then(|b| boot2deb_engine::blobs::parse_pin(b)) else {
+    if let Some(boot) = build.rkbin_boot() {
+        let up = &boot.rkbin.upstream;
+        for blob in lock.blob_pins() {
+            if blob.role == BlobRole::GpuFirmware {
                 continue;
-            };
-            let up = &boot.rkbin.upstream;
+            }
+            let label = blob.label();
             let source = Source::TreeFile {
                 url: up.git.clone(),
                 reference: up.git_ref.clone(),
                 dir: up.dir.clone(),
-                file: file.to_string(),
+                file: blob.file,
             };
-            out.push(pin(format!("rkbin:{role}"), source));
+            out.push(pin(label, source));
         }
     }
     // Packages taken from outside the build's own mirror solve: fetched by URL, or
@@ -414,14 +411,10 @@ fn collect(root: &ConfigRoot, recipe: &str) -> Result<Vec<Pin>> {
         out.push(pin(format!("extra-deb:{package}"), source));
     }
     // The SDK an application compiles with, which the app's own config pins.
-    for app in &lock.apps {
-        if let Some(dotnet) = &app.dotnet {
-            out.push(pin(
-                format!("dotnet-sdk:{}", app.name),
-                Source::DotnetSdk {
-                    version: dotnet.sdk.version.clone(),
-                },
-            ));
+    for sdk in lock.source_pins() {
+        if let PinKind::AppSdk(_) = sdk.kind {
+            let version = sdk.reference;
+            out.push(pin(sdk.kind.label(), Source::DotnetSdk { version }));
         }
     }
     Ok(out)
@@ -533,9 +526,12 @@ fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
         rows.len(),
         unknown
     );
+    // A newer release of the GPU firmware is taken by naming it in the SoC layer rather
+    // than by an `update` flag, so it gets a line of its own below.
+    let gpu_firmware = PinKind::GpuFirmware.label();
     let behind_kind = |kind: &str| {
         rows.iter().any(|r| {
-            r.upgrade.is_behind() && r.pin.source.kind() == kind && r.pin.axis != GPU_FIRMWARE_AXIS
+            r.upgrade.is_behind() && r.pin.source.kind() == kind && r.pin.axis != gpu_firmware
         })
     };
     if behind_kind("git") {
@@ -548,7 +544,7 @@ fn print_summary(rows: &[Row], unreadable: &[(String, String)]) {
     }
     if rows
         .iter()
-        .any(|r| r.upgrade.is_behind() && r.pin.axis == GPU_FIRMWARE_AXIS)
+        .any(|r| r.upgrade.is_behind() && r.pin.axis == gpu_firmware)
     {
         println!(
             "a newer GPU firmware release is taken by naming its tag as the ref of the SoC \
@@ -766,7 +762,7 @@ mod tests {
         };
         assert!(why.contains("debs/"), "{why}");
         assert!(matches!(
-            by_axis("dotnet-sdk:jellyfin"),
+            by_axis("app:jellyfin:sdk"),
             Source::DotnetSdk { .. }
         ));
     }
@@ -782,7 +778,7 @@ mod tests {
         let pins = collect(&root, recipe).unwrap();
         let firmware = pins
             .iter()
-            .find(|p| p.axis == GPU_FIRMWARE_AXIS)
+            .find(|p| p.axis == "gpu-firmware")
             .expect("the GPU firmware is surveyed");
         assert_eq!(
             firmware.source,
@@ -795,7 +791,7 @@ mod tests {
         assert!(!pins.iter().any(|p| p.axis.starts_with("rkbin")));
 
         let rk1 = collect(&root, "turing-rk1/forky").unwrap();
-        assert!(!rk1.iter().any(|p| p.axis == GPU_FIRMWARE_AXIS));
+        assert!(!rk1.iter().any(|p| p.axis == "gpu-firmware"));
     }
 
     /// The firmware repository's `1.YYYYMMDD` release tags order by date, so a newer

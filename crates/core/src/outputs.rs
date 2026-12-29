@@ -322,24 +322,7 @@ const OUTPUTS_BANNER: &str = "\
 pub struct CommittedOutputs {
     /// Each build-host architecture's outputs, sorted by file name.
     #[serde(default)]
-    pub hosts: BTreeMap<String, Vec<CommittedOutput>>,
-}
-
-/// One output in a [`CommittedOutputs`] record: an [`Output`] without the per-image flag,
-/// which is false for every output in the record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommittedOutput {
-    /// The build step that emitted it.
-    pub step: String,
-    /// What it is within that step.
-    pub role: String,
-    /// Its file name in the artifact directory.
-    pub file: String,
-    /// Its size in bytes.
-    pub size: u64,
-    /// The lowercase-hex sha256 of its bytes.
-    pub sha256: String,
+    pub hosts: BTreeMap<String, Vec<Output>>,
 }
 
 impl CommittedOutputs {
@@ -350,10 +333,7 @@ impl CommittedOutputs {
     /// [`ConfigError::Parse`](crate::ConfigError::Parse) when the text is not a record.
     /// `path` is the file to report in that error, and is not read from.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, crate::ConfigError> {
-        toml::from_str(text).map_err(|source| crate::ConfigError::Parse {
-            path: path.to_string(),
-            source,
-        })
+        crate::error::parse_toml(text, path)
     }
 
     /// Serialize to the canonical committed form: the banner, then the TOML body.
@@ -363,11 +343,7 @@ impl CommittedOutputs {
     /// [`ConfigError::Serialize`](crate::ConfigError::Serialize) when the body cannot be
     /// written as TOML.
     pub fn to_toml_string(&self) -> Result<String, crate::ConfigError> {
-        let body = toml::to_string(self).map_err(|source| crate::ConfigError::Serialize {
-            what: "committed outputs",
-            source,
-        })?;
-        Ok(format!("{OUTPUTS_BANNER}{body}"))
+        crate::error::render_toml("committed outputs", self, OUTPUTS_BANNER)
     }
 
     /// Record a build's outputs as `host_arch`'s entry, replacing any earlier one.
@@ -375,17 +351,7 @@ impl CommittedOutputs {
     /// The per-image outputs and the disk images are left out, and the rest are sorted by
     /// file name.
     pub fn record(&mut self, host_arch: &str, outputs: &[Output]) {
-        let mut rows: Vec<CommittedOutput> = outputs
-            .iter()
-            .filter(|o| !o.per_image && !o.is_disk_image())
-            .map(|o| CommittedOutput {
-                step: o.step.clone(),
-                role: o.role.clone(),
-                file: o.file.clone(),
-                size: o.size,
-                sha256: o.sha256.clone(),
-            })
-            .collect();
+        let mut rows = lock_determined(outputs);
         rows.sort_by(|a, b| a.file.cmp(&b.file));
         self.hosts.insert(host_arch.to_string(), rows);
     }
@@ -397,26 +363,19 @@ impl CommittedOutputs {
     /// nothing about another's bytes. The build's per-image outputs and disk images are
     /// left out of the comparison, as they are left out of the record.
     pub fn check(&self, host_arch: &str, outputs: &[Output]) -> Option<Reproduction> {
-        let committed: Vec<Output> = self
-            .hosts
-            .get(host_arch)?
-            .iter()
-            .map(|c| Output {
-                step: c.step.clone(),
-                role: c.role.clone(),
-                file: c.file.clone(),
-                size: c.size,
-                sha256: c.sha256.clone(),
-                per_image: false,
-            })
-            .collect();
-        let built: Vec<Output> = outputs
-            .iter()
-            .filter(|o| !o.per_image && !o.is_disk_image())
-            .cloned()
-            .collect();
-        Some(judge(&committed, &built, None))
+        let committed = self.hosts.get(host_arch)?;
+        Some(judge(committed, &lock_determined(outputs), None))
     }
+}
+
+/// The outputs that are a function of the lock, which a [`CommittedOutputs`] record holds
+/// and compares.
+fn lock_determined(outputs: &[Output]) -> Vec<Output> {
+    outputs
+        .iter()
+        .filter(|o| !o.per_image && !o.is_disk_image())
+        .cloned()
+        .collect()
 }
 
 /// A sentence naming how many paths of an image differ, with the first few. A path added

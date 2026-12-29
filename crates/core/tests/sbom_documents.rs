@@ -19,12 +19,10 @@
 //! conformance check is the CI step that reads what this writes.
 
 use boot2deb_core::model::Overrides;
-use boot2deb_core::provenance::{
-    assemble, BuildFacts, FilesystemGeometry, FilesystemProvenance, SandboxPosture,
-    SandboxProvenance, SandboxStreams,
-};
+use boot2deb_core::provenance::{assemble, BuildFacts};
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
-use boot2deb_core::{manifest, resolve_recipe, BuildPoint, ConfigRoot};
+use boot2deb_core::testsupport::{build_facts, repo_dir, repo_root};
+use boot2deb_core::{manifest, resolve_recipe, BuildPoint};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -33,109 +31,18 @@ use std::path::PathBuf;
 /// u-boot, the media-accel source trees, and rkbin blobs.
 const RECIPE: &str = "turing-rk1/media-accel-forky";
 
-/// The config tree, two directories above this crate.
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the crate sits two levels under the config root")
-        .to_path_buf()
-}
-
 /// Where the rendered documents land for the CI schema check. A fixed path under the
 /// workspace's `target/` rather than `CARGO_TARGET_TMPDIR`, whose per-run name the
 /// workflow could not address.
 fn out_dir() -> PathBuf {
-    let dir = repo_root().join("target/sbom");
+    let dir = repo_dir().join("target/sbom");
     std::fs::create_dir_all(&dir).expect("create the output directory");
     dir
 }
 
-/// The build facts a render needs that no committed document contains — the shape of
-/// the run rather than of the build point. Fixed values, so the output is stable.
-fn facts<'a>(
-    archives: &'a [boot2deb_core::provenance::ArchiveProvenance],
-    verified: &'a [String],
-    manifest_sha256: &'a str,
-    package_count: usize,
-) -> BuildFacts<'a> {
-    BuildFacts {
-        restored_nodes: &[],
-        outputs: &[],
-        host_arch: "x86_64",
-        cross: true,
-        manifest_sha256,
-        package_count,
-        plan: "turing-rk1-media-accel-forky.plan",
-        image_bytes: 8 << 30,
-        plan_sha256: "0".repeat(64).leak(),
-        archives,
-        user: "debian",
-        builder_version: env!("CARGO_PKG_VERSION"),
-        cage_version: "0.4.4",
-        builder_commit: None,
-        builder_dirty: false,
-        config_commit: None,
-        config_dirty: false,
-        filesystem: FilesystemProvenance {
-            kind: "ext4".into(),
-            policy_pin: "ferrosys-policy-pin 1\nblock_size 4096\n".into(),
-            reference_geometry_pin: "ferrosys-geometry-pin 1\nblock_size 4096\n".into(),
-            geometry: FilesystemGeometry {
-                block_size: 4096,
-                total_blocks: 2_097_152,
-                total_inodes: 524_288,
-                blocks_per_group: 32768,
-                inodes_per_group: 8192,
-                group_count: 64,
-                first_data_block: 0,
-                flex_bg_size: 16,
-                gdt_blocks: 1,
-                reserved_gdt_blocks: 1023,
-                inode_table_blocks: 512,
-                reserved_blocks: 20971,
-                max_grow_blocks: 2_147_483_648,
-            },
-        },
-        rootfs_verified_with: verified,
-        qemu: None,
-        jobs: 8,
-        sandbox: SandboxProvenance {
-            posture: SandboxPosture {
-                root: "rootless".into(),
-                identity: "userns".into(),
-                network: "denied".into(),
-                hostname: "boot2deb".into(),
-                pid_namespace: true,
-                no_new_privileges: false,
-                run_as: None,
-                streams: SandboxStreams {
-                    stdin: "null".into(),
-                    stdout: "inherit".into(),
-                    stderr: "inherit".into(),
-                },
-                hardening: "seccomp".into(),
-                seccomp_instructions: None,
-                keep_capabilities: None,
-                rlimits: Vec::new(),
-                landlock_fs: Vec::new(),
-                landlock_net: Vec::new(),
-                landlock_scope: None,
-                landlock_abi: None,
-                network_filter: Vec::new(),
-            },
-            env: Default::default(),
-            mounts: Vec::new(),
-        },
-        build_sandbox: None,
-        cross_sandbox: None,
-        packaging_root: None,
-    }
-}
-
 #[test]
 fn both_formats_render_from_the_shipped_configuration() {
-    let root = ConfigRoot::new(repo_root());
+    let root = repo_root();
     let build = resolve_recipe(&root, RECIPE, &Overrides::default()).expect("the recipe resolves");
     let lock = root
         .lock(&BuildPoint::parse(RECIPE).unwrap())
@@ -155,19 +62,18 @@ fn both_formats_render_from_the_shipped_configuration() {
         packages.len()
     );
 
-    let verified = vec!["ferrosys-scan".to_string()];
     let image = build
         .as_image()
         .expect("the shipped media-accel recipe builds an image");
     let provenance = assemble(
         image,
         &lock,
-        &facts(
-            &[],
-            &verified,
-            pin.manifest_sha256.as_deref().unwrap_or(&"0".repeat(64)),
-            packages.len(),
-        ),
+        &BuildFacts {
+            manifest_sha256: pin.manifest_sha256.as_deref().unwrap_or(&"0".repeat(64)),
+            package_count: packages.len(),
+            archives: &[],
+            ..build_facts()
+        },
     );
     // Source attribution comes from the published plan, which this test has no build to
     // produce — so the empty plan is exercised here, which is also what an image handed

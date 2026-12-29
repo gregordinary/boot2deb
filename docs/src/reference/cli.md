@@ -741,8 +741,7 @@ name:
 
 If a file does not contain what a section needs, the report says `not compared` and why. It
 does not mean that nothing changed. The same line appears under a section when one side does
-not record some of its values. For example, a `.provenance.toml` file does not record package
-revisions. `--json` lists those values as `unstated`, and `--section` limits the JSON too.
+not record some of its values. For example, a `.lock` file does not record the kernel's flavor. `--json` lists those values as `unstated`, and `--section` limits the JSON too.
 
 These sections need particular inputs:
 
@@ -757,7 +756,7 @@ In the list of patch files, `+` is added, `-` is removed and `~` is changed:
 
 ```
 patches:
-  kernel:
+  patches:
     commit  39729e50f85e -> 22821f8eeb92
     rk3588-accel:
       +  media-accel/kernel/087-rkvdec-hevc-cache-every-short-term-rps-set.patch

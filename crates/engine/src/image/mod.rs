@@ -1619,32 +1619,10 @@ fn append_ext(path: &Path, ext: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-
-    /// The image half of a fixture build. Every fixture here resolves a shipped image
-    /// recipe, so the axis is there; the unwrap states that rather than threading an
-    /// `Option` through every assertion.
-    fn image_of(build: &boot2deb_core::ResolvedBuild) -> &boot2deb_core::ResolvedImage {
-        pair_of(build).image
-    }
-
-    /// The same fixture build as an [`ImageBuild`] pair, for the stages that take one.
-    fn pair_of(build: &boot2deb_core::ResolvedBuild) -> boot2deb_core::ImageBuild<'_> {
-        build.as_image().expect("the fixture recipes build images")
-    }
     use super::*;
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
+    use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
+    use boot2deb_core::{resolve_recipe, Overrides};
     use std::process::Command;
-
-    /// Repo root two levels up from this crate.
-    fn repo_root() -> ConfigRoot {
-        ConfigRoot::new(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        )
-    }
 
     /// Resolve the RK1 build, overriding the image size so tests build a small
     /// (but geometry-valid) image quickly.

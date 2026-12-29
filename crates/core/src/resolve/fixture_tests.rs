@@ -4,16 +4,9 @@
 //! enum-constrained names. Everything else is synthetic.
 
 use super::*;
+use crate::testsupport::image_of;
 use std::fs;
 use tempfile::TempDir;
-
-/// The image half of a resolved fixture — see the sibling in [`tests`].
-fn image_of(build: &ResolvedBuild) -> &crate::model::ResolvedImage {
-    build
-        .image
-        .as_ref()
-        .expect("this fixture resolves an image deliverable")
-}
 
 /// One synthetic feature: name plus its package and exclude sets.
 struct Feat {

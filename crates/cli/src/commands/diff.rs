@@ -19,12 +19,13 @@
 use crate::config::{default_patches_checkout, fragment_paths};
 use crate::render::print_columns;
 use boot2deb_core::diff::{
-    compare, ArchiveChange, BuilderChanges, Change, ExtraDebChange, KernelChanges, PackageChanges,
-    PatchAxisChange, Report, RootfsChanges, Section, Side, SourceChange, Unstated,
+    compare, ArchiveChange, BlobChange, BuilderChanges, Change, ExtraDebChange, KernelChanges,
+    PackageChanges, PinChange, Report, RootfsChanges, Section, Side, Unstated,
 };
 use boot2deb_core::hex::short;
 use boot2deb_core::kconfig::FragmentSet;
 use boot2deb_core::model::Overrides;
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::provenance::ProvenanceManifest;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::patchdelta::{series_delta, SeriesDelta};
@@ -198,7 +199,7 @@ impl Verdict {
 /// with the patch files beside the `patches` section.
 fn json_report(
     report: &Report,
-    deltas: &[(String, SeriesDelta)],
+    deltas: &[(PinKind, SeriesDelta)],
     wanted: impl Fn(SectionArg) -> bool,
 ) -> Result<serde_json::Value> {
     let mut doc = serde_json::to_value(report)?;
@@ -254,7 +255,7 @@ fn read_document(path: &Path) -> Result<Side> {
     if let Some(published) = published_manifest(path) {
         let prov = ProvenanceManifest::from_toml_str(&text, &label)?;
         let mut side = Side::from_provenance(&label, &prov);
-        side.packages = read_manifest(&published);
+        side.packages = read_manifest(&published, Some(&prov.rootfs.manifest_sha256));
         // Best-effort like the packages above: a listing that is not beside the record,
         // or will not parse, leaves the files section unavailable and the rest compared.
         side.files = crate::artifacts::files_manifest(&prov, dir).ok().flatten();
@@ -265,7 +266,7 @@ fn read_document(path: &Path) -> Result<Side> {
     side.packages = lock
         .rootfs
         .as_ref()
-        .and_then(|r| read_manifest(&dir.join(&r.manifest)));
+        .and_then(|r| read_manifest(&dir.join(&r.manifest), r.manifest_sha256.as_deref()));
     Ok(side)
 }
 
@@ -280,7 +281,10 @@ fn read_recipe(root: &ConfigRoot, recipe: &str) -> Result<Side> {
     // two boards' kernels would otherwise compare as absent on both sides.
     let mut side = Side::from_lock(recipe, &lock).merge(Side::from_resolved(recipe, &build));
     if let Some(rootfs) = &lock.rootfs {
-        side.packages = read_manifest(&root.lock_sibling(&point, &rootfs.manifest)?);
+        side.packages = read_manifest(
+            &root.lock_sibling(&point, &rootfs.manifest)?,
+            rootfs.manifest_sha256.as_deref(),
+        );
     }
     side.kconfig = read_fragments(root, &build)?;
     Ok(side)
@@ -333,15 +337,27 @@ fn published_manifest(path: &Path) -> Option<std::path::PathBuf> {
     Some(path.with_file_name(boot2deb_core::manifest::manifest_name(stem)))
 }
 
-/// Read a solved package manifest, or `None` when it is not there.
+/// The packages of a solved manifest, when its bytes are the ones `sha256` pins.
 ///
-/// A missing manifest is an absence, not an error: an old artifact directory may
-/// have been swept, and every other section still compares. A manifest that *is*
-/// there and does not parse is also `None` — the file is a content pin, so a
-/// partially-read one would understate the set and silently misreport the diff.
-fn read_manifest(path: &Path) -> Option<Vec<boot2deb_core::manifest::Package>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    boot2deb_core::manifest::parse(&text, &path.display().to_string()).ok()
+/// `None` leaves the packages section unavailable and every other section compared. A file
+/// that is not there is an ordinary absence, since an old artifact directory may have been
+/// swept. A file that is there and is not the one the document pins describes another
+/// build, so its packages are not compared either, and a note says why.
+fn read_manifest(
+    path: &Path,
+    sha256: Option<&str>,
+) -> Option<Vec<boot2deb_core::manifest::Package>> {
+    if !path.is_file() {
+        return None;
+    }
+    let read = match sha256 {
+        Some(sha256) => {
+            boot2deb_engine::manifest::read_verified(path, sha256).map_err(|e| e.to_string())
+        }
+        None => Err(format!("no digest is recorded of {}", path.display())),
+    };
+    read.map_err(|e| eprintln!("note: its packages are not compared: {e}"))
+        .ok()
 }
 
 /// The per-patch file delta for every axis whose patches-repo commit moved, keyed by
@@ -360,7 +376,7 @@ fn patch_file_deltas(
     report: &Report,
     left: &Side,
     right: &Side,
-) -> Vec<(String, SeriesDelta)> {
+) -> Vec<(PinKind, SeriesDelta)> {
     let Section::Compared { changes, .. } = &report.patches else {
         return Vec::new();
     };
@@ -377,8 +393,8 @@ fn patch_file_deltas(
             // is where a moved commit hides.
             let mut series: Vec<&String> = [left, right]
                 .iter()
-                .flat_map(|side| &side.patches)
-                .filter(|p| p.axis == axis.axis)
+                .flat_map(|side| side.pins.iter().flatten())
+                .filter(|p| p.kind == axis.axis)
                 .flat_map(|p| &p.series)
                 .collect();
             series.sort();
@@ -537,15 +553,19 @@ fn print_rootfs(c: &RootfsChanges) {
 }
 
 fn print_kernel(c: &KernelChanges) {
+    let pin = |get: fn(&PinChange) -> &Option<Change>| match &c.pin {
+        Some(pin) => get(pin),
+        None => &None,
+    };
     let mut rows = Vec::new();
     for (label, change, is_commit) in [
         ("id", &c.id, false),
         ("flavor", &c.flavor, false),
-        ("source", &c.source, false),
-        ("ref", &c.reference, false),
-        ("commit", &c.commit, true),
-        ("revision", &c.revision, false),
-        ("config digest", &c.config_sha256, true),
+        ("source", pin(|p| &p.source), false),
+        ("ref", pin(|p| &p.reference), false),
+        ("commit", pin(|p| &p.commit), true),
+        ("revision", pin(|p| &p.revision), false),
+        ("config digest", pin(|p| &p.digest), true),
         ("package", &c.package, false),
     ] {
         if let Some(change) = change {
@@ -592,7 +612,7 @@ fn print_kernel(c: &KernelChanges) {
     }
 }
 
-fn print_patches(changes: &[PatchAxisChange], deltas: &[(String, SeriesDelta)]) {
+fn print_patches(changes: &[PinChange], deltas: &[(PinKind, SeriesDelta)]) {
     for axis in changes {
         println!("  {}:", axis.axis);
         let mut rows = Vec::new();
@@ -654,7 +674,7 @@ fn print_series_delta(delta: &SeriesDelta) {
     }
 }
 
-fn print_sources(changes: &[SourceChange]) {
+fn print_sources(changes: &[PinChange]) {
     print_columns(&source_rows(changes));
 }
 
@@ -664,8 +684,8 @@ fn print_sources(changes: &[SourceChange]) {
 /// three arrows, and which of them is the ref and which the commit is not evident from
 /// an axis that pins a bare sha as its ref. A revision, digest or source column follows
 /// only where a change has one, since few axes state them and fewer move them.
-fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
-    type Cell = fn(&SourceChange) -> Option<String>;
+fn source_rows(changes: &[PinChange]) -> Vec<Vec<String>> {
+    type Cell = fn(&PinChange) -> Option<String>;
     let optional: [(&str, Cell); 3] = [
         ("revision", |c| c.revision.as_ref().map(arrow)),
         ("digest", |c| c.digest.as_ref().map(digest_arrow)),
@@ -680,7 +700,7 @@ fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
     let mut rows = vec![header];
     rows.extend(changes.iter().map(|c| {
         let mut row = vec![
-            c.axis.clone(),
+            c.axis.label(),
             c.reference.as_ref().map(arrow).unwrap_or_default(),
             c.commit.as_ref().map(commit_arrow).unwrap_or_default(),
         ];
@@ -690,10 +710,13 @@ fn source_rows(changes: &[SourceChange]) -> Vec<Vec<String>> {
     rows
 }
 
-/// The blob pins that moved, one `from -> to` row each: the rkbin pins by role, the GPU
-/// firmware by file name.
-fn print_blobs(changes: &[Change]) {
-    let rows: Vec<Vec<String>> = changes.iter().map(|c| vec![arrow(c)]).collect();
+/// The blob pins that moved, one row each: the rkbin pins by role, the GPU firmware by
+/// file name.
+fn print_blobs(changes: &[BlobChange]) {
+    let rows: Vec<Vec<String>> = changes
+        .iter()
+        .map(|c| vec![c.axis.clone(), arrow(&c.pin)])
+        .collect();
     print_columns(&rows);
 }
 
@@ -747,7 +770,7 @@ fn print_builder(c: &BuilderChanges) {
 }
 
 /// One series' file delta as a JSON object, for `--json`.
-fn delta_json((axis, delta): &(String, SeriesDelta)) -> serde_json::Value {
+fn delta_json((axis, delta): &(PinKind, SeriesDelta)) -> serde_json::Value {
     match delta {
         SeriesDelta::Compared {
             series,
@@ -785,58 +808,57 @@ mod tests {
         );
     }
 
-    /// The source table gains a revision column only when a row moved one: the u-boot
-    /// package's revision beside its pins, and no empty column on every other diff.
+    /// A manifest beside a document is read as that document's only when it is the file the
+    /// document pins.
+    #[test]
+    fn a_manifest_another_build_wrote_is_not_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.pkgs.lock");
+        assert_eq!(read_manifest(&path, None), None);
+        std::fs::write(&path, "libc6 2.41-1 arm64 aaaa\n").unwrap();
+        let sha256 = boot2deb_engine::manifest::digest(&path).unwrap();
+        assert_eq!(read_manifest(&path, Some(&sha256)).unwrap().len(), 1);
+        assert_eq!(read_manifest(&path, Some(&"0".repeat(64))), None);
+        assert_eq!(read_manifest(&path, None), None);
+    }
+
+    /// The rows of the source table between two locks that differ as `edit` says.
+    fn table(edit: fn(&mut boot2deb_core::lock::Lock)) -> Vec<Vec<String>> {
+        let old = boot2deb_core::testsupport::full_lock();
+        let mut new = old.clone();
+        edit(&mut new);
+        let report = compare(&Side::from_lock("a", &old), &Side::from_lock("b", &new));
+        let Section::Compared { changes, .. } = report.sources else {
+            panic!("both locks pin sources");
+        };
+        source_rows(&changes)
+    }
+
+    /// The source table gains a revision column only when a row moved one, so every other
+    /// diff has no empty column.
     #[test]
     fn the_source_table_shows_a_revision_column_only_when_one_moved() {
-        let change = |from: &str, to: &str| {
-            Some(Change {
-                from: Some(from.into()),
-                to: Some(to.into()),
-            })
-        };
-        let librga = SourceChange {
-            axis: "librga".into(),
-            source: None,
-            digest: None,
-            reference: change("master", "multicore"),
-            commit: None,
-            revision: None,
-        };
-        let rows = source_rows(std::slice::from_ref(&librga));
+        let rows = table(|l| l.userspace[0].reference = "multicore".into());
         assert_eq!(rows[0], ["axis", "ref", "commit"]);
         assert_eq!(rows[1].len(), 3);
 
-        let uboot = SourceChange {
-            axis: "uboot".into(),
-            source: None,
-            digest: None,
-            reference: None,
-            commit: None,
-            revision: change("1", "2"),
-        };
-        let rows = source_rows(&[librga, uboot]);
+        let rows = table(|l| {
+            l.userspace[0].reference = "multicore".into();
+            l.uboot.as_mut().unwrap().revision = 2;
+        });
         assert_eq!(rows[0], ["axis", "ref", "commit", "revision"]);
-        assert_eq!(rows[1][3], "");
-        assert_eq!(rows[2], ["uboot", "", "", "1 -> 2"]);
+        assert_eq!(rows[1], ["u-boot", "", "", "1 -> 2"]);
+        assert_eq!(rows[2][3], "");
     }
 
     /// A digest column appears for the axis that moved one, with each architecture's
     /// digest shortened under its name.
     #[test]
     fn the_source_table_shows_a_moved_digest_shortened() {
-        let sdk = SourceChange {
-            axis: "app:jellyfin:sdk".into(),
-            source: None,
-            reference: None,
-            commit: None,
-            revision: None,
-            digest: Some(Change {
-                from: Some(format!("amd64:{}", "a".repeat(128))),
-                to: Some(format!("amd64:{}", "b".repeat(128))),
-            }),
-        };
-        let rows = source_rows(&[sdk]);
+        let rows = table(|l| {
+            let sdk = &mut l.apps[0].dotnet.as_mut().unwrap().sdk;
+            sdk.sha512.insert("amd64".into(), "b".repeat(128));
+        });
         assert_eq!(rows[0], ["axis", "ref", "commit", "digest"]);
         assert_eq!(rows[1][3], "amd64:aaaaaaaaaaaa -> amd64:bbbbbbbbbbbb");
     }

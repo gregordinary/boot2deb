@@ -1513,6 +1513,51 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[a.len()]
 }
 
+impl ConfigError {
+    /// A path that exists and could not be read. `path` is what the message reports.
+    pub fn io(path: impl std::fmt::Display, source: std::io::Error) -> Self {
+        ConfigError::Io {
+            path: path.to_string(),
+            source,
+        }
+    }
+
+    /// A document that is not valid TOML for its type. `path` is what the message reports.
+    pub fn parse(path: impl std::fmt::Display, source: toml::de::Error) -> Self {
+        ConfigError::Parse {
+            path: path.to_string(),
+            source,
+        }
+    }
+}
+
+/// Parse a TOML document. `path` is the file to report in the error, and is not read from.
+///
+/// # Errors
+///
+/// [`ConfigError::Parse`] when the text is not a `T`.
+pub fn parse_toml<T: serde::de::DeserializeOwned>(
+    text: &str,
+    path: impl std::fmt::Display,
+) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|source| ConfigError::parse(path, source))
+}
+
+/// Render a generated document: `banner`, then `value` as a TOML body. `what` is the kind
+/// of document, for the error.
+///
+/// # Errors
+///
+/// [`ConfigError::Serialize`] when the value cannot be written as TOML.
+pub fn render_toml<T: serde::Serialize>(
+    what: &'static str,
+    value: &T,
+    banner: &str,
+) -> Result<String, ConfigError> {
+    let body = toml::to_string(value).map_err(|source| ConfigError::Serialize { what, source })?;
+    Ok(format!("{banner}{body}"))
+}
+
 impl From<cros_kpart::AttributeError> for ConfigError {
     /// Names the config key the value was authored in.
     fn from(e: cros_kpart::AttributeError) -> Self {
@@ -1528,6 +1573,19 @@ impl From<cros_kpart::AttributeError> for ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A generated document is its banner and its body, and reads back; a document of the
+    /// wrong shape is reported under the path it came from.
+    #[test]
+    fn a_document_renders_under_its_banner_and_parses_back() {
+        let value = std::collections::BTreeMap::from([("a".to_string(), 1)]);
+        let text = render_toml("sample", &value, "# banner\n").unwrap();
+        assert_eq!(text, "# banner\na = 1\n");
+        let back: std::collections::BTreeMap<String, i32> = parse_toml(&text, "x.toml").unwrap();
+        assert_eq!(back, value);
+        let err = parse_toml::<std::collections::BTreeMap<String, i32>>("a = 'b'", "x.toml");
+        assert!(err.unwrap_err().to_string().contains("x.toml"));
+    }
 
     #[test]
     fn a_typo_suggests_the_name_it_is_one_edit_from() {

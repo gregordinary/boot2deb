@@ -3518,6 +3518,14 @@ impl ResolvedKernel {
         }
     }
 
+    /// The package a distro-package kernel is installed as, `None` for a compiled one.
+    pub fn package(&self) -> Option<&str> {
+        match self {
+            ResolvedKernel::Compiled(_) => None,
+            ResolvedKernel::Distro(k) => Some(&k.package),
+        }
+    }
+
     /// Whether this kernel is GNU Linux-libre. Always `false` for a distro-package
     /// kernel: Debian's own `linux-image` is built from the blobbed tree.
     pub fn libre(&self) -> bool {

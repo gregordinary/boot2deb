@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The fixtures the tests of the other crates share (`testsupport`). Enabled by
+# dev-dependencies alone, so no shipped binary contains it.
+testsupport = []
+
 [dependencies]
 # The boot attributes of a ChromeOS kernel slot, packed at resolution.
 cros-kpart.workspace = true
@@ -22,6 +27,8 @@ sha2.workspace = true
 [dev-dependencies]
 # Fixture config roots for resolution tests, decoupled from the shipped layers.
 tempfile.workspace = true
+# This crate's own fixtures, for its integration tests.
+boot2deb-core = { path = ".", features = ["testsupport"] }
 
 [lints]
 workspace = true

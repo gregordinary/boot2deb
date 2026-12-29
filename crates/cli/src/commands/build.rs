@@ -713,17 +713,8 @@ fn run_point(
                 )
                 .into());
             }
-            let have = boot2deb_engine::manifest::digest(&committed)?;
-            if &have != pinned {
-                return Err(format!(
-                    "committed manifest {} (sha256 {}) does not match the lock pin {} \
-                     — re-run with --save-manifest to re-pin",
-                    committed.display(),
-                    short(&have),
-                    short(pinned)
-                )
-                .into());
-            }
+            boot2deb_engine::manifest::read_verified(&committed, pinned)
+                .map_err(|e| format!("{e}\nPin the committed file with --save-manifest"))?;
         }
     }
 

@@ -28,7 +28,7 @@ use crate::event::{EventSink, Step};
 use crate::git;
 use crate::sandbox::{BuildRoot, BuildRootSpec, CompileRoot, PackagingSandbox};
 use crate::signature::{Signature, SignatureBuilder, SignatureManifest};
-use boot2deb_core::lock::{KmodPin, Lock};
+use boot2deb_core::lock::{Lock, PackagePin};
 use boot2deb_core::model::{KmodFirmware, ResolvedKmod};
 use boot2deb_core::{ImageBuild, ResolvedBuild};
 use std::path::{Path, PathBuf};
@@ -166,7 +166,7 @@ struct KmodTarget<'a> {
     /// The resolved `kmods/<name>.toml`: repo, subdir, modules, make args, firmware.
     k: &'a ResolvedKmod,
     /// The lock's `[[kmods]]` entry for it — the exact commit to fetch.
-    pin: &'a KmodPin,
+    pin: &'a PackagePin,
     /// The device's own compat patches for this driver, in apply order. Their *content*
     /// folds into every signature, so an edited shim restamps rather than restores.
     local_patches: &'a [PathBuf],
@@ -391,7 +391,7 @@ fn build_one(
 /// which would ship an unpatched driver.
 fn fetch_and_patch(
     source: &str,
-    pin: &KmodPin,
+    pin: &PackagePin,
     k: &ResolvedKmod,
     local_patches: &[PathBuf],
     tree: &Path,
@@ -862,13 +862,13 @@ fn firmware_package_name(name: &str) -> String {
 }
 
 /// The version of a module or firmware package, from the driver's ref, its commit and the
-/// lock's [`revision`](KmodPin::revision)
+/// lock's [`revision`](PackagePin::revision)
 /// ([`source_deb_version`](boot2deb_core::version::source_deb_version)): `0-2+g<commit12>`
 /// for a branch, `1.4-2` for a release tag.
 ///
 /// The revision moves on with every input of either package, so `apt` reads each rebuild
 /// from another lock as an upgrade.
-fn deb_version(pin: &KmodPin) -> String {
+fn deb_version(pin: &PackagePin) -> String {
     boot2deb_core::version::source_deb_version(&pin.reference, &pin.commit, pin.revision)
 }
 
@@ -938,7 +938,7 @@ fn postrm_script(kver: &str) -> String {
 /// live in the output signature.
 pub fn tree_signature_manifest(
     k: &ResolvedKmod,
-    pin: &KmodPin,
+    pin: &PackagePin,
     local_fps: &[String],
 ) -> SignatureManifest {
     let mut b = SignatureBuilder::new(&node_name(&k.name), TREE_STAGE_VERSION);
@@ -966,7 +966,7 @@ pub fn tree_signature_manifest(
 /// `.ko`s are wrapped in.
 pub fn output_manifest(
     k: &ResolvedKmod,
-    pin: &KmodPin,
+    pin: &PackagePin,
     local_fps: &[String],
     kernel_output: &Signature,
     arch: &str,
@@ -1013,7 +1013,7 @@ pub fn output_manifest(
 
 /// The `kmod:<name>` build/cache node label.
 pub fn node_name(name: &str) -> String {
-    format!("kmod:{name}")
+    boot2deb_core::pins::PinKind::Kmod(name.to_string()).label()
 }
 
 /// The `kmod-fw:<name>` build/cache node label for the companion firmware deb.
@@ -1034,7 +1034,7 @@ pub fn firmware_node_name(name: &str) -> String {
 pub fn firmware_output_manifest(
     k: &ResolvedKmod,
     fw: &KmodFirmware,
-    pin: &KmodPin,
+    pin: &PackagePin,
     local_fps: &[String],
     packaging_id: &str,
 ) -> SignatureManifest {
@@ -1125,8 +1125,8 @@ mod tests {
         }
     }
 
-    fn pin(reference: &str) -> KmodPin {
-        KmodPin {
+    fn pin(reference: &str) -> PackagePin {
+        PackagePin {
             name: "aic8800".into(),
             source: "https://github.com/radxa-pkg/aic8800.git".into(),
             reference: reference.into(),
@@ -1323,7 +1323,7 @@ mod tests {
             firmware_output_manifest(&k, &other_install, &p, &[], PKG).signature()
         );
         // A driver commit bump restamps it (the firmware bytes at that commit changed).
-        let bumped = KmodPin {
+        let bumped = PackagePin {
             commit: "b".repeat(40),
             ..pin("main")
         };

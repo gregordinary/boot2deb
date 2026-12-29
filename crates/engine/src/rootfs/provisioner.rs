@@ -1271,20 +1271,9 @@ fn export_rootfs_tar(
 
 #[cfg(test)]
 mod tests {
-    use boot2deb_core::model::ResolvedBuild;
-
-    /// The image half of a fixture build. Every fixture here resolves a shipped image
-    /// recipe, so the axis is there; the unwrap states that rather than threading an
-    /// `Option` through every assertion.
-    fn image_of(build: &boot2deb_core::ResolvedBuild) -> &boot2deb_core::ResolvedImage {
-        pair_of(build).image
-    }
-
-    /// The same fixture build as an [`ImageBuild`] pair, for the stages that take one.
-    fn pair_of(build: &boot2deb_core::ResolvedBuild) -> boot2deb_core::ImageBuild<'_> {
-        build.as_image().expect("the fixture recipes build images")
-    }
     use super::*;
+    use boot2deb_core::model::ResolvedBuild;
+    use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
 
     /// The partitions every customize test hands over: the raw-gap layout, seed then
     /// rootfs.
@@ -1306,18 +1295,8 @@ mod tests {
     }
     use boot2deb_core::distro::TimeClient;
     use boot2deb_core::model::{AptSource, InitramfsCompress, SudoPolicy};
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
+    use boot2deb_core::{resolve_recipe, Overrides};
     use std::process::Command;
-
-    fn repo_root() -> ConfigRoot {
-        ConfigRoot::new(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        )
-    }
 
     /// The media-accel build (includes ffmpeg-rk et al. + depthcharge is absent).
     fn rk1() -> ResolvedBuild {

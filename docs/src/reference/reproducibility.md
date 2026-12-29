@@ -472,9 +472,9 @@ Every image has a `<stem>.provenance.toml` file beside it. These sections descri
 | Section | What it records |
 | --- | --- |
 | `[image]` | The device, suite, features, layout and other settings. `image_bytes` is the final disk size, which `image_size = "fit"` does not say |
-| `[sources]`, `[[kmods]]`, `[[userspace]]`, `[[apps]]` | The source versions and commits, and the patch series |
-| `[[source_durability]]` | Whether each source was pinned by a name or by a bare commit |
-| `[blobs]`, `[gpu_firmware]` | The boot files and their digests |
+| `[kernel]` | The kernel definition, and the package when the kernel is the distribution's own |
+| `[[sources]]` | Every source in the lock, [one entry each](#sources) |
+| `[[blobs]]` | The boot files and their digests |
 | `[rootfs]` | The package manifest and the plan, with their digests |
 | `[[archives]]` | [The archives](#archives) that the packages came from |
 | `[cross_sandbox]`, `[build_sandbox]`, `[packaging_root]` | The [build roots](#build-roots) that this build used |
@@ -490,6 +490,17 @@ Every image has a `<stem>.provenance.toml` file beside it. These sections descri
 
 A section is left out if it does not apply. For example, an image with Debian's own kernel can
 have no `[cross_sandbox]`.
+
+### Sources
+
+There is one `[[sources]]` entry for each source in the lock. `axis` is the name that `diff`,
+`outdated` and `update` print for it, such as `u-boot` or `kmod:aic8800`. The entry has the same
+values as the lock:
+
+- `source`, `ref` and `commit` say what was fetched.
+- `series` lists the patch series, for a `patches` source.
+- `revision` and `digest` identify the packages built from it.
+- `form` is `named-ref`, or `bare-commit` if the ref is only a commit.
 
 ### Archives
 

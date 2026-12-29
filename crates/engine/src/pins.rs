@@ -14,10 +14,11 @@ use crate::git;
 use crate::package_inputs;
 use boot2deb_core::hex::short;
 use boot2deb_core::lock::{
-    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
-    NugetPin, PatchesPin, RootfsPin, TfaPin, UbootPin, UserspacePin,
+    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, Lock, NugetPin,
+    PackagePin, PatchesPin, RootfsPin, UbootPin,
 };
 use boot2deb_core::model::{App, AppBuild, DotnetSdk, KernelSource};
+use boot2deb_core::pins::{sdk_digest, BlobPin, BlobRole, PinKind, SourcePin};
 use boot2deb_core::ResolvedBuild;
 use std::path::{Path, PathBuf};
 
@@ -341,8 +342,8 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
             let tfa = boot
                 .bl31
                 .tfa()
-                .map(|src| -> Result<TfaPin, EngineError> {
-                    Ok(TfaPin {
+                .map(|src| -> Result<GitPin, EngineError> {
+                    Ok(GitPin {
                         source: src.git.clone(),
                         reference: boot2deb_core::sources::normalize_ref(opts.tfa_ref),
                         commit: git::resolve_ref(&src.git, opts.tfa_ref)?,
@@ -371,7 +372,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         .map(|i| i.userspace.as_slice())
         .unwrap_or(&[])
         .iter()
-        .map(|t| -> Result<UserspacePin, EngineError> {
+        .map(|t| -> Result<PackagePin, EngineError> {
             let reference = opts
                 .userspace_refs
                 .iter()
@@ -379,7 +380,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 .map(|(_, r)| r.as_str())
                 .unwrap_or(&t.git_ref);
             let pin = git_pin(&t.git, reference)?;
-            Ok(UserspacePin {
+            Ok(PackagePin {
                 name: t.name.clone(),
                 source: pin.source,
                 reference: pin.reference,
@@ -411,7 +412,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
         .map(|i| i.device_kmods.as_slice())
         .unwrap_or(&[])
         .iter()
-        .map(|k| -> Result<KmodPin, EngineError> {
+        .map(|k| -> Result<PackagePin, EngineError> {
             let reference = opts
                 .kmod_refs
                 .iter()
@@ -419,7 +420,7 @@ pub fn resolve_lock(build: &ResolvedBuild, opts: &UpdateOptions) -> Result<Lock,
                 .map(|(_, r)| r.as_str())
                 .unwrap_or(&k.git_ref);
             let pin = git_pin(&k.git, reference)?;
-            Ok(KmodPin {
+            Ok(PackagePin {
                 name: k.name.clone(),
                 source: pin.source,
                 reference: pin.reference,
@@ -545,12 +546,12 @@ fn assemble_lock(
     uboot: Option<UbootPin>,
     patches: Option<PatchesPin>,
     uboot_patches: Option<PatchesPin>,
-    tfa: Option<TfaPin>,
-    userspace: Vec<UserspacePin>,
+    tfa: Option<GitPin>,
+    userspace: Vec<PackagePin>,
     ffmpeg: Option<FfmpegPins>,
     blobs: Option<BlobsPin>,
     gpu_firmware: Option<GpuFirmwarePin>,
-    kmods: Vec<KmodPin>,
+    kmods: Vec<PackagePin>,
     apps: Vec<AppPin>,
 ) -> Lock {
     Lock {
@@ -593,22 +594,15 @@ fn assemble_lock(
     }
 }
 
-/// Assert the committed lock still agrees with a fresh resolution on every axis the
-/// lock records *from the resolved build*:
+/// Assert the committed lock still agrees with a fresh resolution on everything the lock
+/// records *from the resolved build*:
 ///
+/// - Which sources it pins, and what the configuration decides of each: the repository,
+///   the ref, the patch series, and an SDK's tarballs
 /// - The kernel definition id
-/// - Every other commit pin's source repo (kernel / u-boot / TF-A / rkbin / GPU firmware
-///   / userspace / ffmpeg / out-of-tree modules / apps)
-/// - The BL31 provider, which decides whether `[blobs].atf` or `[tfa]` exists
-/// - The rkbin blob file names, and the GPU firmware's ref and file names
-/// - The patch series, for the kernel and for u-boot
-/// - The distro and the suite
-/// - The resolved extra-deb set
-/// - The out-of-tree module set
-/// - The app set, with each app's ref, SDK and patch series, which are config
-/// - Media-accel presence
-///
-/// Those are the exact fields `assemble_lock` copies out of the [`ResolvedBuild`].
+/// - The firmware files, by role
+/// - The distribution and the suite
+/// - The pre-built debs
 ///
 /// A mismatch means the config drifted since `update` (a device/recipe/suite/feature
 /// change), so the lock's pins no longer describe the point the recipe now resolves
@@ -620,240 +614,24 @@ fn assemble_lock(
 /// fetch that repo at the old commit. That commit need not exist there, or worse,
 /// identifies an unrelated object.
 ///
-/// Deliberately *not* checked: the refs, commits, and hashes (they come from
-/// `update`'s refs plus upstream resolution, so they have no fresh-resolve
-/// counterpart), the manifest name (update-derived), and layout/image-size (not
-/// recorded in the lock, because `build` accepts them as per-invocation overrides).
+/// Deliberately *not* checked: the commits, the hashes and the refs `update` takes from a
+/// flag, the manifest name, and layout/image-size. The first four come from `update`, so
+/// they have no fresh-resolve counterpart. The last is not recorded in the lock, because
+/// `build` accepts it as a per-invocation override.
 ///
-/// Nor is the URL of either `patches` pin compared, though a kernel definition or a boot
-/// method sets it. The build fetches a series from the URL the pin records, next to the
-/// commit it records. A changed setting therefore cannot send an old commit to a new
-/// repository. The new URL takes effect at the next `update`.
-///
-/// Kept beside `assemble_lock` so the two stay in lockstep — every other
-/// resolved-derived field written there is checked here.
+/// Nor is the URL of the kernel's or u-boot's `patches` pin compared, though a kernel
+/// definition or a boot method sets it. The build fetches a series from the URL the pin
+/// records, next to the commit it records. A changed setting therefore cannot send an old
+/// commit to a new repository. The new URL takes effect at the next `update`.
 pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), EngineError> {
-    // Every image-axis check reads through this: a u-boot deliverable has none of them,
-    // and the pins that describe them must then be absent rather than merely unequal —
-    // which is what the `presence` checks below assert.
     let image = build.image.as_ref();
-    /// Record one drifted axis as `axis: lock '<locked>' vs resolved '<resolved>'`.
-    fn diff(axes: &mut Vec<String>, axis: &str, locked: &str, resolved: &str) {
-        if locked != resolved {
-            axes.push(format!("{axis}: lock '{locked}' vs resolved '{resolved}'"));
-        }
-    }
-    /// Record a *shape* drift: the lock pins a source the resolved build no longer
-    /// has (or the reverse). A recipe that switched to a distro kernel, or a board to
-    /// a boot method with no u-boot, changes which pins exist at all — and building
-    /// with the old ones would compile a kernel the image will not install.
-    fn presence(axes: &mut Vec<String>, axis: &str, locked: bool, resolved: bool) {
-        if locked != resolved {
-            let show = |p: bool| if p { "present" } else { "absent" };
-            axes.push(format!(
-                "{axis}: lock {} vs resolved {}",
-                show(locked),
-                show(resolved)
-            ));
-        }
-    }
     let mut axes = Vec::new();
-    presence(
-        &mut axes,
-        "compiled kernel",
-        lock.kernel.is_some(),
-        build.compiles_kernel(),
-    );
-    if let (Some(pin), Some(kernel)) = (
-        &lock.kernel,
-        build.image.as_ref().and_then(|i| i.kernel.compiled()),
-    ) {
-        diff(&mut axes, "kernel id", &pin.id, &kernel.id);
-        // The kernel URL is derived from the definition's source; a tree of unknown
-        // name cannot resolve to a comparable URL here, and the build fails on it
-        // moments later with the precise error, so it is skipped rather than doubled.
-        if let Ok(url) = kernel_source_url(&kernel.source) {
-            diff(&mut axes, "kernel source", &pin.source, &url);
-        }
+    source_drift(&mut axes, &lock.source_pins(), &resolved_pins(build));
+    if let (Some(pin), Some(kernel)) = (&lock.kernel, image.and_then(|i| i.kernel.compiled())) {
+        diff(&mut axes, "kernel definition", &pin.id, &kernel.id);
     }
-    // The kernel *package* is what a distro-kernel build depends on instead, and it
-    // is part of the resolved package set, so a change to it is caught by the manifest —
-    // but the id must still agree between lock and config.
-    presence(
-        &mut axes,
-        "u-boot",
-        lock.uboot.is_some(),
-        build.rkbin_boot().is_some(),
-    );
-    if let (Some(pin), Some(boot)) = (&lock.uboot, build.rkbin_boot()) {
-        diff(&mut axes, "u-boot source", &pin.source, &boot.uboot_source);
-    }
-    // The BL31 provider: the lock pins TF-A iff the resolved build selects it. A
-    // recipe that moved between providers must re-pin, not pack the other BL31. The
-    // source is compared where both sides have TF-A, as u-boot's is.
-    let resolved_tfa = build.rkbin_boot().and_then(|b| b.bl31.tfa());
-    presence(
-        &mut axes,
-        "tf-a",
-        lock.tfa.is_some(),
-        resolved_tfa.is_some(),
-    );
-    if let (Some(pin), Some(src)) = (&lock.tfa, resolved_tfa) {
-        diff(&mut axes, "tf-a source", &pin.source, &src.git);
-    }
-    // A tree appearing or disappearing is drift in its own right — the SoC's statement
-    // about its hardware changed, or this build stopped asking for an optional tree — so
-    // presence is checked per name before the source URL, and the URL only where both
-    // sides have the tree.
-    let resolved_us = image.map(|i| i.userspace.as_slice()).unwrap_or(&[]);
-    for name in lock
-        .userspace
-        .iter()
-        .map(|p| p.name.as_str())
-        .chain(resolved_us.iter().map(|t| t.name.as_str()))
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let lock_pin = lock.userspace.iter().find(|p| p.name == name);
-        let tree = resolved_us.iter().find(|t| t.name == name);
-        presence(&mut axes, name, lock_pin.is_some(), tree.is_some());
-        if let (Some(p), Some(t)) = (lock_pin, tree) {
-            diff(&mut axes, &format!("{name} source"), &p.source, &t.git);
-        }
-    }
-    // Presence before sources, as the userspace trees get: the ffmpeg pin exists iff the
-    // build compiles the media-accel stack, so an appearance or disappearance is the
-    // feature selection having moved since `update` — the same drift the userspace check
-    // below reports, and it must be caught on this axis too rather than only where both
-    // sides happen to agree.
-    presence(
-        &mut axes,
-        "ffmpeg",
-        lock.ffmpeg.is_some(),
-        image.is_some_and(|i| i.ffmpeg.is_some()),
-    );
-    if let (Some(lock_ff), Some(ff)) = (&lock.ffmpeg, image.and_then(|i| i.ffmpeg.as_ref())) {
-        diff(
-            &mut axes,
-            "ffmpeg base source",
-            &lock_ff.base.source,
-            &ff.base.git,
-        );
-        presence(
-            &mut axes,
-            "ffmpeg rockchip",
-            lock_ff.rockchip.is_some(),
-            ff.rockchip.is_some(),
-        );
-        if let (Some(p), Some(s)) = (&lock_ff.rockchip, &ff.rockchip) {
-            diff(&mut axes, "ffmpeg rockchip source", &p.source, &s.git);
-        }
-    }
-    // Blob pins are `<file>@sha256:<hex>`; the file component is resolve-derived
-    // (the SoC/device layers name the blob set), so a layer flip to a different
-    // ATF/TPL/BL32 file must re-pin rather than verify-and-ship the old bytes.
-    presence(
-        &mut axes,
-        "rkbin blobs",
-        lock.blobs.is_some(),
-        build
-            .rkbin_boot()
-            .is_some_and(|b| !b.rkbin_files().is_empty()),
-    );
-    // The GPU firmware: the repository, the ref and the file list are config, so a
-    // layer that sets another release or another file must re-pin.
-    let rpi = build.boot.rpi_firmware();
-    presence(
-        &mut axes,
-        "gpu firmware",
-        lock.gpu_firmware.is_some(),
-        rpi.is_some(),
-    );
-    if let (Some(pin), Some(boot)) = (&lock.gpu_firmware, rpi) {
-        let up = &boot.gpu_firmware.upstream;
-        diff(&mut axes, "gpu firmware source", &pin.source, &up.git);
-        diff(&mut axes, "gpu firmware ref", &pin.reference, &up.git_ref);
-        let locked: Vec<&str> = pin.files.iter().map(|p| blob_pin_file(p)).collect();
-        diff(
-            &mut axes,
-            "gpu firmware files",
-            &locked.join(", "),
-            &boot.gpu_firmware.files.join(", "),
-        );
-    }
-    if let (Some(pins), Some(boot)) = (&lock.blobs, build.rkbin_boot()) {
-        // The commit is meaningful only in the repository it was pinned from.
-        diff(
-            &mut axes,
-            "rkbin source",
-            &pins.source,
-            &boot.rkbin.upstream.git,
-        );
-        match (&pins.atf, boot.bl31.rkbin_file()) {
-            (Some(locked), Some(resolved)) => {
-                diff(&mut axes, "atf blob", blob_pin_file(locked), resolved)
-            }
-            (locked, resolved) => {
-                presence(&mut axes, "atf blob", locked.is_some(), resolved.is_some())
-            }
-        }
-        match (&pins.tpl, &boot.rkbin.tpl) {
-            (Some(locked), Some(resolved)) => {
-                diff(&mut axes, "tpl blob", blob_pin_file(locked), resolved)
-            }
-            (locked, resolved) => {
-                presence(&mut axes, "tpl blob", locked.is_some(), resolved.is_some())
-            }
-        }
-        match (&pins.bl32, &boot.rkbin.bl32) {
-            (Some(locked), Some(resolved)) => {
-                diff(&mut axes, "bl32 blob", blob_pin_file(locked), resolved)
-            }
-            (locked, resolved) => {
-                presence(&mut axes, "bl32 blob", locked.is_some(), resolved.is_some())
-            }
-        }
-    }
-    let show = |p: Option<&str>| p.unwrap_or("(none)").to_string();
-    let show_list = |p: &[String]| {
-        if p.is_empty() {
-            "(none)".to_string()
-        } else {
-            p.join(", ")
-        }
-    };
-    // The kernel composes an ordered series list; a changed set or order must re-pin.
-    let lock_series: &[String] = lock
-        .patches
-        .as_ref()
-        .map(|p| p.series.as_slice())
-        .unwrap_or(&[]);
-    let resolved_series = image.map(|i| i.kernel.patch_series()).unwrap_or(&[]);
-    if lock_series != resolved_series {
-        axes.push(format!(
-            "patch series: lock '{}' vs resolved '{}'",
-            show_list(lock_series),
-            show_list(resolved_series)
-        ));
-    }
-    // The u-boot patch axis: the lock pins it iff the resolved boot method selects a
-    // real u-boot series. A series change (or a board switching off u-boot) since
-    // `update` must re-pin, not build the old series. u-boot names exactly one series,
-    // so compare the lone name.
-    let lock_uboot_series = lock
-        .uboot_patches
-        .as_ref()
-        .and_then(|p| p.series.first())
-        .map(String::as_str);
-    let resolved_uboot_series = build.rkbin_boot().and_then(|b| b.uboot_series.as_deref());
-    if lock_uboot_series != resolved_uboot_series {
-        axes.push(format!(
-            "u-boot patch series: lock '{}' vs resolved '{}'",
-            show(lock_uboot_series),
-            show(resolved_uboot_series)
-        ));
-    }
-    // The rootfs pin exists iff the build produces an image; a suite drift is only
-    // meaningful when both sides have one.
+    blob_drift(&mut axes, &lock.blob_pins(), build);
+    // The rootfs pin exists iff the build produces an image.
     presence(
         &mut axes,
         "rootfs",
@@ -872,45 +650,6 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
             resolved_debs.len()
         ));
     }
-    // Media-accel presence: the lock pins userspace/ffmpeg iff the resolved build
-    // builds the stack. A drift here (a feature added or dropped since `update`)
-    // would otherwise silently skip or demand the transcode nodes — re-pin instead.
-    // The ffmpeg half is checked with its sources above.
-    presence(
-        &mut axes,
-        "media-accel sources",
-        !lock.userspace.is_empty(),
-        image.is_some_and(|i| !i.userspace.is_empty()),
-    );
-    // Out-of-tree modules: the lock pins one per `device_kmods` entry. A board that
-    // added, removed, or renamed a kmod — or repointed one at a different repo — must
-    // re-pin, since building the old commit from a URL that need not contain it is the
-    // very source-drift class the git pins guard against. Keyed by name, order-free.
-    let resolved_kmods = image.map(|i| i.device_kmods.as_slice()).unwrap_or(&[]);
-    for res in resolved_kmods {
-        match lock.kmods.iter().find(|p| p.name == res.name) {
-            Some(pin) => diff(
-                &mut axes,
-                &format!("kmod '{}' source", res.name),
-                &pin.source,
-                &res.git,
-            ),
-            None => axes.push(format!("kmod '{}': resolved but not in lock", res.name)),
-        }
-    }
-    for pin in &lock.kmods {
-        if !resolved_kmods.iter().any(|k| k.name == pin.name) {
-            axes.push(format!(
-                "kmod '{}': in lock but no longer resolved",
-                pin.name
-            ));
-        }
-    }
-    app_drift(
-        &mut axes,
-        &lock.apps,
-        image.map(|i| i.apps.as_slice()).unwrap_or(&[]),
-    );
     if axes.is_empty() {
         Ok(())
     } else {
@@ -918,82 +657,251 @@ pub fn check_lock_consistency(lock: &Lock, build: &ResolvedBuild) -> Result<(), 
     }
 }
 
-/// Record each way the lock's `[[apps]]` disagree with the resolved apps.
-///
-/// Unlike most sources, an app's *refs* come from config rather than from `update`
-/// flags: a feature moving `ref = "v12.1"` to `"v12.2"` is exactly the edit that must
-/// re-pin, so the refs are compared here along with the sources. So is the SDK, which
-/// the lock records verbatim and which decides the NuGet set `update` resolved. Keyed
-/// by name, order-free, like the kmods.
-fn app_drift(axes: &mut Vec<String>, locked: &[AppPin], resolved: &[App]) {
-    for app in resolved {
-        let Some(pin) = locked.iter().find(|p| p.name == app.name) else {
-            axes.push(format!("app '{}': resolved but not in lock", app.name));
-            continue;
-        };
-        let name = &app.name;
-        let mut diff = |axis: &str, locked: &str, resolved: &str| {
-            if locked != resolved {
-                axes.push(format!(
-                    "app '{name}' {axis}: lock '{locked}' vs resolved '{resolved}'"
-                ));
-            }
-        };
-        diff("source", &pin.source, &app.git);
-        diff(
-            "ref",
-            &pin.reference,
-            &boot2deb_core::sources::normalize_ref(&app.git_ref),
-        );
-        let locked_series = pin.patches.as_ref().map(|p| p.series.join(", "));
-        diff(
-            "patch series",
-            locked_series.as_deref().unwrap_or("(none)"),
-            &if app.patch_series.is_empty() {
-                "(none)".to_string()
-            } else {
-                app.patch_series.join(", ")
-            },
-        );
-        if let (Some(p), Some(url)) = (&pin.patches, &app.patches_url) {
-            diff("patches source", &p.source, url);
-        }
-        match (&app.build, &pin.dotnet) {
-            (AppBuild::DotnetDeb(d), Some(locked)) => {
-                diff(
-                    "packaging source",
-                    &locked.packaging.source,
-                    &d.packaging.git,
-                );
-                diff(
-                    "packaging ref",
-                    &locked.packaging.reference,
-                    &boot2deb_core::sources::normalize_ref(&d.packaging.git_ref),
-                );
-                diff("sdk version", &locked.sdk.version, &d.sdk.version);
-                if locked.sdk.sha512 != d.sdk.sha512 {
-                    axes.push(format!("app '{name}' sdk sha512 table changed"));
-                }
-            }
-            (AppBuild::DotnetDeb(_), None) => {
-                axes.push(format!("app '{name}': lock has no dotnet pins"));
-            }
-        }
-    }
-    for pin in locked {
-        if !resolved.iter().any(|a| a.name == pin.name) {
-            axes.push(format!(
-                "app '{}': in lock but no longer resolved",
-                pin.name
-            ));
-        }
+/// Record one drifted value as `axis: lock '<locked>' vs resolved '<resolved>'`.
+fn diff(axes: &mut Vec<String>, axis: &str, locked: &str, resolved: &str) {
+    if locked != resolved {
+        axes.push(format!("{axis}: lock '{locked}' vs resolved '{resolved}'"));
     }
 }
 
-/// The `<file>` component of a `"<file>@sha256:<hex>"` blob pin — the
-/// resolve-derived half the drift gate compares (the hash half is update-derived).
-fn blob_pin_file(pin: &str) -> &str {
-    pin.split('@').next().unwrap_or(pin)
+/// Record a *shape* drift: the lock pins something the resolved build no longer has, or
+/// the reverse. A recipe that switched to a distro kernel, or a board to a boot method with
+/// no u-boot, changes which pins exist at all. Building with the old ones would compile a
+/// kernel the image will not install.
+fn presence(axes: &mut Vec<String>, axis: &str, locked: bool, resolved: bool) {
+    match (locked, resolved) {
+        (true, false) => axes.push(format!("{axis}: in lock but no longer resolved")),
+        (false, true) => axes.push(format!("{axis}: resolved but not in lock")),
+        _ => {}
+    }
+}
+
+/// A list as a drift message shows it.
+fn listed(items: &[impl AsRef<str>]) -> String {
+    if items.is_empty() {
+        return "(none)".into();
+    }
+    let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+    items.join(", ")
+}
+
+/// What a fresh resolution says of one source a lock pins.
+///
+/// A field is `None` where the configuration does not decide it. The ref of most sources is
+/// one: `update` takes it from a flag or from the previous lock.
+struct ResolvedPin {
+    /// What the source is to the build, which matches it with the lock's row.
+    kind: PinKind,
+    /// The clone URL.
+    source: Option<String>,
+    /// The ref, as the lock writes it.
+    reference: Option<String>,
+    /// The series applied from a `patches` checkout, in order. Empty for any other source.
+    series: Vec<String>,
+    /// An SDK's tarballs, as [`sdk_digest`] writes them.
+    digest: Option<String>,
+}
+
+impl ResolvedPin {
+    /// A source of which the configuration decides that it exists and nothing more.
+    fn of(kind: PinKind) -> Self {
+        ResolvedPin {
+            kind,
+            source: None,
+            reference: None,
+            series: Vec::new(),
+            digest: None,
+        }
+    }
+
+    /// A tree whose repository the configuration states.
+    fn tree(kind: PinKind, git: &str) -> Self {
+        ResolvedPin {
+            source: Some(git.to_string()),
+            ..Self::of(kind)
+        }
+    }
+
+    /// This source with a ref that is configuration too.
+    fn at(self, reference: impl Into<String>) -> Self {
+        ResolvedPin {
+            reference: Some(reference.into()),
+            ..self
+        }
+    }
+
+    /// A `patches` checkout, which a build has only where it applies a series.
+    fn patches(kind: PinKind, series: &[String]) -> Option<Self> {
+        (!series.is_empty()).then(|| ResolvedPin {
+            series: series.to_vec(),
+            ..Self::of(kind)
+        })
+    }
+}
+
+/// Every source `update` pins for `build`, with what the configuration decides of each.
+///
+/// The counterpart of [`Lock::source_pins`]. A source added to one and not the other is
+/// drift in every lock that has it, which the test over the shipped locks finds.
+fn resolved_pins(build: &ResolvedBuild) -> Vec<ResolvedPin> {
+    use boot2deb_core::sources::normalize_ref;
+    let mut pins = Vec::new();
+    if let Some(image) = &build.image {
+        if let Some(kernel) = image.kernel.compiled() {
+            pins.push(ResolvedPin {
+                // A tree of unknown name has no URL to compare, and the build fails on it
+                // moments later with the precise error.
+                source: kernel_source_url(&kernel.source).ok(),
+                ..ResolvedPin::of(PinKind::Kernel)
+            });
+        }
+        pins.extend(ResolvedPin::patches(
+            PinKind::Patches,
+            image.kernel.patch_series(),
+        ));
+        pins.extend(
+            image
+                .userspace
+                .iter()
+                .map(|t| ResolvedPin::tree(PinKind::Userspace(t.name.clone()), &t.git)),
+        );
+        if let Some(ff) = &image.ffmpeg {
+            pins.push(ResolvedPin::tree(PinKind::FfmpegBase, &ff.base.git));
+            pins.extend(
+                ff.rockchip
+                    .iter()
+                    .map(|s| ResolvedPin::tree(PinKind::FfmpegRockchip, &s.git)),
+            );
+        }
+        pins.extend(
+            image
+                .device_kmods
+                .iter()
+                .map(|k| ResolvedPin::tree(PinKind::Kmod(k.name.clone()), &k.git)),
+        );
+        // An app's refs come from the feature rather than from `update` flags. A feature
+        // moving `ref = "v12.1"` to `"v12.2"` is exactly the edit that must re-pin. So is
+        // one to the SDK, which decides the NuGet set `update` resolved.
+        for app in &image.apps {
+            let name = || app.name.clone();
+            pins.push(
+                ResolvedPin::tree(PinKind::App(name()), &app.git).at(normalize_ref(&app.git_ref)),
+            );
+            pins.extend(
+                ResolvedPin::patches(PinKind::AppPatches(name()), &app.patch_series).map(|p| {
+                    ResolvedPin {
+                        source: app.patches_url.clone(),
+                        ..p
+                    }
+                }),
+            );
+            let AppBuild::DotnetDeb(dotnet) = &app.build;
+            let packaging = &dotnet.packaging;
+            pins.push(
+                ResolvedPin::tree(PinKind::AppPackaging(name()), &packaging.git)
+                    .at(normalize_ref(&packaging.git_ref)),
+            );
+            pins.push(ResolvedPin {
+                digest: Some(sdk_digest(&dotnet.sdk)),
+                ..ResolvedPin::of(PinKind::AppSdk(name())).at(&dotnet.sdk.version)
+            });
+            pins.push(ResolvedPin::of(PinKind::AppNuget(name())));
+        }
+    }
+    if let Some(boot) = build.rkbin_boot() {
+        pins.push(ResolvedPin::tree(PinKind::Uboot, &boot.uboot_source));
+        pins.extend(ResolvedPin::patches(
+            PinKind::UbootPatches,
+            boot.uboot_series.as_slice(),
+        ));
+        // A recipe that moved between BL31 providers must re-pin, not pack the other BL31.
+        pins.extend(
+            boot.bl31
+                .tfa()
+                .map(|src| ResolvedPin::tree(PinKind::Tfa, &src.git)),
+        );
+        if !boot.rkbin_files().is_empty() {
+            let up = &boot.rkbin.upstream;
+            pins.push(ResolvedPin::tree(PinKind::Rkbin, &up.git).at(&up.git_ref));
+        }
+    }
+    if let Some(boot) = build.boot.rpi_firmware() {
+        let up = &boot.gpu_firmware.upstream;
+        pins.push(ResolvedPin::tree(PinKind::GpuFirmware, &up.git).at(&up.git_ref));
+    }
+    pins
+}
+
+/// Record each way the lock's sources disagree with the resolved ones, matched by kind.
+fn source_drift(axes: &mut Vec<String>, locked: &[SourcePin], resolved: &[ResolvedPin]) {
+    for want in resolved {
+        let label = want.kind.label();
+        let Some(pin) = locked.iter().find(|p| p.kind == want.kind) else {
+            presence(axes, &label, false, true);
+            continue;
+        };
+        if let Some(source) = &want.source {
+            let pinned = pin.source.as_deref().unwrap_or_default();
+            diff(axes, &format!("{label} source"), pinned, source);
+        }
+        if let Some(reference) = &want.reference {
+            diff(axes, &format!("{label} ref"), &pin.reference, reference);
+        }
+        diff(
+            axes,
+            &format!("{label} series"),
+            &listed(&pin.series),
+            &listed(&want.series),
+        );
+        if want.digest.is_some() && want.digest != pin.digest {
+            axes.push(format!("{label} digest: the resolved tarballs are others"));
+        }
+    }
+    for pin in locked {
+        let known = resolved.iter().any(|want| want.kind == pin.kind);
+        presence(axes, &pin.kind.label(), true, known);
+    }
+}
+
+/// Record each firmware file the lock pins that the resolved build does not use, and the
+/// reverse. The file names come from the SoC and device layers. A layer that sets another
+/// one must re-pin rather than verify and ship the old bytes.
+fn blob_drift(axes: &mut Vec<String>, locked: &[BlobPin], build: &ResolvedBuild) {
+    let boot = build.rkbin_boot();
+    let firmware = build.boot.rpi_firmware();
+    let one = |file: Option<&str>| file.map(str::to_string).into_iter().collect();
+    let resolved: [(BlobRole, &str, Vec<String>); 4] = [
+        (
+            BlobRole::Atf,
+            "rkbin:atf",
+            one(boot.and_then(|b| b.bl31.rkbin_file())),
+        ),
+        (
+            BlobRole::Tpl,
+            "rkbin:tpl",
+            one(boot.and_then(|b| b.rkbin.tpl.as_deref())),
+        ),
+        (
+            BlobRole::Bl32,
+            "rkbin:bl32",
+            one(boot.and_then(|b| b.rkbin.bl32.as_deref())),
+        ),
+        (
+            BlobRole::GpuFirmware,
+            "gpu-firmware files",
+            firmware
+                .map(|b| b.gpu_firmware.files.clone())
+                .unwrap_or_default(),
+        ),
+    ];
+    for (role, axis, files) in resolved {
+        let pinned: Vec<&str> = locked
+            .iter()
+            .filter(|b| b.role == role)
+            .map(|b| b.file.as_str())
+            .collect();
+        diff(axes, axis, &listed(&pinned), &listed(&files));
+    }
 }
 
 /// How a `patches` checkout departs from a lock's pin, or `None` when it sits on the
@@ -1289,33 +1197,10 @@ mod tests {
             )
         }
     }
-
-    /// A [`UserspacePin`] from a name and a [`GitPin`]-shaped fixture.
-    fn named_pin(name: &str, p: GitPin) -> boot2deb_core::lock::UserspacePin {
-        boot2deb_core::lock::UserspacePin {
-            name: name.into(),
-            source: p.source,
-            reference: p.reference,
-            commit: p.commit,
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-        }
-    }
-
-    /// The image half of a fixture build. Every fixture here resolves a shipped image
-    /// recipe, so the axis is there; the unwrap states that rather than threading an
-    /// `Option` through every assertion.
-    fn image_of(build: &boot2deb_core::ResolvedBuild) -> &boot2deb_core::ResolvedImage {
-        pair_of(build).image
-    }
-
-    /// The same fixture build as an [`ImageBuild`] pair, for the stages that take one.
-    fn pair_of(build: &boot2deb_core::ResolvedBuild) -> boot2deb_core::ImageBuild<'_> {
-        build.as_image().expect("the fixture recipes build images")
-    }
     use super::*;
     use crate::test_support::rk1_build;
     use boot2deb_core::model::{ResolvedBoot, ResolvedRkbinBoot};
+    use boot2deb_core::testsupport::{image_of, named_pin};
 
     #[test]
     fn named_tree_maps_to_kernel_org() {
@@ -1562,78 +1447,7 @@ mod tests {
 
     #[test]
     fn write_lock_is_atomic_and_leaves_no_temp() {
-        use boot2deb_core::lock::{
-            BlobsPin, FfmpegPins, GitPin, KernelPin, PatchesPin, RootfsPin, UbootPin,
-        };
-        // Commits are full 40-hex shas so the round-trip deserialize accepts them;
-        // the char picks them apart.
-        let git = |c: char| GitPin {
-            source: "s".into(),
-            reference: "r".into(),
-            commit: std::iter::repeat_n(c, 40).collect(),
-        };
-        let lock = Lock {
-            kernel: Some(KernelPin {
-                id: "k".into(),
-                source: "ks".into(),
-                reference: "v7.1.1".into(),
-                commit: "a".repeat(40),
-                revision: 1,
-                config_sha256: "d".repeat(64),
-            }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
-                source: "ps".into(),
-                reference: "main".into(),
-                commit: "b".repeat(40),
-            }),
-            uboot: Some(UbootPin {
-                source: "us".into(),
-                reference: "v2026.04".into(),
-                commit: "c".repeat(40),
-                revision: 1,
-                config_sha256: "9".repeat(64),
-            }),
-            uboot_patches: None,
-            tfa: None,
-            userspace: vec![
-                named_pin("mpp", git('1')),
-                named_pin("librga", git('2')),
-                named_pin("libmali", git('3')),
-            ],
-            ffmpeg: Some(FfmpegPins {
-                revision: 1,
-                inputs_sha256: "0".repeat(64),
-                base: git('4'),
-                rockchip: Some(git('5')),
-            }),
-            rootfs: Some(RootfsPin {
-                distro: "debian".into(),
-                suite: "forky".into(),
-                manifest: "m.lock".into(),
-                manifest_sha256: None,
-                source_date_epoch: 1_790_347_034,
-            }),
-            blobs: Some(BlobsPin {
-                source: "https://github.com/rockchip-linux/rkbin.git".into(),
-                reference: "master".into(),
-                commit: "c".repeat(40),
-                atf: Some(
-                    "a.elf@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                        .into(),
-                ),
-                tpl: Some(
-                    "t.bin@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                        .into(),
-                ),
-                bl32: None,
-            }),
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
-        };
+        let lock = crate::test_support::rk1_lock();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("turing-rk1-forky.lock");
         write_lock(&path, &lock).unwrap();
@@ -1649,59 +1463,25 @@ mod tests {
         assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
     }
 
-    /// A resolved `dotnet-deb` app and the lock pin `update` would write for it.
-    fn app_and_pin() -> (App, AppPin) {
-        let sdk = DotnetSdk {
-            version: "10.0.401".into(),
-            sha512: [("amd64".to_string(), "a".repeat(128))]
-                .into_iter()
-                .collect(),
-        };
-        let app = App {
-            name: "jellyfin".into(),
-            git: "https://x/jellyfin.git".into(),
-            git_ref: "v12.1".into(),
-            deb: "jellyfin-server".into(),
-            patch_series: vec!["jellyfin".into()],
-            patches_url: Some("https://x/patches.git".into()),
-            patches_ref: Some("main".into()),
-            build: AppBuild::DotnetDeb(boot2deb_core::model::DotnetDebBuild {
-                packaging: boot2deb_core::model::GitSource {
-                    git: "https://x/jellyfin-packaging.git".into(),
-                    git_ref: "v12.1-1".into(),
-                },
-                source_dir: "jellyfin-server".into(),
-                project: "Jellyfin.Server".into(),
-                sdk: sdk.clone(),
-            }),
-        };
-        let pin = AppPin {
-            name: "jellyfin".into(),
-            source: "https://x/jellyfin.git".into(),
-            reference: "v12.1".into(),
-            commit: "1".repeat(40),
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-            patches: Some(PatchesPin {
-                series: vec!["jellyfin".into()],
-                source: "https://x/patches.git".into(),
-                reference: "main".into(),
-                commit: "2".repeat(40),
-            }),
-            dotnet: Some(DotnetPins {
-                packaging: GitPin {
-                    source: "https://x/jellyfin-packaging.git".into(),
-                    reference: "v12.1-1".into(),
-                    commit: "3".repeat(40),
-                },
-                sdk,
-                nuget: NugetPin {
-                    manifest: "x.jellyfin.nuget.lock".into(),
-                    manifest_sha256: "4".repeat(64),
-                },
-            }),
-        };
-        (app, pin)
+    /// The drifted axes of `lock` against `build`, none where they agree.
+    fn drift(lock: &Lock, build: &ResolvedBuild) -> Vec<String> {
+        match check_lock_consistency(lock, build) {
+            Ok(()) => Vec::new(),
+            Err(EngineError::LockConfigDrift { axes }) => axes,
+            Err(other) => panic!("expected LockConfigDrift, got {other:?}"),
+        }
+    }
+
+    /// The build point and the committed lock of `reference`.
+    fn shipped(reference: &str) -> (ResolvedBuild, Lock) {
+        let root = crate::test_support::repo_root();
+        let overrides = boot2deb_core::model::Overrides::default();
+        let build = boot2deb_core::resolve_recipe(&root, reference, &overrides).unwrap();
+        (
+            build,
+            root.lock(&boot2deb_core::BuildPoint::parse(reference).unwrap())
+                .unwrap(),
+        )
     }
 
     /// An app's ref comes from the feature, not an `update` flag, so a feature that
@@ -1709,31 +1489,71 @@ mod tests {
     /// decided the NuGet set the lock pins.
     #[test]
     fn an_app_whose_feature_moved_has_drifted_from_its_lock() {
-        let (app, pin) = app_and_pin();
-        let mut axes = Vec::new();
-        app_drift(
-            &mut axes,
-            std::slice::from_ref(&pin),
-            std::slice::from_ref(&app),
+        let (build, lock) = shipped(
+            "turing-rk1/forky+media-accel-rockchip+jellyfin+jellyfin-v4l2request+vulkan+avs-decode",
         );
-        assert!(axes.is_empty(), "a matching lock is clean: {axes:?}");
+        assert!(drift(&lock, &build).is_empty());
 
-        let mut moved = app.clone();
-        moved.git_ref = "v12.2".into();
-        let AppBuild::DotnetDeb(d) = &mut moved.build;
-        d.sdk.version = "10.0.402".into();
-        let mut axes = Vec::new();
-        app_drift(&mut axes, std::slice::from_ref(&pin), &[moved]);
-        assert_eq!(axes.len(), 2, "{axes:?}");
-        assert!(axes[0].contains("ref: lock 'v12.1' vs resolved 'v12.2'"));
-        assert!(axes[1].contains("sdk version"));
+        let mut moved = build.clone();
+        let app = &mut moved.image.as_mut().unwrap().apps[0];
+        app.git_ref = "v99".into();
+        let AppBuild::DotnetDeb(d) = &mut app.build;
+        d.sdk.version = "99.0.1".into();
+        d.sdk.sha512.insert("amd64".into(), "f".repeat(128));
+        let axes = drift(&lock, &moved);
+        assert_eq!(axes.len(), 3, "{axes:?}");
+        assert!(axes[0].starts_with("app:jellyfin ref: lock 'v"), "{axes:?}");
+        assert!(axes[1].starts_with("app:jellyfin:sdk ref"), "{axes:?}");
+        assert!(axes[2].starts_with("app:jellyfin:sdk digest"), "{axes:?}");
 
-        let mut axes = Vec::new();
-        app_drift(&mut axes, &[], std::slice::from_ref(&app));
-        assert_eq!(axes, ["app 'jellyfin': resolved but not in lock"]);
-        let mut axes = Vec::new();
-        app_drift(&mut axes, &[pin], &[]);
-        assert_eq!(axes, ["app 'jellyfin': in lock but no longer resolved"]);
+        // An app the lock does not have, or that no feature selects now, is one line for
+        // each input its build pins.
+        let mut without = lock.clone();
+        without.apps.clear();
+        let axes = drift(&without, &build);
+        assert!(axes.contains(&"app:jellyfin: resolved but not in lock".to_string()));
+        moved.image.as_mut().unwrap().apps.clear();
+        let gone = drift(&lock, &moved);
+        assert!(gone.contains(&"app:jellyfin: in lock but no longer resolved".to_string()));
+        assert_eq!((axes.len(), gone.len()), (5, 5));
+    }
+
+    /// The refs that are configuration are compared, so a layer that sets another one
+    /// re-pins. For rkbin and the GPU firmware the SoC layer states the ref.
+    #[test]
+    fn a_firmware_ref_that_moved_in_the_config_is_drift() {
+        let (build, lock) = shipped("turing-rk1/forky");
+        let mut moved = lock.clone();
+        moved.blobs.as_mut().unwrap().reference = "other".into();
+        let axes = drift(&moved, &build);
+        assert_eq!(axes.len(), 1, "{axes:?}");
+        assert!(axes[0].starts_with("rkbin ref: lock 'other'"), "{axes:?}");
+
+        let (build, mut lock) = shipped("raspberrypi-zero-w/forky");
+        lock.gpu_firmware.as_mut().unwrap().reference = "other".into();
+        let axes = drift(&lock, &build);
+        assert_eq!(axes.len(), 1, "{axes:?}");
+        assert!(axes[0].starts_with("gpu-firmware ref"), "{axes:?}");
+    }
+
+    /// A pin's file name is everything before its digest, so a name that contains an `@`
+    /// compares whole.
+    #[test]
+    fn a_blob_file_name_with_an_at_sign_is_compared_whole() {
+        let build = rk1_build();
+        let mut boot = build.rkbin_boot().unwrap().clone();
+        boot.rkbin.tpl = Some("ddr@2400.bin".into());
+        let build = ResolvedBuild {
+            boot: ResolvedBoot::RockchipRkbin(Box::new(boot)),
+            ..build
+        };
+        let mut lock = matching_lock(&build);
+        assert_eq!(drift(&lock, &build), [""; 0]);
+        lock.blobs.as_mut().unwrap().tpl = Some("ddr@3200.bin@sha256:bb".into());
+        assert_eq!(
+            drift(&lock, &build),
+            ["rkbin:tpl: lock 'ddr@3200.bin' vs resolved 'ddr@2400.bin'"]
+        );
     }
 
     #[test]
@@ -1862,36 +1682,23 @@ mod tests {
         // A suite change (config drifted since update) is caught and named.
         let mut drifted = base_lock();
         drifted.rootfs.as_mut().unwrap().suite = "sid".into();
-        match check_lock_consistency(&drifted, &build).unwrap_err() {
-            EngineError::LockConfigDrift { axes } => {
-                assert_eq!(axes.len(), 1);
-                assert!(
-                    axes[0].contains("suite"),
-                    "message names the axis: {}",
-                    axes[0]
-                );
-            }
-            other => panic!("expected LockConfigDrift, got {other:?}"),
-        }
+        assert_eq!(
+            drift(&drifted, &build),
+            ["suite: lock 'sid' vs resolved 'forky'"]
+        );
         // So is a suite that now resolves to another distribution: the solved manifest
         // beside the lock was resolved against the other archive.
         let mut drifted = base_lock();
         drifted.rootfs.as_mut().unwrap().distro = "ubuntu".into();
-        match check_lock_consistency(&drifted, &build).unwrap_err() {
-            EngineError::LockConfigDrift { axes } => {
-                assert_eq!(axes.len(), 1);
-                assert!(axes[0].contains("distro"), "{}", axes[0]);
-            }
-            other => panic!("expected LockConfigDrift, got {other:?}"),
-        }
+        assert_eq!(
+            drift(&drifted, &build),
+            ["distro: lock 'ubuntu' vs resolved 'debian'"]
+        );
         // Multiple drifted axes are all reported.
         let mut drifted = base_lock();
         drifted.kernel.as_mut().unwrap().id = "other-kernel".into();
         drifted.patches.as_mut().unwrap().series = vec!["other-series".into()];
-        match check_lock_consistency(&drifted, &build).unwrap_err() {
-            EngineError::LockConfigDrift { axes } => assert_eq!(axes.len(), 2),
-            other => panic!("expected LockConfigDrift, got {other:?}"),
-        }
+        assert_eq!(drift(&drifted, &build).len(), 2);
     }
 
     /// Every committed lock, variants included, describes the build point its recipe
@@ -1959,31 +1766,24 @@ mod tests {
         .unwrap();
         let rkbin_lock = matching_lock(&rkbin);
         check_lock_consistency(&rkbin_lock, &rkbin).unwrap();
-        let axes = |lock: &Lock, build: &ResolvedBuild| match check_lock_consistency(lock, build) {
-            Err(EngineError::LockConfigDrift { axes }) => axes,
-            other => panic!("expected LockConfigDrift, got {other:?}"),
-        };
-        let drift = axes(&rkbin_lock, &tfa);
-        assert!(drift.iter().any(|a| a.starts_with("tf-a:")), "{drift:?}");
-        assert!(
-            drift.iter().any(|a| a.starts_with("atf blob:")),
-            "{drift:?}"
-        );
+        let axes = drift(&rkbin_lock, &tfa);
+        assert!(axes.iter().any(|a| a.starts_with("tf-a:")), "{axes:?}");
+        assert!(axes.iter().any(|a| a.starts_with("rkbin:atf:")), "{axes:?}");
         // A TF-A lock for the TF-A point passes, and its source is checked against the SoC's.
         let src = tfa.rkbin_boot().unwrap().bl31.tfa().unwrap();
         let mut tfa_lock = matching_lock(&tfa);
         tfa_lock.blobs.as_mut().unwrap().atf = None;
-        tfa_lock.tfa = Some(TfaPin {
+        tfa_lock.tfa = Some(GitPin {
             source: src.git.clone(),
             reference: src.git_ref.clone(),
             commit: "e".repeat(40),
         });
         check_lock_consistency(&tfa_lock, &tfa).unwrap();
-        assert!(!axes(&tfa_lock, &rkbin).is_empty());
+        assert!(!drift(&tfa_lock, &rkbin).is_empty());
         tfa_lock.tfa.as_mut().unwrap().source = "https://example.invalid/fork.git".into();
-        let drift = axes(&tfa_lock, &tfa);
-        assert_eq!(drift.len(), 1, "{drift:?}");
-        assert!(drift[0].starts_with("tf-a source"), "{drift:?}");
+        let axes = drift(&tfa_lock, &tfa);
+        assert_eq!(axes.len(), 1, "{axes:?}");
+        assert!(axes[0].starts_with("tf-a source"), "{axes:?}");
     }
 
     #[test]
@@ -1999,13 +1799,11 @@ mod tests {
                 "userspace" => lock.userspace = Vec::new(),
                 _ => lock.ffmpeg = None,
             }
-            match check_lock_consistency(&lock, &build).unwrap_err() {
-                EngineError::LockConfigDrift { axes } => assert!(
-                    axes.iter().any(|a| a.contains("absent")),
-                    "dropping {drop_axis} must report a presence drift: {axes:?}"
-                ),
-                other => panic!("expected LockConfigDrift, got {other:?}"),
-            }
+            let axes = drift(&lock, &build);
+            assert!(
+                axes.iter().any(|a| a.ends_with("resolved but not in lock")),
+                "dropping {drop_axis} must report a presence drift: {axes:?}"
+            );
         }
     }
 
@@ -2075,7 +1873,7 @@ mod tests {
                 }),
             ),
             (
-                "ffmpeg base source",
+                "ffmpeg-base source",
                 base_lock(&|l| {
                     l.ffmpeg.as_mut().unwrap().base.source =
                         "https://other.example/ffmpeg.git".into()
@@ -2088,23 +1886,19 @@ mod tests {
                 }),
             ),
             (
-                "atf blob",
+                "rkbin:atf",
                 base_lock(&|l| {
                     l.blobs.as_mut().unwrap().atf = Some("rk3588_bl31_v0.99.elf@sha256:aa".into())
                 }),
             ),
             (
-                "bl32 blob",
+                "rkbin:bl32",
                 base_lock(&|l| l.blobs.as_mut().unwrap().bl32 = Some("optee.bin@sha256:dd".into())),
             ),
         ] {
-            match check_lock_consistency(&lock, &build).unwrap_err() {
-                EngineError::LockConfigDrift { axes } => {
-                    assert_eq!(axes.len(), 1, "{label}: exactly one axis drifts: {axes:?}");
-                    assert!(axes[0].contains(label), "{label} named in: {}", axes[0]);
-                }
-                other => panic!("{label}: expected LockConfigDrift, got {other:?}"),
-            }
+            let axes = drift(&lock, &build);
+            assert_eq!(axes.len(), 1, "{label}: exactly one axis drifts: {axes:?}");
+            assert!(axes[0].contains(label), "{label} named in: {}", axes[0]);
         }
     }
 
@@ -2152,7 +1946,6 @@ mod tests {
             }),
             // Mirror whichever trees the fixture's SoC declares, so the lock built
             // here matches the config it is later drift-checked against.
-            tfa: None,
             userspace: image_of(build)
                 .userspace
                 .iter()
@@ -2179,11 +1972,8 @@ mod tests {
                 tpl: boot.rkbin.tpl.as_ref().map(|f| format!("{f}@sha256:bb")),
                 bl32: boot.rkbin.bl32.as_ref().map(|f| format!("{f}@sha256:cc")),
             }),
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
             extra_debs: image_of(build).extra_debs.clone(),
-            snapshot: None,
+            ..Default::default()
         }
     }
 }

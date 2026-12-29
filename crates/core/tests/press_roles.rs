@@ -9,24 +9,15 @@
 
 use boot2deb_core::model::{Layout, Overrides};
 use boot2deb_core::press::{roles, ArtifactRole};
-use boot2deb_core::{resolve_recipe, ConfigRoot};
-use std::path::PathBuf;
-
-/// The config tree, two directories above this crate.
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the crate sits two levels under the config root")
-        .to_path_buf()
-}
+use boot2deb_core::resolve_recipe;
+use boot2deb_core::testsupport::repo_root;
 
 /// Every shipped recipe resolves to an artifact set matching its layout and
 /// deliverable, with the rootfs-bearing artifact — the one seed keys and tree
 /// additions apply to — exactly where each layout puts it.
 #[test]
 fn every_shipped_recipe_has_a_well_formed_artifact_set() {
-    let root = ConfigRoot::new(repo_root());
+    let root = repo_root();
     let recipes = root.list_recipes().expect("the shipped recipes load");
     assert!(!recipes.is_empty(), "the tree ships recipes");
 
@@ -73,7 +64,7 @@ fn every_shipped_recipe_has_a_well_formed_artifact_set() {
 /// `roles` with a split build at all.
 #[test]
 fn split_layout_maps_to_two_artifacts_wherever_it_resolves() {
-    let root = ConfigRoot::new(repo_root());
+    let root = repo_root();
     let recipes = root.list_recipes().expect("the shipped recipes load");
 
     let mut split_seen = 0;

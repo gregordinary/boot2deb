@@ -158,11 +158,7 @@ impl NugetManifest {
 
     /// Serialize to the committed form: the generated-file banner and the TOML body.
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
-        let body = toml::to_string(self).map_err(|source| ConfigError::Serialize {
-            what: "NuGet manifest",
-            source,
-        })?;
-        Ok(format!("{BANNER}{body}"))
+        crate::error::render_toml("NuGet manifest", self, BANNER)
     }
 
     /// Parse and validate a committed manifest. `path` is the file to report in errors,
@@ -174,11 +170,7 @@ impl NugetManifest {
     /// [`ConfigError::NugetManifestInvalid`] when it parses but is not in the
     /// canonical form [`new`](Self::new) produces.
     pub fn from_toml_str(text: &str, path: &str) -> Result<Self, ConfigError> {
-        let manifest: NugetManifest =
-            toml::from_str(text).map_err(|source| ConfigError::Parse {
-                path: path.to_string(),
-                source,
-            })?;
+        let manifest: NugetManifest = crate::error::parse_toml(text, path)?;
         manifest.validate(path)?;
         Ok(manifest)
     }

@@ -1892,33 +1892,12 @@ mod config {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::image::PartUuid;
     use boot2deb_core::model::BootVolume;
     use boot2deb_core::model::ResolvedBuild;
-
-    /// The image half of a fixture build. Every fixture here resolves a shipped image
-    /// recipe, so the axis is there; the unwrap states that rather than threading an
-    /// `Option` through every assertion.
-    fn image_of(build: &boot2deb_core::ResolvedBuild) -> &boot2deb_core::ResolvedImage {
-        pair_of(build).image
-    }
-
-    /// The same fixture build as an [`ImageBuild`] pair, for the stages that take one.
-    fn pair_of(build: &boot2deb_core::ResolvedBuild) -> boot2deb_core::ImageBuild<'_> {
-        build.as_image().expect("the fixture recipes build images")
-    }
-    use super::*;
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
-
-    fn repo_root() -> ConfigRoot {
-        ConfigRoot::new(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        )
-    }
+    use boot2deb_core::testsupport::{image_of, pair_of, repo_root};
+    use boot2deb_core::{resolve_recipe, Overrides};
 
     fn rk1() -> ResolvedBuild {
         // The media-accel build: these rootfs tests assert the bootstrap includes the
@@ -1936,13 +1915,6 @@ mod tests {
     /// are assembled, in `core::provenance`.
     fn empty_lock() -> boot2deb_core::lock::Lock {
         boot2deb_core::lock::Lock {
-            kernel: None,
-            patches: None,
-            uboot: None,
-            uboot_patches: None,
-            tfa: None,
-            userspace: Vec::new(),
-            ffmpeg: None,
             rootfs: Some(boot2deb_core::lock::RootfsPin {
                 distro: "debian".into(),
                 suite: "forky".into(),
@@ -1950,12 +1922,7 @@ mod tests {
                 manifest_sha256: None,
                 source_date_epoch: 1_790_347_034,
             }),
-            blobs: None,
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
+            ..Default::default()
         }
     }
 

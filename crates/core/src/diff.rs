@@ -5,32 +5,25 @@
 //! Reading the documents is the caller's job ([`Side`] is what it hands over), and
 //! deciding what changed is this module's.
 //!
-//! A side can be described by a [`Lock`], by a [`ProvenanceManifest`], or by both. The
-//! two contain overlapping but different facts: a lock has no toolchain, and a manifest
-//! has no package revision. So both are normalized into one [`Side`] first, and a
-//! section neither side can answer reports itself [`Unavailable`](Section::Unavailable)
-//! rather than as "nothing changed". The distinction matters: "the blobs are identical"
-//! and "neither document records blobs" are different results, and only one of them is
-//! evidence. A value one side alone states inside a section both answer is listed as
-//! [`Unstated`], for the same reason.
+//! A side can be described by a [`Lock`], by a [`ProvenanceManifest`], or by both. The two
+//! state a build's pins as the same rows, so those compare whichever document they come
+//! from. Around them each has facts the other lacks: a lock has no toolchain, and a
+//! manifest no captured snapshot. Both are therefore normalized into one [`Side`] first.
 //!
-//! [`Side::from_lock`] takes a [`Lock`] and its tables apart field by field. A pin the
-//! lock gains does not compile until this module compares it or says why it does not.
+//! A section neither side can answer reports itself [`Unavailable`](Section::Unavailable)
+//! rather than as "nothing changed". "The blobs are identical" and "neither document
+//! records blobs" are different results, and only one of them is evidence. A value one side
+//! alone states inside a section both answer is listed as [`Unstated`], for the same reason.
 //!
 //! Typed rather than a generic TOML-value diff, so a version bump renders as
 //! `linux-image-arm64 7.1.5 -> 7.1.6` and not as two opaque lines.
 
 use crate::kconfig::{self, FragmentSet};
-use crate::lock::{
-    AppPin, BlobsPin, DotnetPins, FfmpegPins, GitPin, GpuFirmwarePin, KernelPin, KmodPin, Lock,
-    NugetPin, PatchesPin, RootfsPin, SnapshotPin, TfaPin, UbootPin, UserspacePin,
-};
-use crate::manifest::Package;
-use crate::model::{DotnetSdk, ExtraDeb, ExtraDebTarget};
-use crate::provenance::{
-    AppSourceProvenance, KmodSourceProvenance, MediaAccelProvenance, ProvenanceManifest,
-    SourcesProvenance, UserspaceSourceProvenance,
-};
+use crate::lock::{Lock, RootfsPin, SnapshotPin};
+use crate::manifest::{self, Moved, Package};
+use crate::model::{ExtraDeb, ExtraDebTarget};
+use crate::pins::{BlobPin, BlobRole, PinKind, SourcePin};
+use crate::provenance::ProvenanceManifest;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -53,18 +46,12 @@ pub struct Side {
     pub label: String,
     /// The kernel this build point uses.
     pub kernel: Option<KernelFacts>,
-    /// The patch axes it pins, at most one per axis (`kernel`, `uboot`).
-    pub patches: Vec<PatchAxis>,
-    /// Every non-kernel source axis it pins, in a stable order.
-    pub sources: Vec<SourcePin>,
-    /// The rkbin blobs its boot chain consumes. Every pin inside is `None` for a build
-    /// that consumes none.
-    pub blobs: Option<BlobFacts>,
-    /// The GPU firmware a Raspberry Pi's boot ROM loads from its boot volume, one
-    /// `"<file>@sha256:<hex>"` pin per file in the SoC layer's order. The commit they
-    /// are fetched at is the `gpu-firmware` axis of [`sources`](Self::sources). Empty for
-    /// a build that has none.
-    pub gpu_firmware: Option<Vec<String>>,
+    /// Every source it pins, the kernel and the patch checkouts included. A lock and a
+    /// provenance manifest both record the full set. A source absent from one is a source
+    /// the build does not have.
+    pub pins: Option<Vec<SourcePin>>,
+    /// Every prebuilt firmware file its boot chain uses. Empty for a build that uses none.
+    pub blobs: Option<Vec<BlobPin>>,
     /// The pre-built `.deb`s it pulls from outside the suite's archive, each pinned by
     /// sha256. A lock and a provenance manifest both record the full set, so an empty
     /// list from either is evidence that the build pulls none.
@@ -86,7 +73,8 @@ pub struct Side {
     pub files: Option<crate::files::FileManifest>,
 }
 
-/// The kernel a build point uses.
+/// Which kernel a build point uses. What a compiled one is built from is its row among the
+/// [`pins`](Side::pins).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelFacts {
     /// Kernel definition id (`rk3588-mainline-7.1`).
@@ -96,117 +84,8 @@ pub struct KernelFacts {
     /// whether it pins a commit at all. A side read from a lock alone leaves it `None`,
     /// which the comparison reads as unstated rather than as a change.
     pub flavor: Option<String>,
-    /// The clone URL the commit was pinned from. Lock-only: a commit id means
-    /// nothing outside its repo, so a source that moved reinterprets every pin under
-    /// it. A side read from a provenance manifest leaves it `None`, which the
-    /// comparison reads as unstated.
-    pub source: Option<String>,
-    /// The pinned ref. Absent for a distro-package kernel, which is not fetched.
-    pub reference: Option<String>,
-    /// The exact commit that ref pointed at.
-    pub commit: Option<String>,
-    /// The package revision a lock gives a compiled kernel
-    /// ([`KernelPin::revision`](crate::lock::KernelPin::revision)). Lock-only, so a side
-    /// read from a provenance manifest leaves it unstated.
-    pub revision: Option<String>,
-    /// Digest over the configuration inputs of a compiled kernel
-    /// ([`KernelPin::config_sha256`](crate::lock::KernelPin::config_sha256)). Lock-only,
-    /// like the revision.
-    pub config_sha256: Option<String>,
     /// The package a distro-package kernel installs. Absent for a compiled one.
     pub package: Option<String>,
-}
-
-/// One patch axis's pin: which series, from which commit of the patches repo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatchAxis {
-    /// Which axis (`kernel` or `uboot`) — the two pin independently.
-    pub axis: String,
-    /// The series, in application order.
-    pub series: Vec<String>,
-    /// Clone URL of the patches repo. A provenance manifest leaves it, and the ref below,
-    /// unstated for an app's series.
-    pub source: Option<String>,
-    /// The patches-repo ref.
-    pub reference: Option<String>,
-    /// The patches-repo commit.
-    pub commit: Option<String>,
-}
-
-/// One pinned source tree outside the kernel and patch axes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourcePin {
-    /// Axis name. One of:
-    ///
-    /// - `uboot`.
-    /// - `tfa`, when the BL31 is built from Trusted Firmware-A.
-    /// - `rkbin`, the commit the boot chain's rkbin blobs are fetched at.
-    /// - `gpu-firmware`, the release a Raspberry Pi's GPU firmware is fetched at.
-    /// - `mpp`, `librga`, or `libmali`.
-    /// - `ffmpeg-base` or `ffmpeg-rockchip`.
-    /// - `kmod:<name>`, for a board's out-of-tree module.
-    /// - `app:<name>`, and `app:<name>:packaging`, `:sdk` and `:nuget` beside it.
-    pub axis: String,
-    /// The clone URL. A lock states it for every axis, a provenance manifest for the
-    /// firmware and module axes alone.
-    pub source: Option<String>,
-    /// The pinned ref.
-    pub reference: Option<String>,
-    /// The exact commit.
-    pub commit: Option<String>,
-    /// The package revision a lock gives what this axis builds: u-boot
-    /// ([`UbootPin::revision`](crate::lock::UbootPin::revision)), a userspace tree,
-    /// `ffmpeg-base`, a module or an app. It is lock-only, like the kernel's
-    /// ([`KernelFacts::revision`]).
-    pub revision: Option<String>,
-    /// A digest the axis pins beside its commit. That is the u-boot configuration inputs,
-    /// what another package is built from, or an SDK's tarballs as comma-separated
-    /// `arch:sha512` pairs. Lock-only.
-    pub digest: Option<String>,
-}
-
-impl SourcePin {
-    /// A pin that is one commit of one repository, with no revision and no digest.
-    fn git(axis: impl Into<String>, source: &str, reference: &str, commit: &str) -> Self {
-        SourcePin {
-            source: Some(source.to_string()),
-            ..SourcePin::commit(axis, Some(reference), Some(commit))
-        }
-    }
-
-    /// This pin with the `revision` of the package it is built into, and the `digest` a
-    /// lock records of that package's inputs.
-    fn package(self, revision: u32, digest: &str) -> Self {
-        SourcePin {
-            revision: Some(revision.to_string()),
-            digest: Some(digest.to_string()),
-            ..self
-        }
-    }
-
-    /// A pin whose document states a ref and a commit and no more.
-    fn commit(axis: impl Into<String>, reference: Option<&str>, commit: Option<&str>) -> Self {
-        SourcePin {
-            axis: axis.into(),
-            source: None,
-            reference: reference.map(str::to_string),
-            commit: commit.map(str::to_string),
-            revision: None,
-            digest: None,
-        }
-    }
-}
-
-/// The rkbin blob pins a boot chain consumes, each `"<file>@sha256:<hex>"`. All of them
-/// `None` for a boot chain that consumes none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlobFacts {
-    /// rkbin BL31 pin, `None` when the BL31 is built from TF-A.
-    pub atf: Option<String>,
-    /// DDR TPL pin, `None` when u-boot builds its own.
-    pub tpl: Option<String>,
-    /// Optional BL32 (OP-TEE) pin.
-    pub bl32: Option<String>,
 }
 
 /// What a rootfs is built from, apart from the packages themselves.
@@ -273,23 +152,6 @@ pub struct BuilderFacts {
     pub archives: BTreeMap<ArchiveKey, String>,
 }
 
-/// The axis names of the inputs a `dotnet-deb` app pins beside its tree.
-///
-/// The SDK has a release and no commit, and the NuGet sidecar has a file and a digest.
-/// Both use the ref-and-commit pair, so a moved one reads as a moved pin.
-fn app_axis(app: &str, input: &str) -> String {
-    format!("app:{app}:{input}")
-}
-
-/// Where a pre-built deb comes from: the url or the path, whichever it was declared with.
-/// Validation guarantees exactly one.
-pub(crate) fn deb_location(deb: &ExtraDeb) -> String {
-    deb.url
-        .clone()
-        .or_else(|| deb.path.clone())
-        .unwrap_or_default()
-}
-
 /// The places a pre-built deb is staged into, comma-separated in declared order.
 pub(crate) fn deb_targets(deb: &ExtraDeb) -> String {
     deb.targets
@@ -302,85 +164,6 @@ pub(crate) fn deb_targets(deb: &ExtraDeb) -> String {
         .join(",")
 }
 
-/// An SDK's tarball digests, as comma-separated `arch:sha512` pairs in architecture order.
-pub(crate) fn sdk_digest(sdk: &DotnetSdk) -> String {
-    sdk.sha512
-        .iter()
-        .map(|(arch, sha)| format!("{arch}:{sha}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// A lock's patches pin as the axis of that name.
-fn patch_axis(axis: String, pin: &PatchesPin) -> PatchAxis {
-    let PatchesPin {
-        series,
-        source,
-        reference,
-        commit,
-    } = pin;
-    PatchAxis {
-        axis,
-        series: series.clone(),
-        source: Some(source.clone()),
-        reference: Some(reference.clone()),
-        commit: Some(commit.clone()),
-    }
-}
-
-/// The source axes and the patch axis one app of a lock contributes.
-fn app_pins(app: &AppPin, sources: &mut Vec<SourcePin>, patch_axes: &mut Vec<PatchAxis>) {
-    let AppPin {
-        name,
-        source,
-        reference,
-        commit,
-        revision,
-        inputs_sha256,
-        patches,
-        dotnet,
-    } = app;
-    sources.push(
-        SourcePin::git(format!("app:{name}"), source, reference, commit)
-            .package(*revision, inputs_sha256),
-    );
-    if let Some(p) = patches {
-        patch_axes.push(patch_axis(format!("app:{name}"), p));
-    }
-    let Some(DotnetPins {
-        packaging,
-        sdk,
-        nuget: NugetPin {
-            manifest,
-            manifest_sha256,
-        },
-    }) = dotnet
-    else {
-        return;
-    };
-    let GitPin {
-        source,
-        reference,
-        commit,
-    } = packaging;
-    sources.push(SourcePin::git(
-        app_axis(name, "packaging"),
-        source,
-        reference,
-        commit,
-    ));
-    let DotnetSdk { version, sha512: _ } = sdk;
-    sources.push(SourcePin {
-        digest: Some(sdk_digest(sdk)),
-        ..SourcePin::commit(app_axis(name, "sdk"), Some(version), None)
-    });
-    sources.push(SourcePin::commit(
-        app_axis(name, "nuget"),
-        Some(manifest),
-        Some(manifest_sha256),
-    ));
-}
-
 impl Side {
     /// Normalize a [`Lock`] into a side.
     ///
@@ -389,160 +172,17 @@ impl Side {
     /// [`builder`](Self::builder) stays `None` permanently: a lock describes a build
     /// point, not a run of one.
     pub fn from_lock(label: impl Into<String>, lock: &Lock) -> Self {
-        // Exhaustive here and in every table below, so a pin the lock gains does not
-        // compile until it is compared or named as one that is not.
-        let Lock {
-            kernel,
-            patches,
-            uboot,
-            uboot_patches,
-            tfa,
-            userspace,
-            ffmpeg,
-            kmods,
-            apps,
-            rootfs,
-            blobs,
-            gpu_firmware,
-            extra_debs,
-            snapshot,
-        } = lock;
-        let mut sources = Vec::new();
-        let mut patch_axes = Vec::new();
-        if let Some(p) = patches {
-            patch_axes.push(patch_axis("kernel".into(), p));
-        }
-        if let Some(p) = uboot_patches {
-            patch_axes.push(patch_axis("uboot".into(), p));
-        }
-        if let Some(UbootPin {
-            source,
-            reference,
-            commit,
-            revision,
-            config_sha256,
-        }) = uboot
-        {
-            sources.push(
-                SourcePin::git("uboot", source, reference, commit)
-                    .package(*revision, config_sha256),
-            );
-        }
-        if let Some(TfaPin {
-            source,
-            reference,
-            commit,
-        }) = tfa
-        {
-            sources.push(SourcePin::git("tfa", source, reference, commit));
-        }
-        let blob_facts = match blobs {
-            Some(BlobsPin {
-                source,
-                reference,
-                commit,
-                atf,
-                tpl,
-                bl32,
-            }) => {
-                sources.push(SourcePin::git("rkbin", source, reference, commit));
-                BlobFacts {
-                    atf: atf.clone(),
-                    tpl: tpl.clone(),
-                    bl32: bl32.clone(),
-                }
-            }
-            None => BlobFacts::default(),
-        };
-        let gpu_files = match gpu_firmware {
-            Some(GpuFirmwarePin {
-                source,
-                reference,
-                commit,
-                files,
-            }) => {
-                sources.push(SourcePin::git("gpu-firmware", source, reference, commit));
-                files.clone()
-            }
-            None => Vec::new(),
-        };
-        for pin in userspace {
-            let UserspacePin {
-                name,
-                source,
-                reference,
-                commit,
-                revision,
-                inputs_sha256,
-            } = pin;
-            sources.push(
-                SourcePin::git(name, source, reference, commit).package(*revision, inputs_sha256),
-            );
-        }
-        if let Some(FfmpegPins {
-            revision,
-            inputs_sha256,
-            base,
-            rockchip,
-        }) = ffmpeg
-        {
-            let git = |axis, pin: &GitPin| {
-                let GitPin {
-                    source,
-                    reference,
-                    commit,
-                } = pin;
-                SourcePin::git(axis, source, reference, commit)
-            };
-            // The package is built from the base, and the provenance pin reaches nothing.
-            sources.push(git("ffmpeg-base", base).package(*revision, inputs_sha256));
-            sources.extend(rockchip.iter().map(|pin| git("ffmpeg-rockchip", pin)));
-        }
-        for pin in kmods {
-            let KmodPin {
-                name,
-                source,
-                reference,
-                commit,
-                revision,
-                inputs_sha256,
-            } = pin;
-            sources.push(
-                SourcePin::git(format!("kmod:{name}"), source, reference, commit)
-                    .package(*revision, inputs_sha256),
-            );
-        }
-        for app in apps {
-            app_pins(app, &mut sources, &mut patch_axes);
-        }
         Side {
             label: label.into(),
-            kernel: kernel.as_ref().map(|k| {
-                let KernelPin {
-                    id,
-                    source,
-                    reference,
-                    commit,
-                    revision,
-                    config_sha256,
-                } = k;
-                KernelFacts {
-                    id: id.clone(),
-                    flavor: None,
-                    source: Some(source.clone()),
-                    reference: Some(reference.clone()),
-                    commit: Some(commit.clone()),
-                    revision: Some(revision.to_string()),
-                    config_sha256: Some(config_sha256.clone()),
-                    package: None,
-                }
+            kernel: lock.kernel.as_ref().map(|k| KernelFacts {
+                id: k.id.clone(),
+                flavor: None,
+                package: None,
             }),
-            patches: patch_axes,
-            sources,
-            blobs: Some(blob_facts),
-            gpu_firmware: Some(gpu_files),
-            extra_debs: Some(extra_debs.clone()),
-            rootfs: rootfs.as_ref().map(|r| {
+            pins: Some(lock.source_pins()),
+            blobs: Some(lock.blob_pins()),
+            extra_debs: Some(lock.extra_debs.clone()),
+            rootfs: lock.rootfs.as_ref().map(|r| {
                 let RootfsPin {
                     distro,
                     suite,
@@ -556,7 +196,7 @@ impl Side {
                     suite: suite.clone(),
                     source_date_epoch: *source_date_epoch,
                     manifest_sha256: manifest_sha256.clone(),
-                    snapshot: Some(match snapshot {
+                    snapshot: Some(match &lock.snapshot {
                         Some(SnapshotPin { timestamp, mode }) => {
                             format!("{timestamp} ({})", mode.as_str())
                         }
@@ -564,215 +204,33 @@ impl Side {
                     }),
                 }
             }),
-            packages: None,
-            kconfig: None,
-            builder: None,
-            files: None,
+            ..Side::default()
         }
     }
 
     /// Normalize a [`ProvenanceManifest`] into a side.
     ///
-    /// Fills one section a lock cannot ([`builder`](Self::builder)), and the others with
-    /// less detail. It records no package revision, no configuration digest and no
-    /// captured snapshot. It records a clone URL only for the patch series, the firmware
-    /// and the modules. Each value it lacks arrives as `None`. Comparing a manifest against a lock
-    /// lists those as [`Unstated`] rather than as changes.
+    /// Fills one section a lock cannot ([`builder`](Self::builder)), and every other one
+    /// but the captured snapshot, which arrives as `None`. Comparing a manifest against a
+    /// lock lists that as [`Unstated`] rather than as a change.
     pub fn from_provenance(label: impl Into<String>, prov: &ProvenanceManifest) -> Self {
-        let SourcesProvenance {
-            kernel_id,
-            kernel_flavor,
-            kernel_ref,
-            kernel_commit,
-            kernel_package,
-            patch_series,
-            patches_source,
-            patches_ref,
-            patches_commit,
-            uboot_ref,
-            uboot_commit,
-            uboot_patch_series,
-            uboot_patches_source,
-            uboot_patches_ref,
-            uboot_patches_commit,
-            tfa_ref,
-            tfa_commit,
-            media_accel,
-        } = &prov.sources;
-        let mut sources = Vec::new();
-        let mut patches = Vec::new();
-        for (axis, series, source, reference, commit) in [
-            (
-                "kernel",
-                patch_series,
-                patches_source,
-                patches_ref,
-                patches_commit,
-            ),
-            (
-                "uboot",
-                uboot_patch_series,
-                uboot_patches_source,
-                uboot_patches_ref,
-                uboot_patches_commit,
-            ),
-        ] {
-            if !series.is_empty() || commit.is_some() {
-                patches.push(PatchAxis {
-                    axis: axis.into(),
-                    series: series.clone(),
-                    source: source.clone(),
-                    reference: reference.clone(),
-                    commit: commit.clone(),
-                });
-            }
-        }
-        for (axis, reference, commit) in [
-            ("uboot", uboot_ref, uboot_commit),
-            ("tfa", tfa_ref, tfa_commit),
-        ] {
-            if reference.is_some() || commit.is_some() {
-                sources.push(SourcePin::commit(
-                    axis,
-                    reference.as_deref(),
-                    commit.as_deref(),
-                ));
-            }
-        }
-        if let Some(b) = &prov.blobs {
-            sources.push(SourcePin::git("rkbin", &b.source, &b.reference, &b.commit));
-        }
-        if let Some(g) = &prov.gpu_firmware {
-            sources.push(SourcePin::git(
-                "gpu-firmware",
-                &g.source,
-                &g.reference,
-                &g.commit,
-            ));
-        }
-        for row in &prov.kmods {
-            let KmodSourceProvenance {
-                name,
-                source,
-                reference,
-                commit,
-            } = row;
-            sources.push(SourcePin::git(
-                format!("kmod:{name}"),
-                source,
-                reference,
-                commit,
-            ));
-        }
-        for row in &prov.userspace {
-            let UserspaceSourceProvenance {
-                name,
-                reference,
-                commit,
-            } = row;
-            sources.push(SourcePin::commit(name, Some(reference), Some(commit)));
-        }
-        if let Some(MediaAccelProvenance {
-            ffmpeg_base_ref,
-            ffmpeg_base_commit,
-            ffmpeg_rockchip_ref,
-            ffmpeg_rockchip_commit,
-        }) = media_accel
-        {
-            sources.push(SourcePin::commit(
-                "ffmpeg-base",
-                Some(ffmpeg_base_ref),
-                Some(ffmpeg_base_commit),
-            ));
-            if ffmpeg_rockchip_ref.is_some() || ffmpeg_rockchip_commit.is_some() {
-                sources.push(SourcePin::commit(
-                    "ffmpeg-rockchip",
-                    ffmpeg_rockchip_ref.as_deref(),
-                    ffmpeg_rockchip_commit.as_deref(),
-                ));
-            }
-        }
-        for row in &prov.apps {
-            let AppSourceProvenance {
-                name,
-                reference,
-                commit,
-                patch_series,
-                patches_commit,
-                packaging_ref,
-                packaging_commit,
-                sdk_version,
-                nuget_manifest,
-                nuget_manifest_sha256,
-            } = row;
-            sources.push(SourcePin::commit(
-                format!("app:{name}"),
-                Some(reference),
-                Some(commit),
-            ));
-            if patches_commit.is_some() {
-                patches.push(PatchAxis {
-                    axis: format!("app:{name}"),
-                    series: patch_series.clone(),
-                    source: None,
-                    reference: None,
-                    commit: patches_commit.clone(),
-                });
-            }
-            for (input, reference, commit) in [
-                ("packaging", packaging_ref, packaging_commit),
-                ("sdk", sdk_version, &None),
-                ("nuget", nuget_manifest, nuget_manifest_sha256),
-            ] {
-                if reference.is_some() || commit.is_some() {
-                    sources.push(SourcePin::commit(
-                        app_axis(name, input),
-                        reference.as_deref(),
-                        commit.as_deref(),
-                    ));
-                }
-            }
-        }
         Side {
             label: label.into(),
             kernel: Some(KernelFacts {
-                id: kernel_id.clone(),
-                flavor: Some(kernel_flavor.clone()),
-                source: None,
-                reference: kernel_ref.clone(),
-                commit: kernel_commit.clone(),
-                revision: None,
-                config_sha256: None,
-                package: kernel_package.clone(),
+                id: prov.kernel.id.clone(),
+                flavor: Some(prov.kernel.flavor.clone()),
+                package: prov.kernel.package.clone(),
             }),
-            patches,
-            sources,
-            blobs: Some(
-                prov.blobs
-                    .as_ref()
-                    .map(|b| BlobFacts {
-                        atf: b.atf.clone(),
-                        tpl: b.tpl.clone(),
-                        bl32: b.bl32.clone(),
-                    })
-                    .unwrap_or_default(),
-            ),
-            gpu_firmware: Some(
-                prov.gpu_firmware
-                    .as_ref()
-                    .map(|g| g.files.clone())
-                    .unwrap_or_default(),
-            ),
+            pins: Some(prov.sources.iter().map(|s| s.pin.clone()).collect()),
+            blobs: Some(prov.blobs.clone()),
             extra_debs: Some(prov.extra_debs.clone()),
             rootfs: Some(RootfsFacts {
-                distro: prov.image.distro.clone(),
+                distro: prov.image.identity.distro.clone(),
                 suite: prov.rootfs.suite.clone(),
                 source_date_epoch: prov.rootfs.source_date_epoch,
                 manifest_sha256: Some(prov.rootfs.manifest_sha256.clone()),
                 snapshot: None,
             }),
-            packages: None,
-            kconfig: None,
             builder: Some(BuilderFacts {
                 version: prov.built_with.version.clone(),
                 commit: prov.built_with.commit.clone(),
@@ -798,7 +256,7 @@ impl Side {
                     })
                     .collect(),
             }),
-            files: None,
+            ..Side::default()
         }
     }
 
@@ -820,11 +278,7 @@ impl Side {
             kernel: build.image.as_ref().map(|i| KernelFacts {
                 id: i.kernel.id().to_string(),
                 flavor: Some(i.kernel.flavor().to_string()),
-                package: match &i.kernel {
-                    crate::ResolvedKernel::Distro(d) => Some(d.package.clone()),
-                    crate::ResolvedKernel::Compiled(_) => None,
-                },
-                ..KernelFacts::default()
+                package: i.kernel.package().map(str::to_string),
             }),
             ..Side::default()
         }
@@ -832,47 +286,19 @@ impl Side {
 
     /// Fold `other`'s facts into this side wherever this one has none.
     ///
-    /// For the caller that has both documents for one build. The lock supplies the
-    /// clone URLs, the package revisions and the configuration digests. The manifest
-    /// supplies the flavor and the builder. Taking this side's value
+    /// For the caller that has two accounts of one build. Taking this side's value
     /// wherever it has one makes the merge order the caller's declaration of which
-    /// document it trusts.
+    /// it trusts.
     pub fn merge(mut self, other: Side) -> Self {
         self.kernel = match (self.kernel, other.kernel) {
             (Some(a), Some(b)) => Some(KernelFacts {
                 id: a.id,
                 flavor: a.flavor.or(b.flavor),
-                source: a.source.or(b.source),
-                reference: a.reference.or(b.reference),
-                commit: a.commit.or(b.commit),
-                revision: a.revision.or(b.revision),
-                config_sha256: a.config_sha256.or(b.config_sha256),
                 package: a.package.or(b.package),
             }),
             (a, b) => a.or(b),
         };
-        for axis in other.patches {
-            match self.patches.iter_mut().find(|p| p.axis == axis.axis) {
-                Some(own) => {
-                    own.source = own.source.take().or(axis.source);
-                    own.reference = own.reference.take().or(axis.reference);
-                    own.commit = own.commit.take().or(axis.commit);
-                }
-                None => self.patches.push(axis),
-            }
-        }
-        for pin in other.sources {
-            match self.sources.iter_mut().find(|s| s.axis == pin.axis) {
-                Some(own) => {
-                    own.source = own.source.take().or(pin.source);
-                    own.reference = own.reference.take().or(pin.reference);
-                    own.commit = own.commit.take().or(pin.commit);
-                    own.revision = own.revision.take().or(pin.revision);
-                    own.digest = own.digest.take().or(pin.digest);
-                }
-                None => self.sources.push(pin),
-            }
-        }
+        self.pins = self.pins.or(other.pins);
         self.rootfs = match (self.rootfs, other.rootfs) {
             (Some(a), Some(b)) => Some(RootfsFacts {
                 manifest_sha256: a.manifest_sha256.or(b.manifest_sha256),
@@ -882,7 +308,6 @@ impl Side {
             (a, b) => a.or(b),
         };
         self.blobs = self.blobs.or(other.blobs);
-        self.gpu_firmware = self.gpu_firmware.or(other.gpu_firmware);
         self.extra_debs = self.extra_debs.or(other.extra_debs);
         self.packages = self.packages.or(other.packages);
         self.kconfig = self.kconfig.or(other.kconfig);
@@ -942,8 +367,8 @@ impl<'a> Gaps<'a> {
     /// `None` when they agree or either side leaves it unstated.
     ///
     /// For the fields whose `None` means "this document does not say" and never "there is
-    /// none". A lock records no kernel flavor, and a provenance manifest no package
-    /// revision. Where one side alone states the value, there is no change to report, and
+    /// none". A lock records no kernel flavor, and a provenance manifest no captured
+    /// snapshot. Where one side alone states the value, there is no change to report, and
     /// the field is noted against the side that is silent.
     fn compare(&mut self, field: &str, from: Option<&str>, to: Option<&str>) -> Option<Change> {
         let silent = match (from, to) {
@@ -979,11 +404,6 @@ impl<T> Section<T> {
             unstated: Vec::new(),
         }
     }
-
-    /// Whether the two sides were compared at all.
-    pub fn is_compared(&self) -> bool {
-        matches!(self, Section::Compared { .. })
-    }
 }
 
 impl<T: IsEmpty> Section<T> {
@@ -1001,6 +421,47 @@ impl<T: IsEmpty> Section<T> {
 pub trait IsEmpty {
     /// Whether the payload contains no differences.
     fn is_empty(&self) -> bool;
+}
+
+impl<T> IsEmpty for Vec<T> {
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+/// The value of `get` on both sides, or in words which side lacks `what`.
+fn both<'a, T>(
+    left: &'a Side,
+    right: &'a Side,
+    what: &str,
+    get: impl Fn(&'a Side) -> Option<&'a T>,
+) -> Result<(&'a T, &'a T), String> {
+    match (get(left), get(right)) {
+        (Some(l), Some(r)) => Ok((l, r)),
+        (None, None) => Err(format!("neither side records {what}")),
+        (None, Some(_)) => Err(format!("{} does not record {what}", left.label)),
+        (Some(_), None) => Err(format!("{} does not record {what}", right.label)),
+    }
+}
+
+/// The differences between two lists whose rows are matched by `key`: `compare` of each
+/// row with its counterpart, or with `None` for a row one side lacks. Listed in the left
+/// side's order, then the right side's additions in its order.
+fn keyed<T, K: PartialEq, C>(
+    left: &[T],
+    right: &[T],
+    key: impl Fn(&T) -> K,
+    compare: impl Fn(Option<&T>, Option<&T>) -> Option<C>,
+) -> Vec<C> {
+    let find = |rows: &'_ [T], k: &K| rows.iter().position(|row| key(row) == *k);
+    let kept = left
+        .iter()
+        .map(|l| compare(Some(l), find(right, &key(l)).map(|i| &right[i])));
+    let gained = right
+        .iter()
+        .filter(|r| find(left, &key(r)).is_none())
+        .map(|r| compare(None, Some(r)));
+    kept.chain(gained).flatten().collect()
 }
 
 /// One value that moved. `None` on a side means that side does not state the value.
@@ -1024,6 +485,16 @@ impl Change {
             to: to.map(str::to_string),
         })
     }
+
+    /// The same, over a value read out of each row by `get`.
+    fn of<T, V: ToString>(
+        from: Option<&T>,
+        to: Option<&T>,
+        get: impl Fn(&T) -> Option<V>,
+    ) -> Option<Change> {
+        let value = |row: Option<&T>| row.and_then(&get).map(|v| v.to_string());
+        Change::between(value(from).as_deref(), value(to).as_deref())
+    }
 }
 
 /// Every section's comparison, in the order a reader checks them.
@@ -1038,13 +509,13 @@ pub struct Report {
     /// Kernel pin and requested kernel configuration.
     pub kernel: Section<KernelChanges>,
     /// Patch series membership and pins.
-    pub patches: Section<Vec<PatchAxisChange>>,
+    pub patches: Section<Vec<PinChange>>,
     /// Every other pinned source tree.
-    pub sources: Section<Vec<SourceChange>>,
-    /// rkbin blob pins.
-    pub blobs: Section<Vec<Change>>,
+    pub sources: Section<Vec<PinChange>>,
+    /// rkbin blob pins, matched by their part in the boot chain.
+    pub blobs: Section<Vec<BlobChange>>,
     /// GPU firmware file pins, matched by file name.
-    pub gpu_firmware: Section<Vec<Change>>,
+    pub gpu_firmware: Section<Vec<BlobChange>>,
     /// Pre-built `.deb`s from outside the suite's archive, by where each comes from.
     pub extra_debs: Section<Vec<ExtraDebChange>>,
     /// The release, the package list's digest and the timestamp of the rootfs.
@@ -1093,10 +564,7 @@ pub struct PackageChanges {
 
 impl IsEmpty for PackageChanges {
     fn is_empty(&self) -> bool {
-        self.added.is_empty()
-            && self.removed.is_empty()
-            && self.changed.is_empty()
-            && self.rebuilt.is_empty()
+        *self == Self::default()
     }
 }
 
@@ -1122,7 +590,8 @@ pub struct VersionChange {
     pub to: String,
 }
 
-/// How two kernels differ: the pin, and the configuration requested of it.
+/// How two kernels differ: which one, what it is built from, and the configuration
+/// requested of it.
 ///
 /// No `Default`: [`kconfig`](Self::kconfig) has no default that is not a claim, since
 /// "compared, and identical" is evidence and an unbuilt value has none.
@@ -1132,20 +601,12 @@ pub struct KernelChanges {
     pub id: Option<Change>,
     /// How the kernel is obtained.
     pub flavor: Option<Change>,
-    /// The clone URL the commit was pinned from. A change here reinterprets the
-    /// commit below in a different repository, which is why it is its own line.
-    pub source: Option<Change>,
-    /// The pinned ref.
-    pub reference: Option<Change>,
-    /// The exact commit.
-    pub commit: Option<Change>,
-    /// The package revision, which is part of the kernel's release and package names.
-    pub revision: Option<Change>,
-    /// The digest over the kernel's configuration inputs. It moves without a symbol
-    /// moving when a comment in a fragment does.
-    pub config_sha256: Option<Change>,
     /// The package a distro-package kernel installs.
     pub package: Option<Change>,
+    /// The kernel tree's pin. Its revision is part of the kernel's release and package
+    /// names. Its digest covers the configuration inputs, and moves without a symbol
+    /// moving when a comment in a fragment does.
+    pub pin: Option<PinChange>,
     /// Symbols whose requested value differs between the two fragment sets. It is a
     /// section of its own, because a side can contain a kernel pin and no fragment set
     /// at all. An empty delta then means "nothing compared" rather than "identical
@@ -1155,21 +616,14 @@ pub struct KernelChanges {
 
 impl IsEmpty for KernelChanges {
     fn is_empty(&self) -> bool {
-        self.id.is_none()
-            && self.flavor.is_none()
-            && self.source.is_none()
-            && self.reference.is_none()
-            && self.commit.is_none()
-            && self.revision.is_none()
-            && self.config_sha256.is_none()
-            && self.package.is_none()
-            && self.kconfig.is_quiet()
-    }
-}
-
-impl IsEmpty for Vec<SymbolChange> {
-    fn is_empty(&self) -> bool {
-        Vec::is_empty(self)
+        let KernelChanges {
+            id,
+            flavor,
+            package,
+            pin,
+            kconfig,
+        } = self;
+        id.is_none() && flavor.is_none() && package.is_none() && pin.is_none() && kconfig.is_quiet()
     }
 }
 
@@ -1189,62 +643,92 @@ pub struct SymbolChange {
     pub to_fragment: Option<String>,
 }
 
-/// How one patch axis differs.
+/// How one pinned source differs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PatchAxisChange {
-    /// Which axis (`kernel`, `uboot`).
-    pub axis: String,
-    /// Series the right side applies and the left does not.
-    pub series_added: Vec<String>,
-    /// Series the left side applies and the right does not.
-    pub series_removed: Vec<String>,
-    /// Both lists, comma-separated, when the two sides apply the same series in a
-    /// different order. The order decides what a patch applies onto.
-    pub series_order: Option<Change>,
-    /// The patches-repo clone URL.
-    pub source: Option<Change>,
-    /// The patches-repo ref.
-    pub reference: Option<Change>,
-    /// The patches-repo commit. A move here is what the per-patch file delta resolves
-    /// into a list of files.
-    pub commit: Option<Change>,
-}
-
-impl IsEmpty for Vec<PatchAxisChange> {
-    fn is_empty(&self) -> bool {
-        Vec::is_empty(self)
-    }
-}
-
-/// How one source axis's pin differs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SourceChange {
-    /// Axis name.
-    pub axis: String,
-    /// The clone URL. Compared only where both sides state one.
+pub struct PinChange {
+    /// Which source, as [`PinKind::label`] has it.
+    pub axis: PinKind,
+    /// The clone URL. A change here reads the commit below in a different repository,
+    /// which is why it is its own line.
     pub source: Option<Change>,
     /// The pinned ref.
     pub reference: Option<Change>,
-    /// The exact commit.
+    /// The exact commit. On a patches axis, a move here is what the per-patch file delta
+    /// resolves into a list of files.
     pub commit: Option<Change>,
-    /// The package revision, which with the ref makes up the `u-boot` package's
-    /// version. Compared only where both sides state one.
+    /// The revision of the packages built from it. Compared only on an axis both sides
+    /// have, like the digest below: an axis gained or dropped is stated by its ref.
     pub revision: Option<Change>,
-    /// The digest the axis pins beside its commit ([`SourcePin::digest`]). Compared only
-    /// where both sides state one.
+    /// The digest the pin has beside its commit ([`SourcePin::digest`]).
     pub digest: Option<Change>,
+    /// Series the right side applies and the left does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub series_added: Vec<String>,
+    /// Series the left side applies and the right does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub series_removed: Vec<String>,
+    /// Both lists, comma-separated, when the two sides apply the same series in a
+    /// different order. The order decides what a patch applies onto.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_order: Option<Change>,
 }
 
-impl IsEmpty for Vec<SourceChange> {
-    fn is_empty(&self) -> bool {
-        Vec::is_empty(self)
+impl PinChange {
+    /// What moved between two pins of one source, or `None` when nothing did. A side that
+    /// lacks the source is `None`.
+    fn between(left: Option<&SourcePin>, right: Option<&SourcePin>) -> Option<PinChange> {
+        let axis = left.or(right)?.kind.clone();
+        let of = |get: fn(&SourcePin) -> Option<String>| Change::of(left, right, get);
+        // The series of a side without the source is the empty list, so a build that
+        // gained or dropped one reports the whole list.
+        let series = |pin: Option<&'_ SourcePin>| pin.map(|p| p.series.clone()).unwrap_or_default();
+        let (ls, rs) = (series(left), series(right));
+        let only = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter().filter(|s| !b.contains(s)).cloned().collect()
+        };
+        let quiet = PinChange {
+            axis,
+            source: None,
+            reference: None,
+            commit: None,
+            revision: None,
+            digest: None,
+            series_added: Vec::new(),
+            series_removed: Vec::new(),
+            series_order: None,
+        };
+        let mut change = PinChange {
+            source: of(|p| p.source.clone()),
+            reference: of(|p| Some(p.reference.clone())),
+            commit: of(|p| p.commit.clone()),
+            series_added: only(&rs, &ls),
+            series_removed: only(&ls, &rs),
+            ..quiet.clone()
+        };
+        if left.is_some() && right.is_some() {
+            change.revision = of(|p| p.revision.map(|r| r.to_string()));
+            change.digest = of(|p| p.digest.clone());
+        }
+        if change.series_added.is_empty() && change.series_removed.is_empty() {
+            change.series_order = Change::between(Some(&ls.join(", ")), Some(&rs.join(", ")));
+        }
+        (change != quiet).then_some(change)
     }
 }
 
-impl IsEmpty for Vec<Change> {
-    fn is_empty(&self) -> bool {
-        Vec::is_empty(self)
-    }
+/// Every pin that differs between two lists, one row per source.
+pub(crate) fn compare_pins(left: &[SourcePin], right: &[SourcePin]) -> Vec<PinChange> {
+    keyed(left, right, |p| p.kind.clone(), PinChange::between)
+}
+
+/// One prebuilt firmware file that differs, as the lock's `<file>@sha256:<hex>` pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlobChange {
+    /// Which file, as [`BlobPin::label`] has it.
+    pub axis: String,
+    /// The pin on each side.
+    #[serde(flatten)]
+    pub pin: Change,
 }
 
 /// How one pre-built `.deb` differs between the two sides.
@@ -1261,12 +745,6 @@ pub struct ExtraDebChange {
     pub sha256: Option<Change>,
     /// The places its bytes are staged into, comma-separated in declared order.
     pub targets: Option<Change>,
-}
-
-impl IsEmpty for Vec<ExtraDebChange> {
-    fn is_empty(&self) -> bool {
-        Vec::is_empty(self)
-    }
 }
 
 /// How the inputs of the two root filesystems differ, apart from their packages.
@@ -1286,11 +764,7 @@ pub struct RootfsChanges {
 
 impl IsEmpty for RootfsChanges {
     fn is_empty(&self) -> bool {
-        self.distro.is_none()
-            && self.suite.is_none()
-            && self.source_date_epoch.is_none()
-            && self.manifest_sha256.is_none()
-            && self.snapshot.is_none()
+        *self == Self::default()
     }
 }
 
@@ -1322,16 +796,7 @@ pub struct BuilderChanges {
 
 impl IsEmpty for BuilderChanges {
     fn is_empty(&self) -> bool {
-        self.version.is_none()
-            && self.commit.is_none()
-            && self.dirty.is_none()
-            && self.config_commit.is_none()
-            && self.config_dirty.is_none()
-            && self.ferroday_cage.is_none()
-            && self.host_arch.is_none()
-            && self.target_arch.is_none()
-            && self.cross_compile.is_none()
-            && self.archives.is_empty()
+        *self == Self::default()
     }
 }
 
@@ -1355,90 +820,73 @@ pub fn compare(left: &Side, right: &Side) -> Report {
     Report {
         left: left.label.clone(),
         right: right.label.clone(),
-        packages: compare_packages(left, right),
-        kernel: compare_kernel(left, right),
-        patches: compare_patches(left, right),
-        sources: compare_sources(left, right),
-        blobs: compare_blobs(left, right),
-        gpu_firmware: compare_gpu_firmware(left, right),
-        extra_debs: compare_extra_debs(left, right),
-        rootfs: compare_rootfs(left, right),
-        builder: compare_builder(left, right),
-        files: compare_files(left, right),
+        packages: compare_packages(left, right).into(),
+        kernel: compare_kernel(left, right).into(),
+        patches: compare_sources(left, right, "applies a patch series", |kind| {
+            kind.is_patches()
+        })
+        .into(),
+        sources: compare_sources(left, right, "pins a source outside the kernel", |kind| {
+            !kind.is_patches() && *kind != PinKind::Kernel
+        })
+        .into(),
+        blobs: compare_blobs(left, right, "an rkbin blob", |role| {
+            role != BlobRole::GpuFirmware
+        })
+        .into(),
+        gpu_firmware: compare_blobs(left, right, "GPU firmware", |role| {
+            role == BlobRole::GpuFirmware
+        })
+        .into(),
+        extra_debs: compare_extra_debs(left, right).into(),
+        rootfs: compare_rootfs(left, right).into(),
+        builder: compare_builder(left, right).into(),
+        files: compare_files(left, right).into(),
+    }
+}
+
+/// One section's comparison, or in words why there is none.
+type Compared<T> = Result<Section<T>, String>;
+
+impl<T> From<Compared<T>> for Section<T> {
+    fn from(compared: Compared<T>) -> Self {
+        compared.unwrap_or_else(|why| Section::Unavailable { why })
     }
 }
 
 /// The pre-built debs each side pulls, matched by location.
-fn compare_extra_debs(left: &Side, right: &Side) -> Section<Vec<ExtraDebChange>> {
-    let (Some(l), Some(r)) = (&left.extra_debs, &right.extra_debs) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.extra_debs.is_some(),
-                right.extra_debs.is_some(),
-                "its pre-built debs",
-            ),
-        };
-    };
+fn compare_extra_debs(left: &Side, right: &Side) -> Compared<Vec<ExtraDebChange>> {
+    let (l, r) = both(left, right, "its pre-built debs", |s| s.extra_debs.as_ref())?;
     if l.is_empty() && r.is_empty() {
-        return Section::Unavailable {
-            why: "neither side pulls a pre-built deb".to_string(),
-        };
+        return Err("neither side pulls a pre-built deb".to_string());
     }
-    let index = |debs: &[ExtraDeb]| -> BTreeMap<String, (String, String)> {
-        debs.iter()
-            .map(|d| (deb_location(d), (d.sha256.clone(), deb_targets(d))))
-            .collect()
-    };
-    let (l, r) = (index(l), index(r));
-    let mut locations: Vec<&String> = l.keys().chain(r.keys()).collect();
-    locations.sort();
-    locations.dedup();
-    let changes = locations
-        .into_iter()
-        .filter_map(|loc| {
-            let (ld, rd) = (l.get(loc), r.get(loc));
+    Ok(Section::compared(keyed(
+        l,
+        r,
+        ExtraDeb::locator_label,
+        |ld, rd| {
             let change = ExtraDebChange {
-                location: loc.clone(),
-                sha256: Change::between(
-                    ld.map(|(sha, _)| sha.as_str()),
-                    rd.map(|(sha, _)| sha.as_str()),
-                ),
+                location: ld.or(rd)?.locator_label(),
+                sha256: Change::of(ld, rd, |d| Some(d.sha256.clone())),
                 // Targets are compared only for a deb both sides pull: on a deb one side
                 // lacks, the sha256 row already says it was added or dropped.
-                targets: match (ld, rd) {
-                    (Some((_, lt)), Some((_, rt))) => Change::between(Some(lt), Some(rt)),
-                    _ => None,
-                },
+                targets: (ld.is_some() && rd.is_some())
+                    .then(|| Change::of(ld, rd, |d| Some(deb_targets(d))))
+                    .flatten(),
             };
             (change.sha256.is_some() || change.targets.is_some()).then_some(change)
-        })
-        .collect();
-    Section::compared(changes)
+        },
+    )))
 }
 
 /// The rootfs inputs each side states.
-fn compare_rootfs(left: &Side, right: &Side) -> Section<RootfsChanges> {
-    let (Some(l), Some(r)) = (&left.rootfs, &right.rootfs) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.rootfs.is_some(),
-                right.rootfs.is_some(),
-                "a rootfs pin",
-            ),
-        };
-    };
+fn compare_rootfs(left: &Side, right: &Side) -> Compared<RootfsChanges> {
+    let (l, r) = both(left, right, "a rootfs pin", |s| s.rootfs.as_ref())?;
     let mut gaps = Gaps::new(left, right);
     let changes = RootfsChanges {
         distro: Change::between(Some(&l.distro), Some(&r.distro)),
         suite: Change::between(Some(&l.suite), Some(&r.suite)),
-        source_date_epoch: Change::between(
-            Some(&l.source_date_epoch.to_string()),
-            Some(&r.source_date_epoch.to_string()),
-        ),
+        source_date_epoch: Change::of(Some(l), Some(r), |f| Some(f.source_date_epoch)),
         manifest_sha256: gaps.compare(
             "package manifest digest",
             l.manifest_sha256.as_deref(),
@@ -1450,26 +898,16 @@ fn compare_rootfs(left: &Side, right: &Side) -> Section<RootfsChanges> {
             r.snapshot.as_deref(),
         ),
     };
-    Section::Compared {
+    Ok(Section::Compared {
         changes,
         unstated: gaps.finish(),
-    }
+    })
 }
 
 /// The two images' files, when both sides name a file manifest.
-fn compare_files(left: &Side, right: &Side) -> Section<crate::files::FilesDiff> {
-    match (&left.files, &right.files) {
-        (Some(l), Some(r)) => Section::compared(crate::files::compare(l, r)),
-        (l, r) => Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                l.is_some(),
-                r.is_some(),
-                "a rootfs file manifest",
-            ),
-        },
-    }
+fn compare_files(left: &Side, right: &Side) -> Compared<crate::files::FilesDiff> {
+    let (l, r) = both(left, right, "a rootfs file manifest", |s| s.files.as_ref())?;
+    Ok(Section::compared(crate::files::compare(l, r)))
 }
 
 impl IsEmpty for crate::files::FilesDiff {
@@ -1478,362 +916,166 @@ impl IsEmpty for crate::files::FilesDiff {
     }
 }
 
-/// Which side (or sides) is missing a section, in words, for an
-/// [`Unavailable`](Section::Unavailable) reason.
-fn missing(left: &Side, right: &Side, has_left: bool, has_right: bool, what: &str) -> String {
-    match (has_left, has_right) {
-        (false, false) => format!("neither side records {what}"),
-        (false, true) => format!("{} does not record {what}", left.label),
-        (true, false) => format!("{} does not record {what}", right.label),
-        (true, true) => unreachable!("both sides have it, so nothing is missing"),
-    }
-}
-
-fn compare_packages(left: &Side, right: &Side) -> Section<PackageChanges> {
-    let (Some(l), Some(r)) = (&left.packages, &right.packages) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.packages.is_some(),
-                right.packages.is_some(),
-                "a solved package manifest",
-            ),
-        };
-    };
-    // Keyed by name alone, not by (name, architecture): a package that moved from
-    // `all` to `arm64` is one package whose build changed, and reporting it as an
-    // addition beside a removal would hide that.
-    let index = |ps: &[Package]| -> BTreeMap<String, Package> {
-        ps.iter().map(|p| (p.name.clone(), p.clone())).collect()
-    };
-    let (l, r) = (index(l), index(r));
+/// The two package sets. A package whose architecture moved from `all` to `arm64` is one
+/// package whose build changed, so it is not reported as an addition beside a removal.
+fn compare_packages(left: &Side, right: &Side) -> Compared<PackageChanges> {
+    let (l, r) = both(left, right, "a solved package manifest", |s| {
+        s.packages.as_ref()
+    })?;
     let as_ref = |p: &Package| PackageRef {
         name: p.name.clone(),
         version: p.version.clone(),
         architecture: p.architecture.clone(),
     };
     let mut changes = PackageChanges::default();
-    for (name, pkg) in &r {
-        match l.get(name) {
-            None => changes.added.push(as_ref(pkg)),
-            Some(was) if was.version != pkg.version => changes.changed.push(VersionChange {
-                name: name.clone(),
-                from: was.version.clone(),
-                to: pkg.version.clone(),
-            }),
-            // Same version, different bytes — which is the case a name-and-version
+    for Moved { before, after, .. } in manifest::paired_by_name(manifest::moved(l, r)) {
+        match (before, after) {
+            (Some(was), Some(now)) if was.version != now.version => {
+                changes.changed.push(VersionChange {
+                    name: now.name,
+                    from: was.version,
+                    to: now.version,
+                })
+            }
+            // Same version, different bytes, which is the case a name-and-version
             // comparison calls identical and a content pin does not.
-            Some(was) if was.sha256 != pkg.sha256 => changes.rebuilt.push(as_ref(pkg)),
-            Some(_) => {}
+            (Some(_), Some(now)) => changes.rebuilt.push(as_ref(&now)),
+            (None, Some(now)) => changes.added.push(as_ref(&now)),
+            (Some(was), None) => changes.removed.push(as_ref(&was)),
+            (None, None) => {}
         }
     }
-    for (name, pkg) in &l {
-        if !r.contains_key(name) {
-            changes.removed.push(as_ref(pkg));
-        }
-    }
-    Section::compared(changes)
+    Ok(Section::compared(changes))
 }
 
-fn compare_kernel(left: &Side, right: &Side) -> Section<KernelChanges> {
-    let (Some(l), Some(r)) = (&left.kernel, &right.kernel) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.kernel.is_some(),
-                right.kernel.is_some(),
-                "a kernel pin",
-            ),
-        };
-    };
-    let kconfig = match (&left.kconfig, &right.kconfig) {
-        (Some(lc), Some(rc)) => Section::compared(
-            kconfig::diff(lc.config(), rc.config())
-                .into_iter()
-                .map(|d| SymbolChange {
-                    from: d.left.to_string(),
-                    to: d.right.to_string(),
-                    from_fragment: lc.origin(&d.symbol).map(str::to_string),
-                    to_fragment: rc.origin(&d.symbol).map(str::to_string),
-                    symbol: d.symbol,
-                })
-                .collect(),
-        ),
-        _ => Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.kconfig.is_some(),
-                right.kconfig.is_some(),
-                "a kernel fragment set (a distro-package kernel merges none, and a \
-                 fragment set is resolved from the config tree rather than named by \
-                 any document a build writes)",
-            ),
-        },
+/// The two kernels, and the configuration requested of each.
+fn compare_kernel(left: &Side, right: &Side) -> Compared<KernelChanges> {
+    let (l, r) = both(left, right, "a kernel pin", |s| s.kernel.as_ref())?;
+    let kernel = |side: &'_ Side| -> Vec<SourcePin> {
+        let mut pins = side.pins.clone().unwrap_or_default();
+        pins.retain(|p| p.kind == PinKind::Kernel);
+        pins
     };
     let mut gaps = Gaps::new(left, right);
     let changes = KernelChanges {
         id: Change::between(Some(&l.id), Some(&r.id)),
         flavor: gaps.compare("flavor", l.flavor.as_deref(), r.flavor.as_deref()),
-        source: gaps.compare("clone URL", l.source.as_deref(), r.source.as_deref()),
-        reference: Change::between(l.reference.as_deref(), r.reference.as_deref()),
-        commit: Change::between(l.commit.as_deref(), r.commit.as_deref()),
-        revision: gaps.compare(
-            "package revision",
-            l.revision.as_deref(),
-            r.revision.as_deref(),
-        ),
-        config_sha256: gaps.compare(
-            "configuration digest",
-            l.config_sha256.as_deref(),
-            r.config_sha256.as_deref(),
-        ),
         package: Change::between(l.package.as_deref(), r.package.as_deref()),
-        kconfig,
+        pin: compare_pins(&kernel(left), &kernel(right)).pop(),
+        kconfig: compare_kconfig(left, right).into(),
     };
-    Section::Compared {
+    Ok(Section::Compared {
         changes,
         unstated: gaps.finish(),
-    }
+    })
 }
 
-fn compare_patches(left: &Side, right: &Side) -> Section<Vec<PatchAxisChange>> {
-    if left.patches.is_empty() && right.patches.is_empty() {
-        return Section::Unavailable {
-            why: "neither side applies a patch series".to_string(),
-        };
-    }
-    let find = |side: &[PatchAxis], axis: &str| side.iter().find(|p| p.axis == axis).cloned();
-    let mut axes: Vec<String> = left
-        .patches
-        .iter()
-        .chain(&right.patches)
-        .map(|p| p.axis.clone())
-        .collect();
-    axes.sort();
-    axes.dedup();
-    let mut gaps = Gaps::new(left, right);
-    let changes = axes
-        .into_iter()
-        .filter_map(|axis| {
-            let (l, r) = (find(&left.patches, &axis), find(&right.patches, &axis));
-            // An axis one side does not have is the empty series at no commit, so a
-            // build that gained or dropped one reports its whole series list.
-            let ls = l.as_ref().map(|p| p.series.as_slice()).unwrap_or(&[]);
-            let rs = r.as_ref().map(|p| p.series.as_slice()).unwrap_or(&[]);
-            let series_added: Vec<String> =
-                rs.iter().filter(|s| !ls.contains(s)).cloned().collect();
-            let series_removed: Vec<String> =
-                ls.iter().filter(|s| !rs.contains(s)).cloned().collect();
-            let same_set = series_added.is_empty() && series_removed.is_empty();
-            // An axis only one side pins really was gained or dropped, URL, ref and all.
-            // On an axis both pin, a provenance manifest leaves an app's unstated.
-            let mut value = |field, get: fn(&PatchAxis) -> Option<&str>| match (&l, &r) {
-                (Some(lp), Some(rp)) => gaps.compare(field, get(lp), get(rp)),
-                _ => Change::between(l.as_ref().and_then(get), r.as_ref().and_then(get)),
-            };
-            let change = PatchAxisChange {
-                series_order: same_set
-                    .then(|| Change::between(Some(&ls.join(", ")), Some(&rs.join(", "))))
-                    .flatten(),
-                series_added,
-                series_removed,
-                source: value("clone URL", |p| p.source.as_deref()),
-                reference: value("ref", |p| p.reference.as_deref()),
-                commit: Change::between(
-                    l.as_ref().and_then(|p| p.commit.as_deref()),
-                    r.as_ref().and_then(|p| p.commit.as_deref()),
-                ),
-                axis,
-            };
-            let quiet = change.series_added.is_empty()
-                && change.series_removed.is_empty()
-                && change.series_order.is_none()
-                && change.source.is_none()
-                && change.reference.is_none()
-                && change.commit.is_none();
-            (!quiet).then_some(change)
-        })
-        .collect();
-    Section::Compared {
-        changes,
-        unstated: gaps.finish(),
-    }
-}
-
-fn compare_sources(left: &Side, right: &Side) -> Section<Vec<SourceChange>> {
-    if left.sources.is_empty() && right.sources.is_empty() {
-        return Section::Unavailable {
-            why: "neither side pins a source outside the kernel".to_string(),
-        };
-    }
-    let mut axes: Vec<String> = left
-        .sources
-        .iter()
-        .chain(&right.sources)
-        .map(|s| s.axis.clone())
-        .collect();
-    axes.sort();
-    axes.dedup();
-    fn find<'a>(side: &'a [SourcePin], axis: &str) -> Option<&'a SourcePin> {
-        side.iter().find(|s| s.axis == axis)
-    }
-    let mut gaps = Gaps::new(left, right);
-    let changes = axes
-        .into_iter()
-        .filter_map(|axis| {
-            let (l, r) = (find(&left.sources, &axis), find(&right.sources, &axis));
-            // The three values a document can leave unstated are compared on an axis both
-            // sides pin. An axis one side lacks is reported whole by its ref and commit.
-            let mut value = |field, get: fn(&SourcePin) -> Option<&str>| match (l, r) {
-                (Some(ls), Some(rs)) => gaps.compare(field, get(ls), get(rs)),
-                _ => None,
-            };
-            let change = SourceChange {
-                source: value("clone URL", |s| s.source.as_deref()),
-                revision: value("package revision", |s| s.revision.as_deref()),
-                digest: value("digest", |s| s.digest.as_deref()),
-                reference: Change::between(
-                    l.and_then(|s| s.reference.as_deref()),
-                    r.and_then(|s| s.reference.as_deref()),
-                ),
-                commit: Change::between(
-                    l.and_then(|s| s.commit.as_deref()),
-                    r.and_then(|s| s.commit.as_deref()),
-                ),
-                axis,
-            };
-            let quiet = change.source.is_none()
-                && change.reference.is_none()
-                && change.commit.is_none()
-                && change.revision.is_none()
-                && change.digest.is_none();
-            (!quiet).then_some(change)
-        })
-        .collect();
-    Section::Compared {
-        changes,
-        unstated: gaps.finish(),
-    }
-}
-
-fn compare_blobs(left: &Side, right: &Side) -> Section<Vec<Change>> {
-    let (Some(l), Some(r)) = (&left.blobs, &right.blobs) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.blobs.is_some(),
-                right.blobs.is_some(),
-                "rkbin blob pins",
-            ),
-        };
-    };
-    if *l == BlobFacts::default() && *r == BlobFacts::default() {
-        return Section::Unavailable {
-            why: "neither side uses an rkbin blob".to_string(),
-        };
-    }
-    Section::compared(
-        [
-            Change::between(l.atf.as_deref(), r.atf.as_deref()),
-            Change::between(l.tpl.as_deref(), r.tpl.as_deref()),
-            Change::between(l.bl32.as_deref(), r.bl32.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    )
-}
-
-/// The GPU firmware each side pins, matched by file name: a file whose hash moved is
-/// one change, and a file only one side names is a change with a `None` for the other.
-/// Listed in the left side's order, then the right side's additions in its order.
-fn compare_gpu_firmware(left: &Side, right: &Side) -> Section<Vec<Change>> {
-    let (Some(l), Some(r)) = (&left.gpu_firmware, &right.gpu_firmware) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.gpu_firmware.is_some(),
-                right.gpu_firmware.is_some(),
-                "GPU firmware pins",
-            ),
-        };
-    };
-    if l.is_empty() && r.is_empty() {
-        return Section::Unavailable {
-            why: "neither side uses GPU firmware".to_string(),
-        };
-    }
-    // A pin is `<file>@sha256:<hex>`; one without the separator is all name, so it
-    // still matches itself on the other side.
-    fn file(pin: &str) -> &str {
-        pin.rsplit_once("@sha256:").map_or(pin, |(f, _)| f)
-    }
-    fn find<'a>(pins: &'a [String], name: &str) -> Option<&'a str> {
-        pins.iter().map(String::as_str).find(|p| file(p) == name)
-    }
-    let mut names: Vec<&str> = l.iter().map(|p| file(p)).collect();
-    for name in r.iter().map(|p| file(p)) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    Section::compared(
-        names
+/// The symbols the two fragment sets request differently.
+fn compare_kconfig(left: &Side, right: &Side) -> Compared<Vec<SymbolChange>> {
+    let (l, r) = both(
+        left,
+        right,
+        "a kernel fragment set (a distro-package kernel merges none, and a fragment set is \
+         resolved from the config tree rather than named by any document a build writes)",
+        |s| s.kconfig.as_ref(),
+    )?;
+    Ok(Section::compared(
+        kconfig::diff(l.config(), r.config())
             .into_iter()
-            .filter_map(|name| Change::between(find(l, name), find(r, name)))
-            .collect(),
-    )
-}
-
-fn compare_builder(left: &Side, right: &Side) -> Section<BuilderChanges> {
-    let (Some(l), Some(r)) = (&left.builder, &right.builder) else {
-        return Section::Unavailable {
-            why: missing(
-                left,
-                right,
-                left.builder.is_some(),
-                right.builder.is_some(),
-                "a provenance manifest, which is where the builder and archive state \
-                 are recorded",
-            ),
-        };
-    };
-    let mut repos: Vec<&ArchiveKey> = l.archives.keys().chain(r.archives.keys()).collect();
-    repos.sort();
-    repos.dedup();
-    Section::compared(BuilderChanges {
-        version: Change::between(Some(&l.version), Some(&r.version)),
-        commit: Change::between(l.commit.as_deref(), r.commit.as_deref()),
-        dirty: Change::between(Some(bool_str(l.dirty)), Some(bool_str(r.dirty))),
-        config_commit: Change::between(l.config_commit.as_deref(), r.config_commit.as_deref()),
-        config_dirty: Change::between(
-            Some(bool_str(l.config_dirty)),
-            Some(bool_str(r.config_dirty)),
-        ),
-        ferroday_cage: Change::between(Some(&l.ferroday_cage), Some(&r.ferroday_cage)),
-        host_arch: Change::between(Some(&l.host_arch), Some(&r.host_arch)),
-        target_arch: Change::between(Some(&l.target_arch), Some(&r.target_arch)),
-        cross_compile: Change::between(Some(&l.cross_compile), Some(&r.cross_compile)),
-        archives: repos
-            .into_iter()
-            .filter_map(|repo| {
-                Change::between(
-                    l.archives.get(repo).map(String::as_str),
-                    r.archives.get(repo).map(String::as_str),
-                )
-                .map(|release_sha256| ArchiveChange {
-                    mirror: repo.mirror.clone(),
-                    suite: repo.suite.clone(),
-                    release_sha256,
-                })
+            .map(|d| SymbolChange {
+                from: d.left.to_string(),
+                to: d.right.to_string(),
+                from_fragment: l.origin(&d.symbol).map(str::to_string),
+                to_fragment: r.origin(&d.symbol).map(str::to_string),
+                symbol: d.symbol,
             })
             .collect(),
-    })
+    ))
+}
+
+/// The pins whose kind is `wanted`. `none` is what neither side does where neither has one.
+fn compare_sources(
+    left: &Side,
+    right: &Side,
+    none: &str,
+    wanted: impl Fn(&PinKind) -> bool,
+) -> Compared<Vec<PinChange>> {
+    let (l, r) = both(left, right, "its source pins", |s| s.pins.as_ref())?;
+    let select = |pins: &[SourcePin]| -> Vec<SourcePin> {
+        pins.iter().filter(|p| wanted(&p.kind)).cloned().collect()
+    };
+    let (l, r) = (select(l), select(r));
+    if l.is_empty() && r.is_empty() {
+        return Err(format!("neither side {none}"));
+    }
+    Ok(Section::compared(compare_pins(&l, &r)))
+}
+
+/// The firmware files whose role is `wanted`. `what` is what neither side uses where
+/// neither has one.
+fn compare_blobs(
+    left: &Side,
+    right: &Side,
+    what: &str,
+    wanted: impl Fn(BlobRole) -> bool,
+) -> Compared<Vec<BlobChange>> {
+    let (l, r) = both(left, right, "its firmware files", |s| s.blobs.as_ref())?;
+    let select = |blobs: &[BlobPin]| -> Vec<BlobPin> {
+        blobs.iter().filter(|b| wanted(b.role)).cloned().collect()
+    };
+    let (l, r) = (select(l), select(r));
+    if l.is_empty() && r.is_empty() {
+        return Err(format!("neither side uses {what}"));
+    }
+    Ok(Section::compared(keyed(
+        &l,
+        &r,
+        BlobPin::label,
+        |lb, rb| {
+            Some(BlobChange {
+                axis: lb.or(rb)?.label(),
+                pin: Change::of(lb, rb, |b| Some(b.pin()))?,
+            })
+        },
+    )))
+}
+
+/// The builders and the archive states they read.
+fn compare_builder(left: &Side, right: &Side) -> Compared<BuilderChanges> {
+    let (l, r) = both(
+        left,
+        right,
+        "a provenance manifest, which is where the builder and archive state are recorded",
+        |s| s.builder.as_ref(),
+    )?;
+    let of = |get: fn(&BuilderFacts) -> Option<String>| Change::of(Some(l), Some(r), get);
+    let archives = |facts: &BuilderFacts| -> Vec<(ArchiveKey, String)> {
+        facts.archives.clone().into_iter().collect()
+    };
+    Ok(Section::compared(BuilderChanges {
+        version: of(|b| Some(b.version.clone())),
+        commit: of(|b| b.commit.clone()),
+        dirty: of(|b| Some(bool_str(b.dirty).to_string())),
+        config_commit: of(|b| b.config_commit.clone()),
+        config_dirty: of(|b| Some(bool_str(b.config_dirty).to_string())),
+        ferroday_cage: of(|b| Some(b.ferroday_cage.clone())),
+        host_arch: of(|b| Some(b.host_arch.clone())),
+        target_arch: of(|b| Some(b.target_arch.clone())),
+        cross_compile: of(|b| Some(b.cross_compile.clone())),
+        archives: keyed(
+            &archives(l),
+            &archives(r),
+            |(key, _)| key.clone(),
+            |la, ra| {
+                let (key, _) = la.or(ra)?;
+                Some(ArchiveChange {
+                    mirror: key.mirror.clone(),
+                    suite: key.suite.clone(),
+                    release_sha256: Change::of(la, ra, |(_, sha256)| Some(sha256.clone()))?,
+                })
+            },
+        ),
+    }))
 }
 
 /// A bool as the word a report prints for it.
@@ -1847,21 +1089,9 @@ fn bool_str(b: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-
-    /// A [`UserspacePin`] from a name and a [`GitPin`]-shaped fixture — the two now
-    /// travel as one value.
-    fn named_pin(name: &str, p: crate::lock::GitPin) -> crate::lock::UserspacePin {
-        crate::lock::UserspacePin {
-            name: name.into(),
-            source: p.source,
-            reference: p.reference,
-            commit: p.commit,
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-        }
-    }
     use super::*;
     use crate::lock::*;
+    use crate::testsupport::named_pin;
 
     fn git(reference: &str, commit: &str) -> GitPin {
         GitPin {
@@ -1894,8 +1124,6 @@ mod tests {
                 revision: 1,
                 config_sha256: "9".repeat(64),
             }),
-            uboot_patches: None,
-            tfa: None,
             userspace: vec![
                 named_pin("mpp", git("mainline-cma-fix", "d")),
                 named_pin("librga", git("master", "e")),
@@ -1921,11 +1149,7 @@ mod tests {
                 tpl: Some(format!("ddr.bin@sha256:{}", "2".repeat(64))),
                 bl32: None,
             }),
-            kmods: vec![],
-            apps: vec![],
-            extra_debs: vec![],
-            gpu_firmware: None,
-            snapshot: None,
+            ..Default::default()
         }
     }
 
@@ -1961,7 +1185,7 @@ mod tests {
             ]),
             ..Side::default()
         };
-        let Section::Compared { changes, .. } = compare_packages(&left, &right) else {
+        let Section::Compared { changes, .. } = compare(&left, &right).packages else {
             panic!("both sides have a manifest");
         };
         assert_eq!(
@@ -2037,16 +1261,17 @@ mod tests {
         let Section::Compared { changes, .. } = compare(&left, &right).kernel else {
             panic!("both sides pin a kernel");
         };
+        let pin = changes.pin.as_ref().unwrap();
         assert_eq!(
-            changes.reference,
+            pin.reference,
             Some(Change {
                 from: Some("v7.1.5".into()),
                 to: Some("v7.1.6".into())
             })
         );
-        assert!(changes.commit.is_some());
+        assert!(pin.commit.is_some());
         // The pin moved within the same repository, so the source line stays silent.
-        assert!(changes.source.is_none());
+        assert!(pin.source.is_none());
         assert!(changes.id.is_none());
         // No fragments were read, which is not the same as their agreeing.
         assert!(matches!(changes.kconfig, Section::Unavailable { .. }));
@@ -2122,7 +1347,7 @@ mod tests {
             panic!("both sides apply series");
         };
         assert_eq!(changes.len(), 2);
-        let kernel = changes.iter().find(|c| c.axis == "kernel").unwrap();
+        let kernel = changes.iter().find(|c| c.axis == PinKind::Patches).unwrap();
         assert_eq!(kernel.series_added, vec!["rocket"]);
         assert_eq!(kernel.series_removed, vec!["media-accel"]);
         assert_eq!(
@@ -2135,7 +1360,10 @@ mod tests {
 
         // The axis that appeared reports its whole series list as added, and its ref
         // as arriving from nothing.
-        let uboot = changes.iter().find(|c| c.axis == "uboot").unwrap();
+        let uboot = changes
+            .iter()
+            .find(|c| c.axis == PinKind::UbootPatches)
+            .unwrap();
         assert_eq!(uboot.series_added, vec!["rk3588-uboot"]);
         assert!(uboot.series_removed.is_empty());
         assert_eq!(
@@ -2164,7 +1392,7 @@ mod tests {
             panic!("both sides pin sources");
         };
         assert_eq!(
-            changes.iter().map(|c| c.axis.as_str()).collect::<Vec<_>>(),
+            changes.iter().map(|c| c.axis.label()).collect::<Vec<_>>(),
             vec!["librga"]
         );
         assert_eq!(
@@ -2176,12 +1404,9 @@ mod tests {
         );
     }
 
-    /// The u-boot package's revision is a lock's, so two locks compare it on the u-boot
-    /// axis, and a re-pin that moved only a blob reads as a revision move there. A side
-    /// that does not state it, a provenance manifest's, reports no change, and a merge
-    /// takes it from the lock.
+    /// A re-pin that moved only a blob reads as a revision move on the u-boot axis.
     #[test]
-    fn the_uboot_revision_is_compared_where_both_sides_state_it() {
+    fn a_uboot_revision_is_compared_on_its_axis() {
         let old_lock = Side::from_lock("old.lock", &base_lock());
         let mut repinned = base_lock();
         repinned.uboot.as_mut().unwrap().revision = 2;
@@ -2191,7 +1416,7 @@ mod tests {
             panic!("both sides pin sources");
         };
         assert_eq!(changes.len(), 1, "{changes:?}");
-        assert_eq!(changes[0].axis, "uboot");
+        assert_eq!(changes[0].axis, PinKind::Uboot);
         assert_eq!((&changes[0].reference, &changes[0].commit), (&None, &None));
         assert_eq!(
             changes[0].revision,
@@ -2200,15 +1425,6 @@ mod tests {
                 to: Some("2".into()),
             })
         );
-
-        let mut unstated = Side::from_lock("forky.provenance.toml", &repinned);
-        for pin in &mut unstated.sources {
-            pin.revision = None;
-        }
-        assert!(compare(&old_lock, &unstated).sources.is_quiet());
-        let merged = unstated.merge(Side::from_lock("new.lock", &repinned));
-        let uboot = merged.sources.iter().find(|s| s.axis == "uboot").unwrap();
-        assert_eq!(uboot.revision.as_deref(), Some("2"));
     }
 
     /// A setting that moved with no pin shows in two locks as the revision and the digest
@@ -2227,8 +1443,8 @@ mod tests {
         let Section::Compared { changes, .. } = compare(&at(1, "1"), &at(2, "2")).sources else {
             panic!("both sides pin sources");
         };
-        let axes: Vec<&str> = changes.iter().map(|c| c.axis.as_str()).collect();
-        assert_eq!(axes, ["ffmpeg-base", "mpp"], "{changes:?}");
+        let axes: Vec<String> = changes.iter().map(|c| c.axis.label()).collect();
+        assert_eq!(axes, ["mpp", "ffmpeg-base"], "{changes:?}");
         for change in &changes {
             assert_eq!((&change.reference, &change.commit), (&None, &None));
             assert_eq!(change.revision.as_ref().unwrap().to.as_deref(), Some("2"));
@@ -2277,14 +1493,18 @@ mod tests {
         let mut new = base_lock();
         new.apps = vec![app("10.0.402", 'c')];
         let (left, right) = (Side::from_lock("old", &old), Side::from_lock("new", &new));
-        assert!(left.patches.iter().any(|p| p.axis == "app:jellyfin"));
+        assert!(left
+            .pins
+            .iter()
+            .flatten()
+            .any(|p| p.kind == PinKind::AppPatches("jellyfin".into())));
 
         let Section::Compared { changes, .. } = compare(&left, &right).sources else {
             panic!("both sides pin sources");
         };
         assert_eq!(
-            changes.iter().map(|c| c.axis.as_str()).collect::<Vec<_>>(),
-            vec!["app:jellyfin:nuget", "app:jellyfin:sdk"]
+            changes.iter().map(|c| c.axis.label()).collect::<Vec<_>>(),
+            vec!["app:jellyfin:sdk", "app:jellyfin:nuget"]
         );
     }
 
@@ -2299,8 +1519,14 @@ mod tests {
             panic!("both sides pin blobs");
         };
         assert_eq!(changes.len(), 1);
-        assert!(changes[0].from.as_ref().unwrap().contains("ddr.bin"));
-        assert!(changes[0].to.as_ref().unwrap().ends_with(&"3".repeat(64)));
+        assert_eq!(changes[0].axis, "rkbin:tpl");
+        assert!(changes[0].pin.from.as_ref().unwrap().contains("ddr.bin"));
+        assert!(changes[0]
+            .pin
+            .to
+            .as_ref()
+            .unwrap()
+            .ends_with(&"3".repeat(64)));
     }
 
     /// A lock as a Raspberry Pi's is: GPU firmware in place of u-boot and rkbin blobs.
@@ -2353,7 +1579,7 @@ mod tests {
         assert_eq!(
             changes
                 .iter()
-                .map(|c| (file(&c.from), file(&c.to)))
+                .map(|c| (file(&c.pin.from), file(&c.pin.to)))
                 .collect::<Vec<_>>(),
             [
                 (Some("start.elf".into()), Some("start.elf".into())),
@@ -2361,12 +1587,20 @@ mod tests {
                 (None, Some("start_cd.elf".into())),
             ]
         );
-        assert!(changes[0].to.as_ref().unwrap().ends_with(&"4".repeat(64)));
+        assert!(changes[0]
+            .pin
+            .to
+            .as_ref()
+            .unwrap()
+            .ends_with(&"4".repeat(64)));
 
         let Section::Compared { changes, .. } = &report.sources else {
             panic!("both sides pin sources");
         };
-        let axis = changes.iter().find(|c| c.axis == "gpu-firmware").unwrap();
+        let axis = changes
+            .iter()
+            .find(|c| c.axis == PinKind::GpuFirmware)
+            .unwrap();
         assert_eq!(
             axis.reference,
             Some(Change {
@@ -2390,13 +1624,18 @@ mod tests {
             panic!("both locks state their GPU firmware");
         };
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].from, None);
-        assert!(changes[0].to.as_ref().unwrap().starts_with("start.elf@"));
+        assert_eq!(changes[0].pin.from, None);
+        assert!(changes[0]
+            .pin
+            .to
+            .as_ref()
+            .unwrap()
+            .starts_with("start.elf@"));
         let Section::Compared { changes, .. } = &report.blobs else {
             panic!("both locks state their rkbin blobs");
         };
         assert_eq!(changes.len(), 2, "{changes:?}");
-        assert!(changes.iter().all(|c| c.to.is_none()), "{changes:?}");
+        assert!(changes.iter().all(|c| c.pin.to.is_none()), "{changes:?}");
 
         assert_eq!(
             compare(&rk1, &rk1).gpu_firmware,
@@ -2418,55 +1657,13 @@ mod tests {
         assert_eq!(
             compare(&unread, &rpi).gpu_firmware,
             Section::Unavailable {
-                why: "bare does not record GPU firmware pins".into()
+                why: "bare does not record its firmware files".into()
             }
         );
     }
 
-    /// A provenance manifest records the GPU firmware as fully as the lock it was built
-    /// from, so the image and its lock compare equal on it, and a merge keeps the pins.
-    #[test]
-    fn a_provenance_side_states_the_gpu_firmware_its_lock_pins() {
-        let lock = rpi_lock(&[("bootcode.bin", '1'), ("start.elf", '2')]);
-        let pin = lock.gpu_firmware.clone().unwrap();
-        let mut prov = crate::provenance::tests::sample_manifest();
-        prov.blobs = None;
-        prov.gpu_firmware = Some(crate::provenance::GpuFirmwareProvenance {
-            source: pin.source,
-            reference: pin.reference,
-            commit: pin.commit,
-            files: pin.files.clone(),
-        });
-        let image = Side::from_provenance("rpi.provenance.toml", &prov);
-        assert_eq!(image.gpu_firmware.as_deref(), Some(pin.files.as_slice()));
-        let axis = image
-            .sources
-            .iter()
-            .find(|s| s.axis == "gpu-firmware")
-            .expect("the firmware release is a source axis");
-        assert_eq!(axis.reference.as_deref(), Some("1.20260915"));
-
-        let locked = Side::from_lock("rpi.lock", &lock);
-        let report = compare(&locked, &image);
-        assert_eq!(report.gpu_firmware, Section::compared(vec![]));
-        let Section::Compared { changes, .. } = &report.sources else {
-            panic!("both sides pin sources");
-        };
-        assert!(
-            !changes.iter().any(|c| c.axis == "gpu-firmware"),
-            "{changes:?}"
-        );
-        let merged = Side {
-            label: "rpi".into(),
-            ..Side::default()
-        }
-        .merge(image);
-        assert_eq!(merged.gpu_firmware.as_deref(), Some(pin.files.as_slice()));
-    }
-
     /// Merging the two documents for one build gives a side that has everything
-    /// either of them has — the lock's clone URLs and patches ref, the manifest's
-    /// flavor and builder.
+    /// either of them has: the lock's pins, and the manifest's flavor and builder.
     #[test]
     fn a_side_merged_from_both_documents_answers_more_than_either() {
         let lock_side = Side::from_lock("turing-rk1/forky", &base_lock());
@@ -2494,9 +1691,8 @@ mod tests {
         let merged = lock_side.merge(prov_side);
         let kernel = merged.kernel.as_ref().unwrap();
         // The lock's value where it has one, the manifest's where it does not.
-        assert_eq!(kernel.reference.as_deref(), Some("v7.1.5"));
         assert_eq!(kernel.flavor.as_deref(), Some("mainline"));
-        assert!(kernel.source.is_some());
+        assert_eq!(merged.pins, Some(base_lock().source_pins()));
         assert!(merged.builder.is_some());
         // The label is the left side's: merge folds facts in, it does not rename.
         assert_eq!(merged.label, "turing-rk1/forky");
@@ -2530,7 +1726,7 @@ mod tests {
             panic!("both sides name a kernel");
         };
         assert_eq!(
-            changes.revision,
+            changes.pin.unwrap().revision,
             Some(Change {
                 from: Some("1".into()),
                 to: Some("2".into()),
@@ -2544,7 +1740,7 @@ mod tests {
     /// the build removed.
     #[test]
     fn a_lock_and_the_manifest_of_its_own_build_state_the_same_thing() {
-        use crate::provenance::tests::{full_lock, manifest_of};
+        use crate::testsupport::{full_lock, manifest_of};
         let mut lock = full_lock();
         let prov = manifest_of(&lock);
         lock.rootfs.as_mut().unwrap().manifest_sha256 = Some(prov.rootfs.manifest_sha256.clone());
@@ -2566,24 +1762,9 @@ mod tests {
                 .collect()
         }
         let manifest = "forky.provenance.toml";
-        assert_eq!(
-            silent(&report.kernel),
-            [
-                ("forky.lock", vec!["flavor"]),
-                (
-                    manifest,
-                    vec!["clone URL", "package revision", "configuration digest"]
-                ),
-            ]
-        );
-        assert_eq!(
-            silent(&report.patches),
-            [(manifest, vec!["clone URL", "ref"])]
-        );
-        assert_eq!(
-            silent(&report.sources),
-            [(manifest, vec!["clone URL", "package revision", "digest"])]
-        );
+        assert_eq!(silent(&report.kernel), [("forky.lock", vec!["flavor"])]);
+        assert_eq!(silent(&report.patches), []);
+        assert_eq!(silent(&report.sources), []);
         assert_eq!(
             silent(&report.rootfs),
             [(manifest, vec!["captured snapshot"])]
@@ -2603,7 +1784,7 @@ mod tests {
     /// suite, the timestamp or the captured snapshot.
     #[test]
     fn a_lock_that_differs_in_any_one_pin_is_a_change() {
-        let base = crate::provenance::tests::full_lock();
+        let base = crate::testsupport::full_lock();
         type Edit = fn(&mut Lock);
         let edits: [(&str, Edit); 14] = [
             ("kernel config digest", |l| {
@@ -2676,7 +1857,10 @@ mod tests {
         else {
             panic!("both sides pin patch axes");
         };
-        let uboot = changes.iter().find(|c| c.axis == "uboot").unwrap();
+        let uboot = changes
+            .iter()
+            .find(|c| c.axis == PinKind::UbootPatches)
+            .unwrap();
         assert_eq!(
             uboot.reference.as_ref().unwrap().to.as_deref(),
             Some("v1.2.0")
@@ -2689,7 +1873,7 @@ mod tests {
     /// release state of its own, and either one moving is a change.
     #[test]
     fn two_suites_of_one_mirror_are_two_archives() {
-        let mut prov = crate::provenance::tests::sample_manifest();
+        let mut prov = crate::testsupport::sample_manifest();
         let mut updates = prov.archives[0].clone();
         updates.suite = "forky-updates".into();
         updates.release_sha256 = "1".repeat(64);

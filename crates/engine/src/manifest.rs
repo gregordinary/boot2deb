@@ -114,6 +114,43 @@ pub fn verify_reproduced(expected: &str, actual: &str) -> Result<(), EngineError
     }
 }
 
+/// Read a document that another one pins by its sha256: a solved package manifest, a plan
+/// or an app's NuGet set. `expected` is the digest the lock or the provenance manifest
+/// states.
+///
+/// Every reader of a pinned document goes through here or [`read_verified`], so none
+/// describes one build with another build's file.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] when the file cannot be read, and
+/// [`EngineError::RecordedFileMismatch`] when its bytes are not the ones recorded.
+pub fn read_recorded(path: &Path, expected: &str) -> Result<String, EngineError> {
+    let text = std::fs::read_to_string(path).map_err(|s| EngineError::io(path, s))?;
+    let actual = sha256_hex(text.as_bytes());
+    if actual != expected {
+        return Err(EngineError::RecordedFileMismatch {
+            path: path.display().to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(text)
+}
+
+/// The packages of the solved manifest at `path`, whose bytes are `expected`'s.
+///
+/// # Errors
+///
+/// Those of [`read_recorded`], and [`EngineError::Config`] when the file does not parse.
+pub fn read_verified(path: &Path, expected: &str) -> Result<Vec<Package>, EngineError> {
+    let text = read_recorded(path, expected)?;
+    Ok(boot2deb_core::manifest::parse(
+        &text,
+        &path.display().to_string(),
+    )?)
+}
+
 /// What a tree's recorded manifest contains that a fresh solve no longer gives, and the
 /// reverse. Empty when the record still describes what the archive would resolve now.
 ///
@@ -267,6 +304,29 @@ mod tests {
         let bad = tmp.path().join("bad.pkgs");
         std::fs::write(&bad, b"libc6 2.42-17 arm64\n").unwrap();
         assert!(diverged(&bad, &[]).is_err());
+    }
+
+    /// A manifest is read only when its bytes are the recorded ones, whether or not the
+    /// other bytes would parse.
+    #[test]
+    fn a_manifest_other_than_the_recorded_one_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = recorded(tmp.path(), &["libc6 2.42-17 arm64 aaaa"]);
+        let sha256 = digest(&f).unwrap();
+        assert_eq!(
+            read_verified(&f, &sha256).unwrap(),
+            [pkg("libc6", "2.42-17", "aaaa")]
+        );
+        recorded(tmp.path(), &["libc6 2.43-3 arm64 cccc"]);
+        let err = read_verified(&f, &sha256).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::RecordedFileMismatch { expected, .. } if *expected == sha256),
+            "{err}"
+        );
+        assert!(matches!(
+            read_verified(&tmp.path().join("absent"), &sha256),
+            Err(EngineError::Io { .. })
+        ));
     }
 
     #[test]

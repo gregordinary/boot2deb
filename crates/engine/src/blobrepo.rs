@@ -31,7 +31,7 @@ use crate::build;
 use crate::error::EngineError;
 use crate::event::Step;
 use boot2deb_core::hex::short;
-use boot2deb_core::lock::Lock;
+use boot2deb_core::lock::{split_blob_pin, Lock};
 use boot2deb_core::model::{BlobUpstream, ResolvedBuild};
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -118,7 +118,7 @@ pub fn ensure_files(
     let wanted: Vec<(&str, &str)> = pins
         .iter()
         .map(|p| {
-            blobs::parse_pin(p).ok_or_else(|| EngineError::BlobPinMalformed { pin: p.to_string() })
+            split_blob_pin(p).ok_or_else(|| EngineError::BlobPinMalformed { pin: p.to_string() })
         })
         .collect::<Result<_, _>>()?;
     let absent: Vec<(&str, &str)> = wanted
@@ -204,7 +204,7 @@ pub fn gpu_firmware(
             pin.files
                 .iter()
                 .map(String::as_str)
-                .find(|p| blobs::parse_pin(p).is_some_and(|(file, _)| file == name))
+                .find(|p| split_blob_pin(p).is_some_and(|(file, _)| file == name))
                 .ok_or_else(unpinned)
         })
         .collect::<Result<Vec<&str>, _>>()?;

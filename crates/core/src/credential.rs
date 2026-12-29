@@ -90,10 +90,7 @@ impl FirstBootCredential {
     ///
     /// [`ConfigError::Parse`] for a document that is not a credential.
     pub fn from_toml_str(text: &str, origin: &str) -> Result<Self, ConfigError> {
-        toml::from_str(text).map_err(|source| ConfigError::Parse {
-            path: origin.to_string(),
-            source,
-        })
+        crate::error::parse_toml(text, origin)
     }
 }
 

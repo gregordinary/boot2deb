@@ -65,6 +65,7 @@ pub mod names;
 pub mod nuget;
 pub mod outdated;
 pub mod outputs;
+pub mod pins;
 pub mod press;
 pub mod provenance;
 pub mod repin;
@@ -76,6 +77,8 @@ pub mod size;
 pub mod sources;
 pub mod staticip;
 pub mod support;
+#[cfg(any(test, feature = "testsupport"))]
+pub mod testsupport;
 pub mod version;
 pub mod weight;
 pub mod wifi;

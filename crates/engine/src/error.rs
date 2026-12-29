@@ -778,6 +778,20 @@ pub enum EngineError {
         actual: String,
     },
 
+    /// A document a lock or a provenance manifest pins by its sha256 has other bytes.
+    #[error(
+        "{path} is not the file its record describes: its sha256 is {actual}, and the \
+         record states {expected}"
+    )]
+    RecordedFileMismatch {
+        /// The file that was read.
+        path: String,
+        /// The sha256 the lock or the provenance manifest states.
+        expected: String,
+        /// The sha256 of the file's bytes.
+        actual: String,
+    },
+
     /// A snapshot mode (`fallback`/`pin`) was requested, via `--snapshot` or the
     /// lock's captured mode, but the lock has no captured snapshot timestamp to
     /// use. There is nothing to fetch from, so the request cannot be honored

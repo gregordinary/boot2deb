@@ -185,7 +185,7 @@ pub(crate) mod test_support {
     use crate::event::Step;
     use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox};
     use boot2deb_core::model::ResolvedBuild;
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
+    use boot2deb_core::{resolve_recipe, Overrides};
     use std::path::PathBuf;
 
     /// A [`BuildSandbox`] for the stage options of tests that never compile.
@@ -219,17 +219,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The boot2deb repo root — two levels up from the engine crate manifest
-    /// (`crates/engine` → `crates` → repo root), where the config layers live.
-    pub(crate) fn repo_root() -> ConfigRoot {
-        ConfigRoot::new(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        )
-    }
+    pub(crate) use boot2deb_core::testsupport::repo_root;
 
     /// The recipe both fixtures below are the two halves of: the resolved build and
     /// its committed pins have to describe one build point, or a test pairing them

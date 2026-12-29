@@ -173,6 +173,7 @@ dependencies = [
 name = "boot2deb-core"
 version = "0.0.0"
 dependencies = [
+ "boot2deb-core",
  "cros-kpart",
  "semver",
  "serde",

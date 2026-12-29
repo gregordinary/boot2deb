@@ -1117,86 +1117,15 @@ pub fn kbuild_env(
 
 #[cfg(test)]
 mod tests {
-
-    /// A [`UserspacePin`] from a name and a [`GitPin`]-shaped fixture.
-    fn named_pin(name: &str, p: GitPin) -> boot2deb_core::lock::UserspacePin {
-        boot2deb_core::lock::UserspacePin {
-            name: name.into(),
-            source: p.source,
-            reference: p.reference,
-            commit: p.commit,
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-        }
-    }
     use super::*;
     use crate::test_support::{rk1_build, UnusedSandbox};
-    use boot2deb_core::lock::{
-        BlobsPin, FfmpegPins, GitPin, KernelPin, Lock, PatchesPin, RootfsPin, UbootPin,
-    };
+    use boot2deb_core::lock::Lock;
 
     fn lock_with(kernel_commit: &str, patches_commit: &str) -> Lock {
-        let git = |c: &str| GitPin {
-            source: "s".into(),
-            reference: "r".into(),
-            commit: c.into(),
-        };
-        Lock {
-            kernel: Some(KernelPin {
-                id: "k".into(),
-                source: "ks".into(),
-                reference: "v".into(),
-                commit: kernel_commit.into(),
-                revision: 1,
-                config_sha256: "d".repeat(64),
-            }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
-                source: "ps".into(),
-                reference: "main".into(),
-                commit: patches_commit.into(),
-            }),
-            uboot: Some(UbootPin {
-                source: "us".into(),
-                reference: "v".into(),
-                commit: "u".into(),
-                revision: 1,
-                config_sha256: "9".repeat(64),
-            }),
-            uboot_patches: None,
-            tfa: None,
-            userspace: vec![
-                named_pin("mpp", git("m")),
-                named_pin("librga", git("r")),
-                named_pin("libmali", git("l")),
-            ],
-            ffmpeg: Some(FfmpegPins {
-                revision: 1,
-                inputs_sha256: "0".repeat(64),
-                base: git("b"),
-                rockchip: Some(git("rk")),
-            }),
-            rootfs: Some(RootfsPin {
-                distro: "debian".into(),
-                suite: "forky".into(),
-                manifest: "m".into(),
-                manifest_sha256: None,
-                source_date_epoch: 1_790_347_034,
-            }),
-            blobs: Some(BlobsPin {
-                source: "https://example.invalid/rkbin.git".into(),
-                reference: "master".into(),
-                commit: "c".repeat(40),
-                atf: Some("a".into()),
-                tpl: Some("t".into()),
-                bl32: None,
-            }),
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
-        }
+        let mut lock = crate::test_support::rk1_lock();
+        lock.kernel.as_mut().unwrap().commit = kernel_commit.into();
+        lock.patches.as_mut().unwrap().commit = patches_commit.into();
+        lock
     }
 
     #[test]

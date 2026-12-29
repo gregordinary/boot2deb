@@ -34,7 +34,7 @@ use crate::git;
 use crate::repo::LocalDistsRepo;
 use crate::sandbox::{BuildRoot, BuildRootSpec, BuildSandbox, SandboxRun};
 use boot2deb_core::debdep::groups;
-use boot2deb_core::lock::{FfmpegPins, Lock, UserspacePin};
+use boot2deb_core::lock::{FfmpegPins, Lock, PackagePin};
 use boot2deb_core::model::{ExtraDebTarget, FfmpegLib, UserspaceTree};
 use std::path::{Path, PathBuf};
 
@@ -792,7 +792,7 @@ pub struct OutputKeyInputs<'a> {
 pub fn output_manifest(
     lock: &Lock,
     ffmpeg: &FfmpegPins,
-    userspace: &[UserspacePin],
+    userspace: &[PackagePin],
     key: &OutputKeyInputs,
 ) -> crate::signature::SignatureManifest {
     let &OutputKeyInputs {
@@ -866,8 +866,8 @@ pub(crate) fn lib_debs(lock: &Lock) -> Vec<&str> {
 /// Each userspace tree ffmpeg links, with the lock's pin for it.
 fn linked_pins<'a>(
     trees: &'a [UserspaceTree],
-    userspace: &'a [UserspacePin],
-) -> Vec<(&'a UserspaceTree, &'a UserspacePin)> {
+    userspace: &'a [PackagePin],
+) -> Vec<(&'a UserspaceTree, &'a PackagePin)> {
     linked_userspace(trees)
         .into_iter()
         .filter_map(|tree| Some((tree, userspace.iter().find(|p| p.name == tree.name)?)))
@@ -1459,22 +1459,7 @@ fn deb_version(ffmpeg: &FfmpegPins) -> String {
 
 #[cfg(test)]
 mod tests {
-
-    /// A [`UserspacePin`] from a name and a [`GitPin`]-shaped fixture.
-    fn named_pin(name: &str, p: GitPin) -> UserspacePin {
-        UserspacePin {
-            name: name.into(),
-            source: p.source,
-            reference: p.reference,
-            commit: p.commit,
-            revision: 1,
-            inputs_sha256: "0".repeat(64),
-        }
-    }
     use super::*;
-    use boot2deb_core::lock::{
-        BlobsPin, FfmpegPins, GitPin, KernelPin, PatchesPin, RootfsPin, UbootPin,
-    };
     use boot2deb_core::model::UserspaceTree;
 
     /// A build with no prebuilt ffmpeg library — what every case here but the
@@ -1896,67 +1881,10 @@ mod tests {
     }
 
     fn lock_with(base_commit: &str, patches_commit: &str) -> Lock {
-        let git = |c: &str| GitPin {
-            source: "s".into(),
-            reference: "r".into(),
-            commit: c.into(),
-        };
-        Lock {
-            kernel: Some(KernelPin {
-                id: "k".into(),
-                source: "ks".into(),
-                reference: "v".into(),
-                commit: "kc".into(),
-                revision: 1,
-                config_sha256: "d".repeat(64),
-            }),
-            patches: Some(PatchesPin {
-                series: vec!["rk3588-accel".into()],
-                source: "ps".into(),
-                reference: "main".into(),
-                commit: patches_commit.into(),
-            }),
-            uboot: Some(UbootPin {
-                source: "us".into(),
-                reference: "v".into(),
-                commit: "uc".into(),
-                revision: 1,
-                config_sha256: "9".repeat(64),
-            }),
-            uboot_patches: None,
-            tfa: None,
-            userspace: vec![
-                named_pin("mpp", git("m")),
-                named_pin("librga", git("r")),
-                named_pin("libmali", git("l")),
-            ],
-            ffmpeg: Some(FfmpegPins {
-                revision: 1,
-                inputs_sha256: "0".repeat(64),
-                base: git(base_commit),
-                rockchip: Some(git("rk")),
-            }),
-            rootfs: Some(RootfsPin {
-                distro: "debian".into(),
-                suite: "forky".into(),
-                manifest: "m".into(),
-                manifest_sha256: None,
-                source_date_epoch: 1_790_347_034,
-            }),
-            blobs: Some(BlobsPin {
-                source: "https://example.invalid/rkbin.git".into(),
-                reference: "master".into(),
-                commit: "c".repeat(40),
-                atf: Some("a".into()),
-                tpl: Some("t".into()),
-                bl32: None,
-            }),
-            kmods: vec![],
-            apps: vec![],
-            gpu_firmware: None,
-            extra_debs: vec![],
-            snapshot: None,
-        }
+        let mut lock = crate::test_support::rk1_lock();
+        lock.ffmpeg.as_mut().unwrap().base.commit = base_commit.into();
+        lock.patches.as_mut().unwrap().commit = patches_commit.into();
+        lock
     }
 
     #[test]

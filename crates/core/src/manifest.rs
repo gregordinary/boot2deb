@@ -174,10 +174,11 @@ impl Moved {
 /// what lets a caller treat a recorded manifest as still describing what an archive
 /// would give now. It is not merely a record of what was true once.
 pub fn moved(before: &[Package], after: &[Package]) -> Vec<Moved> {
-    let key = |p: &Package| (p.name.clone(), p.architecture.clone());
-    let index = |set: &[Package]| -> BTreeMap<(String, String), Package> {
-        set.iter().map(|p| (key(p), p.clone())).collect()
-    };
+    fn index(set: &[Package]) -> BTreeMap<(&str, &str), &Package> {
+        set.iter()
+            .map(|p| ((p.name.as_str(), p.architecture.as_str()), p))
+            .collect()
+    }
     let (before, after) = (index(before), index(after));
     before
         .keys()
@@ -186,12 +187,45 @@ pub fn moved(before: &[Package], after: &[Package]) -> Vec<Moved> {
         .into_iter()
         .filter(|k| before.get(*k) != after.get(*k))
         .map(|k| Moved {
-            name: k.0.clone(),
-            architecture: k.1.clone(),
-            before: before.get(k).cloned(),
-            after: after.get(k).cloned(),
+            name: k.0.to_string(),
+            architecture: k.1.to_string(),
+            before: before.get(k).map(|p| (*p).clone()),
+            after: after.get(k).map(|p| (*p).clone()),
         })
         .collect()
+}
+
+/// [`moved`]'s rows with a package that changed architecture as one row. A removal and an
+/// addition of one name become a change from the first to the second.
+///
+/// A build that moves a package from `all` to `arm64` then reads as one package whose
+/// build changed. The joined row has the architecture of its `after` side. An architecture
+/// that a set gains beside one it keeps stays an addition.
+pub fn paired_by_name(moved: Vec<Moved>) -> Vec<Moved> {
+    let mut rows: Vec<Moved> = Vec::new();
+    for row in moved {
+        // The rows are sorted by name, so a counterpart is among the last ones kept.
+        let counterpart = rows
+            .iter_mut()
+            .rev()
+            .take_while(|r| r.name == row.name)
+            .find(|r| match (&r.before, &r.after) {
+                (Some(_), None) => row.before.is_none(),
+                (None, Some(_)) => row.after.is_none(),
+                _ => false,
+            });
+        match counterpart {
+            Some(half) => {
+                half.before = half.before.take().or(row.before);
+                half.after = half.after.take().or(row.after);
+                if let Some(after) = &half.after {
+                    half.architecture = after.architecture.clone();
+                }
+            }
+            None => rows.push(row),
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -205,6 +239,42 @@ mod tests {
             architecture: arch.into(),
             sha256: sha.into(),
         }
+    }
+
+    /// A package that changed architecture is one row. Each architecture of a name that a
+    /// set has at two is matched to its own, and one it gains stays an addition.
+    #[test]
+    fn a_package_that_changed_architecture_is_one_row() {
+        let before = [
+            pkg("docs", "1.0", "all", "a"),
+            pkg("libc6", "2.41", "arm64", "b"),
+        ];
+        let after = [
+            pkg("docs", "1.1", "arm64", "c"),
+            pkg("libc6", "2.41", "arm64", "b"),
+            pkg("libc6", "2.41", "armhf", "d"),
+        ];
+        let moved = moved(&before, &after);
+        assert_eq!(moved.len(), 3, "{moved:?}");
+        let rows = paired_by_name(moved);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    &*r.name,
+                    &*r.architecture,
+                    r.before.is_some(),
+                    r.after.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("docs", "arm64", true, true),
+                ("libc6", "armhf", false, true)
+            ]
+        );
     }
 
     /// The rendered text is sorted and contains each package's archive-recorded

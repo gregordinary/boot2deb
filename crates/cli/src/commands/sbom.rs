@@ -10,8 +10,10 @@
 //! them, and writes the JSON.
 
 use boot2deb_core::sbom::{cyclonedx, spdx, Sbom};
-use boot2deb_core::{manifest, provenance::ProvenanceManifest, ConfigRoot};
+use boot2deb_core::{pins::PinKind, provenance::ProvenanceManifest, ConfigRoot};
+use boot2deb_engine::error::EngineError;
 use boot2deb_engine::lockfile::LockFile;
+use boot2deb_engine::manifest::{read_recorded, read_verified};
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
 
@@ -139,16 +141,10 @@ fn read_sbom(
     dir: &Path,
     packages_path: &Path,
 ) -> Result<Sbom> {
-    let text = std::fs::read_to_string(packages_path).map_err(|e| {
-        format!(
-            "read the solved package manifest {}: {e}\nIt is published beside the provenance \
-             manifest by the same build; without it an SBOM would list an image's sources and \
-             none of its packages.",
-            packages_path.display()
-        )
-    })?;
-    check_digest(packages_path, &text, &provenance.rootfs.manifest_sha256)?;
-    let packages = manifest::parse(&text, &packages_path.display().to_string())?;
+    let packages = recorded(
+        read_verified(packages_path, &provenance.rootfs.manifest_sha256),
+        "an SBOM would list an image's sources and none of its packages",
+    )?;
     let plan = plan_rows(provenance, &dir.join(format!("{stem}.plan")));
     let nuget = nuget_sidecars(provenance, dir, stem)?;
     Ok(Sbom::from_provenance(
@@ -161,19 +157,17 @@ fn read_sbom(
     ))
 }
 
-/// Refuse a document whose bytes are not the ones the provenance manifest records.
-fn check_digest(path: &Path, text: &str, recorded: &str) -> Result<()> {
-    let actual = boot2deb_engine::blobs::sha256_hex(text.as_bytes());
-    if actual == recorded {
-        return Ok(());
-    }
-    Err(format!(
-        "{} is not the file the provenance manifest beside it describes: its sha256 is \
-         {actual}, and the manifest records {recorded}. Another build wrote one of the two. \
-         Put the files of one build together.",
-        path.display()
-    )
-    .into())
+/// `read`, with what to do about its failure: every document an SBOM is made from was
+/// published beside the provenance manifest by one build. `without` is what the SBOM would
+/// be if this one were left out.
+fn recorded<T>(read: std::result::Result<T, EngineError>, without: &str) -> Result<T> {
+    read.map_err(|e| {
+        format!(
+            "{e}\nThe build that wrote the provenance manifest published this file beside it. \
+             Put the files of one build together. Without it, {without}."
+        )
+        .into()
+    })
 }
 
 /// Each compiled app's NuGet sidecar, published beside the image under its stem.
@@ -187,26 +181,17 @@ fn nuget_sidecars(
     stem: &str,
 ) -> Result<Vec<(String, boot2deb_core::nuget::NugetManifest)>> {
     let mut out = Vec::new();
-    for app in provenance
-        .apps
-        .iter()
-        .filter(|a| a.nuget_manifest.is_some())
-    {
-        let path = dir.join(boot2deb_core::nuget::sidecar_name(stem, &app.name));
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            format!(
-                "read app '{}' NuGet manifest {}: {e}\nIt is published beside the provenance \
-                 manifest by the same build; without it an SBOM would omit the packages the \
-                 app's deb ships.",
-                app.name,
-                path.display()
-            )
-        })?;
-        if let Some(recorded) = &app.nuget_manifest_sha256 {
-            check_digest(&path, &text, recorded)?;
-        }
+    for source in &provenance.sources {
+        let (PinKind::AppNuget(app), Some(sha256)) = (&source.pin.kind, &source.pin.digest) else {
+            continue;
+        };
+        let path = dir.join(boot2deb_core::nuget::sidecar_name(stem, app));
+        let text = recorded(
+            read_recorded(&path, sha256),
+            "an SBOM would omit the packages the app's deb ships",
+        )?;
         out.push((
-            app.name.clone(),
+            app.clone(),
             boot2deb_core::nuget::NugetManifest::from_toml_str(&text, &path.display().to_string())?,
         ));
     }
@@ -225,9 +210,7 @@ fn plan_rows(
     plan: &Path,
 ) -> Vec<boot2deb_core::weight::PlannedWeight> {
     let read = || -> Result<Vec<_>> {
-        let text = std::fs::read_to_string(plan)
-            .map_err(|e| format!("read the plan document {}: {e}", plan.display()))?;
-        check_digest(plan, &text, &provenance.rootfs.plan_sha256)?;
+        read_recorded(plan, &provenance.rootfs.plan_sha256)?;
         Ok(boot2deb_engine::rootfs::read_plan_weights(plan)?.packages)
     };
     read().unwrap_or_else(|e| {
@@ -251,7 +234,7 @@ fn without_plan(provenance: &ProvenanceManifest) -> String {
         lacks.push_str(&format!(
             " It lists the packages from {} as {}'s.",
             added.join(", "),
-            provenance.image.distro
+            provenance.image.identity.distro
         ));
     }
     lacks
@@ -365,19 +348,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("provenance.toml"), "{err}");
-    }
-
-    /// A sibling document another build wrote is refused, naming the file and both digests.
-    #[test]
-    fn a_document_the_provenance_does_not_describe_is_refused() {
-        let recorded = boot2deb_engine::blobs::sha256_hex(b"libc6 2.41\n");
-        let path = Path::new("out/x.pkgs.lock");
-        check_digest(path, "libc6 2.41\n", &recorded).unwrap();
-        let err = check_digest(path, "libc6 2.42\n", &recorded)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("out/x.pkgs.lock"), "{err}");
-        assert!(err.contains(&recorded), "{err}");
     }
 
     #[test]

@@ -116,6 +116,8 @@ rustix = { version = "1.1.6", features = ["fs", "process", "termios", "stdio"] }
 sha-crypt = "0.6"
 
 [dev-dependencies]
+# Record fixtures shared with the core tests.
+boot2deb-core = { workspace = true, features = ["testsupport"] }
 # NDJSON wire-shape tests for the --json event stream (event.rs), and the pin of the
 # sandbox library's resolved record (sandbox.rs).
 serde_json.workspace = true

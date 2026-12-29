@@ -1,8 +1,8 @@
 //! What each package compiled from a git pin is built from, as one digest per pin.
 //!
 //! A lock records the digest beside the pin's `revision`
-//! ([`UserspacePin::inputs_sha256`], [`FfmpegPins::inputs_sha256`],
-//! [`KmodPin::inputs_sha256`], [`AppPin::inputs_sha256`]). [`record`] writes them for
+//! ([`PackagePin::inputs_sha256`], [`FfmpegPins::inputs_sha256`],
+//! [`PackagePin::inputs_sha256`], [`AppPin::inputs_sha256`]). [`record`] writes them for
 //! `update`, whose [`Lock::carry_package_revisions`] then moves a revision on where the
 //! digest moved. [`check`] recomputes them for `build`.
 //!
@@ -19,10 +19,9 @@
 use crate::build::{self, app, ffmpeg, userspace};
 use crate::error::EngineError;
 use boot2deb_core::hex::short;
-use boot2deb_core::lock::{
-    AppPin, DotnetPins, FfmpegPins, KmodPin, Lock, NugetPin, PatchesPin, UserspacePin,
-};
+use boot2deb_core::lock::{AppPin, DotnetPins, FfmpegPins, Lock, NugetPin, PackagePin, PatchesPin};
 use boot2deb_core::model::{App, AppBuild, KmodFirmware, ResolvedKmod, UserspaceTree};
+use boot2deb_core::pins::{PinKind, SourcePin};
 use boot2deb_core::{ResolvedBuild, ResolvedImage};
 use std::path::PathBuf;
 
@@ -117,12 +116,14 @@ pub fn check(
     let axes: Vec<String> = digests(lock)
         .into_iter()
         .zip(digests(&now))
-        .filter(|((_, locked), (_, now))| locked != now)
-        .map(|((what, locked), (_, now))| {
+        .filter(|(locked, now)| locked.digest != now.digest)
+        .map(|(locked, now)| {
+            let shown = |pin: &SourcePin| pin.digest.as_deref().map_or("", short).to_string();
             format!(
-                "what the {what} is built from: lock '{}' vs config tree '{}'",
-                short(locked),
-                short(now)
+                "what {} is built from: lock '{}' vs config tree '{}'",
+                locked.kind,
+                shown(&locked),
+                shown(&now)
             )
         })
         .collect();
@@ -133,22 +134,12 @@ pub fn check(
     }
 }
 
-/// Every digest of `lock`, each with what it belongs to, in one fixed order.
-fn digests(lock: &Lock) -> Vec<(String, &str)> {
-    let mut out: Vec<(String, &str)> = Vec::new();
-    for pin in &lock.userspace {
-        out.push((format!("userspace tree {}", pin.name), &pin.inputs_sha256));
-    }
-    if let Some(pin) = &lock.ffmpeg {
-        out.push(("ffmpeg package".into(), &pin.inputs_sha256));
-    }
-    for pin in &lock.kmods {
-        out.push((format!("module {}", pin.name), &pin.inputs_sha256));
-    }
-    for pin in &lock.apps {
-        out.push((format!("app {}", pin.name), &pin.inputs_sha256));
-    }
-    out
+/// The pin of every package digest of `lock`, in the lock's order. The kernel's and
+/// u-boot's digests are of a configuration, which [`crate::pins`] checks.
+fn digests(lock: &Lock) -> Vec<SourcePin> {
+    let mut pins = lock.source_pins();
+    pins.retain(|p| p.revision.is_some() && !matches!(p.kind, PinKind::Kernel | PinKind::Uboot));
+    pins
 }
 
 /// The suite the packages are built for, empty for a lock that pins no rootfs.
@@ -183,7 +174,7 @@ fn default_trees(trees: &[UserspaceTree]) -> Vec<UserspaceTree> {
 
 /// What the packages of one userspace tree are built from, or `None` where `trees` does
 /// not declare it.
-fn userspace_inputs(lock: &Lock, pin: &UserspacePin, trees: &[UserspaceTree]) -> Option<Inputs> {
+fn userspace_inputs(lock: &Lock, pin: &PackagePin, trees: &[UserspaceTree]) -> Option<Inputs> {
     let tree = trees.iter().find(|t| t.name == pin.name)?;
     // Destructured in full, so a field added to either model is a compile error here
     // until its part in the digest is decided. The same holds in every function below.
@@ -204,7 +195,7 @@ fn userspace_inputs(lock: &Lock, pin: &UserspacePin, trees: &[UserspaceTree]) ->
         git: _,
         git_ref: _,
     } = tree;
-    let UserspacePin {
+    let PackagePin {
         name,
         reference,
         commit,
@@ -285,7 +276,7 @@ fn ffmpeg_inputs(lock: &Lock, pin: &FfmpegPins, image: &ResolvedImage) -> Inputs
 ///
 /// The kernel is not among them. A module package has the kernel's release in its name,
 /// so another kernel is another package.
-fn kmod_inputs(pin: &KmodPin, kmod: &ResolvedKmod, local_patches: &[String]) -> Inputs {
+fn kmod_inputs(pin: &PackagePin, kmod: &ResolvedKmod, local_patches: &[String]) -> Inputs {
     let ResolvedKmod {
         name,
         subdir,
@@ -302,7 +293,7 @@ fn kmod_inputs(pin: &KmodPin, kmod: &ResolvedKmod, local_patches: &[String]) -> 
         git: _,
         git_ref: _,
     } = kmod;
-    let KmodPin {
+    let PackagePin {
         name: _,
         reference,
         commit,
@@ -424,8 +415,8 @@ mod tests {
         digests(&before)
             .into_iter()
             .zip(digests(&lock))
-            .filter(|(a, b)| a.1 != b.1)
-            .map(|(a, _)| a.0)
+            .filter(|(a, b)| a.digest != b.digest)
+            .map(|(a, _)| a.kind.label())
             .collect()
     }
 
@@ -433,12 +424,12 @@ mod tests {
         image.userspace.iter_mut().find(|t| t.name == name).unwrap()
     }
 
-    const MPP: &str = "userspace tree mpp";
-    const RGA: &str = "userspace tree librga";
-    const MALI: &str = "userspace tree libmali";
-    const FFMPEG: &str = "ffmpeg package";
-    const AIC: &str = "module aic8800";
-    const JELLYFIN: &str = "app jellyfin";
+    const MPP: &str = "mpp";
+    const RGA: &str = "librga";
+    const MALI: &str = "libmali";
+    const FFMPEG: &str = "ffmpeg-base";
+    const AIC: &str = "kmod:aic8800";
+    const JELLYFIN: &str = "app:jellyfin";
 
     #[test]
     fn a_digest_separates_values_that_join_alike() {
@@ -588,14 +579,14 @@ mod tests {
         let mut config = build.clone();
         config.image.as_mut().unwrap().ffmpeg_nonfree ^= true;
         let err = check(&lock, &config, &[]).unwrap_err().to_string();
-        assert!(err.contains("ffmpeg package"), "{err}");
+        assert!(err.contains("ffmpeg-base"), "{err}");
         assert!(!err.contains("jellyfin"), "{err}");
         assert!(err.contains("boot2deb update"), "{err}");
 
         let mut edited = lock.clone();
         edited.apps[0].commit = "1".repeat(40);
         let err = check(&edited, &build, &[]).unwrap_err().to_string();
-        assert!(err.contains("app jellyfin"), "{err}");
+        assert!(err.contains("app:jellyfin"), "{err}");
     }
 
     /// A local patch counts by its contents and its place in the apply order.

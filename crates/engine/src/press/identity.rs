@@ -423,18 +423,9 @@ fn printable(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boot2deb_core::{resolve_recipe, ConfigRoot, Overrides};
+    use boot2deb_core::testsupport::repo_root;
+    use boot2deb_core::{resolve_recipe, Overrides};
     use ferrosys::{Metadata, Timestamp};
-
-    fn repo_root() -> ConfigRoot {
-        ConfigRoot::new(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-        )
-    }
 
     /// The rewrite from `built` to `fresh` for `recipe`'s image under `loader`, with the
     /// PARTUUIDs each identity gives its partitions.

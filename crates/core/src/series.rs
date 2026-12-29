@@ -602,16 +602,10 @@ pub fn load_series(patches_root: &Path, name: &str) -> Result<PatchSeries, Confi
                 similar: Vec::new(),
             }
         } else {
-            ConfigError::Io {
-                path: path.display().to_string(),
-                source,
-            }
+            ConfigError::io(path.display(), source)
         }
     })?;
-    toml::from_str(&text).map_err(|source| ConfigError::Parse {
-        path: path.display().to_string(),
-        source,
-    })
+    crate::error::parse_toml(&text, path.display())
 }
 
 /// Parse `range` and test `version` against it under `mode`.

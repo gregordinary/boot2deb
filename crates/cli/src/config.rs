@@ -12,6 +12,7 @@
 
 use crate::fsutil::{absolutize, normalize};
 use boot2deb_core::model::{Overrides, ResolvedBuild};
+use boot2deb_core::pins::SourcePin;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_device, resolve_recipe, BuildPoint, ConfigRoot, RangeMatch};
 use boot2deb_engine::event::Step;
@@ -832,184 +833,24 @@ pub(crate) fn resolve_patches_source(
     Ok((PatchesCheckout::Cached(dir), false))
 }
 
-/// The fetched source axes as `(name, configured upstream URL, locked ref,
-/// locked commit)` — the set `verify-sources` probes and `update` warns on, always
-/// against the *configured* URL (never a `--<pkg>-src` override). The ffmpeg
-/// `rockchip` pin is provenance-only (never fetched at build), so it is omitted.
-/// The rkbin commit is not an axis: rkbin publishes no tags, so `verify-sources`
-/// probes it on its own.
-pub(crate) struct SourceAxis<'a> {
-    /// Human name for the report (`kernel`, `u-boot`, `mpp`, …). Owned so a per-name
-    /// axis like a kmod (`kmod:aic8800`) can have a formatted label; the fixed axes
-    /// are cheap borrowed literals.
-    pub(crate) name: std::borrow::Cow<'static, str>,
-    /// The configured upstream clone URL.
-    pub(crate) url: String,
-    /// The pinned ref (tag/branch name, or the bare commit).
-    pub(crate) reference: &'a str,
-    /// The exact pinned commit.
-    pub(crate) commit: &'a str,
-}
-
-/// The [`SourceAxis`] name a Raspberry Pi's GPU firmware is surveyed under. `outdated`
-/// tells it apart by this name, since a newer release is taken by naming it in the SoC
-/// layer rather than by an `update` flag.
-pub(crate) const GPU_FIRMWARE_AXIS: &str = "gpu-firmware";
-
-/// Build the [`SourceAxis`] list from a resolved build (for the configured URLs) and
-/// its lock (for the pins). The kernel URL resolution is the only fallible step.
-pub(crate) fn source_axes<'a>(
-    build: &ResolvedBuild,
-    lock: &'a boot2deb_core::lock::Lock,
-) -> Result<Vec<SourceAxis<'a>>> {
-    // Only sources the build actually fetches from git have a re-fetch durability to
-    // report. A distro-package kernel is installed from the mirror and a depthcharge
-    // board builds no bootloader, so neither contributes an axis.
-    let mut axes = Vec::new();
-    if let (Some(kernel), Some(pin)) = (
-        build.image.as_ref().and_then(|i| i.kernel.compiled()),
-        &lock.kernel,
-    ) {
-        axes.push(SourceAxis {
-            name: "kernel".into(),
-            url: pins::kernel_source_url(&kernel.source)?,
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    if let (Some(boot), Some(pin)) = (build.rkbin_boot(), &lock.uboot) {
-        axes.push(SourceAxis {
-            name: "u-boot".into(),
-            url: boot.uboot_source.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // The GPU firmware a Raspberry Pi boots from, pinned at a release tag of the
-    // repository its SoC layer sets.
-    if let (Some(boot), Some(pin)) = (build.boot.rpi_firmware(), &lock.gpu_firmware) {
-        axes.push(SourceAxis {
-            name: GPU_FIRMWARE_AXIS.into(),
-            url: boot.gpu_firmware.upstream.git.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // TF-A, fetched only where the BL31 is built from it.
-    if let (Some(src), Some(pin)) = (build.rkbin_boot().and_then(|b| b.bl31.tfa()), &lock.tfa) {
-        axes.push(SourceAxis {
-            name: "tf-a".into(),
-            url: src.git.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // The fetched media-accel trees, present only for a build that compiles the
-    // transcode stack. URLs come from the resolved build, pins from the lock — both
-    // `Some` together.
-    // One axis per tree the SoC declares; a tree it does not have is fetched by
-    // nobody, so listing it would name a source this build never reads.
-    for tree in build.image.iter().flat_map(|i| &i.userspace) {
-        if let Some(p) = lock.userspace.iter().find(|p| p.name == tree.name) {
-            axes.push(SourceAxis {
-                name: tree.name.clone().into(),
-                url: tree.git.clone(),
-                reference: &p.reference,
-                commit: &p.commit,
-            });
-        }
-    }
-    if let (Some(ff), Some(ff_pins)) = (
-        build.image.as_ref().and_then(|i| i.ffmpeg.as_ref()),
-        &lock.ffmpeg,
-    ) {
-        axes.push(SourceAxis {
-            name: "ffmpeg-base".into(),
-            url: ff.base.git.clone(),
-            reference: &ff_pins.base.reference,
-            commit: &ff_pins.base.commit,
-        });
-    }
-    // The patches axis, which needs this check more than any other: `update` takes
-    // its commit from a local checkout's HEAD rather than resolving a remote ref, so
-    // it is the pin most likely to name something that exists nowhere else — a series
-    // committed locally and not yet pushed pins fine and fails for everyone else.
-    // Every other axis was already graded; this one could not be until the pin
-    // contained a source.
-    if let Some(pin) = &lock.patches {
-        axes.push(SourceAxis {
-            name: "patches".into(),
-            url: pin.source.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // The u-boot patch series shares the kernel patches' durability risk — its commit is
-    // also taken from a local HEAD — so it joins the check the same way.
-    if let Some(pin) = &lock.uboot_patches {
-        axes.push(SourceAxis {
-            name: "u-boot patches".into(),
-            url: pin.source.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // Each out-of-tree kernel module is fetched from its own pinned repo — a source pin
-    // with the same durability question, probed under a `kmod:<name>` label.
-    for pin in &lock.kmods {
-        axes.push(SourceAxis {
-            name: format!("kmod:{}", pin.name).into(),
-            url: pin.source.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-    }
-    // Each compiled app fetches its own tree, its packaging tree, and its patch
-    // series — three pins, each with its own durability question, the patches one for
-    // the kernel patches' reason.
-    for pin in &lock.apps {
-        axes.push(SourceAxis {
-            name: format!("app:{}", pin.name).into(),
-            url: pin.source.clone(),
-            reference: &pin.reference,
-            commit: &pin.commit,
-        });
-        if let Some(d) = &pin.dotnet {
-            axes.push(SourceAxis {
-                name: format!("app:{}:packaging", pin.name).into(),
-                url: d.packaging.source.clone(),
-                reference: &d.packaging.reference,
-                commit: &d.packaging.commit,
-            });
-        }
-        if let Some(p) = &pin.patches {
-            axes.push(SourceAxis {
-                name: format!("app:{}:patches", pin.name).into(),
-                url: p.source.clone(),
-                reference: &p.reference,
-                commit: &p.commit,
-            });
-        }
-    }
-    Ok(axes)
+/// The pins of `lock` that a build fetches from git, each to be checked against the
+/// repository the lock records. A build refuses a lock whose repositories are not the
+/// configured ones, so the two are the same for any lock that builds.
+///
+/// `verify-sources` probes all of them. `update` and `outdated` leave out
+/// [`Rkbin`](boot2deb_core::pins::PinKind::Rkbin), whose repository publishes no tags. The one would only ever
+/// warn of that, and the other surveys each rkbin file by its version instead.
+pub(crate) fn git_pins(lock: &boot2deb_core::lock::Lock) -> Vec<SourcePin> {
+    let mut pins = lock.source_pins();
+    pins.retain(|p| p.kind.is_fetched_from_git());
+    pins
 }
 
 #[cfg(test)]
 mod tests {
-
-    /// The image half of a fixture build. Every fixture here resolves a shipped image
-    /// recipe, so the axis is there; the unwrap states that rather than threading an
-    /// `Option` through every assertion.
-    fn image_of(build: &boot2deb_core::ResolvedBuild) -> &boot2deb_core::ResolvedImage {
-        pair_of(build).image
-    }
-
-    /// The same fixture build as an [`ImageBuild`] pair, for the stages that take one.
-    fn pair_of(build: &boot2deb_core::ResolvedBuild) -> boot2deb_core::ImageBuild<'_> {
-        build.as_image().expect("the fixture recipes build images")
-    }
     use super::*;
     use crate::testsupport::{repo_root, repo_root_path};
+    use boot2deb_core::testsupport::image_of;
 
     /// Every committed lock is exactly what `update` writes for its pins, and so is
     /// every app's NuGet sidecar beside one. Both files say "do not hand-edit", and this
@@ -1466,73 +1307,36 @@ mod tests {
         ensure_config_root(&ConfigRoot::new(dir.path())).unwrap();
     }
 
+    /// The probed set is exactly what a build fetches. FFmpeg's Rockchip tree is not one,
+    /// because the build compiles patches made from it and never clones it. The `patches`
+    /// pins need the check most, since `update` takes their commit from a local HEAD.
     #[test]
-    fn source_axes_cover_every_fetched_tree_of_a_media_accel_build() {
-        // The probed set is exactly what a build fetches: the two base trees, the
-        // media-accel ones, and both patch series — the kernel's and u-boot's, which
-        // are pinned against the `patches` repo independently. The ffmpeg `rockchip`
-        // pin is provenance-only, so it is not an axis — pinning it against a URL
-        // nothing clones would be a false report.
+    fn git_pins_are_every_tree_a_build_fetches() {
         let root = repo_root();
-        let build =
-            resolve_recipe(&root, "turing-rk1/media-accel-forky", &Overrides::default()).unwrap();
-        let lock = root
-            .lock(&BuildPoint::parse("turing-rk1/media-accel-forky").unwrap())
-            .unwrap();
-        let axes = source_axes(&build, &lock).unwrap();
-        let names: Vec<&str> = axes.iter().map(|a| a.name.as_ref()).collect();
+        let labels = |recipe: &str| -> Vec<String> {
+            let pins = git_pins(&root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap());
+            assert!(pins.iter().all(|p| p.git().is_some()), "{recipe}");
+            pins.iter().map(|p| p.kind.label()).collect()
+        };
         assert_eq!(
-            names,
+            labels("turing-rk1/media-accel-forky"),
             [
                 "kernel",
+                "patches",
                 "u-boot",
+                "u-boot-patches",
+                "rkbin",
                 "mpp",
                 "librga",
                 "libmali",
                 "ffmpeg-base",
-                "patches",
-                "u-boot patches"
             ]
         );
-        assert!(axes
-            .iter()
-            .all(|a| !a.url.is_empty() && !a.commit.is_empty()));
-        // The patches axis is the reason the pin contains a source at all: `update`
-        // takes its commit from a local HEAD, so it is the likeliest of any axis to
-        // name something unreachable, and it could not be graded until now.
-        let patches = axes.iter().find(|a| a.name == "patches").unwrap();
-        assert!(patches.url.contains("patches"));
-        assert_eq!(patches.reference, "main");
-    }
-
-    /// A Raspberry Pi's GPU firmware is an axis at the release and commit its lock
-    /// pins, against the repository its SoC layer sets. No other boot method has one.
-    #[test]
-    fn the_gpu_firmware_is_a_source_axis_of_an_rpi_firmware_build() {
-        let root = repo_root();
-        let recipe = "raspberrypi-zero-w/forky";
-        let build = resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
-        let lock = root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap();
-        let axes = source_axes(&build, &lock).unwrap();
-        let names: Vec<&str> = axes.iter().map(|a| a.name.as_ref()).collect();
-        assert_eq!(names, ["kernel", GPU_FIRMWARE_AXIS]);
-        let gpu = lock.gpu_firmware.as_ref().unwrap();
-        let axis = &axes[1];
         assert_eq!(
-            axis.url,
-            build.boot.rpi_firmware().unwrap().gpu_firmware.upstream.git
+            labels("raspberrypi-zero-w/forky"),
+            ["kernel", "gpu-firmware"]
         );
-        assert_eq!(axis.url, gpu.source);
-        assert_eq!(axis.reference, gpu.reference);
-        assert_eq!(axis.commit, gpu.commit);
-
-        let rk1 = "turing-rk1/forky";
-        let build = resolve_recipe(&root, rk1, &Overrides::default()).unwrap();
-        let lock = root.lock(&BuildPoint::parse(rk1).unwrap()).unwrap();
-        assert!(!source_axes(&build, &lock)
-            .unwrap()
-            .iter()
-            .any(|a| a.name == GPU_FIRMWARE_AXIS));
+        assert!(labels("asus-c201/forky").is_empty());
     }
 
     /// A config root whose overlay adds `h96-max-m9-variant`, a device that extends

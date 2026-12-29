@@ -1,27 +1,7 @@
 //! Resolution over the shipped config tree, and the rules that need no tree.
 
 use super::*;
-use std::path::PathBuf;
-
-/// The image half of a resolved fixture. Every fixture below that reads one resolves
-/// a device or recipe whose deliverable is an image, so the axis is there; the
-/// unwrap states that rather than threading an `Option` through every assertion.
-fn image_of(build: &ResolvedBuild) -> &crate::model::ResolvedImage {
-    build
-        .image
-        .as_ref()
-        .expect("this fixture resolves an image deliverable")
-}
-
-/// The boot2deb repo root (two levels up from this crate's manifest).
-fn repo_root() -> ConfigRoot {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .to_path_buf();
-    ConfigRoot::new(dir)
-}
+use crate::testsupport::{image_of, repo_root};
 
 /// A SoC-shaped rkbin layer: the listed files plus the upstream they come from.
 fn layer(atf: Option<&str>, tpl: Option<&str>, bl32: Option<&str>) -> RkbinLayer {

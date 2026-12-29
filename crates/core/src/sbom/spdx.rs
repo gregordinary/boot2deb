@@ -304,12 +304,12 @@ mod tests {
         // Its purl version and its comment both contain the commit, because a consumer
         // scanning purls and a human reading the document look in different places.
         let doc = Document::render(&sbom());
-        let linux = doc.packages.iter().find(|p| p.name == "linux").unwrap();
-        assert_eq!(linux.version_info.as_deref(), Some("v7.1.1"));
-        assert!(linux.external_refs[0].reference_locator.ends_with("@kc"));
-        assert!(linux.comment.as_deref().unwrap().contains("kc"));
+        let kernel = doc.packages.iter().find(|p| p.name == "kernel").unwrap();
+        assert_eq!(kernel.version_info.as_deref(), Some("v7.1.1"));
+        assert!(kernel.external_refs[0].reference_locator.ends_with("@kc"));
+        assert!(kernel.comment.as_deref().unwrap().contains("kc"));
         // No digest is claimed for a source tree — a commit is its content identity,
         // and a sha256 field would have to be invented.
-        assert!(linux.checksums.is_empty());
+        assert!(kernel.checksums.is_empty());
     }
 }

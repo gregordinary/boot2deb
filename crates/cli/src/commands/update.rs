@@ -10,13 +10,14 @@
 
 use crate::args::UpdateArgs;
 use crate::config::{
-    default_patches_checkout, extra_debs_store, kernel_config_sha256, kmod_local_patches,
-    preflight_config, source_axes,
+    default_patches_checkout, extra_debs_store, git_pins, kernel_config_sha256, kmod_local_patches,
+    preflight_config,
 };
-use crate::render::{print_event_at, Verbosity};
+use crate::render::{print_columns, print_event_at, Verbosity};
 use boot2deb_core::hex::short;
-use boot2deb_core::lock::NugetPin;
+use boot2deb_core::lock::{Lock, NugetPin};
 use boot2deb_core::model::{App, AppBuild, Overrides, ResolvedBuild};
+use boot2deb_core::pins::PinKind;
 use boot2deb_core::series::Scope;
 use boot2deb_core::{resolve_recipe, BuildPoint, ConfigRoot};
 use boot2deb_engine::build::app;
@@ -177,7 +178,7 @@ impl pins::NugetResolver for NoDotnetApps {
 /// and a followed bump is appended to `bumps` under `axis` for the post-write report.
 fn take(
     bumps: &mut Vec<String>,
-    axis: &str,
+    axis: PinKind,
     flag: Option<String>,
     locked: Option<&str>,
     configured: Option<&str>,
@@ -245,6 +246,61 @@ fn refuse_absent_refs(
     )
 }
 
+/// What `update` pinned, one row each: the axis, the ref or the file, the short commit or
+/// digest, and what else the pin states.
+///
+/// Every pin of the lock has a row, and only those. The two parts a build can take from
+/// elsewhere are the exception. A kernel from the package set and a board that boots its own
+/// firmware each get a row that says so.
+fn summary_rows(lock: &Lock, build: &ResolvedBuild) -> Vec<Vec<String>> {
+    let row = |axis: String, reference: &str, id: &str, note: String| {
+        vec![axis, reference.to_string(), short(id).to_string(), note]
+    };
+    let mut rows = Vec::new();
+    let definition = "kernel definition".to_string();
+    match (&lock.kernel, &build.image) {
+        (Some(pin), _) => rows.push(row(definition, &pin.id, "", String::new())),
+        (None, Some(image)) => rows.push(row(
+            definition,
+            image.kernel.id(),
+            "",
+            "distro package, version pinned in the package manifest".into(),
+        )),
+        (None, None) => {}
+    }
+    for pin in lock.source_pins() {
+        let id = pin.commit.as_ref().or(pin.digest.as_ref());
+        let note = match pin.revision {
+            Some(revision) => format!("revision {revision}"),
+            None => pin.series.join(", "),
+        };
+        // An SDK's digest is one per host architecture, which no short form shows.
+        let id = match pin.kind {
+            PinKind::AppSdk(_) => "",
+            _ => id.map_or("", String::as_str),
+        };
+        rows.push(row(pin.kind.label(), &pin.reference, id, note));
+    }
+    if lock.uboot.is_none() {
+        let why = "this board's firmware is its own".to_string();
+        rows.push(row(PinKind::Uboot.label(), "none", "", why));
+    }
+    for blob in lock.blob_pins() {
+        rows.push(row(blob.label(), &blob.file, &blob.sha256, String::new()));
+    }
+    for deb in &lock.extra_debs {
+        let from = deb.locator_label();
+        let file = from.rsplit('/').next().unwrap_or(&from);
+        rows.push(row("extra deb".into(), file, &deb.sha256, from.clone()));
+    }
+    if let Some(r) = &lock.rootfs {
+        let release = format!("{} {}", r.distro, r.suite);
+        let manifest = format!("manifest {}", r.manifest);
+        rows.push(row("rootfs".into(), &release, "", manifest));
+    }
+    rows
+}
+
 /// Run `update <recipe>`.
 pub(crate) fn run(
     root: &ConfigRoot,
@@ -310,7 +366,7 @@ pub(crate) fn run(
     // statement about every board on the method and applies to all of them here.
     let uboot_ref = take(
         &mut bumps,
-        "u-boot",
+        PinKind::Uboot,
         args.uboot_ref,
         prev.as_ref()
             .and_then(|l| l.uboot.as_ref())
@@ -322,7 +378,7 @@ pub(crate) fn run(
     // it.
     let tfa_ref = take(
         &mut bumps,
-        "tf-a",
+        PinKind::Tfa,
         args.tfa_ref,
         prev.as_ref()
             .and_then(|l| l.tfa.as_ref())
@@ -357,21 +413,27 @@ pub(crate) fn run(
                 .map(|p| p.reference.as_str());
             (
                 t.name.clone(),
-                take(&mut bumps, &t.name, flag, locked, Some(&t.git_ref)),
+                take(
+                    &mut bumps,
+                    PinKind::Userspace(t.name.clone()),
+                    flag,
+                    locked,
+                    Some(&t.git_ref),
+                ),
             )
         })
         .collect();
     let ff = build.image.as_ref().and_then(|i| i.ffmpeg.as_ref());
     let ffmpeg_base_ref = take(
         &mut bumps,
-        "ffmpeg",
+        PinKind::FfmpegBase,
         args.ffmpeg_base_ref,
         prev_ff.map(|f| f.base.reference.as_str()),
         ff.map(|f| f.base.git_ref.as_str()),
     );
     let ffmpeg_rockchip_ref = take(
         &mut bumps,
-        "ff-rk",
+        PinKind::FfmpegRockchip,
         args.ffmpeg_rockchip_ref,
         prev_ff
             .and_then(|f| f.rockchip.as_ref())
@@ -392,7 +454,13 @@ pub(crate) fn run(
                 .iter()
                 .find(|p| p.name == k.name)
                 .map(|p| p.reference.as_str());
-            let reference = take(&mut bumps, &k.name, None, locked, Some(&k.git_ref));
+            let reference = take(
+                &mut bumps,
+                PinKind::Kmod(k.name.clone()),
+                None,
+                locked,
+                Some(&k.git_ref),
+            );
             (k.name.clone(), reference)
         })
         .collect();
@@ -493,135 +561,11 @@ pub(crate) fn run(
     for capture in prev.iter().flat_map(|p| lock.captures_dropped_from(p)) {
         println!("  dropped  {capture}");
     }
-    // Only the pins this build actually has are printed. A row for an absent one
-    // would claim a dependency the lock deliberately does not record.
-    match (&lock.kernel, build.image.as_ref().map(|i| &i.kernel)) {
-        (Some(k), _) => println!(
-            "  kernel   {} {} {} (revision {})",
-            k.id,
-            k.reference,
-            short(&k.commit),
-            k.revision
-        ),
-        (None, Some(k)) => println!(
-            "  kernel   {} (distro package — version pinned in the package manifest)",
-            k.id()
-        ),
-        (None, None) => println!("  kernel   (none — u-boot-only build)"),
+    let mut summary = summary_rows(&lock, &build);
+    for row in &mut summary {
+        row[0].insert_str(0, "  ");
     }
-    match &lock.uboot {
-        Some(u) => println!(
-            "  u-boot   {} {} (revision {})",
-            u.reference,
-            short(&u.commit),
-            u.revision
-        ),
-        None => println!("  u-boot   (none — this board's firmware is its own)"),
-    }
-    if let Some(p) = &lock.uboot_patches {
-        println!(
-            "  u-boot patches {} {}",
-            p.series.join(", "),
-            short(&p.commit)
-        );
-    }
-    if let Some(t) = &lock.tfa {
-        println!("  tf-a     {} {}", t.reference, short(&t.commit));
-    }
-    // A no-patch kernel has no series to report; printing an empty row would imply
-    // one exists.
-    match &lock.patches {
-        Some(p) => println!("  patches  {} {}", p.series.join(", "), short(&p.commit)),
-        None => println!("  patches  (none — this kernel applies no series)"),
-    }
-    // Only the trees this SoC has. A line reading "none" would suggest something
-    // failed to pin; the absence is the SoC not having that hardware.
-    for pin in &lock.userspace {
-        println!(
-            "  {:<8} {} {} (revision {})",
-            pin.name,
-            pin.reference,
-            short(&pin.commit),
-            pin.revision
-        );
-    }
-    if let Some(ff) = &lock.ffmpeg {
-        println!(
-            "  ffmpeg   {} {} (revision {})",
-            ff.base.reference,
-            short(&ff.base.commit),
-            ff.revision
-        );
-        if let Some(rk) = &ff.rockchip {
-            println!(
-                "  ff-rk    {} {} (graft provenance)",
-                rk.reference,
-                short(&rk.commit)
-            );
-        }
-    }
-    for k in &lock.kmods {
-        println!(
-            "  kmod     {} {} {} (revision {})",
-            k.name,
-            k.reference,
-            short(&k.commit),
-            k.revision
-        );
-    }
-    for a in &lock.apps {
-        println!(
-            "  app      {} {} {} (revision {})",
-            a.name,
-            a.reference,
-            short(&a.commit),
-            a.revision
-        );
-        if let Some(p) = &a.patches {
-            println!("    patches   {} {}", p.series.join(", "), short(&p.commit));
-        }
-        if let Some(d) = &a.dotnet {
-            println!(
-                "    packaging {} {}",
-                d.packaging.reference,
-                short(&d.packaging.commit)
-            );
-            println!("    sdk       {}", d.sdk.version);
-            println!(
-                "    nuget     {} ({})",
-                d.nuget.manifest,
-                short(&d.nuget.manifest_sha256)
-            );
-        }
-    }
-    match &lock.rootfs {
-        Some(r) => println!(
-            "  rootfs   {} {} (manifest {})",
-            r.distro, r.suite, r.manifest
-        ),
-        None => println!("  rootfs   (none — u-boot-only build)"),
-    }
-    if let Some(blobs) = &lock.blobs {
-        println!("  rkbin    {} {}", blobs.reference, short(&blobs.commit));
-        if let Some(atf) = &blobs.atf {
-            println!("  blob atf {atf}");
-        }
-        if let Some(tpl) = &blobs.tpl {
-            println!("  blob tpl {tpl}");
-        }
-        if let Some(bl32) = &blobs.bl32 {
-            println!("  blob bl32 {bl32}");
-        }
-    }
-    if let Some(gpu) = &lock.gpu_firmware {
-        println!("  gpu fw   {} {}", gpu.reference, short(&gpu.commit));
-        for file in &gpu.files {
-            println!("  blob     {file}");
-        }
-    }
-    for d in &lock.extra_debs {
-        println!("  extradeb {} {}", d.locator_label(), short(&d.sha256));
-    }
+    print_columns(&summary);
 
     // Source-pin durability: flag, at pin time, any source that did not
     // resolve to a durable release tag — an ephemeral branch tip, or a commit
@@ -630,35 +574,32 @@ pub(crate) fn run(
     // *configured* URL, no ancestry fetch; `verify-sources` does the deep reachability
     // probe. Advisory — never blocks the lock write (the onus is on whoever pins a
     // non-durable source).
-    let axes = source_axes(&build, &lock)?;
     let mut flagged = false;
-    for axis in &axes {
-        match sources::pin_warning(&axis.url, axis.reference, axis.commit) {
+    for pin in git_pins(&lock) {
+        let Some((url, commit)) = pin.git().filter(|_| pin.kind != PinKind::Rkbin) else {
+            continue;
+        };
+        let axis = &pin.kind;
+        match sources::pin_warning(url, &pin.reference, commit) {
             sources::PinWarning::Durable => {}
             sources::PinWarning::Ephemeral(branch) => {
                 flagged = true;
                 eprintln!(
-                    "  warning: {} pins the tip of branch '{branch}' — a force-push/rebase/delete \
-                     can orphan it; pin a release tag for durability",
-                    axis.name
+                    "  warning: {axis} pins the tip of branch '{branch}' — a force-push/rebase/delete \
+                     can orphan it; pin a release tag for durability"
                 );
             }
             sources::PinWarning::Unadvertised => {
                 flagged = true;
                 eprintln!(
-                    "  note: {} commit {} is advertised by no tag or branch on {} — if it exists \
+                    "  note: {axis} commit {} is advertised by no tag or branch on {url} — if it exists \
                      only in a local checkout this pin is NOT reproducible from upstream; run \
                      `boot2deb verify-sources {recipe}` to confirm reachability",
-                    axis.name,
-                    short(axis.commit),
-                    axis.url
+                    short(commit),
                 );
             }
             sources::PinWarning::Skipped(reason) => {
-                eprintln!(
-                    "  note: could not check {} pin durability: {reason}",
-                    axis.name
-                );
+                eprintln!("  note: could not check {axis} pin durability: {reason}");
             }
         }
     }
@@ -815,5 +756,39 @@ mod tests {
             let err = checked(recipe, &flags).unwrap_err();
             assert!(err.contains(says), "{flags:?}: {err}");
         }
+    }
+
+    /// Every pin of a lock has a summary row, and a build with no kernel or u-boot to pin
+    /// says where those come from.
+    #[test]
+    fn the_summary_has_a_row_for_every_pin() {
+        let root = crate::testsupport::repo_root();
+        let build = |recipe: &str| resolve_recipe(&root, recipe, &Overrides::default()).unwrap();
+        let lock = boot2deb_core::testsupport::full_lock();
+        let rows = summary_rows(&lock, &build("turing-rk1/forky"));
+        let has = |axis: &str| rows.iter().any(|r| r[0] == axis);
+        for pin in lock.source_pins() {
+            assert!(has(&pin.kind.label()), "{:?}", pin.kind);
+        }
+        for blob in lock.blob_pins() {
+            assert!(has(&blob.label()), "{blob:?}");
+        }
+        assert!(rows.contains(&vec![
+            "u-boot-patches".into(),
+            "uboot-ref".into(),
+            "upc".into(),
+            "rk3588-uboot-fixes, turing-rk1-uboot".into(),
+        ]));
+        assert!(rows
+            .iter()
+            .any(|r| r[0] == "kernel" && r[3] == "revision 1"));
+
+        let recipe = "asus-c201/forky";
+        let rows = summary_rows(
+            &root.lock(&BuildPoint::parse(recipe).unwrap()).unwrap(),
+            &build(recipe),
+        );
+        assert!(rows[0][3].contains("distro package"), "{rows:?}");
+        assert!(rows.iter().any(|r| r[0] == "u-boot" && r[1] == "none"));
     }
 }

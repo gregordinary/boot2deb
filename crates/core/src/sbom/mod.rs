@@ -47,6 +47,7 @@ pub mod spdx;
 
 use crate::manifest::Package;
 use crate::model::{ExtraDeb, ExtraDebTarget};
+use crate::pins::{BlobRole, PinKind, SourcePin};
 use crate::provenance::ProvenanceManifest;
 use crate::weight::PlannedWeight;
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,7 +189,7 @@ impl Sbom {
             let (kind, namespace, download, about) = match origin {
                 Origin::Distribution => (
                     ComponentKind::DebianPackage,
-                    Some(manifest.image.distro.as_str()),
+                    Some(manifest.image.identity.distro.as_str()),
                     None,
                     None,
                 ),
@@ -242,58 +243,50 @@ impl Sbom {
                 relation: Relation::Contains,
             });
         }
-        for (i, src) in source_pins(manifest).into_iter().enumerate() {
+        for (i, pin) in source_components(manifest).enumerate() {
+            let version = pin.commit.as_ref().unwrap_or(&pin.reference);
+            let mut about = format!("pinned at {version}");
+            if !pin.series.is_empty() {
+                about.push_str(&format!(", series {}", pin.series.join(", ")));
+            }
             components.push(Component {
                 id: format!("Source-{i}"),
-                name: src.name,
-                version: Some(src.reference.clone()),
+                name: pin.kind.label(),
+                version: Some(pin.reference.clone()),
                 kind: ComponentKind::Source,
-                purl: Some(generic_purl(&src.purl_name, &src.commit)),
+                purl: Some(generic_purl(&pin.kind.label(), version)),
                 sha256: None,
                 sha512: None,
-                download: src.url.map(|url| format!("git+{url}@{}", src.commit)),
-                description: Some(format!("pinned at {}", src.commit)),
+                download: vcs_locator(pin),
+                description: Some(about),
                 relation: Relation::GeneratedFrom,
             });
         }
-        // Every blob pin, with the repository it was fetched from and what to call it.
         // The rkbin blobs and the GPU firmware are both a commit of a repository plus
         // each file's hash, so both become the one kind of component.
-        let mut blob_pins: Vec<(&String, &str, &str, String)> = Vec::new();
-        if let Some(blobs) = &manifest.blobs {
-            let pins = [blobs.atf.as_ref(), blobs.tpl.as_ref(), blobs.bl32.as_ref()];
-            let about = format!("Rockchip boot blob, fetched from rkbin at {}", blobs.commit);
-            for pin in pins.into_iter().flatten() {
-                blob_pins.push((pin, &blobs.source, &blobs.commit, about.clone()));
-            }
-        }
-        if let Some(gpu) = &manifest.gpu_firmware {
-            let about = format!(
-                "Raspberry Pi GPU firmware {}, fetched at {}",
-                gpu.reference, gpu.commit
-            );
-            for pin in &gpu.files {
-                blob_pins.push((pin, &gpu.source, &gpu.commit, about.clone()));
-            }
-        }
-        for (i, (pin, source, commit, about)) in blob_pins.into_iter().enumerate() {
-            // A blob pin is `"<file>@sha256:<hex>"`; a malformed one would be a
-            // hand-edited manifest, and the whole pin is then the name so nothing is
-            // silently dropped from the document.
-            let (file, digest) = match pin.rsplit_once("@sha256:") {
-                Some((file, digest)) => (file, Some(digest.to_string())),
-                None => (pin.as_str(), None),
-            };
+        for (i, blob) in manifest.blobs.iter().enumerate() {
+            let from = blob.role.fetched_from();
+            let source = manifest.sources.iter().find(|s| s.pin.kind == from);
             components.push(Component {
                 id: format!("Blob-{i}"),
-                name: file.to_string(),
+                name: blob.file.clone(),
                 version: None,
                 kind: ComponentKind::Blob,
                 purl: None,
-                sha256: digest,
+                sha256: Some(blob.sha256.clone()),
                 sha512: None,
-                download: Some(format!("git+{source}@{commit}")),
-                description: Some(about),
+                download: source.and_then(|s| vcs_locator(&s.pin)),
+                description: Some(match (blob.role, source) {
+                    (BlobRole::GpuFirmware, Some(s)) => format!(
+                        "Raspberry Pi GPU firmware {}, fetched at {}",
+                        s.pin.reference,
+                        s.pin.commit.as_deref().unwrap_or_default()
+                    ),
+                    (BlobRole::GpuFirmware, None) => "Raspberry Pi GPU firmware".to_string(),
+                    (BlobRole::Atf | BlobRole::Tpl | BlobRole::Bl32, _) => {
+                        "Rockchip boot blob from rkbin".to_string()
+                    }
+                }),
                 relation: Relation::Contains,
             });
         }
@@ -306,7 +299,7 @@ impl Sbom {
             deb.targets.contains(&ExtraDebTarget::Ffmpeg) && !installed.contains(&*deb.sha256)
         });
         for (i, deb) in build_only.enumerate() {
-            let location = crate::diff::deb_location(deb);
+            let location = deb.locator_label();
             components.push(Component {
                 id: format!("ExtraDeb-{i}"),
                 name: location.rsplit('/').next().unwrap_or(&location).to_string(),
@@ -341,7 +334,7 @@ impl Sbom {
             }
         }
 
-        let image = &manifest.image;
+        let image = &manifest.image.identity;
         let mut about = format!(
             "{} image for {} ({}, {}, {})",
             image.suite, image.device, image.arch, image.soc, image.boot_method
@@ -519,133 +512,26 @@ impl Tool {
     }
 }
 
-/// A pinned source tree, flattened out of the provenance manifest's several
-/// per-axis fields into the one shape the model needs.
-struct SourcePin {
-    /// Axis name for the component (`linux`, `u-boot`, `patches`, `mpp`, …).
-    name: String,
-    /// The same, in the restricted spelling a purl name takes.
-    purl_name: String,
-    /// The ref that was pinned.
-    reference: String,
-    /// The exact commit.
-    commit: String,
-    /// The clone URL, where the manifest records one.
-    url: Option<String>,
-}
-
-/// Every source pin the manifest records, in a stable order.
+/// The pins of `manifest` that are source components, in the order it records them.
 ///
-/// The provenance manifest records refs and commits but not, for most axes, the clone
-/// URL — it is a record of *what* was built, and the URL lives in the lock. So a pin
-/// whose URL is unknown still becomes a component, identified by its commit, with no
-/// download location asserted. That is the honest shape: naming a repository the
-/// document does not record would be inventing provenance.
-fn source_pins(manifest: &ProvenanceManifest) -> Vec<SourcePin> {
-    let sources = &manifest.sources;
-    let mut pins = Vec::new();
-    pins.extend(pin(
-        "linux",
-        sources.kernel_ref.as_ref(),
-        sources.kernel_commit.as_ref(),
-    ));
-    pins.extend(pin(
-        "u-boot",
-        sources.uboot_ref.as_ref(),
-        sources.uboot_commit.as_ref(),
-    ));
-    // Present only when the BL31 is built from source; the rkbin BL31 is a blob below.
-    pins.extend(pin(
-        "trusted-firmware-a",
-        sources.tfa_ref.as_ref(),
-        sources.tfa_commit.as_ref(),
-    ));
-    // A series list stands where the other pins have a ref, since which series were
-    // applied is what a reader is looking for here. The kernel's and u-boot's are pinned
-    // apart, and are two components.
-    pins.extend(patches_pin(
-        "patches",
-        &sources.patch_series,
-        sources.patches_commit.as_ref(),
-        sources.patches_source.as_ref(),
-    ));
-    pins.extend(patches_pin(
-        "u-boot-patches",
-        &sources.uboot_patch_series,
-        sources.uboot_patches_commit.as_ref(),
-        sources.uboot_patches_source.as_ref(),
-    ));
-    // Each out-of-tree module's tree, which its `.ko` files are compiled from.
-    for k in &manifest.kmods {
-        pins.push(SourcePin {
-            name: k.name.clone(),
-            purl_name: k.name.clone(),
-            reference: k.reference.clone(),
-            commit: k.commit.clone(),
-            url: Some(k.source.clone()),
-        });
-    }
-    for u in &manifest.userspace {
-        pins.extend(pin(&u.name, Some(&u.reference), Some(&u.commit)));
-    }
-    if let Some(ma) = &sources.media_accel {
-        pins.extend(pin(
-            "ffmpeg",
-            Some(&ma.ffmpeg_base_ref),
-            Some(&ma.ffmpeg_base_commit),
-        ));
-        pins.extend(pin(
-            "ffmpeg-rockchip",
-            ma.ffmpeg_rockchip_ref.as_ref(),
-            ma.ffmpeg_rockchip_commit.as_ref(),
-        ));
-    }
-    // Each app is compiled from its own tree and, for a `dotnet-deb` build, a
-    // packaging tree; a patched one also from the patches repo, whose series names
-    // stand in for a ref as they do for the kernel's.
-    for app in &manifest.apps {
-        pins.extend(pin(&app.name, Some(&app.reference), Some(&app.commit)));
-        pins.extend(pin(
-            &format!("{}-packaging", app.name),
-            app.packaging_ref.as_ref(),
-            app.packaging_commit.as_ref(),
-        ));
-        pins.extend(patches_pin(
-            &format!("{}-patches", app.name),
-            &app.patch_series,
-            app.patches_commit.as_ref(),
-            None,
-        ));
-    }
-    pins
-}
-
-/// One patches pin, present only when a series was applied, with the series list where
-/// another pin has its ref.
-fn patches_pin(
-    name: &str,
-    series: &[String],
-    commit: Option<&String>,
-    url: Option<&String>,
-) -> Option<SourcePin> {
-    let pin = pin(name, Some(&series.join(", ")), commit)?;
-    Some(SourcePin {
-        url: url.cloned(),
-        ..pin
+/// The repositories the boot blobs come from are not, since each file taken from one is a
+/// component with that repository as its download location. A NuGet set is not either,
+/// because each package in it is a component.
+fn source_components(manifest: &ProvenanceManifest) -> impl Iterator<Item = &SourcePin> {
+    let pins = manifest.sources.iter().map(|s| &s.pin);
+    pins.filter(|pin| {
+        !matches!(
+            pin.kind,
+            PinKind::Rkbin | PinKind::GpuFirmware | PinKind::AppNuget(_)
+        )
     })
 }
 
-/// One source pin, present only when the manifest records both halves of it. An axis
-/// with a ref and no commit (or the reverse) is a malformed record, and half a pin is
-/// worse than none: it would name a tree without saying which state of it was built.
-fn pin(name: &str, reference: Option<&String>, commit: Option<&String>) -> Option<SourcePin> {
-    Some(SourcePin {
-        name: name.to_string(),
-        purl_name: name.to_string(),
-        reference: reference?.clone(),
-        commit: commit?.clone(),
-        url: None,
-    })
+/// A git pin as the `git+<url>@<commit>` locator both formats take. `None` for an SDK,
+/// which is not a git tree.
+fn vcs_locator(pin: &SourcePin) -> Option<String> {
+    let (url, commit) = pin.git()?;
+    Some(format!("git+{url}@{commit}"))
 }
 
 /// The builder credited as the document's creator: the boot2deb that produced the
@@ -703,11 +589,14 @@ fn nuget_purl(id: &str, version: &str) -> String {
     )
 }
 
-/// A source tree's purl: `pkg:generic/<name>@<commit>`. `generic` because no package
-/// ecosystem publishes these trees — they are git checkouts the build compiled, and
-/// the commit is their version.
-fn generic_purl(name: &str, commit: &str) -> String {
-    format!("pkg:generic/{}@{}", percent_encode(name), commit)
+/// A source's purl: `pkg:generic/<name>@<version>`, the version being a git tree's commit.
+/// `generic` because no package ecosystem publishes these trees.
+fn generic_purl(name: &str, version: &str) -> String {
+    format!(
+        "pkg:generic/{}@{}",
+        percent_encode(name),
+        percent_encode(version)
+    )
 }
 
 /// Percent-encode a purl component: everything outside the unreserved set
@@ -733,6 +622,7 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::lock::Lock;
     use crate::provenance::ProvenanceManifest;
 
     /// A package for the fixtures.
@@ -763,19 +653,13 @@ pub(crate) mod tests {
     /// The provenance sample with one compiled app, so every source kind the model
     /// can hold is exercised.
     pub(crate) fn manifest() -> ProvenanceManifest {
-        let mut m = crate::provenance::tests::sample_manifest();
-        m.apps = vec![crate::provenance::AppSourceProvenance {
-            name: "jellyfin".into(),
-            reference: "v12.1".into(),
-            commit: "1".repeat(40),
-            patch_series: vec!["jellyfin".into()],
-            patches_commit: Some("2".repeat(40)),
-            packaging_ref: Some("v12.1-202609142034".into()),
-            packaging_commit: Some("3".repeat(40)),
-            sdk_version: Some("10.0.401".into()),
-            nuget_manifest: Some("x.jellyfin.nuget.lock".into()),
-            nuget_manifest_sha256: Some("4".repeat(64)),
-        }];
+        let mut m = crate::testsupport::sample_manifest();
+        let apps = Lock {
+            apps: crate::testsupport::full_lock().apps,
+            ..Lock::default()
+        };
+        m.sources
+            .extend(apps.source_pins().into_iter().map(Into::into));
         m.extra_debs.push(crate::model::ExtraDeb {
             url: None,
             path: Some("debs/libdavs2-dev_1.7_arm64.deb".into()),
@@ -849,17 +733,18 @@ pub(crate) mod tests {
         assert_eq!(
             of(ComponentKind::Source),
             [
-                "linux",
-                "u-boot",
+                "kernel",
                 "patches",
+                "u-boot",
                 "mpp",
                 "librga",
                 "libmali",
-                "ffmpeg",
+                "ffmpeg-base",
                 "ffmpeg-rockchip",
-                "jellyfin",
-                "jellyfin-packaging",
-                "jellyfin-patches"
+                "app:jellyfin",
+                "app:jellyfin:patches",
+                "app:jellyfin:packaging",
+                "app:jellyfin:sdk",
             ]
         );
         assert_eq!(of(ComponentKind::Blob), ["atf", "tpl"]);
@@ -937,16 +822,22 @@ pub(crate) mod tests {
     #[test]
     fn gpu_firmware_files_are_blob_components() {
         let mut m = manifest();
-        m.blobs = None;
-        m.gpu_firmware = Some(crate::provenance::GpuFirmwareProvenance {
-            source: "https://github.com/raspberrypi/firmware.git".into(),
-            reference: "1.20260915".into(),
-            commit: "6".repeat(40),
-            files: ["bootcode.bin", "start.elf"]
-                .iter()
-                .map(|f| format!("{f}@sha256:{}", "7".repeat(64)))
-                .collect(),
-        });
+        let rkbin = std::mem::take(&mut m.blobs);
+        let lock = Lock {
+            gpu_firmware: Some(crate::lock::GpuFirmwarePin {
+                source: "https://github.com/raspberrypi/firmware.git".into(),
+                reference: "1.20260915".into(),
+                commit: "6".repeat(40),
+                files: ["bootcode.bin", "start.elf"]
+                    .iter()
+                    .map(|f| format!("{f}@sha256:{}", "7".repeat(64)))
+                    .collect(),
+            }),
+            ..Lock::default()
+        };
+        m.sources
+            .extend(lock.source_pins().into_iter().map(Into::into));
+        m.blobs = lock.blob_pins();
         let sbom =
             Sbom::from_provenance(&m, &packages(), &plan(), &[], "rpi", "2026-08-05T00:00:00Z");
         let blobs: Vec<&Component> = sbom
@@ -975,7 +866,7 @@ pub(crate) mod tests {
         }
 
         // Beside rkbin blobs the ids still count on, so neither set reuses one.
-        m.blobs = manifest().blobs;
+        m.blobs.extend(rkbin);
         let both = Sbom::from_provenance(&m, &[], &plan(), &[], "x", "2026-08-05T00:00:00Z");
         let ids: Vec<&str> = both
             .components
@@ -1011,7 +902,7 @@ pub(crate) mod tests {
     #[test]
     fn a_package_url_names_whoever_built_the_package() {
         let mut m = manifest();
-        m.image.distro = "raspbian".into();
+        m.image.identity.distro = "raspbian".into();
         let mut vendor = m.archives[0].clone();
         vendor.index = 2;
         vendor.apt_source = Some("jellyfin".into());
@@ -1078,28 +969,40 @@ pub(crate) mod tests {
     /// repository they were fetched from.
     #[test]
     fn the_modules_and_the_uboot_patches_are_source_components() {
-        let lock = crate::provenance::tests::full_lock();
-        let m = crate::provenance::tests::manifest_of(&lock);
+        let lock = crate::testsupport::full_lock();
+        let m = crate::testsupport::manifest_of(&lock);
         let sbom = Sbom::from_provenance(&m, &[], &[], &[], "x", "2026-08-05T00:00:00Z");
         let of = |name: &str| {
             let found = sbom.components.iter().find(|c| c.name == name);
             found.unwrap_or_else(|| panic!("{name}")).clone()
         };
-        let module = of("rga3");
+        let module = of("kmod:rga3");
         assert_eq!(module.kind, ComponentKind::Source);
         assert_eq!(
             module.download.as_deref(),
             Some("git+https://example.invalid/rga3.git@kmc")
         );
         let patches = of("u-boot-patches");
+        assert_eq!(patches.version.as_deref(), Some("uboot-ref"));
         assert_eq!(
-            patches.version.as_deref(),
-            Some("rk3588-uboot-fixes, turing-rk1-uboot")
+            patches.description.as_deref(),
+            Some("pinned at upc, series rk3588-uboot-fixes, turing-rk1-uboot")
         );
         assert_eq!(
             patches.download.as_deref(),
             Some("git+https://example.invalid/patches.git@upc")
         );
+        // Every git tree and every blob has a download location. An SDK is a tarball,
+        // which no record gives a URL.
+        for c in &sbom.components {
+            let expected = c.name != "app:jellyfin:sdk" && c.kind != ComponentKind::ExtraDeb;
+            if expected {
+                assert!(
+                    c.download.as_ref().is_some_and(|d| d.starts_with("git+")),
+                    "{c:?}"
+                );
+            }
+        }
     }
 
     /// A pre-built deb offered to the image that its package set did not select is in no
@@ -1137,7 +1040,7 @@ pub(crate) mod tests {
             "pkg:deb/debian/libstdc%2B%2B6@1%3A14.2.0-19?arch=arm64&upstream=gcc-14"
         );
         // A source's version is its commit, which is what a consumer can act on.
-        assert_eq!(purl("linux"), "pkg:generic/linux@kc");
+        assert_eq!(purl("kernel"), "pkg:generic/kernel@kc");
     }
 
     #[test]

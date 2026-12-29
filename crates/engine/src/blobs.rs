@@ -8,11 +8,12 @@
 //! rootfs stage does the same for the GPU firmware. A swapped or corrupted blob is
 //! therefore a typed error rather than a silently different bootloader.
 //!
-//! Hashing is pure-Rust (`sha2`). The pure helpers ([`sha256_hex`], [`parse_pin`]) are
+//! Hashing is pure-Rust (`sha2`). The pure helper ([`sha256_hex`]) is
 //! unit-tested without I/O.
 
 use crate::error::EngineError;
 use boot2deb_core::hex;
+use boot2deb_core::lock::split_blob_pin;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -63,16 +64,6 @@ pub fn pin(filename: &str, bytes: &[u8]) -> String {
     format!("{filename}@sha256:{}", sha256_hex(bytes))
 }
 
-/// Split a pin `"<filename>@sha256:<hex>"` into `(filename, hex)`. Pure, so the
-/// parse is testable. Returns `None` if the shape is wrong.
-pub fn parse_pin(pin: &str) -> Option<(&str, &str)> {
-    let (filename, rest) = pin.rsplit_once("@sha256:")?;
-    if filename.is_empty() || rest.is_empty() {
-        return None;
-    }
-    Some((filename, rest))
-}
-
 /// Verify the blob that `expected_pin` identifies inside `dir` against its recorded
 /// hash, returning the blob's path on success.
 ///
@@ -101,7 +92,7 @@ pub fn verify_to(dir: &Path, expected_pin: &str, stage_dir: &Path) -> Result<Pat
 /// bytes)`. Shared by [`verify`] and [`verify_to`].
 fn read_verified<'a>(dir: &Path, expected_pin: &'a str) -> Result<(&'a str, Vec<u8>), EngineError> {
     let (filename, expected_hex) =
-        parse_pin(expected_pin).ok_or_else(|| EngineError::BlobPinMalformed {
+        split_blob_pin(expected_pin).ok_or_else(|| EngineError::BlobPinMalformed {
             pin: expected_pin.to_string(),
         })?;
     let path = dir.join(filename);
@@ -137,19 +128,6 @@ mod tests {
             pin("blob.bin", b""),
             "blob.bin@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-    }
-
-    #[test]
-    fn parse_pin_splits_on_last_marker() {
-        assert_eq!(parse_pin("a.elf@sha256:dead"), Some(("a.elf", "dead")));
-        // rsplit tolerates a filename that itself contains the marker text.
-        assert_eq!(
-            parse_pin("weird@sha256:name@sha256:beef"),
-            Some(("weird@sha256:name", "beef"))
-        );
-        assert_eq!(parse_pin("no-marker"), None);
-        assert_eq!(parse_pin("@sha256:beef"), None);
-        assert_eq!(parse_pin("file@sha256:"), None);
     }
 
     #[test]
