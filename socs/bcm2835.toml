@@ -13,24 +13,18 @@ caveats = [
 # partition, and that firmware loads the kernel. The `rpi-firmware` boot method
 # compiles nothing.
 
-# The GPU firmware every BCM2835 board boots through. The boot ROM reads
-# bootcode.bin; bootcode.bin reads start.elf and its memory-split companion
-# fixup.dat. LICENCE.broadcom is the redistribution licence those three ship under,
-# which requires the notice to travel with them, so it lands on the boot volume
-# beside them.
-#
-# Raspberry Pi's firmware repository is the only source of these files; each release
-# is a tag. `update` pins a commit of the tag and each file's sha256, and the build
-# fetches exactly those bytes.
+# The GPU firmware files a BCM2835 loads. The boot ROM reads bootcode.bin;
+# bootcode.bin reads start.elf and its memory-split companion fixup.dat. The boot
+# method names the repository and release they come from.
 [gpu_firmware]
-files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
-
-[gpu_firmware.upstream]
-git = "https://github.com/raspberrypi/firmware.git"
-ref = "1.20260915"
-dir = "boot"
+files = ["bootcode.bin", "start.elf", "fixup.dat"]
 
 # The initramfs. The SD card's controller (sdhost) is built into the kernel, so the
 # root device needs no module; the root filesystem's does.
 [initramfs]
 modules = ["ext4"]
+
+# The firmware the boot volume must contain, checked on the booted image.
+[[expect]]
+check = "file"
+path  = "/boot/firmware/start.elf"

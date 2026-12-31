@@ -1,0 +1,55 @@
+# devices/raspberrypi-4b.toml — Raspberry Pi 4 Model B (BCM2711, 1 to 8 GB).
+description             = "Raspberry Pi 4 Model B (BCM2711)"
+soc                     = "bcm2711"                # -> arch, dt_dir, GPU firmware, initramfs
+boot_method             = "rpi-firmware"
+kernel_dtb              = "broadcom/bcm2711-rpi-4-b.dtb"
+supported_kernels       = ["debian-arm64"]
+default_kernel          = "debian-arm64"
+supported_suites        = ["forky"]
+hostname                = "raspberrypi-4b"
+
+# Both consoles: the mini UART on GPIO 14 and 15, which is ttyS1 (the PL011 is wired to
+# the Bluetooth controller), and the HDMI screen. The device tree's stdout-path
+# names the mini UART alone, so without these the screen receives kernel errors and
+# the tty1 login, and nothing between them. tty1 comes last, which makes it
+# /dev/console: the initramfs, systemd's boot status and a rescue shell land on the
+# screen, where the keyboard is.
+#
+# fsck.repair=yes has the boot-time filesystem check repair what it finds. The board
+# has no power switch, so a disk is cut off mid-write sooner or later, and a check
+# that stops to ask for a manual run stops a headless board for good.
+kernel_cmdline = "console=ttyS1,115200 console=tty1 fsck.repair=yes"
+
+# Networking. The gigabit port needs nothing here. The board also has a Wi-Fi radio, so
+# it takes the `wifi` feature: NetworkManager brings the wired port up by DHCP, and
+# someone at the console joins a wireless network with nmtui. A headless first boot
+# takes the wireless network from the seed partition's wifi_ssid and wifi_psk instead.
+# Bluetooth comes up with bluez.
+features = ["wifi"]
+packages = ["bluez"]
+
+# The CYW43455's Wi-Fi and Bluetooth firmware, from Debian's non-free-firmware
+# component.
+nonfree_firmware_packages = ["firmware-brcm80211", "bluez-firmware"]
+
+caveats = [
+  "The bootloader in the board's EEPROM starts a USB disk only from its 2020-09-03 release on, and tries the SD card slot first. A board with an older bootloader boots this image from an SD card alone until the bootloader is updated.",
+]
+
+# The two media the image boots from. The SD slot's controller is the iProc SDHCI the
+# BCM2711 adds as emmc2, and the USB ports hang off the VL805 on the SoC's PCIe port.
+[[expect]]
+check  = "driver-bound"
+device = "fe340000.mmc"
+driver = "sdhci-iproc"
+
+[[expect]]
+check  = "driver-bound"
+device = "0000:01:00.0"
+driver = "xhci_hcd"
+
+# The wired port: the GENET MAC.
+[[expect]]
+check  = "driver-bound"
+device = "fd580000.ethernet"
+driver = "bcmgenet"

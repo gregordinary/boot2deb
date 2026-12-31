@@ -387,12 +387,13 @@ boot, the firmware goes back to the old one. See
 A Raspberry Pi loads its GPU firmware from a FAT partition on the disk. The firmware reads
 `config.txt`, then starts the kernel that it specifies, with the command line in `cmdline.txt`.
 
-The layer sets the size of that partition and the first lines of `config.txt`. The SoC layer
-lists the firmware files, which are pinned and checked the same way as the Rockchip ones:
+The layer sets the size of that partition. Its `[gpu_firmware]` table says where the firmware
+files come from, and lists the file and the `config.txt` lines that every Raspberry Pi takes:
 
 ```toml
 [gpu_firmware]
-files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+files      = ["LICENCE.broadcom"]
+config_txt = ["enable_uart=1", "upstream_kernel=1"]
 
 [gpu_firmware.upstream]
 git = "https://github.com/raspberrypi/firmware.git"
@@ -400,8 +401,27 @@ ref = "1.20260915"
 dir = "boot"
 ```
 
+The SoC layer has a `[gpu_firmware]` table too, with the files and the lines for that SoC:
+
+```toml
+[gpu_firmware]
+files      = ["start4.elf", "fixup4.dat"]
+config_txt = ["arm_64bit=1"]
+```
+
+A build gets the SoC's files and lines, followed by the boot method's. The files are pinned and
+checked the same way as the Rockchip ones.
+
+`resolve` reports an error if two lines set the same key. It also refuses a key that the
+kernel hook writes: `kernel`, `initramfs`, `device_tree`, `cmdline` or `os_prefix`.
+
 The partition is mounted at `/boot/firmware` on the running board. A kernel hook copies each new
 kernel there and updates both text files. This method supports only the `combined` layout.
+
+The hook also applies device-tree overlays to the kernel's device tree. A device puts an
+overlay's source in its `overlay/etc/boot2deb/dt-overlays/`, in a file that ends in `.dts`. The
+device then needs the `device-tree-compiler` package. See
+[Device-tree overlays](../boards/raspberrypi-4b.md#device-tree-overlays).
 
 ### Board profiles
 

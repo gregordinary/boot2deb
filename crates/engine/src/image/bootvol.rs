@@ -633,7 +633,7 @@ mod tests {
         let rpi = rpi_build();
         assert_eq!(
             rpi.as_image().unwrap().boot_volume(),
-            Some((BootVolume::Firmware, 256 << 20))
+            Some((BootVolume::Firmware, 512 << 20))
         );
         let extlinux = resolved("turing-rk1/forky", Some(Loader::Extlinux));
         assert_eq!(extlinux.as_image().unwrap().boot_volume(), None);

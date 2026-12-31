@@ -147,6 +147,7 @@ conversational = [
   "docs/src/boards/h96-max-m9.md",
   "docs/src/boards/nanopi-r6s.md",
   "docs/src/boards/radxa-zero-3e.md",
+  "docs/src/boards/raspberrypi-4b.md",
   "docs/src/boards/raspberrypi-zero-w.md",
   "docs/src/boards/rk3576-evb1-v10.md",
   "docs/src/boards/turing-rk1.md",

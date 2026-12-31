@@ -1,0 +1,51 @@
+// The MeshSmith PiMesh-1W LoRa HAT: an SX1262 radio module on SPI0, chip select 0.
+//
+// The kernel's device tree leaves SPI0 disabled and its header pins unassigned. This
+// overlay assigns the pins, enables the controller and declares the radio, which gives
+// userspace /dev/spidev0.0. The radio's other lines (reset, busy, interrupt, enable)
+// are ordinary GPIOs that the radio software takes from /dev/gpiochip0 by number.
+//
+// Chip select 0 is GPIO 8 (pin 24), which the kernel drives. The HAT's second revision
+// wires the radio's NSS to it. The first revision wires NSS to GPIO 21, which the radio
+// software drives itself around each transfer.
+//
+// Applied by /etc/kernel/postinst.d/z50-rpi-firmware. Reinstall the kernel, or run
+// `update-initramfs -u`, after changing it.
+
+/dts-v1/;
+/plugin/;
+
+&gpio {
+	pimesh_spi0_pins: pimesh-spi0-pins {
+		// GPIO 9 (MISO), 10 (MOSI) and 11 (SCLK) on their SPI0 function, ALT0.
+		brcm,pins = <9 10 11>;
+		brcm,function = <4>;
+	};
+
+	pimesh_spi0_cs_pins: pimesh-spi0-cs-pins {
+		// GPIO 8 as an output: the kernel drives chip select as a GPIO.
+		brcm,pins = <8>;
+		brcm,function = <1>;
+	};
+};
+
+&spi {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pimesh_spi0_pins &pimesh_spi0_cs_pins>;
+	// GPIO 8, active low.
+	cs-gpios = <&gpio 8 1>;
+	status = "okay";
+	// The controller's own values, restated so that the radio's `reg` is checked here.
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	// The kernel has no SX1262 driver: the radio is driven from userspace through
+	// spidev. spidev binds only to a compatible on its own list, and this is the
+	// entry that list has for a device with no driver of its own.
+	radio@0 {
+		compatible = "rohm,dh2228fv";
+		reg = <0>;
+		// The SX1262's limit is 16 MHz.
+		spi-max-frequency = <16000000>;
+	};
+};

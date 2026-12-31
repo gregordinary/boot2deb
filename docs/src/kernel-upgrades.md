@@ -7,7 +7,7 @@ How you upgrade depends on where the image's kernel comes from:
 
 | Kernel | How to upgrade it |
 |---|---|
-| Debian's own (the `debian-armmp` kernel) | `sudo apt update && sudo apt upgrade`, then reboot |
+| Debian's own (the `debian-armmp` and `debian-arm64` kernels) | `sudo apt update && sudo apt upgrade`, then reboot |
 | Compiled by boot2deb | Build a new `.deb`, copy it to the board, install it with `dpkg -i`, then reboot |
 
 What happens if the new kernel doesn't boot depends on the board's boot method:
@@ -16,7 +16,7 @@ What happens if the new kernel doesn't boot depends on the board's boot method:
 |---|---|---|
 | [C201](boards/asus-c201.md), [C100P](boards/asus-c100p.md), [Chromebit CS10](boards/asus-chromebit-cs10.md) | `depthcharge` | The firmware goes back to the old kernel by itself |
 | The Rockchip boards that boot through U-Boot, such as the [Turing RK1](boards/turing-rk1.md) and [H96 MAX M9](boards/h96-max-m9.md) | `rockchip-rkbin` | You choose or restore the old kernel |
-| [Raspberry Pi Zero W](boards/raspberrypi-zero-w.md) | `rpi-firmware` | You restore the old kernel |
+| [Raspberry Pi 4 Model B](boards/raspberrypi-4b.md), [Raspberry Pi Zero W](boards/raspberrypi-zero-w.md) | `rpi-firmware` | You restore the old kernel |
 
 ## Upgrading a compiled kernel
 
@@ -177,7 +177,7 @@ there.
 
 The Pi's firmware reads the kernel from the FAT volume at `/boot/firmware`. When you install a
 new kernel, its hook copies the kernel, initramfs and device tree there under names that
-include the version. Once they're all on the card, it points `config.txt` at them. If the
+include the version. Once they're all on the volume, it points `config.txt` at them. If the
 power fails before that last step, the old kernel still boots.
 
 > [!CAUTION]
@@ -185,5 +185,5 @@ power fails before that last step, the old kernel still boots.
 > journal. If the power fails just as `config.txt` is being replaced, the file can be damaged
 > and the board might not boot.
 
-If the new kernel doesn't boot, put the SD card in another machine. Edit `config.txt` on the
+If the new kernel doesn't boot, put the card or disk in another machine. Edit `config.txt` on the
 FAT volume so that its `kernel=`, `initramfs` and `device_tree=` lines name the old files.

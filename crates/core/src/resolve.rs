@@ -1647,14 +1647,16 @@ fn validate_blob_upstream(
         .map_err(|why| bad(format!("its dir {:?} {why}", upstream.dir)))
 }
 
-/// Resolve an `rpi-firmware` build's boot half: the boot method's geometry and
-/// `config.txt` lines, and the SoC's GPU firmware.
+/// Resolve an `rpi-firmware` build's boot half: the boot method's geometry, and the GPU
+/// firmware and `config.txt` lines the SoC and the boot method state between them
+/// ([`GpuFirmwareLayer`]).
 ///
 /// Refused here: a `split` layout (the boot ROM reads the firmware from the same card
 /// the rootfs is on, so there is no second medium), a BL31 or u-boot series selection
 /// (the method builds neither), a boot volume or offset that is not a whole number of
-/// MiB, a `config.txt` line [`validate_config_txt_line`] refuses, and a SoC that lists
-/// no GPU firmware or lists it badly.
+/// MiB, a `config.txt` line [`validate_config_txt_line`] refuses or whose key a second
+/// line sets, a SoC that lists no GPU firmware file, a file name listed badly or twice,
+/// and a repository with a field no layer states.
 fn resolve_rpi_boot(
     l: &RpiFirmwareLayer,
     device: &DeviceLayer,
@@ -1673,39 +1675,63 @@ fn resolve_rpi_boot(
     }
     check_whole_mib("partition_offset", &l.partition_offset)?;
     check_whole_mib("boot_size", &l.boot_size)?;
-    for line in &l.config_txt {
+    // Narrowest first, as `first_set` reads them and as each list is concatenated.
+    let layers = [&soc.gpu_firmware, &l.gpu_firmware];
+    let config_txt: Vec<String> = layers
+        .iter()
+        .flat_map(|g| g.config_txt.iter().cloned())
+        .collect();
+    for (i, line) in config_txt.iter().enumerate() {
         validate_config_txt_line(line)?;
+        let key = |line: &str| line.split_once('=').map(|(key, _)| key.to_string());
+        if config_txt[..i].iter().any(|other| key(other) == key(line)) {
+            return Err(ConfigError::InvalidField {
+                what: "gpu_firmware.config_txt",
+                value: line.clone(),
+                why: "sets a key an earlier line sets, and the firmware would read only one",
+            });
+        }
     }
-    let gpu = soc
-        .gpu_firmware
-        .as_ref()
-        .ok_or(ConfigError::MissingBootField {
+    if soc.gpu_firmware.files.is_empty() {
+        return Err(ConfigError::MissingBootField {
             device: device_name.to_string(),
             boot_method: BootMethod::RpiFirmware.as_str(),
-            what: "a [gpu_firmware] table on its SoC layer",
-        })?;
-    validate_blob_upstream(&gpu.upstream, "gpu_firmware.upstream", device_name)?;
-    if gpu.files.is_empty() {
-        return Err(ConfigError::InvalidField {
-            what: "gpu_firmware.files",
-            value: "[]".into(),
-            why: "names no file, so the boot volume would hold no firmware",
+            what: "a [gpu_firmware] files list on its SoC layer",
         });
     }
-    for (i, file) in gpu.files.iter().enumerate() {
+    let files: Vec<String> = layers
+        .iter()
+        .flat_map(|g| g.files.iter().cloned())
+        .collect();
+    for (i, file) in files.iter().enumerate() {
         check_value("gpu_firmware.files", file, |file| {
             names::bare_token(file)?;
-            if gpu.files[..i].iter().any(|f| f == file) {
+            if files[..i].iter().any(|f| f == file) {
                 return Err("is listed twice");
             }
             Ok(())
         })?;
     }
+    let stated = |key: &str, value: Option<String>| {
+        value.ok_or_else(|| ConfigError::BadBlobUpstream {
+            device: device_name.to_string(),
+            table: "gpu_firmware.upstream",
+            why: format!(
+                "no layer sets its `{key}`, so there is nowhere to fetch the firmware from"
+            ),
+        })
+    };
+    let upstream = BlobUpstream {
+        git: stated("git", first_set(&layers, |g| &g.upstream.git))?,
+        git_ref: stated("ref", first_set(&layers, |g| &g.upstream.git_ref))?,
+        dir: stated("dir", first_set(&layers, |g| &g.upstream.dir))?,
+    };
+    validate_blob_upstream(&upstream, "gpu_firmware.upstream", device_name)?;
     Ok(ResolvedRpiBoot {
         partition_offset: l.partition_offset.clone(),
         boot_size: l.boot_size.clone(),
-        config_txt: l.config_txt.clone(),
-        gpu_firmware: gpu.clone(),
+        config_txt,
+        gpu_firmware: GpuFirmware { files, upstream },
     })
 }
 
@@ -1722,7 +1748,7 @@ const RPI_HOOK_KEYS: &[&str] = &["kernel", "initramfs", "device_tree", "cmdline"
 fn validate_config_txt_line(line: &str) -> Result<(), ConfigError> {
     let bad = |why| {
         Err(ConfigError::InvalidField {
-            what: "config_txt",
+            what: "gpu_firmware.config_txt",
             value: line.to_string(),
             why,
         })

@@ -14,8 +14,16 @@ const SHARED_PACKAGES: &[(&str, &str)] = &[
     ("alsa-utils", "each board with a sound card installs it"),
     ("bluez", "each board with a Bluetooth radio installs it"),
     (
+        "bluez-firmware",
+        "each board with a Broadcom Bluetooth radio installs it",
+    ),
+    (
         "firmware-brcm80211",
         "each board with a Broadcom radio installs it",
+    ),
+    (
+        "gpiod",
+        "each board with GPIO lines that userspace drives installs it",
     ),
     ("v4l-utils", "each SoC with a mainline codec installs it"),
 ];

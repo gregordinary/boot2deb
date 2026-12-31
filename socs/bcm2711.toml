@@ -1,0 +1,45 @@
+# socs/bcm2711.toml — Broadcom BCM2711 SoC invariants: the Raspberry Pi 4 Model B, the
+# Pi 400 and the Compute Module 4.
+description = "Broadcom BCM2711 (4x Cortex-A72, VideoCore VI)"
+arch        = "arm64"
+dt_dir      = "broadcom"                 # arch/arm64/boot/dts/<dt_dir>
+
+# What no build on this silicon lifts.
+caveats = [
+  "H.264 decode and encode run in software. Mainline Linux has no driver for the VideoCore codec that handles them.",
+]
+
+# No [rkbin]: the boot ROM starts the bootloader in the board's SPI EEPROM, the
+# bootloader loads the VideoCore GPU firmware below from the first FAT partition of the
+# SD card or of a USB disk, and that firmware loads the kernel. The `rpi-firmware` boot
+# method compiles nothing.
+
+# The GPU firmware files a BCM2711 loads. The bootloader reads start4.elf and its
+# memory-split companion fixup4.dat; there is no bootcode.bin, whose job the EEPROM
+# bootloader does. The boot method names the repository and release they come from.
+#
+# arm_64bit=1 has the firmware start the kernel in AArch64. It is the firmware's default
+# on this SoC, and the line states it so that the mode does not depend on a default.
+[gpu_firmware]
+files      = ["start4.elf", "fixup4.dat"]
+config_txt = ["arm_64bit=1"]
+
+# The initramfs reaches the root filesystem on either medium the bootloader starts from.
+#   SD card  -- sdhci-iproc is the slot's controller (emmc2), and fixed and
+#               gpio-regulator are the card's supply and its 1.8 V signalling switch.
+#   USB disk -- xhci-pci is the VL805 controller behind the SoC's PCIe port.
+#               reset-raspberrypi is the reset xhci-pci asks for: through it the GPU
+#               firmware reloads the VL805's own firmware, which boards without a
+#               VL805 EEPROM lose at every PCIe reset. usb-storage and uas are the
+#               two mass-storage transports, and sd_mod the disk above either.
+[initramfs]
+modules = [
+  "ext4",
+  "sdhci-iproc", "fixed", "gpio-regulator",
+  "xhci-pci", "reset-raspberrypi", "usb-storage", "uas", "sd_mod",
+]
+
+# The firmware the boot volume must contain, checked on the booted image.
+[[expect]]
+check = "file"
+path  = "/boot/firmware/start4.elf"

@@ -43,7 +43,7 @@ done
 
 # The real tools the hooks use for text and files, and nothing else: a removed stub is
 # then an absent tool.
-for t in sh awk basename cat chmod cmp cp dirname grep head install ln mkdir mv rm sed sort wc; do
+for t in sh awk basename cat chmod cmp cp dirname grep head install ln mkdir mktemp mv rm sed sort wc; do
     ln -s "$(command -v "$t")" "$bin/$t"
 done
 cat > "$stubs/linux-version" <<'S'
@@ -65,6 +65,22 @@ now="$(grep -hoE "$STUB_NAMES" "$STUB_CONF" 2>/dev/null | head -n1)"
 waiting=no
 if [ -e "$STUB_CONF.new" ]; then waiting=yes; fi
 echo "sync now=${now:-none} waiting=$waiting" >> "$STUB_LOG"
+S
+# The device-tree tools, as z50-rpi-firmware calls them. An overlay compiles to its own
+# text, and applying overlays appends each to the tree. A source that says BROKEN does
+# not compile, and one that says MISFIT does not apply.
+cat > "$stubs/dtc" <<'S'
+#!/bin/sh
+# dtc -@ -I dts -O dtb -o <out> <source>
+if grep -q BROKEN "$8"; then echo "dtc: syntax error" >&2; exit 1; fi
+cat "$8" > "$7"
+S
+cat > "$stubs/fdtoverlay" <<'S'
+#!/bin/sh
+# fdtoverlay -i <tree> -o <out> <overlay>...
+tree="$2" out="$4"; shift 4
+if grep -q MISFIT "$@"; then echo "fdtoverlay: no such symbol" >&2; exit 1; fi
+cat "$tree" "$@" > "$out"
 S
 printf '#!/bin/sh\necho 0\n' > "$stubs/id"
 printf '#!/bin/sh\necho 1\n' > "$stubs/stat"
@@ -100,8 +116,9 @@ C
 }
 # run <hook> [NAME=value ...]
 #
-# RELEASE=<release> and DROP=<board.conf parameter, or all> are the harness's own: what
-# run-parts passes the hook, and what the board's parameters lack.
+# RELEASE=<release>, DROP=<board.conf parameter, or all> and OVERLAYS=<names> are the
+# harness's own: what run-parts passes the hook, what the board's parameters lack, and
+# the device-tree overlays the board has.
 run() {
     hook="$1"; shift
     fresh
@@ -117,8 +134,12 @@ run() {
     (
         export STUB_KERNELS="7.3 7.4" STUB_LV_FAIL='' STUB_ABSENT='' STUB_LOG="$log" \
             STUB_CONF="$conf" STUB_NAMES="$names" DPKG_MAINTSCRIPT_NAME=postinst \
-            RELEASE=7.4 DROP=''
+            RELEASE=7.4 DROP='' OVERLAYS=''
         for kv; do export "$kv"; done
+        for overlay in $OVERLAYS; do
+            mkdir -p "$root/etc/boot2deb/dt-overlays"
+            echo "overlay $overlay" > "$root/etc/boot2deb/dt-overlays/$overlay.dts"
+        done
         case "$DROP" in
             '')  ;;
             all) rm "$root/etc/boot2deb/board.conf" ;;
@@ -225,6 +246,24 @@ echo "-- mk_extlinux"
 run mk_extlinux
 check "offers the kernels newest first" \
     [ "$(grep -o 'vmlinuz-[0-9.]*' "$conf" | tr '\n' ' ')" = "vmlinuz-7.4 vmlinuz-7.3 " ]
+
+echo "-- z50-rpi-firmware's device-tree overlays"
+placed="$root/boot/firmware/board-7.4.dtb"
+run z50-rpi-firmware
+check "a board with no overlays boots the kernel's device tree" grep -qx "dtb 7.4" "$placed"
+check "  ...and nothing else" [ "$(wc -l < "$placed")" -eq 1 ]
+run z50-rpi-firmware OVERLAYS="20-second 10-first"
+check "each overlay is applied to the kernel's tree, in the order of their names" \
+    [ "$(tr '\n' ',' < "$placed")" = "dtb 7.4,overlay 10-first,overlay 20-second," ]
+check "  ...and the hook succeeds" ok
+for case in "OVERLAYS=BROKEN:an overlay that does not compile" \
+    "OVERLAYS=MISFIT:an overlay that does not apply" \
+    "STUB_ABSENT=dtc:an overlay without dtc" "STUB_ABSENT=fdtoverlay:an overlay without fdtoverlay"; do
+    run z50-rpi-firmware OVERLAYS=10-first "${case%%:*}"
+    check "${case#*:} is an error" failed
+    check "  ...and changes nothing" untouched
+    check "  ...and places no tree" [ ! -e "$placed" ]
+done
 
 echo "-- the image build's staging directory"
 for hook in esp_dtb z50-rpi-firmware; do

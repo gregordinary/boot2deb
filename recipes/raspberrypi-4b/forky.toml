@@ -1,0 +1,12 @@
+# recipes/raspberrypi-4b/forky.toml — the Raspberry Pi 4 Model B image on Debian forky.
+# Debian's forky userland and its own arm64 kernel, NetworkManager with nmtui for the
+# network, and the GPU firmware from Raspberry Pi's firmware release tag. One image
+# boots from an SD card or from a USB disk. Only what differs from the board's defaults
+# is stated; the exact resolution is written to the sibling .lock.
+device     = "raspberrypi-4b"
+
+# No image from this recipe has booted the board. Every driver the board uses is in
+# mainline Linux, and Debian's arm64 kernel builds each of them.
+[support]
+status = "expected"
+date   = "2026-12-30"

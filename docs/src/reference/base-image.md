@@ -59,7 +59,7 @@ Three parts differ between distributions, so the layers under `distros/` set the
 A recipe can select the other initramfs generator. For the time client, see
 [The clock and time sync](../clock.md).
 
-RK3288 and RK3576 boards and the Raspberry Pi Zero W have the `wifi` feature. It uses
+RK3288 and RK3576 boards and the Raspberry Pi boards have the `wifi` feature. It uses
 NetworkManager, which also manages Wi-Fi, in place of `dhcpcd`. The Debian and Raspbian layers also leave
 out `isc-dhcp-client`, so that an image has one DHCP client.
 

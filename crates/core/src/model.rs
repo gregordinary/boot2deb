@@ -195,6 +195,9 @@ pub enum Soc {
     /// Broadcom BCM2835 (armv6): the original Raspberry Pi and the Pi Zero family's
     /// ARM1176JZF-S with a VideoCore IV GPU.
     Bcm2835,
+    /// Broadcom BCM2711 (arm64): the Raspberry Pi 4 family's four Cortex-A72 cores with a
+    /// VideoCore VI GPU.
+    Bcm2711,
 }
 
 /// How a board boots: what the boot payload is, where it is written, and what the
@@ -215,10 +218,11 @@ pub enum BootMethod {
     /// partition, selected by GPT attribute bits. The firmware is the board's own
     /// (coreboot in SPI flash), so nothing bootloader-shaped is built or written.
     Depthcharge,
-    /// Raspberry Pi VideoCore firmware: the SoC's boot ROM loads the GPU firmware from a
-    /// FAT partition. That firmware loads the kernel, the initramfs and the device tree
-    /// its `config.txt` lists. The medium has an MBR, since the boot ROM reads no
-    /// GPT. Nothing is compiled: the firmware is fetched at a pinned commit.
+    /// Raspberry Pi VideoCore firmware: the SoC's boot ROM, or the bootloader it starts,
+    /// loads the GPU firmware from a FAT partition. That firmware loads the kernel, the
+    /// initramfs and the device tree its `config.txt` lists. The medium has an MBR, the
+    /// one partition table every Raspberry Pi reads. Nothing is compiled: the firmware
+    /// is fetched at a pinned commit.
     RpiFirmware,
 }
 
@@ -549,7 +553,7 @@ macro_rules! kebab_enum {
 kebab_enum!(Arch { Arm64 => "arm64", Armv7 => "armv7", Armv6 => "armv6", Riscv64 => "riscv64" });
 kebab_enum!(Soc {
     Rk3588 => "rk3588", Rk3576 => "rk3576", Rk3566 => "rk3566", Rk3328 => "rk3328",
-    Rk3288 => "rk3288", Bcm2835 => "bcm2835" });
+    Rk3288 => "rk3288", Bcm2835 => "bcm2835", Bcm2711 => "bcm2711" });
 kebab_enum!(BootMethod {
     RockchipRkbin => "rockchip-rkbin", Depthcharge => "depthcharge", RpiFirmware => "rpi-firmware" });
 kebab_enum!(DdrInit { Rkbin => "rkbin", UBoot => "u-boot" });
@@ -936,12 +940,14 @@ pub struct SocLayer {
     /// [`supported_bl31`](DeviceLayer::supported_bl31).
     #[serde(default)]
     pub tfa: Option<TfaLayer>,
-    /// The GPU firmware a Raspberry Pi SoC's boot ROM loads (`[gpu_firmware]`): the
-    /// files and the repository they are fetched from. Which files a SoC needs is a fact
-    /// of its boot ROM (a BCM2835 reads `bootcode.bin`, a BCM2711 does not), hence here.
-    /// Required by the `rpi-firmware` boot method and read by no other.
+    /// The GPU firmware a Raspberry Pi SoC starts through (`[gpu_firmware]`): the files
+    /// its boot ROM and bootloader load, and the `config.txt` lines its firmware needs.
+    /// Which files a SoC needs is a fact of its boot ROM (a BCM2835 reads `bootcode.bin`,
+    /// a BCM2711 does not), hence here. The boot method's own
+    /// [`gpu_firmware`](RpiFirmwareLayer::gpu_firmware) supplies what the SoCs share. The
+    /// `rpi-firmware` boot method requires the files, and no other method reads the table.
     #[serde(default)]
-    pub gpu_firmware: Option<GpuFirmware>,
+    pub gpu_firmware: GpuFirmwareLayer,
     /// The modules every board on this SoC needs in its initramfs. Reaching a root
     /// filesystem is usually the same problem on every board in a family. The boards
     /// share the PMIC, the MMC controller and the USB controllers. A board adds its own
@@ -1372,17 +1378,18 @@ pub struct DepthchargeLayer {
 /// The `rpi-firmware` boot method: a Raspberry Pi's boot ROM and GPU firmware start the
 /// kernel from a FAT boot volume.
 ///
-/// The boot ROM reads the first partition of an MBR partition table and loads the SoC's
-/// GPU firmware from it ([`GpuFirmware`]). The firmware reads `config.txt` there.
+/// The boot ROM, or the bootloader in a later board's EEPROM, reads the first partition
+/// of an MBR partition table. It loads the SoC's GPU firmware from there
+/// ([`GpuFirmware`]), and the firmware reads `config.txt` beside it.
 /// That file lists the kernel, the initramfs and the DTB, all on the same volume, and
 /// `cmdline.txt` contains the kernel's arguments. Nothing here is compiled: the
 /// firmware is fetched at a pinned commit. A kernel hook in the rootfs writes the
 /// kernel's files and both text files. It runs at image time and on every kernel upgrade
 /// on the running board.
 ///
-/// The firmware reads no GPT, so an image on this method has an MBR partition table
-/// ([`PartitionTable::Mbr`]). Its entries are the boot volume, then the seed partition,
-/// then the rootfs.
+/// A BCM2835's boot ROM reads no GPT, so an image on this method has an MBR partition
+/// table ([`PartitionTable::Mbr`]). The later boards' bootloaders read one as well.
+/// Its entries are the boot volume, then the seed partition, then the rootfs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpiFirmwareLayer {
@@ -1393,18 +1400,17 @@ pub struct RpiFirmwareLayer {
     /// Where the boot volume starts (e.g. `4MiB`). The region ahead of
     /// it contains only the partition table. Resolution requires a whole number of MiB.
     pub partition_offset: Size,
-    /// Size of the FAT32 boot volume (e.g. `256MiB`). It contains the GPU firmware and
+    /// Size of the FAT32 boot volume (e.g. `512MiB`). It contains the GPU firmware and
     /// every installed kernel's image, initramfs and DTB, so it bounds how many kernels
     /// the board can keep. Resolution requires a whole number of MiB, and the image node
     /// requires it to hold a conformant FAT32 volume.
     pub boot_size: Size,
-    /// Lines the kernel hook writes into `config.txt` ahead of the ones it derives
-    /// (`kernel=`, `initramfs`, `device_tree=`), e.g. `enable_uart=1`. Each is one
-    /// `key=value` directive. Resolution refuses a line that sets one of the keys the
-    /// hook derives, and any character that cannot sit in a double-quoted shell
-    /// assignment.
+    /// What every SoC on this method shares of its GPU firmware (`[gpu_firmware]`). That
+    /// is the repository the files are fetched from, the files every boot volume
+    /// contains, and the `config.txt` lines every board takes. The SoC layer's
+    /// [`gpu_firmware`](SocLayer::gpu_firmware) adds its own files and lines.
     #[serde(default)]
-    pub config_txt: Vec<String>,
+    pub gpu_firmware: GpuFirmwareLayer,
     /// Boot-method-specific rootfs packages added to the base set.
     #[serde(default)]
     pub packages: Vec<PackageEntry>,
@@ -2028,17 +2034,57 @@ pub struct BlobUpstream {
     pub dir: String,
 }
 
-/// A Raspberry Pi SoC's GPU firmware as its layer authors it (`[gpu_firmware]`).
+/// A Raspberry Pi's GPU firmware as one config layer authors it (`[gpu_firmware]`), on
+/// the `rpi-firmware` boot method and on a SoC. Every field is optional, so a layer
+/// states only its own part. The boot method supplies what every Raspberry Pi shares:
 ///
 /// ```toml
 /// [gpu_firmware]
-/// files = ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+/// files      = ["LICENCE.broadcom"]
+/// config_txt = ["enable_uart=1", "upstream_kernel=1"]
 ///
 /// [gpu_firmware.upstream]
 /// git = "https://github.com/raspberrypi/firmware.git"
 /// ref = "1.20260915"
 /// dir = "boot"
 /// ```
+///
+/// A SoC supplies what its boot ROM and its firmware need:
+///
+/// ```toml
+/// [gpu_firmware]
+/// files      = ["start4.elf", "fixup4.dat"]
+/// config_txt = ["arm_64bit=1"]
+/// ```
+///
+/// Resolution merges the two into a [`GpuFirmware`] and the build's `config.txt` lines
+/// ([`ResolvedRpiBoot::config_txt`]). Each list is the SoC's entries followed by the
+/// boot method's, and each `upstream` field is the SoC's where it states one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuFirmwareLayer {
+    /// Files the boot volume contains, by name under [`BlobUpstream::dir`]. Resolution
+    /// requires the SoC to list at least one, since the files a boot ROM loads differ
+    /// from SoC to SoC. It also requires bare file names, with none repeated across the
+    /// two layers.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Lines the kernel hook writes into `config.txt` ahead of the ones it derives
+    /// (`kernel=`, `initramfs`, `device_tree=`), e.g. `enable_uart=1`. Each is one
+    /// `key=value` directive. Resolution refuses a line that sets one of the keys the
+    /// hook derives, or a key the other layer sets as well. It also refuses any
+    /// character that cannot sit in a double-quoted shell assignment.
+    #[serde(default)]
+    pub config_txt: Vec<String>,
+    /// The repository the files are fetched from (`[gpu_firmware.upstream]`), merged per
+    /// field. Resolution requires all three fields.
+    #[serde(default)]
+    pub upstream: BlobUpstreamLayer,
+}
+
+/// The resolved GPU firmware of an `rpi-firmware` build: the files its boot volume
+/// contains and the repository they are fetched from. Resolution merges it from the
+/// SoC's and the boot method's [`GpuFirmwareLayer`].
 ///
 /// Every file sits at the root of the boot volume, where the boot ROM and the firmware
 /// look for them. The lock's [`GpuFirmwarePin`](crate::lock::GpuFirmwarePin) pins a
@@ -2047,8 +2093,8 @@ pub struct BlobUpstream {
 #[serde(deny_unknown_fields)]
 pub struct GpuFirmware {
     /// The files the boot volume contains, by name under
-    /// [`upstream.dir`](BlobUpstream::dir). Resolution requires a non-empty list of bare
-    /// file names, none repeated.
+    /// [`upstream.dir`](BlobUpstream::dir): the SoC's, then the boot method's. Resolution
+    /// guarantees a non-empty list of bare file names, none repeated.
     pub files: Vec<String>,
     /// The repository the files are fetched from.
     pub upstream: BlobUpstream,
@@ -3759,17 +3805,17 @@ impl std::fmt::Display for PartitionTable {
 }
 
 /// The resolved `rpi-firmware` boot configuration. Resolution guarantees both sizes
-/// parse as whole numbers of MiB, the `config_txt` lines are safe to write, and the SoC
-/// lists its GPU firmware.
+/// parse as whole numbers of MiB, and the SoC lists its GPU firmware. It also guarantees
+/// the `config_txt` lines are safe to write and set no key twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedRpiBoot {
     /// Where the boot volume starts (from the boot method).
     pub partition_offset: Size,
     /// Size of the FAT32 boot volume (from the boot method).
     pub boot_size: Size,
-    /// The authored `config.txt` lines (from the boot method), in order.
+    /// The authored `config.txt` lines, in order: the SoC's, then the boot method's.
     pub config_txt: Vec<String>,
-    /// The SoC's GPU firmware: the files the boot volume contains and their repository.
+    /// The GPU firmware: the files the boot volume contains and their repository.
     pub gpu_firmware: GpuFirmware,
 }
 

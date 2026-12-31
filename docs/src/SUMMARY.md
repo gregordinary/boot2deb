@@ -27,6 +27,7 @@
 - [Rockchip RK3576 EVB1 v10](boards/rk3576-evb1-v10.md)
 - [Radxa ZERO 3E](boards/radxa-zero-3e.md)
 - [EAIDK-310](boards/eaidk-310.md)
+- [Raspberry Pi 4 Model B](boards/raspberrypi-4b.md)
 - [Raspberry Pi Zero W](boards/raspberrypi-zero-w.md)
 - [ASUS Chromebook C201](boards/asus-c201.md)
 - [ASUS Chromebook Flip C100P](boards/asus-c100p.md)

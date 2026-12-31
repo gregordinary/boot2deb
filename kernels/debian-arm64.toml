@@ -1,0 +1,38 @@
+# kernels/debian-arm64.toml — Debian's own arm64 kernel, installed from the mirror.
+#
+# `distro-package` is the flavor for a board that needs no kernel built by boot2deb:
+# Debian builds `linux-image-arm64` and this definition names it. There is no source
+# ref, no defconfig, no fragment list and no patch series, and the lock records no
+# kernel commit, because the exact version and hash are pinned in the solved package
+# manifest like every other package in the image.
+#
+# It suits the Raspberry Pi 4 family. Every driver the boards use is mainline, and
+# Debian's arm64 configuration builds them: the PCIe port and the firmware interface
+# built in, the SD and USB hosts, the ethernet MAC, the radio, the display and the SPI
+# and I2C controllers as modules. `apt` then keeps the kernel current on the running
+# board.
+#
+# `linux-image-arm64` is a metapackage, so the suite decides the version, and that
+# resolution is captured, per recipe, in that recipe's package manifest.
+flavor         = "distro-package"
+package        = "linux-image-arm64"
+supported_socs = ["bcm2711"]
+
+# The radio firmware the Raspberry Pi 4's CYW43455 requests, from Debian's
+# firmware-brcm80211 and bluez-firmware. brcmfmac loads the .bin, its regulatory
+# .clm_blob and the board's NVRAM .txt; the Bluetooth driver loads the patchram .hcd.
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43455-sdio.bin"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43455-sdio.clm_blob"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt"
+
+[[expect]]
+check = "firmware"
+path  = "brcm/BCM4345C0.hcd"

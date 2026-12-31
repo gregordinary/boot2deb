@@ -1741,8 +1741,9 @@ time_client = "systemd-timesyncd"
 "#;
 
 /// The default fixture tree plus an ARMv6 board on `rpi-firmware`: its arch, SoC,
-/// boot method, kernel, device and the Raspbian layer. `bm_extra` and `soc_extra`
-/// are appended to the boot method and SoC as the [`Tree`] fields are.
+/// boot method, kernel, device and the Raspbian layer. `soc_extra` is appended to the
+/// SoC as the [`Tree`] fields are, and `bm_extra` to the boot method's `[gpu_firmware]`
+/// table, ahead of its `upstream`.
 fn rpi_tree(bm_extra: &str, soc_extra: &str, device_extra: &str) -> TempDir {
     let dir = Tree::default().write();
     let p = dir.path();
@@ -1759,13 +1760,13 @@ fn rpi_tree(bm_extra: &str, soc_extra: &str, device_extra: &str) -> TempDir {
     )
     .unwrap();
     fs::write(
-            p.join("boot-methods/rpi-firmware.toml"),
-            format!(
-                "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\nboot_size = \"256MiB\"\n\
-                 config_txt = [\"enable_uart=1\"]\n{bm_extra}"
-            ),
-        )
-        .unwrap();
+        p.join("boot-methods/rpi-firmware.toml"),
+        format!(
+            "{RPI_BOOT_METHOD}boot_size = \"256MiB\"\n[gpu_firmware]\n\
+                 config_txt = [\"enable_uart=1\"]\n{bm_extra}{GPU_FIRMWARE_UPSTREAM}"
+        ),
+    )
+    .unwrap();
     fs::write(
         p.join("kernels/kpi.toml"),
         "flavor = \"mainline\"\nsource = \"linux-stable\"\nbase_defconfig = \"defconfig\"\n\
@@ -1789,9 +1790,25 @@ fn rpi_tree(bm_extra: &str, soc_extra: &str, device_extra: &str) -> TempDir {
 
 /// The SoC's GPU firmware, as `socs/bcm2835.toml` states it.
 const GPU_FIRMWARE: &str = "[gpu_firmware]\n\
-        files = [\"bootcode.bin\", \"start.elf\", \"fixup.dat\"]\n\
-        [gpu_firmware.upstream]\ngit = \"https://example.invalid/firmware.git\"\n\
-        ref = \"1.20260915\"\ndir = \"boot\"\n";
+        files = [\"bootcode.bin\", \"start.elf\", \"fixup.dat\"]\n";
+
+/// The repository the boot method fetches every SoC's GPU firmware from.
+const GPU_FIRMWARE_UPSTREAM: &str = "[gpu_firmware.upstream]\n\
+        git = \"https://example.invalid/firmware.git\"\nref = \"1.20260915\"\ndir = \"boot\"\n";
+
+/// The `rpi-firmware` boot method's keys ahead of its `boot_size`.
+const RPI_BOOT_METHOD: &str =
+    "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\n";
+
+/// Replace the fixture's `rpi-firmware` boot method with `boot_size` and `gpu_firmware`,
+/// the body of its `[gpu_firmware]` table.
+fn write_rpi_boot_method(dir: &TempDir, boot_size: &str, gpu_firmware: &str) {
+    fs::write(
+        dir.path().join("boot-methods/rpi-firmware.toml"),
+        format!("{RPI_BOOT_METHOD}boot_size = {boot_size:?}\n[gpu_firmware]\n{gpu_firmware}"),
+    )
+    .unwrap();
+}
 
 /// One suite, two archives: an ARMv6 board resolves forky to Raspbian and provisions
 /// its host roots from Debian, while an arm64 board on the same tree keeps Debian
@@ -1864,6 +1881,29 @@ fn an_rpi_firmware_build_resolves_its_boot_volume_and_gpu_firmware() {
     assert_eq!(b.boot.partition_table().to_string(), "MBR");
 }
 
+/// The SoC and the boot method each state a part of the GPU firmware. Both lists resolve
+/// to the SoC's entries followed by the boot method's, and a repository field the SoC
+/// states replaces the boot method's.
+#[test]
+fn the_soc_and_the_boot_method_share_the_gpu_firmware() {
+    let soc = format!(
+        "{GPU_FIRMWARE}config_txt = [\"arm_64bit=1\"]\n\
+         [gpu_firmware.upstream]\nref = \"1.20261101\"\n"
+    );
+    let dir = rpi_tree("files = [\"LICENCE.broadcom\"]\n", &soc, "");
+    let b = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()).unwrap();
+    let rpi = b.boot.rpi_firmware().expect("the board boots rpi-firmware");
+    assert_eq!(rpi.config_txt, ["arm_64bit=1", "enable_uart=1"]);
+    assert_eq!(
+        rpi.gpu_firmware.files,
+        ["bootcode.bin", "start.elf", "fixup.dat", "LICENCE.broadcom"]
+    );
+    let upstream = &rpi.gpu_firmware.upstream;
+    assert_eq!(upstream.git, "https://example.invalid/firmware.git");
+    assert_eq!(upstream.git_ref, "1.20261101");
+    assert_eq!(upstream.dir, "boot");
+}
+
 #[test]
 fn an_rpi_firmware_build_refuses_what_the_firmware_cannot_act_on() {
     let refused = |bm: &str, soc: &str, overrides: Overrides| {
@@ -1875,49 +1915,57 @@ fn an_rpi_firmware_build_refuses_what_the_firmware_cannot_act_on() {
         ConfigError::InvalidField { what, .. } => what,
         other => panic!("expected InvalidField, got {other:?}"),
     };
-    // The SoC must name its firmware.
-    assert!(matches!(
-        refused("", "", Overrides::default()),
-        ConfigError::MissingBootField { .. }
-    ));
-    // A key the hook writes, a quote, and a line that is no directive.
-    for line in ["kernel=zImage", "dtparam=\"x\"", "disable_splash"] {
-        let bm = format!("config_txt = [\"enable_uart=1\", {line:?}]\n");
-        let dir = rpi_tree("", GPU_FIRMWARE, "");
-        fs::write(
-                dir.path().join("boot-methods/rpi-firmware.toml"),
-                format!(
-                    "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\n\
-                     boot_size = \"256MiB\"\n{bm}"
-                ),
-            )
-            .unwrap();
-        let e = resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default())
-            .expect_err(line);
-        assert_eq!(what(e), "config_txt", "{line}");
+    // The SoC must name its firmware: the boot method's licence file boots nothing.
+    for soc in ["", "[gpu_firmware]\nfiles = []\n"] {
+        assert!(matches!(
+            refused(
+                "files = [\"LICENCE.broadcom\"]\n",
+                soc,
+                Overrides::default()
+            ),
+            ConfigError::MissingBootField { .. }
+        ));
     }
-    // A firmware file that is a path, and one named twice.
-    for files in [
-        "[\"boot/start.elf\"]",
-        "[\"start.elf\", \"start.elf\"]",
-        "[]",
+    // A key the hook writes, a quote, a line that is no directive, and a key the
+    // boot method sets as well.
+    for line in [
+        "kernel=zImage",
+        "dtparam=\"x\"",
+        "disable_splash",
+        "enable_uart=0",
+    ] {
+        let soc = format!("{GPU_FIRMWARE}config_txt = [{line:?}]\n");
+        let e = refused("", &soc, Overrides::default());
+        assert_eq!(what(e), "gpu_firmware.config_txt", "{line}");
+    }
+    // A firmware file that is a path, one named twice, and one both layers name.
+    for (bm, files) in [
+        ("", "[\"boot/start.elf\"]"),
+        ("", "[\"start.elf\", \"start.elf\"]"),
+        ("files = [\"start.elf\"]\n", "[\"start.elf\"]"),
     ] {
         let soc = GPU_FIRMWARE.replace("[\"bootcode.bin\", \"start.elf\", \"fixup.dat\"]", files);
         assert_eq!(
-            what(refused("", &soc, Overrides::default())),
+            what(refused(bm, &soc, Overrides::default())),
             "gpu_firmware.files",
             "{files}"
         );
     }
-    // A blob repository the build could not fetch from.
-    let soc = GPU_FIRMWARE.replace("dir = \"boot\"", "dir = \"../boot\"");
-    assert!(matches!(
-        refused("", &soc, Overrides::default()),
-        ConfigError::BadBlobUpstream {
-            table: "gpu_firmware.upstream",
-            ..
-        }
-    ));
+    // A blob repository the build could not fetch from, and one no layer names in full.
+    for upstream in [
+        GPU_FIRMWARE_UPSTREAM.replace("dir = \"boot\"", "dir = \"../boot\""),
+        GPU_FIRMWARE_UPSTREAM.replace("ref = \"1.20260915\"\n", ""),
+    ] {
+        let dir = rpi_tree("", GPU_FIRMWARE, "");
+        write_rpi_boot_method(&dir, "256MiB", &upstream);
+        assert!(matches!(
+            resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()),
+            Err(ConfigError::BadBlobUpstream {
+                table: "gpu_firmware.upstream",
+                ..
+            })
+        ));
+    }
     // No second medium, no loader to choose, no u-boot to build, and only the
     // generator whose hook the boot volume follows.
     let split = Overrides {
@@ -1957,11 +2005,7 @@ fn an_rpi_firmware_build_refuses_what_the_firmware_cannot_act_on() {
     ));
     // A boot volume that is not a whole number of MiB.
     let dir = rpi_tree("", GPU_FIRMWARE, "");
-    fs::write(
-            dir.path().join("boot-methods/rpi-firmware.toml"),
-            "description = \"bm\"\nsupported_socs = [\"bcm2835\"]\npartition_offset = \"4MiB\"\nboot_size = \"1000KiB\"\n",
-        )
-        .unwrap();
+    write_rpi_boot_method(&dir, "1000KiB", GPU_FIRMWARE_UPSTREAM);
     let e =
         resolve_device(&ConfigRoot::new(dir.path()), "zero", &Overrides::default()).unwrap_err();
     assert_eq!(what(e), "boot_size");

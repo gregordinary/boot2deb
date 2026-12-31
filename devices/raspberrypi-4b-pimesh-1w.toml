@@ -1,0 +1,62 @@
+# devices/raspberrypi-4b-pimesh-1w.toml — a Raspberry Pi 4 Model B with a MeshSmith
+# PiMesh-1W LoRa HAT on its 40-pin header.
+#
+# The HAT is a 1 W SX1262 radio module on SPI0, with an optional GPS receiver on the
+# header's UART. Linux has no driver for the radio: mesh software drives it from
+# userspace, through the SPI device and the header's GPIO lines. This board makes both
+# reachable, and installs no mesh software.
+#
+# The files under raspberrypi-4b-pimesh-1w/overlay/:
+#
+#   etc/boot2deb/dt-overlays/pimesh-1w.dts
+#       The device-tree overlay that enables SPI0 and declares the radio on chip
+#       select 0, which gives /dev/spidev0.0. The boot method's kernel hook applies it
+#       to each installed kernel's device tree.
+#   etc/boot2deb/dt-overlays/pimesh-1w-pps.dts
+#       The overlay that declares the GPS receiver's pulse-per-second output on GPIO 23,
+#       which gives /dev/pps0.
+#   usr/lib/sysusers.d/, usr/lib/udev/rules.d/
+#       The `spi` and `gpio` groups and the rules that give them /dev/spidev* and
+#       /dev/gpiochip*, the names and the access Raspberry Pi OS has. Radio software
+#       written for that system runs its service as an account in those groups.
+#
+# Both hardware revisions of the HAT use /dev/spidev0.0 and differ in the GPIO lines the
+# radio software is told: the second revision's radio takes its chip select from the
+# kernel (GPIO 8), and the first revision's from the software (GPIO 21).
+extends     = "raspberrypi-4b"
+description = "Raspberry Pi 4 Model B (BCM2711) with a MeshSmith PiMesh-1W LoRa HAT"
+hostname    = "pimesh-1w"
+
+# The HDMI screen alone. The HAT covers the header and wires GPIO 14 and 15, the mini
+# UART's pins, to its GPS receiver, so a serial console there would send the kernel's
+# messages and a login prompt to the receiver and read its position reports as logins.
+# Without `console=ttyS1` the port has no console and no login prompt, and is free for
+# the GPS. The boot method's `enable_uart=1` still fixes the UART's clock.
+kernel_cmdline = "console=tty1 fsck.repair=yes"
+
+# device-tree-compiler is what the kernel hook compiles and applies the overlays with.
+# gpiod is gpiodetect and gpioinfo, which name the header's GPIO chip and show which
+# lines a program has taken. pps-tools is ppstest, which shows whether the GPS's pulse
+# arrives.
+packages = ["device-tree-compiler", "gpiod", "pps-tools"]
+
+caveats = [
+  "The image contains no mesh software. Install it on the board: the radio is `/dev/spidev0.0`, and its control lines are on the GPIO chip that `gpiodetect` reports as `pinctrl-bcm2711`.",
+  "There is no serial console. The HAT wires the mini UART's pins, GPIO 14 and 15, to its GPS receiver, which is then `/dev/ttyS1`. The receiver's pulse-per-second output is `/dev/pps0`.",
+]
+
+# The SPI controller the overlay enables, and the device node the radio's entry gives.
+[[expect]]
+check  = "driver-bound"
+device = "fe204000.spi"
+driver = "spi-bcm2835"
+
+[[expect]]
+check = "devnode"
+path  = "/dev/spidev0.0"
+
+# The pulse-per-second source the second overlay declares. It is registered whether or
+# not the HAT has the GPS module.
+[[expect]]
+check = "devnode"
+path  = "/dev/pps0"

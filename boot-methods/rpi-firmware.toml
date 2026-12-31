@@ -1,10 +1,10 @@
 # boot-methods/rpi-firmware.toml — Raspberry Pi GPU firmware boot.
 #
 # The boot ROM reads the first partition of an MBR partition table, a FAT32 volume,
-# and loads the SoC's GPU firmware from it (see the SoC layer's [gpu_firmware]). The
-# firmware reads config.txt there, loads the kernel, the initramfs and the device
-# tree it names, applies its own device-tree fixups (memory size, MAC address, serial
-# number) and starts the kernel with cmdline.txt as its command line.
+# and loads the SoC's GPU firmware from it (see [gpu_firmware] here and on the SoC
+# layer). The firmware reads config.txt there, loads the kernel, the initramfs and the
+# device tree it names, applies its own device-tree fixups (memory size, MAC address,
+# serial number) and starts the kernel with cmdline.txt as its command line.
 #
 # The volume is mounted at /boot/firmware on the running board. The kernel hook in
 # this layer's overlay/ copies each installed kernel's image, initramfs and DTB onto
@@ -15,25 +15,48 @@
 # rootfs.
 description = "Raspberry Pi: GPU firmware boot from a FAT volume"
 
-# The SoCs whose boot ROM starts the GPU firmware this method uses.
-supported_socs = ["bcm2835"]
+# The SoCs that start through the GPU firmware this method uses.
+supported_socs = ["bcm2835", "bcm2711"]
 
 # The boot volume starts at 4 MiB, the alignment SD cards erase in.
 partition_offset = "4MiB"
 
-# Room for the GPU firmware and two kernels' image, initramfs and DTB, with margin.
-boot_size = "256MiB"
+# Room for the GPU firmware and every kernel a board has installed at once: the one it
+# boots, the one before it, and a third while an upgrade is in progress. Debian's arm64
+# kernel and its initramfs are about 90 MiB together, and an ARMv6 pair about 20 MiB.
+boot_size = "512MiB"
 
-# Written ahead of the lines the kernel hook derives from the installed kernel
-# (kernel=, initramfs, device_tree=).
+# fsck.vfat. The boot volume's fstab entry asks for a check at boot, and a board with no
+# power switch leaves the volume marked as not cleanly unmounted sooner or later.
+packages = ["dosfstools"]
+
+# What every Raspberry Pi shares of its GPU firmware. A SoC layer's own [gpu_firmware]
+# adds the files its boot ROM loads and the config.txt lines its firmware needs, and
+# each list resolves to the SoC's entries followed by these.
 #
-# enable_uart=1 turns the serial console on GPIO 14/15 on and fixes the VPU clock the
-# mini UART's baud rate derives from, so the console keeps its rate under frequency
-# scaling. upstream_kernel=1 tells the firmware the kernel and device tree are
-# mainline's, so it applies the fixups mainline's device tree expects.
+# LICENCE.broadcom is the redistribution licence the firmware files ship under. It
+# requires the notice to travel with them, so it lands on the boot volume beside them.
+#
+# config_txt is written ahead of the lines the kernel hook derives from the installed
+# kernel (kernel=, initramfs, device_tree=). enable_uart=1 turns the serial console on
+# GPIO 14/15 on and fixes the VPU clock the mini UART's baud rate derives from, so the
+# console keeps its rate under frequency scaling. upstream_kernel=1 tells the firmware
+# the kernel and device tree are mainline's, so it applies the fixups mainline's device
+# tree expects.
+[gpu_firmware]
+files      = ["LICENCE.broadcom"]
 config_txt = ["enable_uart=1", "upstream_kernel=1"]
 
-# What the firmware reads, checked on the booted image.
+# Raspberry Pi's firmware repository is the only source of these files, and each
+# release is a tag. `update` pins a commit of the tag and each file's sha256, and the
+# build fetches exactly those bytes.
+[gpu_firmware.upstream]
+git = "https://github.com/raspberrypi/firmware.git"
+ref = "1.20260915"
+dir = "boot"
+
+# What the firmware reads, checked on the booted image. The firmware itself is the SoC
+# layer's check, since its file name differs from SoC to SoC.
 [[expect]]
 check = "file"
 path  = "/boot/firmware/config.txt"
@@ -41,7 +64,3 @@ path  = "/boot/firmware/config.txt"
 [[expect]]
 check = "file"
 path  = "/boot/firmware/cmdline.txt"
-
-[[expect]]
-check = "file"
-path  = "/boot/firmware/start.elf"

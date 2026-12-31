@@ -1,0 +1,13 @@
+# recipes/raspberrypi-4b-pimesh-1w/forky.toml — the image for a Raspberry Pi 4 Model B
+# with a PiMesh-1W LoRa HAT, on Debian forky. It is the raspberrypi-4b/forky image with
+# the HAT's radio reachable as /dev/spidev0.0 and the header's UART left to the HAT's
+# GPS. Only what differs from the board's defaults is stated; the exact resolution is
+# written to the sibling .lock.
+device     = "raspberrypi-4b-pimesh-1w"
+
+# No image from this recipe has booted the board. The device-tree overlay applies to
+# the kernel's tree during the build, and SPI0's driver and spidev are in Debian's
+# kernel.
+[support]
+status = "expected"
+date   = "2026-12-30"

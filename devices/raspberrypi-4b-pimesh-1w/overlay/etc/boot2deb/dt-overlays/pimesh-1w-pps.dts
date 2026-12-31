@@ -1,0 +1,33 @@
+// The PiMesh-1W's GPS receiver: its pulse-per-second output, on GPIO 23 (pin 16).
+//
+// The receiver sends its position and time as text on the header's UART, /dev/ttyS1,
+// which needs nothing here. This overlay declares the pulse that marks the start of
+// each second, which gives /dev/pps0 for a time daemon to discipline the clock with.
+//
+// The pin has a pull-down, so a HAT without the GPS module leaves the line quiet and
+// /dev/pps0 never ticks.
+//
+// Applied by /etc/kernel/postinst.d/z50-rpi-firmware. Reinstall the kernel, or run
+// `update-initramfs -u`, after changing it.
+
+/dts-v1/;
+/plugin/;
+
+&gpio {
+	pimesh_pps_pins: pimesh-pps-pins {
+		// GPIO 23 as an input, pulled down.
+		brcm,pins = <23>;
+		brcm,function = <0>;
+		brcm,pull = <1>;
+	};
+};
+
+&{/} {
+	pps {
+		compatible = "pps-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pimesh_pps_pins>;
+		// GPIO 23, active high: the second starts on the rising edge.
+		gpios = <&gpio 23 0>;
+	};
+};

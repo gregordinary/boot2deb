@@ -45,7 +45,7 @@ Three lists are fixed in the code, in `crates/core/src/model.rs`:
 | List | Values |
 | --- | --- |
 | `Arch` | `arm64`, `armv7`, `armv6`, `riscv64` |
-| `Soc` | `rk3588`, `rk3576`, `rk3566`, `rk3328`, `rk3288`, `bcm2835` |
+| `Soc` | `rk3588`, `rk3576`, `rk3566`, `rk3328`, `rk3288`, `bcm2835`, `bcm2711` |
 | `BootMethod` | `rockchip-rkbin`, `depthcharge`, `rpi-firmware` |
 
 If your board uses values from these lists, you don't need any code.
@@ -78,6 +78,7 @@ compiler prefix. You only need one for a CPU architecture that isn't there yet.
 - Packages and firmware the SoC needs
 - The modules its boards need in the initramfs
 - The default bootloader files, if it's a Rockchip SoC
+- The GPU firmware files and `config.txt` lines, if it's a Raspberry Pi SoC
 
 Files to copy into the image go in `socs/<soc>/overlay/`.
 
@@ -98,8 +99,8 @@ depends on the method:
 - **`depthcharge`** compiles no bootloader, because a Chromebook's own firmware loads a signed
   kernel. The file describes the ChromeOS kernel partition and the command line to sign.
 - **`rpi-firmware`** compiles no bootloader either. The Raspberry Pi's firmware reads the
-  kernel from a FAT volume, and the file contains that volume's size and the `config.txt`
-  lines.
+  kernel from a FAT volume. The file contains that volume's size, where the firmware files
+  come from, and the `config.txt` lines that every Raspberry Pi needs.
 
 Every method also has `supported_socs`, the list of SoCs that can start that way. A new SoC has
 to be added to the list of each method its boards use. Otherwise `resolve` refuses the board,

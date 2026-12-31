@@ -108,7 +108,7 @@ host. Raspbian only publishes `armhf`, so it has no compiler that runs there nat
 ## The boot volume
 
 The board's boot ROM reads the first partition of the card and loads the GPU firmware from
-it. In this image, that's a 256 MiB FAT32 volume, mounted at `/boot/firmware`. After it
+it. In this image, that's a 512 MiB FAT32 volume, mounted at `/boot/firmware`. After it
 come the seed volume and the root filesystem. The boot volume contains:
 
 - The GPU firmware: `bootcode.bin`, `start.elf` and `fixup.dat`. They come from Raspberry

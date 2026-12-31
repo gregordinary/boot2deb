@@ -46,6 +46,8 @@ at the end of a build of that recipe.
 | `nanopi-r6s/efi-forky` | nanopi-r6s | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
 | `nanopi-r6s/forky` | nanopi-r6s | forky | `rk3588-mainline` `v7.4` | `rk3588-accel` `main` (`22821f8eeb92`) | `rk3588-uboot-fixes` `main` (`22821f8eeb92`) | TF-A `v2.16.0` (`87cc23006627`) | none | `experimental` | 2026-12-28 |
 | `radxa-zero-3e/forky` | radxa-zero-3e | forky | `rk3566-mainline` `v7.4` | none | none | rkbin `rk3568_bl31_v1.46.elf` | none | `experimental` | 2026-12-28 |
+| `raspberrypi-4b-pimesh-1w/forky` | raspberrypi-4b-pimesh-1w | forky | `debian-arm64` (from the suite) | none | none | none | none | `expected` | 2026-12-30 |
+| `raspberrypi-4b/forky` | raspberrypi-4b | forky | `debian-arm64` (from the suite) | none | none | none | none | `expected` | 2026-12-30 |
 | `raspberrypi-zero-w/forky` | raspberrypi-zero-w | forky | `bcm2835-mainline` `v7.4` | none | none | none | none | `expected` | 2026-12-21 |
 | `rk3576-evb1-v10/forky` | rk3576-evb1-v10 | forky | `rk3576-mainline` `v7.4` | `rk3576-fixes` `main` (`22821f8eeb92`) | `rk3576-loader` `main` (`22821f8eeb92`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-12-28 |
 | `rk3576-generic/loader` | rk3576-generic | — | (u-boot only) | none | `rk3576-loader` `main` (`0465628c7167`) | rkbin `rk3576_bl31_v1.25.elf` | none | `expected` | 2026-07-21 |
@@ -128,6 +130,18 @@ that cannot be checked from the running system.
 - *(SoC)* The NPU has no mainline driver.
 - *(board)* The board boots from microSD only. With no card holding a bootloader, the BootROM falls back to USB maskrom on the Type-C port that powers the board.
 - *(board)* Mainline's device tree describes this board as an RK3566T, so the CPU runs at up to 1.416 GHz and the GPU at up to 700 MHz. Radxa specifies a plain RK3566 at up to 1.6 GHz.
+
+### `raspberrypi-4b-pimesh-1w`
+
+- *(SoC)* H.264 decode and encode run in software. Mainline Linux has no driver for the VideoCore codec that handles them.
+- *(board)* The bootloader in the board's EEPROM starts a USB disk only from its 2020-09-03 release on, and tries the SD card slot first. A board with an older bootloader boots this image from an SD card alone until the bootloader is updated.
+- *(board)* The image contains no mesh software. Install it on the board: the radio is `/dev/spidev0.0`, and its control lines are on the GPIO chip that `gpiodetect` reports as `pinctrl-bcm2711`.
+- *(board)* There is no serial console. The HAT wires the mini UART's pins, GPIO 14 and 15, to its GPS receiver, which is then `/dev/ttyS1`. The receiver's pulse-per-second output is `/dev/pps0`.
+
+### `raspberrypi-4b`
+
+- *(SoC)* H.264 decode and encode run in software. Mainline Linux has no driver for the VideoCore codec that handles them.
+- *(board)* The bootloader in the board's EEPROM starts a USB disk only from its 2020-09-03 release on, and tries the SD card slot first. A board with an older bootloader boots this image from an SD card alone until the bootloader is updated.
 
 ### `raspberrypi-zero-w`
 

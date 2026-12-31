@@ -19,8 +19,17 @@
 # the authored config.txt directives (FIRMWARE_CONFIG), the kernel's DTB (DTB_PATH,
 # DTB_NAME) and the kernel's arguments after root= (KERNEL_CMDLINE). root= is the
 # root filesystem's entry in /etc/fstab.
+#
+# The device tree placed on the volume is the kernel's with every overlay source in
+# /etc/boot2deb/dt-overlays (*.dts) applied, in the order of their names. An overlay
+# describes what is wired to the board's header, such as a HAT, which the kernel's tree
+# cannot know. Each is compiled with dtc and applied with fdtoverlay here, so an overlay
+# that does not compile, or does not apply to the new kernel's tree, fails the kernel's
+# installation and leaves the previous kernel booting. The firmware is handed one
+# finished tree and applies nothing itself.
 
 fw=/boot/firmware
+overlays=/etc/boot2deb/dt-overlays
 
 # A FAT volume holds no file modes: the board's mount options decide them, and a chmod
 # on the mounted volume fails. Every file is therefore written through a redirection,
@@ -45,6 +54,28 @@ kernel="vmlinuz-${newest}"
 initrd="initrd.img-${newest}"
 dtb="${dtb_base}-${newest}.dtb"
 
+# The device tree to place: the kernel's own, or that tree with the board's overlays
+# applied. It is built before anything on the volume changes.
+board_dtb="/usr/lib/linux-image-${newest}/${DTB_PATH}"
+set -- "${overlays}"/*.dts
+if [ -e "$1" ]; then
+	[ -e "${board_dtb}" ] || hook_fail "${board_dtb} not found"
+	for tool in dtc fdtoverlay; do
+		command -v "${tool}" >/dev/null \
+			|| hook_fail "${overlays} contains device-tree overlays and ${tool} is not installed; install device-tree-compiler"
+	done
+	scratch="$(mktemp -d)"
+	trap 'rm -rf "${scratch}"' EXIT
+	for source; do
+		name="${source##*/}"
+		dtc -@ -I dts -O dtb -o "${scratch}/${name%.dts}.dtbo" "${source}" \
+			|| hook_fail "${source} does not compile"
+	done
+	fdtoverlay -i "${board_dtb}" -o "${scratch}/${DTB_NAME}" "${scratch}"/*.dtbo \
+		|| hook_fail "the overlays in ${overlays} do not apply to ${board_dtb}"
+	board_dtb="${scratch}/${DTB_NAME}"
+fi
+
 # Copy the contents of $1 to the volume as $2, written beside it and renamed over it,
 # and only when they differ: an unchanged kernel is not rewritten on every initramfs
 # update. The kernel image is executable in /boot, and its copy is not.
@@ -59,7 +90,7 @@ place() {
 mkdir -p "${fw}"
 place "/boot/${kernel}" "${kernel}"
 place "/boot/${initrd}" "${initrd}"
-place "/usr/lib/linux-image-${newest}/${DTB_PATH}" "${dtb}"
+place "${board_dtb}" "${dtb}"
 
 # rw so systemd initializes machine-id, journald and first-boot units on a writable
 # root from PID 1.

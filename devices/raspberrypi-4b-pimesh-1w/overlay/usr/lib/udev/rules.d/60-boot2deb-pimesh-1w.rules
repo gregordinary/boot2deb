@@ -1,0 +1,5 @@
+# The devices a radio daemon reaches the HAT through, for the groups Raspberry Pi OS
+# gives them: the SPI device the radio answers on, and the GPIO lines its reset, busy,
+# interrupt and enable pins are on. Both are root's alone otherwise.
+SUBSYSTEM=="spidev", GROUP="spi", MODE="0660"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
